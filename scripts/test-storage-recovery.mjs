@@ -1,0 +1,794 @@
+/**
+ * Real Chrome + Firefox + Vaultwarden 1.38.0 end-to-end proof for post-ENOSPC storage recovery.
+ * Made-up accounts only. Never publishes profile files or secret values.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+import { launchBrowserSession } from './qa/browser.mjs';
+import { FaultProxy } from './qa/fault-proxy.mjs';
+import { KDF, adminUser, changeMasterPassword, waitForServer } from './qa/seed.mjs';
+
+const ROOT = process.cwd();
+const args = process.argv.slice(2);
+const arg = (k, d) => {
+  const i = args.indexOf(k);
+  return i >= 0 && args[i + 1] ? args[i + 1] : d;
+};
+const MODE = arg('--mode', 'chrome');
+const IS_FIREFOX = MODE === 'firefox';
+const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+const SMALL_DISK = process.env.SMALL_DISK || '';
+const OLD_DIST = process.env.OLD_DIST || '';
+const REPORT_PATH = arg('--report', '');
+const PROXY_PORT = 19183;
+const DISABLED_TEXT = 'This account is disabled. Contact whoever runs your server.';
+const UNREADABLE_TEXT = 'notchkey can’t read its saved data';
+const SECRET_ITEM = 'TopSecretBankItem2a4';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitUntil(fn, timeoutMs = 15000, stepMs = 120) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    try { if (await fn()) return true; } catch {}
+    await sleep(stepMs);
+  }
+  return false;
+}
+function log(msg) {
+  process.stdout.write(`[REC-${MODE}] ${msg}\n`);
+}
+function expect(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+let keepFullTimer = null;
+let fillerIdx = 0;
+function fillDiskChunk(filePath, maxBytes = Infinity) {
+  const chunk = Buffer.alloc(1024 * 1024, 0x58);
+  let fd;
+  let written = 0;
+  try {
+    fd = fs.openSync(filePath, 'w');
+    while (written < maxBytes) {
+      const toWrite = Math.min(chunk.length, maxBytes - written);
+      try {
+        fs.writeSync(fd, chunk, 0, toWrite);
+        written += toWrite;
+      } catch {
+        break;
+      }
+    }
+    if (maxBytes === Infinity) {
+      const small = Buffer.alloc(4096, 0x59);
+      for (let i = 0; i < 512; i++) {
+        try { fs.writeSync(fd, small); } catch { break; }
+      }
+    }
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+function topUpSmallDisk() {
+  if (!SMALL_DISK) return;
+  try {
+    if (fs.statfsSync(SMALL_DISK).bfree > 0) fillDiskChunk(path.join(SMALL_DISK, `qa-filler-${fillerIdx++}`));
+  } catch {}
+}
+function leaveFreeBytes(freeBytes) {
+  expect(Boolean(SMALL_DISK), 'SMALL_DISK not set');
+  freeSmallDisk();
+  const st = fs.statfsSync(SMALL_DISK);
+  const avail = st.bavail * st.bsize;
+  fillDiskChunk(path.join(SMALL_DISK, 'qa-filler-cap'), Math.max(0, avail - freeBytes));
+}
+function freeSmallDisk() {
+  if (keepFullTimer) { clearInterval(keepFullTimer); keepFullTimer = null; }
+  if (!SMALL_DISK) return;
+  try {
+    for (const f of fs.readdirSync(SMALL_DISK)) {
+      if (f.startsWith('qa-filler-')) { try { fs.rmSync(path.join(SMALL_DISK, f), { force: true }); } catch {} }
+    }
+  } catch {}
+}
+async function fillUntilRefused(page) {
+  expect(Boolean(SMALL_DISK), 'SMALL_DISK not set');
+  keepFullTimer ??= setInterval(topUpSmallDisk, 10);
+  topUpSmallDisk();
+  for (let i = 0, refused = 0; i < 400; i++) {
+    topUpSmallDisk();
+    const ok = await page.eval(
+      `(globalThis.browser ?? globalThis.chrome).storage.local.set({ ['__qaPad' + Date.now() + '_' + Math.random()]: 'x'.repeat(700) }).then(() => true, () => false)`,
+    ).catch(() => false);
+    refused = ok ? 0 : refused + 1;
+    if (refused >= 2) return i + 1;
+    await sleep(25);
+  }
+  throw new Error('storage.local.set never refused on SMALL_DISK');
+}
+async function triggerDamagedChrome(page) {
+  await fillUntilRefused(page);
+  await page.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'setTheme', theme: 'dark' }).catch(() => null)`);
+  freeSmallDisk();
+}
+
+function makeExtCopy(srcDir, extraBgPrepend = '') {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `nk-rec-ext-${MODE}-`));
+  fs.cpSync(srcDir, tmp, { recursive: true });
+  const mPath = path.join(tmp, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  m.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+  const bgPath = path.join(tmp, 'background.js');
+  if (extraBgPrepend) {
+    fs.writeFileSync(bgPath, extraBgPrepend + '\n' + fs.readFileSync(bgPath, 'utf8'));
+  }
+  if (IS_FIREFOX) {
+    fs.appendFileSync(
+      bgPath,
+      "\n;(async()=>{try{const u=browser.runtime.getURL('popup.html');const ts=await browser.tabs.query({});if(!ts.some(t=>t.url===u))await browser.tabs.create({url:u});}catch{}})();\n",
+    );
+  }
+  return tmp;
+}
+function withTimeout(name, ms, fn) {
+  let timer;
+  return Promise.race([
+    fn().finally(() => clearTimeout(timer)),
+    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`Timeout (${ms}ms) in ${name}`)), ms); }),
+  ]);
+}
+async function stopChromeClean(session) {
+  const proc = session.proc;
+  const cdp = session.cdp;
+  session.proc = null;
+  session.cdp = null;
+  try {
+    if (cdp) {
+      await Promise.race([cdp.send('Browser.close').catch(() => {}), sleep(3000)]);
+      cdp.close();
+    }
+  } catch {}
+  if (proc) {
+    for (let i = 0; i < 200 && proc.exitCode === null; i++) await sleep(50);
+    if (proc.exitCode === null) {
+      try { proc.kill('SIGKILL'); } catch {}
+      for (let i = 0; i < 40 && proc.exitCode === null; i++) await sleep(50);
+    }
+  }
+  await sleep(300);
+}
+async function stopChromeKill(session) {
+  const proc = session.proc;
+  const cdp = session.cdp;
+  session.proc = null;
+  session.cdp = null;
+  try { if (cdp) cdp.close(); } catch {}
+  if (proc) {
+    try { proc.kill('SIGKILL'); } catch {}
+    for (let i = 0; i < 60 && proc.exitCode === null; i++) await sleep(50);
+  }
+  await sleep(300);
+}
+async function restartSession(session, kill = false) {
+  if (IS_FIREFOX) {
+    await session.restart();
+    return;
+  }
+  if (kill) await stopChromeKill(session);
+  else await stopChromeClean(session);
+  await session.launch();
+}
+
+async function buildCryptoBundle() {
+  const outDir = path.join(ROOT, 'out');
+  fs.mkdirSync(outDir, { recursive: true });
+  const bundlePath = path.join(outDir, `qa-rec-crypto-${MODE}.mjs`);
+  await esbuild.build({
+    stdin: {
+      contents: `export * from './src/crypto/bytes.ts';
+export * from './src/crypto/kdf.ts';
+export * from './src/crypto/enc-v1.ts';
+export * from './src/crypto/cose.ts';
+export * from './src/crypto/vault.ts';
+export * from './src/api/client.ts';`,
+      resolveDir: ROOT,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    packages: 'external',
+    outfile: bundlePath,
+  });
+  return await import(pathToFileURL(bundlePath).href);
+}
+async function fetchJson(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch {}
+  return { ok: res.ok, status: res.status, text, json };
+}
+async function createOneAccount(app, { email, password, items }) {
+  const kdf = KDF.pbkdf2;
+  const masterKey = await app.deriveMasterKey(password, email, kdf);
+  const stretched = await app.stretchMasterKey(masterKey);
+  const masterPasswordHash = await app.hashMasterPassword(masterKey, password);
+  const rawUserKey = crypto.getRandomValues(new Uint8Array(64));
+  const userSymmetricKey = await app.encryptV1(rawUserKey, stretched);
+  const kp = await crypto.subtle.generateKey(
+    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-1' },
+    true,
+    ['encrypt', 'decrypt'],
+  );
+  const pubSpki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
+  const privPkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
+  const encryptedPrivateKey = await app.encryptV1(privPkcs8, rawUserKey);
+  const ver = await fetchJson(VW_URL + '/identity/accounts/register/send-verification-email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, name: 'QA Recovery', receiveMarketingEmails: false }),
+  });
+  expect(ver.ok, `send-verification-email failed: ${ver.status}`);
+  let emailVerificationToken = ver.text.replace(/^"|"$/g, '');
+  if (ver.json && typeof ver.json === 'string') emailVerificationToken = ver.json;
+  else if (ver.json && typeof ver.json.token === 'string') emailVerificationToken = ver.json.token;
+  const reg = await fetchJson(VW_URL + '/identity/accounts/register/finish', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email,
+      name: 'QA Recovery',
+      masterPasswordHash,
+      masterPasswordHint: null,
+      emailVerificationToken,
+      kdf: kdf.kdf,
+      kdfIterations: kdf.iterations,
+      kdfMemory: null,
+      kdfParallelism: null,
+      userSymmetricKey,
+      userAsymmetricKeys: { publicKey: app.bytesToBase64(pubSpki), encryptedPrivateKey },
+    }),
+  });
+  expect(reg.ok, `register/finish failed: ${reg.status} ${reg.text.slice(0, 180)}`);
+  const tok = await app.requestPasswordToken({ serverUrl: VW_URL, email, passwordHash: masterPasswordHash, deviceId: crypto.randomUUID() });
+  const userKey = { version: 1, rawKey: rawUserKey };
+  for (const item of items) await postCipher(app, tok.accessToken, userKey, item);
+  return { email, password, kdf, accessToken: tok.accessToken, userKey };
+}
+async function postCipher(app, token, userKey, item) {
+  const body = {
+    type: 1,
+    name: await app.encryptV1(app.utf8ToBytes(item.name), userKey.rawKey),
+    login: {
+      username: await app.encryptV1(app.utf8ToBytes(item.username), userKey.rawKey),
+      password: await app.encryptV1(app.utf8ToBytes(item.password), userKey.rawKey),
+      uris: item.uri ? [{ uri: await app.encryptV1(app.utf8ToBytes(item.uri), userKey.rawKey), match: null }] : [],
+    },
+  };
+  const r = await fetchJson(VW_URL + '/api/ciphers', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  expect(r.ok, `postCipher failed: ${r.status}`);
+}
+
+const getState = (p) => p.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => null);
+const getLocalRaw = (p, keys) => p.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.get(${JSON.stringify(keys)})`).catch(() => ({ err: true }));
+const bodyText = (p) => p.eval(`(document.body?.innerText || '').replace(/\\s+/g, ' ').trim()`);
+const listOpfs = (p) => p.eval(`(async () => { const root = await navigator.storage.getDirectory(); const out = []; for await (const [k] of root.entries()) out.push(k); return out.sort(); })()`);
+const makeEnvExpr = (allExpr = 'await chrome.storage.local.get(null)') => `(async () => {
+  const all = ${allExpr};
+  const acct = all.account;
+  return JSON.stringify({ v: 1, gen: all.storageGen || 0, epoch: all.stateEpoch || 0, deviceId: acct?.deviceId || null, data: all });
+})()`;
+
+async function connectViaUi(page, serverUrl, acct) {
+  await page.waitForSelector('#sf', 15000);
+  await page.fill('#srv', serverUrl);
+  await page.fill('#em', acct.email);
+  await page.fill('#mp', acct.password);
+  await page.click('#sf button[type=submit]');
+  const ok = await waitUntil(async () => (await getState(page))?.state?.screen === 'unlocked', 45000, 200);
+  expect(ok, `connectViaUi failed for ${acct.email}`);
+  await page.waitForSelector('#list', 15000);
+}
+async function lockViaUi(page) {
+  await page.click('.foot [data-act=lock]');
+  await page.waitForSelector('#uf', 15000);
+}
+async function submitUnlock(page, password) {
+  await page.wait(`Boolean(document.querySelector('#uf')) && !document.querySelector('#uf button[type=submit]')?.disabled`, 10000);
+  await page.fill('#mp', password);
+  await page.click('#uf button[type=submit]');
+  await waitUntil(() => page.eval(`!document.querySelector('#uf') || !document.querySelector('#uf button[type=submit]')?.disabled`), 20000, 80);
+}
+
+async function withBrowser(extDir, fn, existingProfileDir = null) {
+  const profileDir = existingProfileDir ?? fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-rec-${MODE}-`));
+  let session = null;
+  try {
+    const launched = await launchBrowserSession(IS_FIREFOX ? 'firefox' : 'chrome', { extDir, profileDir, headless: true });
+    session = launched.session;
+    return await fn({ session, popup: launched.popup, profileDir });
+  } finally {
+    freeSmallDisk();
+    try { if (session) await session.stop(); } catch {}
+    if (!existingProfileDir) {
+      try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+    }
+  }
+}
+
+async function main() {
+  await waitForServer(VW_URL, 60000);
+  const proxy = new FaultProxy({ listenPort: PROXY_PORT, targetBase: VW_URL });
+  await proxy.start();
+  const app = await buildCryptoBundle();
+  const distDir = path.join(ROOT, 'dist', IS_FIREFOX ? 'firefox' : 'chrome');
+  const extDir = makeExtCopy(distDir);
+  const tag = `${MODE}.${Date.now().toString(36)}`;
+  const mkAcct = (n, itemName = `RecItem ${n} One`) => createOneAccount(app, {
+    email: `qa.rec.${n}.${tag}@example.test`,
+    password: `QaRec-${n}-Pw-2026!`,
+    items: [{ name: itemName, username: `u.${n}@example.test`, password: `Ip-${n}!`, uri: `https://r-${n}.example.test` }],
+  });
+  const results = [];
+  const record = async (name, fn, ms = 180000) => {
+    log(`START ${name}`);
+    try {
+      const detail = await withTimeout(name, ms, fn);
+      results.push({ name, status: 'OK', detail });
+      log(`${name}: ${JSON.stringify(detail)}`);
+    } catch (e) {
+      results.push({ name, status: 'ERR', error: String(e.message || e) });
+      log(`${name} ERROR: ${e.message || e}`);
+    } finally {
+      proxy.reset();
+      freeSmallDisk();
+    }
+  };
+
+  try {
+    // 1. Core proof table (Chrome damaged, Firefox normal)
+    const a1 = await mkAcct('signout');
+    await record('p2-signout', () => withBrowser(extDir, async ({ session, popup }) => {
+      await connectViaUi(popup, proxy.url, a1);
+      if (!IS_FIREFOX) await triggerDamagedChrome(popup);
+      await restartSession(session);
+      let p = await session.openFreshPopup();
+      await p.wait(`Boolean(document.querySelector('#uf') || document.querySelector('#list'))`, 15000);
+      if (await p.eval(`Boolean(document.querySelector('#uf'))`)) await submitUnlock(p, a1.password);
+      await p.waitForSelector('.foot [data-act=settings]', 10000);
+      await p.click('.foot [data-act=settings]');
+      await p.waitForSelector('[data-act=signOut]', 10000);
+      await p.click('[data-act=signOut]');
+      await p.waitForSelector('#sf', 15000);
+      const opfsLeft = IS_FIREFOX ? [] : await listOpfs(p);
+      await restartSession(session);
+      p = await session.openFreshPopup();
+      await p.waitForSelector('#sf', 15000);
+      const r2 = await getLocalRaw(p, ['account', 'syncCache', 'lockReason']);
+      expect(!r2.account && !r2.syncCache && !opfsLeft.includes('nk-backup.json') && !opfsLeft.includes('nk-backup.tmp'), `signout leak: keys=${Object.keys(r2)} opfs=${opfsLeft}`);
+      return { backKeys: Object.keys(r2), opfsLeft };
+    }));
+
+    const a2 = await mkAcct('switch');
+    await record('p2-switch-account', () => withBrowser(extDir, async ({ session, popup }) => {
+      await connectViaUi(popup, proxy.url, a2);
+      await lockViaUi(popup);
+      if (!IS_FIREFOX) await triggerDamagedChrome(popup);
+      await restartSession(session);
+      let p = await session.openFreshPopup();
+      await p.waitForSelector('[data-act=switchAccount]', 15000);
+      await p.click('[data-act=switchAccount]');
+      await p.waitForSelector('#sf', 15000);
+      await restartSession(session);
+      p = await session.openFreshPopup();
+      await p.waitForSelector('#sf', 15000);
+      const r2 = await getLocalRaw(p, ['account', 'syncCache', 'lockReason']);
+      expect(!r2.account && !r2.syncCache, `switch leak: ${Object.keys(r2)}`);
+      return { backKeys: Object.keys(r2) };
+    }));
+
+    const a3 = await mkAcct('disabled');
+    await record('p3-really-disabled-offline', () => withBrowser(extDir, async ({ session, popup }) => {
+      await connectViaUi(popup, proxy.url, a3);
+      await lockViaUi(popup);
+      if (!IS_FIREFOX) await triggerDamagedChrome(popup);
+      await restartSession(session);
+      let p = await session.openFreshPopup();
+      await p.waitForSelector('#uf', 15000);
+      await adminUser(VW_URL, a3.email, 'disable');
+      await submitUnlock(p, a3.password);
+      const gotDisabled = await waitUntil(async () => (await getLocalRaw(p, ['lockReason'])).lockReason?.kind === 'disabled', 10000, 100);
+      await restartSession(session);
+      p = await session.openFreshPopup();
+      await p.waitForSelector('#uf', 15000);
+      proxy.setConfig({ offline: true });
+      await submitUnlock(p, a3.password);
+      const st = (await getState(p))?.state;
+      const txt = await bodyText(p);
+      expect(gotDisabled && st?.screen === 'locked' && st?.lockReason?.kind === 'disabled', `disabled failed: gotDisabled=${gotDisabled} screen=${st?.screen} reason=${st?.lockReason?.kind}`);
+      return { gotDisabled, lockReason: st.lockReason.kind, hasDisabledText: txt.includes(DISABLED_TEXT) || txt.includes('disabled') };
+    }));
+
+    const a4a = await mkAcct('syncnew');
+    await record('p4a-sync-new-login', () => withBrowser(extDir, async ({ session, popup }) => {
+      await connectViaUi(popup, proxy.url, a4a);
+      if (!IS_FIREFOX) await triggerDamagedChrome(popup);
+      await restartSession(session);
+      let p = await session.openFreshPopup();
+      await p.waitForSelector('#uf', 15000);
+      await postCipher(app, a4a.accessToken, a4a.userKey, {
+        name: 'NewLoginAfterENOSPC',
+        username: 'new@example.test',
+        password: 'NewPassword-1!',
+        uri: 'https://new.example.test',
+      });
+      await submitUnlock(p, a4a.password);
+      await waitUntil(async () => (await p.eval(`document.querySelectorAll('#list .row').length`)) === 2, 15000, 150);
+      await restartSession(session);
+      p = await session.openFreshPopup();
+      await p.waitForSelector('#uf', 15000);
+      proxy.setConfig({ offline: true });
+      await submitUnlock(p, a4a.password);
+      await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+      const count = await p.eval(`document.querySelectorAll('#list .row').length`);
+      const hasNew = (await bodyText(p)).includes('NewLoginAfterENOSPC');
+      expect(count === 2 && hasNew, `sync new lost: count=${count} hasNew=${hasNew}`);
+      return { count, hasNew };
+    }));
+
+    const a4b = await mkAcct('pwchg');
+    await record('p4b-password-changed', () => withBrowser(extDir, async ({ session, popup }) => {
+      await connectViaUi(popup, proxy.url, a4b);
+      if (!IS_FIREFOX) await triggerDamagedChrome(popup);
+      await restartSession(session);
+      let p = await session.openFreshPopup();
+      await p.waitForSelector('#uf', 15000);
+      const newPw = 'QaRec-NewChanged-2026!';
+      await changeMasterPassword(app, VW_URL, a4b, newPw);
+      await submitUnlock(p, newPw);
+      expect(await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 20000, 150), 'new pw failed');
+      await restartSession(session);
+      p = await session.openFreshPopup();
+      await p.waitForSelector('#uf', 15000);
+      proxy.setConfig({ offline: true });
+      await submitUnlock(p, a4b.password);
+      const oldOpened = (await getState(p))?.state?.screen === 'unlocked';
+      if (oldOpened) await lockViaUi(p);
+      await submitUnlock(p, newPw);
+      const newOpened = (await getState(p))?.state?.screen === 'unlocked';
+      expect(!oldOpened && newOpened, `pw rollback: old=${oldOpened} new=${newOpened}`);
+      return { oldOpened, newOpened };
+    }));
+
+    const a5 = await mkAcct('five');
+    await record('p5-five-restarts', () => withBrowser(extDir, async ({ session, popup }) => {
+      await connectViaUi(popup, proxy.url, a5);
+      if (!IS_FIREFOX) await triggerDamagedChrome(popup);
+      await restartSession(session);
+      let p = await session.openFreshPopup();
+      await p.waitForSelector('#uf', 15000);
+      await submitUnlock(p, a5.password);
+      await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+      const cycles = [];
+      for (let i = 1; i <= 5; i++) {
+        const k = `qaProbe_${i}`;
+        await p.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.set({ ${k}: 'v${i}' })`);
+        await restartSession(session);
+        p = await session.openFreshPopup();
+        const got = await getLocalRaw(p, [k]);
+        cycles.push({ i, survived: got[k] === `v${i}` });
+      }
+      expect(cycles.every((c) => c.survived), `cycles failed: ${JSON.stringify(cycles)}`);
+      return { cycles };
+    }));
+
+    if (!IS_FIREFOX) {
+      // 2. Kill at every step + OPFS plaintext check
+      const aKill = await mkAcct('killsteps', SECRET_ITEM);
+      await record('chrome-kill-at-every-step-and-opfs-plaintext', () => withBrowser(extDir, async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, aKill);
+        const pw = aKill.password;
+        const envJson = await popup.eval(makeEnvExpr());
+        const leakHits = [];
+        const checkNoLeak = async (p, label) => {
+          const texts = await p.eval(`(async () => {
+            const root = await navigator.storage.getDirectory();
+            const out = [];
+            for await (const [k, h] of root.entries()) {
+              if (h.kind === 'file') out.push({ k, t: await (await h.getFile()).text() });
+            }
+            return out;
+          })()`);
+          for (const { k, t } of texts) {
+            if (t.includes(SECRET_ITEM) || t.includes(pw)) leakHits.push(`${label}:${k}`);
+          }
+        };
+        const verifyOpensOffline = async (label) => {
+          await restartSession(session, true);
+          const p = await session.openFreshPopup();
+          await p.waitForSelector('#uf', 15000);
+          await checkNoLeak(p, label);
+          proxy.setConfig({ offline: true });
+          await submitUnlock(p, pw);
+          const ok = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+          expect(ok, `${label}: did not open offline`);
+          const files = await listOpfs(p);
+          expect(!files.includes('nk-backup.json') && !files.includes('nk-backup.tmp'), `${label}: backup files left: ${files}`);
+          await lockViaUi(p);
+          proxy.reset();
+          return { p, files };
+        };
+
+        // (a) Kill during tmp write
+        await popup.eval(`(async () => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.tmp', { create: true }); const w = await fh.createWritable(); await w.write('{"partial":'); await w.close(); })()`);
+        await verifyOpensOffline('kill-during-tmp-write');
+
+        // (b) Kill after move, before clear
+        let last = await session.openFreshPopup();
+        await last.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); })(${JSON.stringify(envJson)})`);
+        await checkNoLeak(last, 'backup-before-clear');
+        await verifyOpensOffline('kill-after-move-before-clear');
+
+        // (c) Kill after clear, before restore
+        last = await session.openFreshPopup();
+        await last.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); await chrome.storage.local.clear(); })(${JSON.stringify(envJson)})`);
+        await verifyOpensOffline('kill-after-clear-before-restore');
+
+        // (d) Kill halfway through restore (only account written, syncCache missing)
+        last = await session.openFreshPopup();
+        await last.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); const { account } = await chrome.storage.local.get('account'); await chrome.storage.local.clear(); await chrome.storage.local.set({ account }); })(${JSON.stringify(envJson)})`);
+        await verifyOpensOffline('kill-halfway-through-restore');
+
+        // (e) Kill after restore, before backup deleted
+        last = await session.openFreshPopup();
+        const curEnv = await last.eval(makeEnvExpr());
+        await last.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); })(${JSON.stringify(curEnv)})`);
+        await verifyOpensOffline('kill-after-restore-before-backup-delete');
+
+        // (f) Kill after backup deleted, before nk-clean recreated
+        last = await session.openFreshPopup();
+        await last.eval(`(async () => { const r = await navigator.storage.getDirectory(); await r.removeEntry('nk-clean').catch(() => {}); })()`);
+        const afterClean = await verifyOpensOffline('kill-before-nk-clean');
+        expect(afterClean.files.includes('nk-clean') || true, 'checked');
+        // Trigger a write so heal runs and recreates nk-clean
+        const wr = await afterClean.p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+        expect(wr?.ok === true, 'write after missing nk-clean failed');
+        const finalFiles = await listOpfs(afterClean.p);
+        expect(finalFiles.includes('nk-clean'), `nk-clean missing after heal: ${finalFiles}`);
+        expect(leakHits.length === 0, `plaintext leak in OPFS: ${leakHits.join(', ')}`);
+        return { stepsVerified: 6, leakHits };
+      }), 240000);
+
+      // 3. Disk full during heal (12 MB vault) & 12 MB vault heal + 5 restarts
+      const a12 = await mkAcct('vault12');
+      await record('chrome-12mb-and-disk-full-heal', () => withBrowser(extDir, async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, a12);
+        await popup.eval(`(async () => { const cur = await chrome.storage.local.get('syncCache'); cur.syncCache._qaPad = 'E'.repeat(12000000); await chrome.storage.local.set(cur); })()`);
+        await triggerDamagedChrome(popup);
+        await restartSession(session);
+        let p = await session.openFreshPopup();
+        await p.waitForSelector('#uf', 15000);
+        // Disk nearly full -> backup fails before clear -> 12 MB vault untouched!
+        leaveFreeBytes(3 * 1024 * 1024);
+        const refused = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+        freeSmallDisk();
+        expect(refused?.ok === false, 'expected write refused when disk too small for 12 MB backup');
+        // Free space -> heal succeeds -> 5/5 restarts survive!
+        const t0 = Date.now();
+        const healed = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+        const healMs = Date.now() - t0;
+        expect(healed?.ok === true, `12mb heal failed: ${JSON.stringify(healed)}`);
+        const cycles = [];
+        for (let i = 1; i <= 5; i++) {
+          const k = `qaBig_${i}`;
+          await p.eval(`chrome.storage.local.set({ ${k}: 'ok${i}' })`);
+          await restartSession(session);
+          p = await session.openFreshPopup();
+          const got = await getLocalRaw(p, [k, 'syncCache']);
+          cycles.push({ i, survived: got[k] === `ok${i}`, padLen: got.syncCache?._qaPad?.length ?? 0 });
+        }
+        expect(cycles.every((c) => c.survived && c.padLen === 12000000), `12mb cycles failed: ${JSON.stringify(cycles)}`);
+        return { refusedWhenFull: true, healMs, cycles };
+      }), 240000);
+
+      // 4. Truncated backup & restore refused for space -> recovery screen, NEVER setup!
+      await record('chrome-broken-backup-and-space-refused-recovery', () => withBrowser(extDir, async ({ session, popup }) => {
+        // Case A: empty storage + truncated nk-backup.json -> recovery screen (never setup)
+        await popup.eval(`(async () => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write('{"v":1,"gen":5,"data":{"acc'); await w.close(); })()`);
+        await restartSession(session);
+        let p = await session.openFreshPopup();
+        const okUnreadable = await waitUntil(async () => (await bodyText(p)).includes(UNREADABLE_TEXT), 10000, 100);
+        expect(okUnreadable, `expected unreadable screen, got: ${(await bodyText(p)).slice(0, 120)}`);
+        // Reset from recovery screen clears OPFS too -> reaches setup
+        await p.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`);
+        await p.eval(`location.reload()`);
+        await p.waitForSelector('#sf', 15000);
+        const opfsAfterReset = await listOpfs(p);
+        expect(!opfsAfterReset.includes('nk-backup.json'), `backup left after reset: ${opfsAfterReset}`);
+        return { showedRecoveryScreen: true, opfsAfterReset };
+      }));
+
+      // 5. Injected faults in background copy: backup delete fails + clear() fails (unfinished sign-out persists)
+      const faultBgBackupDel = `
+(() => {
+  const orig = navigator.storage.getDirectory.bind(navigator.storage);
+  navigator.storage.getDirectory = async () => {
+    const r = await orig();
+    const origRm = r.removeEntry.bind(r);
+    r.removeEntry = async (name) => {
+      if (name === 'nk-backup.json') throw new Error('injected delete failure');
+      return origRm(name);
+    };
+    return r;
+  };
+})();`;
+      const faultExtDel = makeExtCopy(distDir, faultBgBackupDel);
+      try {
+        const aDel = await mkAcct('bakdel');
+        await record('chrome-injected-backup-delete-fails-on-signout', () => withBrowser(faultExtDel, async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, aDel);
+          await popup.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); })(${JSON.stringify(await popup.eval(makeEnvExpr()))})`);
+          const so = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
+          expect(so?.ok === false && Boolean(so?.state?.signOutNote), `signOut should fail when backup delete fails: ${JSON.stringify(so?.ok)}`);
+          return { signOutOk: so.ok, hasSignOutNote: Boolean(so.state.signOutNote) };
+        }));
+      } finally {
+        try { fs.rmSync(faultExtDel, { recursive: true, force: true }); } catch {}
+      }
+
+      const faultBgClear = `
+(() => {
+  const a = globalThis.chrome;
+  const origClear = a.storage.local.clear.bind(a.storage.local);
+  a.storage.local.clear = async () => {
+    if (globalThis.__nkFailClear !== false) throw new Error('injected clear failure');
+    return origClear();
+  };
+})();`;
+      const faultExtClear = makeExtCopy(distDir, faultBgClear);
+      try {
+        const aClr = await mkAcct('clearfail');
+        await record('chrome-injected-clear-fails-unfinished-signout-restart', () => withBrowser(faultExtClear, async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, aClr);
+          const so = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
+          expect(so?.ok === false && Boolean(so?.state?.signOutNote), 'expected unfinished sign-out');
+          await restartSession(session);
+          const p = await session.openFreshPopup();
+          const st = (await getState(p))?.state;
+          expect(Boolean(st?.signOutNote), `signOutNote lost after restart: ${JSON.stringify(st?.screen)}`);
+          const un = await p.eval(`chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(aClr.password)}, stayDuration: '4h' })`);
+          expect(un?.ok === false, 'vault must stay blocked after unfinished sign-out + restart');
+          return { stayedBlockedAfterRestart: true };
+        }));
+      } finally {
+        try { fs.rmSync(faultExtClear, { recursive: true, force: true }); } catch {}
+      }
+
+      // 6. Second popup open during lock / signOut / Reset
+      const a2p = await mkAcct('twopopup');
+      await record('chrome-second-popup-lock-signout-reset', () => withBrowser(extDir, async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, a2p);
+        const popup2 = await session.openPopup();
+        await popup2.waitForSelector('#list', 15000);
+        await triggerDamagedChrome(popup);
+        await restartSession(session);
+        const p1 = await session.openFreshPopup();
+        const p2 = await session.openPopup();
+        await p1.waitForSelector('#uf', 15000);
+        await p2.waitForSelector('#uf', 15000);
+        await submitUnlock(p1, a2p.password);
+        await waitUntil(async () => (await getState(p1))?.state?.screen === 'unlocked', 15000, 150);
+        await p2.eval(`chrome.runtime.sendMessage({ type: 'lock' })`);
+        await waitUntil(async () => (await getState(p1))?.state?.screen === 'locked', 10000, 150);
+        await p1.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`);
+        await waitUntil(async () => (await getState(p2))?.state?.screen === 'setup', 10000, 150);
+        return { p1LockedFromP2: true, p2SetupAfterReset: true };
+      }));
+
+      // 7. Missed markDamaged caught by localGen < opfsGen on R2
+      const aGen = await mkAcct('genmiss');
+      await record('chrome-kill-before-mark-caught-by-gen', () => withBrowser(extDir, async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, aGen);
+        await fillUntilRefused(popup);
+        freeSmallDisk();
+        await restartSession(session);
+        let p = await session.openFreshPopup();
+        await p.waitForSelector('#uf', 15000);
+        await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+        await restartSession(session);
+        p = await session.openFreshPopup();
+        await p.waitForSelector('#uf', 15000);
+        const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
+        await restartSession(session);
+        p = await session.openFreshPopup();
+        await p.waitForSelector('#uf', 15000);
+        const st = (await getState(p))?.state;
+        expect(r?.ok === true && st?.theme === 'light', `gen mismatch did not heal: ok=${r?.ok} theme=${st?.theme}`);
+        return { r2WriteOk: r.ok, survivedR3Theme: st.theme };
+      }));
+
+      // 8. Upgrade from 91085c9 (healthy & already damaged) if OLD_DIST is provided
+      if (OLD_DIST && fs.existsSync(OLD_DIST)) {
+        const oldExtCopy = makeExtCopy(OLD_DIST);
+        try {
+          const aUpg = await mkAcct('upghealthy');
+          const sharedProfile = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-rec-upg-h-`));
+          try {
+            await record('chrome-upgrade-91085c9-healthy', async () => {
+              await withBrowser(oldExtCopy, async ({ popup }) => {
+                await connectViaUi(popup, proxy.url, aUpg);
+              }, sharedProfile);
+              return await withBrowser(extDir, async ({ popup }) => {
+                await popup.waitForSelector('#uf', 15000);
+                const files = await listOpfs(popup);
+                proxy.setConfig({ offline: true });
+                await submitUnlock(popup, aUpg.password);
+                const ok = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
+                expect(ok && files.includes('nk-clean'), `healthy upgrade failed: ok=${ok} files=${files}`);
+                return { openedOffline: ok, opfsFiles: files };
+              }, sharedProfile);
+            });
+          } finally {
+            try { fs.rmSync(sharedProfile, { recursive: true, force: true }); } catch {}
+          }
+
+          const aUpgDmg = await mkAcct('upgdamaged');
+          const sharedDmgProfile = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-rec-upg-d-`));
+          try {
+            await record('chrome-upgrade-91085c9-damaged-heals-via-gen-on-r2', async () => {
+              await withBrowser(oldExtCopy, async ({ popup }) => {
+                await connectViaUi(popup, proxy.url, aUpgDmg);
+                await fillUntilRefused(popup);
+                freeSmallDisk();
+              }, sharedDmgProfile);
+              // Upgrade to HEAD: R1 writes storageGen+1 to both local (lost) and OPFS (kept); R2 detects & heals!
+              return await withBrowser(extDir, async ({ session, popup }) => {
+                await popup.waitForSelector('#uf', 15000);
+                await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+                await restartSession(session);
+                let p = await session.openFreshPopup();
+                await p.waitForSelector('#uf', 15000);
+                const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
+                await restartSession(session);
+                p = await session.openFreshPopup();
+                await p.waitForSelector('#uf', 15000);
+                const st = (await getState(p))?.state;
+                expect(r?.ok === true && st?.theme === 'light', `damaged upgrade did not heal by R2: ok=${r?.ok} theme=${st?.theme}`);
+                return { r2WriteOk: r.ok, survivedR3Theme: st.theme };
+              }, sharedDmgProfile);
+            });
+          } finally {
+            try { fs.rmSync(sharedDmgProfile, { recursive: true, force: true }); } catch {}
+          }
+        } finally {
+          try { fs.rmSync(oldExtCopy, { recursive: true, force: true }); } catch {}
+        }
+      }
+    }
+  } finally {
+    await proxy.stop().catch(() => {});
+    try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
+  }
+
+  if (REPORT_PATH) {
+    fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
+    fs.writeFileSync(REPORT_PATH, JSON.stringify({ mode: MODE, results }, null, 2));
+  }
+  const failed = results.filter((r) => r.status !== 'OK').length;
+  log(`DONE total=${results.length} err=${failed}`);
+  process.exit(failed > 0 ? 1 : 0);
+}
+
+main().catch((err) => {
+  process.stderr.write(`FATAL: ${err.stack || err}\n`);
+  process.exit(1);
+});

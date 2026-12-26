@@ -50,7 +50,7 @@ Waiting without an answer always ends before 30 s, when Chrome stops a backgroun
 
 No answer in time counts as "server unreachable". A sync that is too big or takes too long in total gets its own message. The cached vault still opens in every case, and a stopped sync never changes it.
 
-Redirects are never followed, not even on the same host. Following one could hand the login hash or a refresh token to another server. The user is asked for the final address instead.
+Redirects are never followed, not even on the same host. Following one could hand the login hash or a refresh token to another server. The user is asked for the final address instead. Requests skip the browser cache, so a fixed redirect is not remembered.
 
 ## Module layout
 

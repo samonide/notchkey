@@ -136,7 +136,12 @@ async function safeFetch(
   };
 
   const load = async (): Promise<Response> => {
-    const res = await fetchImpl(url, { ...init, signal: abort.signal, redirect: 'manual' });
+    const res = await fetchImpl(url, {
+      ...init,
+      signal: abort.signal,
+      redirect: 'manual',
+      cache: 'no-store', // Chrome would keep a permanent redirect even after the server is fixed
+    });
     // Browsers hide the status and target of a redirect they were told not to follow
     if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
       throw new RedirectedError(

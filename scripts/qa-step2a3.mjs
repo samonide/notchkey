@@ -1053,6 +1053,88 @@ async function run() {
           return 'Firefox showed Sign out again without #uf; cleared after freeing space';
         });
       });
+
+      await check('s1e-full-disk-shorter-lock-free-open-restart', 'Full disk: shorter stay (7d->4h) + Lock, free space, popup opened once, restart -> right state, nothing old back', async () => {
+        return await withFreshBrowser(async ({ session, popup }) => {
+          await connectViaUi(popup, VW_URL, s1Acct, '7d');
+          await fillUntilBrowserRefuses(popup);
+          topUpSmallDisk();
+
+          await popup.click('.foot [data-act=settings]');
+          await popup.waitForSelector('#stay', 10000);
+          const beforeLockAt = (await getSession(popup, ['lockAt'])).lockAt;
+          await selectStay(popup, '4h');
+          await sleep(400);
+          const afterSess = await getSession(popup, ['stayDuration', 'lockAt']);
+          expect(afterSess.stayDuration === '4h' && afterSess.lockAt < beforeLockAt, `Shorter stay 7d->4h did not apply on full disk: before=${beforeLockAt} after=${JSON.stringify(afterSess)}`);
+          await popup.click('[data-act=back]');
+          await popup.waitForSelector('#list', 10000);
+
+          await lockViaUi(popup);
+          const fullSt = (await getState(popup))?.state;
+          expect(fullSt?.lockReason?.kind === 'manual', `Expected manual lock on full disk, got ${JSON.stringify(fullSt?.lockReason)}`);
+          expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, 'userKeyB64 remained after Lock on full disk');
+
+          freeSmallDisk();
+          const once = await session.openFreshPopup();
+          await once.waitForSelector('#uf', 15000);
+          const onceSt = (await getState(once))?.state;
+          process.stdout.write(`[INFO] s1e afterFreeOpenOnce: screen=${onceSt?.screen} kind=${onceSt?.lockReason?.kind} stay=${onceSt?.stayDuration}\n`);
+
+          await session.restart();
+          const rp = await session.openFreshPopup();
+          await rp.waitForSelector('#uf', 15000);
+          const rpSt = (await getState(rp))?.state;
+          process.stdout.write(`[INFO] s1e afterRestart: screen=${rpSt?.screen} kind=${rpSt?.lockReason?.kind} stay=${rpSt?.stayDuration}\n`);
+          expect(rpSt?.screen === 'locked' && rpSt?.lockReason?.kind === 'manual', `Wrong lock state after free+open+restart: ${JSON.stringify(rpSt?.lockReason)}`);
+          expect(rpSt?.stayDuration === '4h', `Old stayDuration came back after free+open+restart! expected=4h got=${rpSt?.stayDuration}`);
+
+          await rp.fill('#mp', s1Acct.password);
+          await rp.click('#uf button[type=submit]');
+          const reopened = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 20000, 150);
+          expect(reopened, `Vault did not reopen after free+open+restart; body="${(await bodyText(rp)).slice(0, 200)}"`);
+          const openSt = (await getState(rp))?.state;
+          expect(openSt?.stayDuration === '4h', `Expected stayDuration=4h after unlock, got ${openSt?.stayDuration}`);
+          return `After free+open+restart: lockReason=${rpSt?.lockReason?.kind}, stay=${rpSt?.stayDuration}, reopened clean`;
+        });
+      }, 180000);
+
+      await check('s1f-full-disk-signout-free-open-restart', 'Full disk: sign-out / unfinished sign-out, free space, popup opened once, restart -> stays signed out, nothing old back', async () => {
+        return await withFreshBrowser(async ({ session, popup }) => {
+          await connectViaUi(popup, VW_URL, s1Acct, '4h');
+          await fillUntilBrowserRefuses(popup);
+          topUpSmallDisk();
+
+          await popup.click('.foot [data-act=settings]');
+          await popup.waitForSelector('[data-act=signOut]', 10000);
+          await popup.click('[data-act=signOut]');
+          await sleep(1000);
+          expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, 'Session key remained after full-disk sign-out');
+          const beforeText = await bodyText(popup);
+          const unfinished = beforeText.includes('Sign out again');
+          process.stdout.write(`[INFO] s1f afterFullDiskSignOut: unfinished=${unfinished}\n`);
+
+          freeSmallDisk();
+          const once = await session.openFreshPopup();
+          const onceState = (await getState(once))?.state;
+          const onceText = await bodyText(once);
+          process.stdout.write(`[INFO] s1f afterFreeOpenOnce: screen=${onceState?.screen} hasSignOutAgain=${onceText.includes('Sign out again')}\n`);
+          if (onceText.includes('Sign out again')) {
+            await once.click('[data-act=switchAccount]');
+          }
+          await once.waitForSelector('#sf', 10000);
+
+          await session.restart();
+          const rp = await session.openFreshPopup();
+          await rp.waitForSelector('#sf', 15000);
+          const rpSt = (await getState(rp))?.state;
+          const left = await rp.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.get(['account','syncCache','lockReason'])`);
+          expect(rpSt?.screen === 'setup', `Expected setup after restart, got screen=${rpSt?.screen}`);
+          expect(Object.keys(left || {}).length === 0, `Old account data came back after restart! keys=${JSON.stringify(Object.keys(left || {}))}`);
+          expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Session key present after restart');
+          return `unfinished=${unfinished}; free+open+restart stayed signed out (screen=setup, leftKeys=[])`;
+        });
+      }, 180000);
     }
 
     // -----------------------------------------------------------------------

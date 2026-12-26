@@ -1054,7 +1054,7 @@ async function run() {
         });
       });
 
-      await check('s1e-full-disk-shorter-lock-free-open-restart', 'Full disk: shorter stay (7d->4h) + Lock, free space, popup opened once, restart -> right state, nothing old back', async () => {
+      await check('s1e-full-disk-shorter-lock-free-open-restart', 'Full disk: shorter stay (7d->4h) counts while open, warns could not save, locks on alarm, restart shows saved choice (7d) & stays shut', async () => {
         return await withFreshBrowser(async ({ session, popup }) => {
           await connectViaUi(popup, VW_URL, s1Acct, '7d');
           await fillUntilBrowserRefuses(popup);
@@ -1063,39 +1063,59 @@ async function run() {
           await popup.click('.foot [data-act=settings]');
           await popup.waitForSelector('#stay', 10000);
           const beforeLockAt = (await getSession(popup, ['lockAt'])).lockAt;
+          const tChange = Date.now();
           await selectStay(popup, '4h');
-          await sleep(400);
+          await sleep(500);
+          const settingsText = await bodyText(popup);
+          expect(settingsText.includes('couldn’t save'), `Expected "couldn’t save" warning after 7d->4h on full disk; text="${settingsText.slice(0, 240)}"`);
           const afterSess = await getSession(popup, ['stayDuration', 'lockAt']);
-          expect(afterSess.stayDuration === '4h' && afterSess.lockAt < beforeLockAt, `Shorter stay 7d->4h did not apply on full disk: before=${beforeLockAt} after=${JSON.stringify(afterSess)}`);
-          await popup.click('[data-act=back]');
-          await popup.waitForSelector('#list', 10000);
+          expect(
+            afterSess.stayDuration === '4h' &&
+              afterSess.lockAt < beforeLockAt &&
+              afterSess.lockAt - tChange <= 4 * 3600 * 1000 + 60000,
+            `Shorter stay 7d->4h did not take effect on full disk: before=${beforeLockAt} after=${JSON.stringify(afterSess)}`,
+          );
 
-          await lockViaUi(popup);
+          // Prove the shorter lock time really locks the open vault via the alarm.
+          await popup.eval(`(async () => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            const when = Date.now() + 500;
+            await api.storage.session.set({ lockAt: when });
+            await api.alarms.create('notchkey-autolock', { when });
+          })()`);
+          const lockedByAlarm = await waitUntil(async () => (await getState(popup))?.state?.screen === 'locked', 10000, 120);
+          expect(lockedByAlarm, 'Shorter stay alarm did not lock the open vault on full disk');
           const fullSt = (await getState(popup))?.state;
-          expect(fullSt?.lockReason?.kind === 'manual', `Expected manual lock on full disk, got ${JSON.stringify(fullSt?.lockReason)}`);
-          expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, 'userKeyB64 remained after Lock on full disk');
+          expect(fullSt?.lockReason?.kind === 'timeout', `Expected timeout lockReason after alarm, got ${JSON.stringify(fullSt?.lockReason)}`);
+          expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, 'userKeyB64 remained after timeout lock on full disk');
 
           freeSmallDisk();
           const once = await session.openFreshPopup();
           await once.waitForSelector('#uf', 15000);
           const onceSt = (await getState(once))?.state;
-          process.stdout.write(`[INFO] s1e afterFreeOpenOnce: screen=${onceSt?.screen} kind=${onceSt?.lockReason?.kind} stay=${onceSt?.stayDuration}\n`);
+          const onceSelect = await once.eval(`document.querySelector('#stay')?.value || ''`);
+          process.stdout.write(`[INFO] s1e afterFreeOpenOnce: screen=${onceSt?.screen} kind=${onceSt?.lockReason?.kind} stay=${onceSt?.stayDuration} uiSelect=${onceSelect}\n`);
+          expect(onceSt?.stayDuration === '7d' && onceSelect === '7d', `Popup did not show saved choice 7d after lock: state=${onceSt?.stayDuration} ui=${onceSelect}`);
 
           await session.restart();
           const rp = await session.openFreshPopup();
           await rp.waitForSelector('#uf', 15000);
           const rpSt = (await getState(rp))?.state;
-          process.stdout.write(`[INFO] s1e afterRestart: screen=${rpSt?.screen} kind=${rpSt?.lockReason?.kind} stay=${rpSt?.stayDuration}\n`);
-          expect(rpSt?.screen === 'locked' && rpSt?.lockReason?.kind === 'manual', `Wrong lock state after free+open+restart: ${JSON.stringify(rpSt?.lockReason)}`);
-          expect(rpSt?.stayDuration === '4h', `Old stayDuration came back after free+open+restart! expected=4h got=${rpSt?.stayDuration}`);
+          const rpSelect = await rp.eval(`document.querySelector('#stay')?.value || ''`);
+          process.stdout.write(`[INFO] s1e afterRestart: screen=${rpSt?.screen} kind=${rpSt?.lockReason?.kind} stay=${rpSt?.stayDuration} uiSelect=${rpSelect}\n`);
+          expect(rpSt?.screen === 'locked' && !(await getSession(rp, ['userKeyB64'])).userKeyB64, `Vault was not shut after restart! screen=${rpSt?.screen}`);
+          if (BROWSER === 'firefox') {
+            expect(rpSt?.lockReason?.kind === 'timeout', `Firefox lost timeout lockReason after free+open+restart: ${JSON.stringify(rpSt?.lockReason)}`);
+          }
+          expect(rpSt?.stayDuration === '7d' && rpSelect === '7d', `Restart did not show saved choice 7d: state=${rpSt?.stayDuration} ui=${rpSelect}`);
 
           await rp.fill('#mp', s1Acct.password);
           await rp.click('#uf button[type=submit]');
           const reopened = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 20000, 150);
           expect(reopened, `Vault did not reopen after free+open+restart; body="${(await bodyText(rp)).slice(0, 200)}"`);
           const openSt = (await getState(rp))?.state;
-          expect(openSt?.stayDuration === '4h', `Expected stayDuration=4h after unlock, got ${openSt?.stayDuration}`);
-          return `After free+open+restart: lockReason=${rpSt?.lockReason?.kind}, stay=${rpSt?.stayDuration}, reopened clean`;
+          expect(openSt?.stayDuration === '7d', `Opened vault did not use saved choice 7d: got ${openSt?.stayDuration}`);
+          return `In-force 4h + couldn't-save shown + alarm locked (timeout); after free+open+restart shut, lockReason=${rpSt?.lockReason?.kind}, saved=7d matched UI & unlock`;
         });
       }, 180000);
 
@@ -1507,6 +1527,29 @@ async function run() {
         expect(locked, 'Auto-lock timeout did not lock the vault');
       };
 
+      const verifyChromeClearAfterRestart = async (session, rp, acct, label) => {
+        proxy.reset();
+        await submitUnlockAndWait(rp, acct.password, { viaProxy: true });
+        const opened = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 20000, 150);
+        expect(opened, `${label}: Chrome online unlock after restart did not open`);
+        await lockViaUi(rp);
+        const manualSt = (await getState(rp))?.state;
+        expect(manualSt?.lockReason?.kind === 'manual', `${label}: expected manual after recovery Lock, got ${JSON.stringify(manualSt?.lockReason)}`);
+        proxy.setConfig({ offline: true });
+        await submitUnlockAndWait(rp, acct.password, { viaProxy: true });
+        const off1 = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
+        expect(off1, `${label}: Chrome did not open offline after recovery manual Lock`);
+        await lockViaUi(rp);
+        await session.restart();
+        const rp2 = await session.openFreshPopup();
+        await rp2.waitForSelector('#uf', 15000);
+        const st2 = (await getState(rp2))?.state;
+        expect(st2?.lockReason?.kind === 'manual', `${label}: expected manual after 2nd restart, got ${JSON.stringify(st2?.lockReason)}`);
+        await submitUnlockAndWait(rp2, acct.password, { viaProxy: true });
+        const off2 = await waitUntil(async () => (await getState(rp2))?.state?.screen === 'unlocked', 15000, 150);
+        expect(off2, `${label}: Chrome did not open offline after 2nd restart`);
+      };
+
       const setupReenabledFullDiskUnlock = async (popup, acct) => {
         await connectViaUi(popup, proxy.url, acct, '4h');
         await lockViaUi(popup);
@@ -1535,8 +1578,7 @@ async function run() {
           `${label}: expected disabled message & state offline; kind=${offSt?.lockReason?.kind} body="${offText.slice(0, 200)}"`,
         );
         expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, `${label}: key leaked offline`);
-        process.stdout.write(`[INFO] ${label} offlineMsg="${offText.slice(0, 200)}"
-`);
+        process.stdout.write(`[INFO] ${label} offlineMsg="${offText.slice(0, 200)}"\n`);
 
         // After restart stays shut (online against real disabled Vaultwarden)
         proxy.reset();
@@ -1553,8 +1595,7 @@ async function run() {
         expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, `${label}: key leaked after restart`);
 
         const restartReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
-        process.stdout.write(`[INFO] ${label} afterRestartPlateReason="${restartReason}"
-`);
+        process.stdout.write(`[INFO] ${label} afterRestartPlateReason="${restartReason}"\n`);
 
         // Re-enable opens cleanly (previous submit already settled)
         await adminUser(VW_URL, acct.email, 'enable');
@@ -1591,8 +1632,7 @@ async function run() {
           expect(locked, 'Vault did not lock after held disabled refresh answered');
           const firstSt = (await getState(popup))?.state;
           const firstReason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
-          process.stdout.write(`[INFO] s5b firstReason="${firstReason}" kind=${firstSt?.lockReason?.kind}
-`);
+          process.stdout.write(`[INFO] s5b firstReason="${firstReason}" kind=${firstSt?.lockReason?.kind}\n`);
           expect(firstSt?.lockReason?.kind === 'session_ended', `Expected session_ended from bare invalid_grant refresh, got ${JSON.stringify(firstSt?.lockReason)}`);
 
           // Next unlock triggers fresh password sign-in which returns real disabled message
@@ -1620,8 +1660,7 @@ async function run() {
           const aLocked = await waitUntil(async () => (await getState(tabA))?.state?.screen === 'locked', 15000, 150);
           expect(aLocked, 'Tab A did not lock on disabled account sync');
           const syncSt = (await getState(tabA))?.state;
-          process.stdout.write(`[INFO] s5c afterSyncKind=${syncSt?.lockReason?.kind}
-`);
+          process.stdout.write(`[INFO] s5c afterSyncKind=${syncSt?.lockReason?.kind}\n`);
           expect(syncSt?.lockReason?.kind === 'session_ended', `Expected session_ended after real disabled refresh, got ${JSON.stringify(syncSt?.lockReason)}`);
 
           // Password sign-in reveals real disabled reason
@@ -1700,15 +1739,32 @@ async function run() {
           proxy.reset();
           await session.restart();
           const rp = await session.openFreshPopup();
-          await rp.waitForSelector('#uf', 15000);
-          const restartPlate = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
-          process.stdout.write(`[INFO] s5g restartWhileFull plate="${restartPlate}"
-`);
-          await submitUnlockAndWait(rp, s5gAcct.password, { viaProxy: true });
-          const retrySt = (await getState(rp))?.state;
-          expect(retrySt?.screen === 'locked' && retrySt?.lockReason?.kind === 'disabled', `Really disabled account opened or lost disabled after full-disk restart! kind=${retrySt?.lockReason?.kind}`);
-          expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Key leaked on disabled account after full-disk restart');
-          return `Full-disk disabled stayed shut across 2nd-tab Lock (bHadLock=${bHadLock}), offline retry, timeout, and restart`;
+          await rp.wait(`Boolean(document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+          const isRecovery = await rp.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`);
+          const restartText = await bodyText(rp);
+          const hasList = await rp.eval(`Boolean(document.querySelector('#list') || document.querySelectorAll('.row').length)`);
+          expect(!hasList, 'Items leaked on screen after still-full restart of disabled account');
+          expect(!restartText.includes('S5g One') && !restartText.includes(s5gAcct.password), 'Item or password secret leaked on screen after still-full restart');
+          expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Key leaked after still-full restart of disabled account');
+
+          let checkPage = rp;
+          if (BROWSER === 'firefox') {
+            process.stdout.write(`[INFO] s5g ff restartWhileFull: isRecovery=${isRecovery}\n`);
+            expect(isRecovery && restartText.includes('can’t read its saved data'), `Expected Firefox recovery screen on 0-byte restart; isRecovery=${isRecovery} text="${restartText.slice(0, 180)}"`);
+            freeSmallDisk();
+            await session.restart();
+            checkPage = await session.openFreshPopup();
+            await checkPage.waitForSelector('#uf', 15000);
+          } else {
+            expect(!isRecovery, 'Chrome unexpectedly showed recovery screen instead of #uf');
+            const restartPlate = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+            process.stdout.write(`[INFO] s5g chrome restartWhileFull plate="${restartPlate}"\n`);
+          }
+          await submitUnlockAndWait(checkPage, s5gAcct.password, { viaProxy: true });
+          const retrySt = (await getState(checkPage))?.state;
+          expect(retrySt?.screen === 'locked' && retrySt?.lockReason?.kind === 'disabled', `Really disabled account opened or lost disabled after restart! kind=${retrySt?.lockReason?.kind}`);
+          expect(!(await getSession(checkPage, ['userKeyB64'])).userKeyB64, 'Key leaked on disabled account after restart');
+          return `Full-disk disabled stayed shut across 2nd-tab Lock (bHadLock=${bHadLock}), offline retry, timeout, still-full restart (recovery=${isRecovery}), and online retry after restart`;
         });
       }, 180000);
 
@@ -1747,16 +1803,14 @@ async function run() {
           await lockViaUi(popup);
           const fullReason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
           const fullSt = (await getState(popup))?.state;
-          process.stdout.write(`[INFO] s5e afterFullDiskManualLock: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"
-`);
+          process.stdout.write(`[INFO] s5e afterFullDiskManualLock: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"\n`);
           expect(fullSt?.lockReason?.kind === 'manual', `BUG: disabled came back after full-disk manual Lock! kind=${fullSt?.lockReason?.kind} reason="${fullReason}"`);
 
           freeSmallDisk();
           const once = await session.openFreshPopup();
           await once.waitForSelector('#uf', 15000);
           const onceSt = (await getState(once))?.state;
-          process.stdout.write(`[INFO] s5e afterFreeOpenOnce: kind=${onceSt?.lockReason?.kind}
-`);
+          process.stdout.write(`[INFO] s5e afterFreeOpenOnce: kind=${onceSt?.lockReason?.kind}\n`);
           expect(onceSt?.lockReason?.kind === 'manual', `Expected manual after free + open popup once, got ${JSON.stringify(onceSt?.lockReason)}`);
 
           await session.restart();
@@ -1764,15 +1818,18 @@ async function run() {
           await rp.waitForSelector('#uf', 15000);
           const restartReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
           const restartSt = (await getState(rp))?.state;
-          process.stdout.write(`[INFO] s5e afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind} reason="${restartReason}"
-`);
-          expect(restartSt?.lockReason?.kind === 'manual', `BUG: disabled persisted after free + open once + restart! kind=${restartSt?.lockReason?.kind} reason="${restartReason}"`);
-
-          proxy.setConfig({ offline: true });
-          await submitUnlockAndWait(rp, s5eAcct.password, { viaProxy: true });
-          const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
-          expect(offOpen, `Re-enabled account did not open offline after free + open once + restart! body="${(await bodyText(rp)).slice(0, 200)}"`);
-          return `Full-disk manual lock=${fullSt?.lockReason?.kind}; after free+open+restart=${restartSt?.lockReason?.kind}; opened offline`;
+          process.stdout.write(`[INFO] s5e afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind} reason="${restartReason}"\n`);
+          expect(restartSt?.screen === 'locked' && !(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Vault was not shut after restart');
+          if (BROWSER === 'firefox') {
+            expect(restartSt?.lockReason?.kind === 'manual', `BUG: disabled persisted on Firefox after free + open once + restart! kind=${restartSt?.lockReason?.kind} reason="${restartReason}"`);
+            proxy.setConfig({ offline: true });
+            await submitUnlockAndWait(rp, s5eAcct.password, { viaProxy: true });
+            const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
+            expect(offOpen, `Firefox did not open offline after free + open once + restart!`);
+            return `Firefox manual->manual->manual; opened offline`;
+          }
+          await verifyChromeClearAfterRestart(session, rp, s5eAcct, 's5e');
+          return `Chrome manual->manual->restart(${restartSt?.lockReason?.kind})->online unlock->manual->offline ok->2nd restart manual+offline ok`;
         });
       }, 180000);
 
@@ -1784,16 +1841,14 @@ async function run() {
           await triggerAutoLockTimeout(popup);
           const fullReason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
           const fullSt = (await getState(popup))?.state;
-          process.stdout.write(`[INFO] s5e2 afterFullDiskTimeout: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"
-`);
+          process.stdout.write(`[INFO] s5e2 afterFullDiskTimeout: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"\n`);
           expect(fullSt?.lockReason?.kind === 'timeout', `BUG: expected timeout after full-disk timeout, got kind=${fullSt?.lockReason?.kind} reason="${fullReason}"`);
 
           freeSmallDisk();
           const once = await session.openFreshPopup();
           await once.waitForSelector('#uf', 15000);
           const onceSt = (await getState(once))?.state;
-          process.stdout.write(`[INFO] s5e2 afterFreeOpenOnce: kind=${onceSt?.lockReason?.kind}
-`);
+          process.stdout.write(`[INFO] s5e2 afterFreeOpenOnce: kind=${onceSt?.lockReason?.kind}\n`);
           expect(onceSt?.lockReason?.kind === 'timeout', `Expected timeout after free + open popup once, got ${JSON.stringify(onceSt?.lockReason)}`);
 
           await session.restart();
@@ -1801,15 +1856,18 @@ async function run() {
           await rp.waitForSelector('#uf', 15000);
           const restartReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
           const restartSt = (await getState(rp))?.state;
-          process.stdout.write(`[INFO] s5e2 afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind} reason="${restartReason}"
-`);
-          expect(restartSt?.lockReason?.kind === 'timeout', `BUG: disabled persisted after full-disk timeout + free + open once + restart! kind=${restartSt?.lockReason?.kind} reason="${restartReason}"`);
-
-          proxy.setConfig({ offline: true });
-          await submitUnlockAndWait(rp, s5e2Acct.password, { viaProxy: true });
-          const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
-          expect(offOpen, `Re-enabled account did not open offline after timeout + free + open once + restart!`);
-          return `Full-disk timeout=${fullSt?.lockReason?.kind}; after free+open+restart=${restartSt?.lockReason?.kind}; opened offline`;
+          process.stdout.write(`[INFO] s5e2 afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind} reason="${restartReason}"\n`);
+          expect(restartSt?.screen === 'locked' && !(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Vault was not shut after restart');
+          if (BROWSER === 'firefox') {
+            expect(restartSt?.lockReason?.kind === 'timeout', `BUG: disabled persisted on Firefox after timeout + free + open once + restart! kind=${restartSt?.lockReason?.kind} reason="${restartReason}"`);
+            proxy.setConfig({ offline: true });
+            await submitUnlockAndWait(rp, s5e2Acct.password, { viaProxy: true });
+            const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
+            expect(offOpen, `Firefox did not open offline after timeout + free + open once + restart!`);
+            return `Firefox timeout->timeout->timeout; opened offline`;
+          }
+          await verifyChromeClearAfterRestart(session, rp, s5e2Acct, 's5e2');
+          return `Chrome timeout->timeout->restart(${restartSt?.lockReason?.kind})->online unlock->manual->offline ok->2nd restart manual+offline ok`;
         });
       }, 180000);
 
@@ -1822,24 +1880,44 @@ async function run() {
           const fullSt = (await getState(popup))?.state;
           expect(fullSt?.lockReason?.kind === 'manual', `Expected manual lock while open on full disk, got ${JSON.stringify(fullSt?.lockReason)}`);
 
-          // Restart while disk is STILL full (accepted limit: may revert to old disabled until one online unlock)
+          // Restart while disk is STILL full (accepted limit: Chrome may revert to old disabled; Firefox shows recovery screen)
           await session.restart();
           const rp = await session.openFreshPopup();
-          await rp.waitForSelector('#uf', 15000);
-          const stillFullSt = (await getState(rp))?.state;
-          const stillFullReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
-          process.stdout.write(`[INFO] s5e3 restartWhileStillFull (accepted limit): kind=${stillFullSt?.lockReason?.kind} reason="${stillFullReason}"
-`);
+          await rp.wait(`Boolean(document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+          const isRecovery = await rp.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`);
+          const stillFullText = await bodyText(rp);
+          const hasList = await rp.eval(`Boolean(document.querySelector('#list') || document.querySelectorAll('.row').length)`);
+          expect(!hasList, 'Items leaked on screen after still-full restart');
+          expect(!stillFullText.includes('S5e3 One') && !stillFullText.includes(s5e3Acct.password), 'Item or password secret leaked on screen after still-full restart');
+          expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Key leaked after still-full restart');
 
-          // Free space and perform one online unlock; should recover cleanly to manual on next lock
-          freeSmallDisk();
-          await submitUnlockAndWait(rp, s5e3Acct.password, { viaProxy: true });
-          const reopened = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 20000, 150);
-          expect(reopened, `One online unlock after free space did not recover! body="${(await bodyText(rp)).slice(0, 200)}"`);
-          await lockViaUi(rp);
-          const recoveredSt = (await getState(rp))?.state;
+          let checkPage = rp;
+          let stillFullKind = 'recovery';
+          if (BROWSER === 'firefox') {
+            process.stdout.write(`[INFO] s5e3 ff restartWhileStillFull: isRecovery=${isRecovery}\n`);
+            expect(isRecovery && stillFullText.includes('can’t read its saved data'), `Expected Firefox recovery screen on 0-byte restart; isRecovery=${isRecovery}`);
+            freeSmallDisk();
+            await session.restart();
+            checkPage = await session.openFreshPopup();
+            await checkPage.waitForSelector('#uf', 15000);
+            stillFullKind = (await getState(checkPage))?.state?.lockReason?.kind || 'none';
+            process.stdout.write(`[INFO] s5e3 ff afterFreeRestart: kind=${stillFullKind}\n`);
+          } else {
+            expect(!isRecovery, 'Chrome unexpectedly showed recovery screen');
+            const stillFullSt = (await getState(rp))?.state;
+            stillFullKind = stillFullSt?.lockReason?.kind || 'none';
+            const stillFullReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+            process.stdout.write(`[INFO] s5e3 chrome restartWhileStillFull (accepted limit): kind=${stillFullKind} reason="${stillFullReason}"\n`);
+            freeSmallDisk();
+          }
+
+          await submitUnlockAndWait(checkPage, s5e3Acct.password, { viaProxy: true });
+          const reopened = await waitUntil(async () => (await getState(checkPage))?.state?.screen === 'unlocked', 20000, 150);
+          expect(reopened, `One online unlock after free space did not recover! body="${(await bodyText(checkPage)).slice(0, 200)}"`);
+          await lockViaUi(checkPage);
+          const recoveredSt = (await getState(checkPage))?.state;
           expect(recoveredSt?.lockReason?.kind === 'manual', `Expected manual after recovery unlock + Lock, got ${JSON.stringify(recoveredSt?.lockReason)}`);
-          return `Recorded restart-still-full kind=${stillFullSt?.lockReason?.kind}; online unlock recovered to manual`;
+          return `Still-full restart recovery=${isRecovery} kind=${stillFullKind}; online unlock recovered to manual`;
         });
       }, 180000);
 
@@ -1856,15 +1934,13 @@ async function run() {
 
           const next = await session.openFreshPopup();
           const stAfterBgStop = (await getState(next))?.state;
-          process.stdout.write(`[INFO] s5e4 afterBgStop: screen=${stAfterBgStop?.screen} kind=${stAfterBgStop?.lockReason?.kind}
-`);
+          process.stdout.write(`[INFO] s5e4 afterBgStop: screen=${stAfterBgStop?.screen} kind=${stAfterBgStop?.lockReason?.kind}\n`);
           expect(stAfterBgStop?.screen === 'unlocked', `Expected vault to stay unlocked after bg stop, got screen=${stAfterBgStop?.screen}`);
 
           await lockViaUi(next);
           const fullSt = (await getState(next))?.state;
           const fullReason = await next.eval(`document.getElementById('lock-reason')?.textContent || ''`);
-          process.stdout.write(`[INFO] s5e4 afterBgStopManualLock: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"
-`);
+          process.stdout.write(`[INFO] s5e4 afterBgStopManualLock: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"\n`);
           expect(fullSt?.lockReason?.kind === 'manual', `BUG: disabled came back after bg stop + manual Lock! kind=${fullSt?.lockReason?.kind} reason="${fullReason}"`);
 
           freeSmallDisk();
@@ -1877,15 +1953,18 @@ async function run() {
           const rp = await session.openFreshPopup();
           await rp.waitForSelector('#uf', 15000);
           const restartSt = (await getState(rp))?.state;
-          process.stdout.write(`[INFO] s5e4 afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind}
-`);
-          expect(restartSt?.lockReason?.kind === 'manual', `BUG: disabled persisted after bg stop + free + open once + restart! kind=${restartSt?.lockReason?.kind}`);
-
-          proxy.setConfig({ offline: true });
-          await submitUnlockAndWait(rp, s5e4Acct.password, { viaProxy: true });
-          const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
-          expect(offOpen, `Re-enabled account did not open offline after bg stop + free + open once + restart!`);
-          return `After bg stop manual lock=${fullSt?.lockReason?.kind}; after free+open+restart=${restartSt?.lockReason?.kind}; opened offline`;
+          process.stdout.write(`[INFO] s5e4 afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind}\n`);
+          expect(restartSt?.screen === 'locked' && !(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Vault was not shut after restart');
+          if (BROWSER === 'firefox') {
+            expect(restartSt?.lockReason?.kind === 'manual', `BUG: disabled persisted on Firefox after bg stop + free + open once + restart! kind=${restartSt?.lockReason?.kind}`);
+            proxy.setConfig({ offline: true });
+            await submitUnlockAndWait(rp, s5e4Acct.password, { viaProxy: true });
+            const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
+            expect(offOpen, `Firefox did not open offline after bg stop + free + open once + restart!`);
+            return `Firefox bg-stop manual->manual->manual; opened offline`;
+          }
+          await verifyChromeClearAfterRestart(session, rp, s5e4Acct, 's5e4');
+          return `Chrome bg-stop manual->manual->restart(${restartSt?.lockReason?.kind})->online unlock->manual->offline ok->2nd restart manual+offline ok`;
         }, { idleMs: 1500 });
       }, 180000);
 

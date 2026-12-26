@@ -1,11 +1,11 @@
-import crypto from 'node:crypto';
-
 // QA fixture seeding against a real Vaultwarden 1.38.0 container.
 // Uses only made-up accounts and test data. Never logs secrets or tokens.
+import crypto from 'node:crypto';
 
 export const KDF = {
   pbkdf2: { kdf: 0, iterations: 600000 },
-  argon: { kdf: 1, iterations: 2, memory: 16, parallelism: 2 },
+  argonStrong: { kdf: 1, iterations: 3, memory: 64, parallelism: 4 },
+  argonWeak: { kdf: 1, iterations: 2, memory: 16, parallelism: 2 },
 };
 
 export function assert(cond, msg) {
@@ -243,8 +243,17 @@ async function enableAuthenticator(app, vwUrl, acct) {
 async function seedAccount(app, vwUrl, spec) {
   const acct = await registerAccount(app, vwUrl, spec);
   const items = [];
+  const wrongKey = spec.items.some((i) => i.kind === 'broken') ? app.randomBytes(64) : null;
   for (const item of spec.items) {
-    const id = await createCipher(app, vwUrl, acct.accessToken, acct.userKey, item, acct.v2);
+    const id = await createCipher(
+      app,
+      vwUrl,
+      acct.accessToken,
+      acct.userKey,
+      item,
+      acct.v2,
+      item.kind === 'broken' ? wrongKey : null,
+    );
     items.push({ ...item, id });
   }
   let trashedId = null;
@@ -268,75 +277,135 @@ async function seedAccount(app, vwUrl, spec) {
   };
 }
 
+export async function changeMasterPassword(app, vwUrl, acct, newPassword) {
+  const base = normalizeBase(vwUrl);
+  const prelogin = await app.fetchPrelogin(base, acct.email);
+  assert(
+    prelogin.kdf === acct.kdf.kdf &&
+      prelogin.iterations === acct.kdf.iterations &&
+      (acct.kdf.kdf === 0 ||
+        (prelogin.memory === acct.kdf.memory && prelogin.parallelism === acct.kdf.parallelism)),
+    'KDF changed unexpectedly for password-change account',
+  );
+  const oldMk = await app.deriveMasterKey(acct.password, acct.email, prelogin);
+  const oldStretched = await app.stretchMasterKey(oldMk);
+  const oldLoginHash = await app.hashMasterPassword(oldMk, acct.password);
+  const tok = await app.requestPasswordToken({
+    serverUrl: base,
+    email: acct.email,
+    passwordHash: oldLoginHash,
+    deviceId: crypto.randomUUID(),
+  });
+  const userKey = await app.unwrapUserKey(tok.wrappedUserKey, oldStretched);
+  const newMk = await app.deriveMasterKey(newPassword, acct.email, prelogin);
+  const newStretched = await app.stretchMasterKey(newMk);
+  const newLoginHash = await app.hashMasterPassword(newMk, newPassword);
+  const newWrappedKey = await app.encryptV1(userKey.rawKey, newStretched);
+  const res = await fetch(base + '/api/accounts/password', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + tok.accessToken, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      masterPasswordHash: oldLoginHash,
+      newMasterPasswordHash: newLoginHash,
+      key: newWrappedKey,
+    }),
+  });
+  assert(res.ok, 'POST /api/accounts/password failed with status ' + res.status);
+  return newPassword;
+}
+
 export async function seedAll(app, vwUrl) {
   const base = normalizeBase(vwUrl);
-  const accountSpecs = {};
-
-  accountSpecs.main = {
-    email: 'qa.main@example.test',
-    password: 'QaMain-Master-2026!',
-    kdf: KDF.pbkdf2,
-    v2: true,
-    totp: true,
-    items: [
-      { name: 'Aurora Cloud', username: 'aurora.user@example.test', password: 'Aurora-Secret-42!', uri: 'https://aurora.example.test/login' },
-      { name: 'Bakery Ledger', username: 'baker@example.test', password: 'Bakery-Secret-77!', uri: 'https://bakery.example.test' },
-      { name: 'Cedar Notes', username: 'cedar@example.test', password: 'Cedar-Secret-19!', uri: 'https://cedar.example.test' },
-    ],
-    trashItem: { name: 'Trashed Main Item', username: 'trash@example.test', password: 'Trash-Secret-00!', uri: 'https://trash.example.test' },
+  const specs = {
+    main: {
+      email: 'qa.main@example.test',
+      password: 'QaMain-Master-2026!',
+      kdf: KDF.pbkdf2,
+      v2: true,
+      totp: true,
+      items: [
+        { name: 'Totp Primary', username: 'totp.primary@example.test', password: 'Totp-Primary-42!', uri: 'https://totp-primary.example.test/login' },
+        { name: 'Totp Secondary', username: 'totp.secondary@example.test', password: 'Totp-Secondary-77!', uri: 'https://totp-secondary.example.test' },
+      ],
+    },
+    totp2: {
+      email: 'qa.totp2@example.test',
+      password: 'QaTotp2-Master-2026!',
+      kdf: KDF.pbkdf2,
+      v2: true,
+      totp: true,
+      items: [
+        { name: 'Keyboard Vault', username: 'keyboard@example.test', password: 'Keyboard-Secret-66!', uri: 'https://keyboard.example.test' },
+      ],
+    },
+    daily: {
+      email: 'qa.daily@example.test',
+      password: 'QaDaily-Master-2026!',
+      kdf: KDF.pbkdf2,
+      v2: true,
+      items: [
+        { name: 'Daily Cloud', username: 'daily.cloud@example.test', password: 'Daily-Secret-42!', uri: 'https://daily-cloud.example.test/login' },
+        { name: 'Daily Ledger', username: 'daily.ledger@example.test', password: 'Daily-Secret-77!', uri: 'https://daily-ledger.example.test' },
+        { name: 'Daily Notes', username: 'daily.notes@example.test', password: 'Daily-Secret-19!', uri: 'https://daily-notes.example.test' },
+      ],
+      trashItem: { name: 'Trashed Daily Item', username: 'trash@example.test', password: 'Trash-Secret-00!', uri: 'https://trash.example.test' },
+    },
+    v1: {
+      email: 'qa.v1argon@example.test',
+      password: 'QaV1-Argon-Master-2026!',
+      kdf: KDF.argonStrong,
+      v2: false,
+      items: [
+        { name: 'Copper Mail', username: 'copper@example.test', password: 'Copper-Secret-11!', uri: 'https://mail.example.test' },
+        { name: 'Quiet Ledger', username: 'quiet@example.test', password: 'Quiet-Secret-22!', uri: 'https://quiet.example.test' },
+      ],
+    },
+    v1pbkdf2: {
+      email: 'qa.v1pbkdf2@example.test',
+      password: 'QaV1-Pbkdf2-Master-2026!',
+      kdf: KDF.pbkdf2,
+      v2: false,
+      items: [
+        { name: 'Proxy Race Login', username: 'proxy.race@example.test', password: 'Proxy-Secret-31!', uri: 'https://proxy.example.test' },
+      ],
+    },
+    v2argon: {
+      email: 'qa.v2argon@example.test',
+      password: 'QaV2-Argon-Master-2026!',
+      kdf: KDF.argonStrong,
+      v2: true,
+      items: [
+        { name: 'Argon Cloud', username: 'argon.cloud@example.test', password: 'Argon-Secret-55!', uri: 'https://argon.example.test' },
+      ],
+    },
+    weak: {
+      email: 'qa.weak@example.test',
+      password: 'QaWeak-Master-2026!',
+      kdf: KDF.argonWeak,
+      v2: false,
+      items: [
+        { name: 'Legacy Bank', username: 'legacy.bank@example.test', password: 'Legacy-Secret-88!', uri: 'https://legacy-bank.example.test' },
+      ],
+    },
+    pwchange: {
+      email: 'qa.pwchange@example.test',
+      password: 'QaPwChange-Old-Master-2026!',
+      kdf: KDF.pbkdf2,
+      v2: false,
+      items: [
+        { name: 'Changed Mail', username: 'changed.mail@example.test', password: 'Changed-Secret-51!', uri: 'https://changed-mail.example.test' },
+        { name: 'Changed Ledger', username: 'changed.ledger@example.test', password: 'Changed-Secret-52!', uri: 'https://changed-ledger.example.test' },
+      ],
+    },
+    unsupported: {
+      email: 'qa.unsupported@example.test',
+      password: 'QaUnsupported-Master-2026!',
+      kdf: KDF.pbkdf2,
+      v2: false,
+      items: [],
+    },
   };
 
-  accountSpecs.v1 = {
-    email: 'qa.v1argon@example.test',
-    password: 'QaV1-Argon-Master-2026!',
-    kdf: KDF.argon,
-    v2: false,
-    items: [
-      { name: 'Copper Mail', username: 'copper@example.test', password: 'Copper-Secret-11!', uri: 'https://mail.example.test' },
-      { name: 'Quiet Ledger', username: 'quiet@example.test', password: 'Quiet-Secret-22!', uri: 'https://quiet.example.test' },
-    ],
-  };
-
-  accountSpecs.v1pbkdf2 = {
-    email: 'qa.v1pbkdf2@example.test',
-    password: 'QaV1-Pbkdf2-Master-2026!',
-    kdf: KDF.pbkdf2,
-    v2: false,
-    items: [
-      { name: 'Proxy Race Login', username: 'proxy.race@example.test', password: 'Proxy-Secret-31!', uri: 'https://proxy.example.test' },
-    ],
-  };
-
-  accountSpecs.v2argon = {
-    email: 'qa.v2argon@example.test',
-    password: 'QaV2-Argon-Master-2026!',
-    kdf: KDF.argon,
-    v2: true,
-    items: [
-      { name: 'Argon Cloud', username: 'argon.cloud@example.test', password: 'Argon-Secret-55!', uri: 'https://argon.example.test' },
-    ],
-  };
-
-  accountSpecs.totp2 = {
-    email: 'qa.totp2@example.test',
-    password: 'QaTotp2-Master-2026!',
-    kdf: KDF.pbkdf2,
-    v2: true,
-    totp: true,
-    items: [
-      { name: 'Keyboard Vault', username: 'keyboard@example.test', password: 'Keyboard-Secret-66!', uri: 'https://keyboard.example.test' },
-    ],
-  };
-
-  accountSpecs.unsupported = {
-    email: 'qa.unsupported@example.test',
-    password: 'QaUnsupported-Master-2026!',
-    kdf: KDF.pbkdf2,
-    v2: false,
-    items: [],
-  };
-
-  // Bulk account: 1,000 non-trashed items: 996 normal + long + emoji + RTL + 1 broken item.
   const bulkItems = [];
   for (let i = 0; i < 996; i++) {
     const n = String(i).padStart(4, '0');
@@ -375,51 +444,19 @@ export async function seedAll(app, vwUrl) {
     uri: 'https://broken.example.test',
     kind: 'broken',
   });
-  accountSpecs.bulk = {
+  specs.bulk = {
     email: 'qa.bulk@example.test',
     password: 'QaBulk-Master-2026!',
-    kdf: KDF.argon,
+    kdf: KDF.argonStrong,
     v2: false,
     items: bulkItems,
     trashItem: { name: 'Trashed Bulk Item', username: 'bulk.trash@example.test', password: 'Trash-Bulk-0!', uri: 'https://bulk-trash.example.test' },
-    onProgress: null,
   };
 
   const accounts = {};
-  for (const [key, spec] of Object.entries(accountSpecs)) {
-    if (key === 'bulk') {
-      // Create the bulk account with a custom loop so the broken item uses a wrong key
-      const acct = await registerAccount(app, base, spec);
-      const wrongKey = app.randomBytes(64);
-      const items = [];
-      for (let i = 0; i < spec.items.length; i++) {
-        const item = spec.items[i];
-        const id = await createCipher(
-          app,
-          base,
-          acct.accessToken,
-          acct.userKey,
-          item,
-          acct.v2,
-          item.kind === 'broken' ? wrongKey : null,
-        );
-        items.push({ ...item, id });
-      }
-      const trashedId = await createCipher(app, base, acct.accessToken, acct.userKey, spec.trashItem, acct.v2);
-      await trashCipher(base, acct.accessToken, trashedId);
-      accounts.bulk = {
-        email: acct.email,
-        password: acct.password,
-        kdf: acct.kdf,
-        v2: acct.v2,
-        kdfName: acct.kdf.kdf === 0 ? 'PBKDF2' : 'Argon2id',
-        totpSecret: null,
-        items,
-        trashedId,
-      };
-      continue;
-    }
+  for (const [key, spec] of Object.entries(specs)) {
     accounts[key] = await seedAccount(app, base, spec);
   }
   return accounts;
 }
+

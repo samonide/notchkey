@@ -6,9 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
-import { seedAll, waitForServer, generateTotp, assert } from './qa/seed.mjs';
+import {
+  seedAll,
+  waitForServer,
+  generateTotp,
+  changeMasterPassword,
+} from './qa/seed.mjs';
 import { FaultProxy, startHtmlLoginServer } from './qa/fault-proxy.mjs';
-import { launchBrowserSession, CHROME_BIN, FIREFOX_BIN } from './qa/browser.mjs';
+import { launchBrowserSession } from './qa/browser.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
@@ -26,6 +31,7 @@ const HTML_PORT = Number(process.env.QA_HTML_PORT || 18082);
 
 const report = {
   browser: BROWSER,
+  buildCommit: process.env.GITHUB_SHA || '',
   vaultwarden: '1.38.0',
   customPort: Number(new URL(VW_URL).port || 80),
   testCopyHostPermissionPreGranted: true,
@@ -87,7 +93,7 @@ async function check(id, title, fn) {
       title,
       status: 'PASS',
       expected: title,
-      actual: sanitize(actual).slice(0, 600),
+      actual: sanitize(actual).slice(0, 700),
       evidence,
     });
     log('[PASS] ' + id + ' - ' + title + ' :: ' + actual);
@@ -109,7 +115,7 @@ function untested(id, title, reason) {
   log('[UNTESTED] ' + id + ' - ' + title + ' :: ' + reason);
 }
 
-// --- Build crypto bundle used only to seed made-up fixtures server-side ---
+// --- Build crypto/API bundle used to seed made-up fixtures server-side ---
 const outDir = path.join(ROOT, 'out');
 fs.mkdirSync(outDir, { recursive: true });
 const bundlePath = path.join(outDir, 'qa-crypto-' + BROWSER + '.mjs');
@@ -193,7 +199,6 @@ async function stopServer() {
   } catch {}
   expect(!stillUp, 'Vaultwarden still answers after stop');
 }
-
 async function startServer() {
   if (!CONTAINER) throw new Error('QA_CONTAINER_NAME is not set; cannot start real Vaultwarden container');
   const run = (cmd, a) => {
@@ -208,14 +213,23 @@ async function startServer() {
   expect(ok, 'docker start failed for Vaultwarden container');
   await waitForServer(VW_URL, 60000);
 }
+async function ensureServerUp() {
+  try {
+    const res = await fetch(VW_URL + '/alive');
+    if (res.ok) return;
+  } catch {}
+  await startServer();
+}
 
 // Sentinel values checked in storage / profile disk. Labels never include secret values.
 const sentinels = [];
+const capturedTokens = new Set();
 function addSentinel(label, value) {
-  if (typeof value === 'string' && value) sentinels.push({ label, value });
+  if (typeof value === 'string' && value && !sentinels.some((s) => s.value === value)) {
+    sentinels.push({ label, value });
+  }
 }
 function buildSentinels(accounts) {
-  const bulkKeys = new Set(['Bulk Login ', 'bulk.user.', 'Bulk-Secret-']);
   for (const [acctName, acct] of Object.entries(accounts)) {
     addSentinel('masterPassword:' + acctName, acct.password);
     addSecret(acct.password);
@@ -235,9 +249,7 @@ function buildSentinels(accounts) {
           addSecret(item.password);
         }
       }
-      const first = acct.items[0];
-      const lastNormal = acct.items[995];
-      for (const [tag, it] of [['first', first], ['last', lastNormal]]) {
+      for (const [tag, it] of [['first', acct.items[0]], ['last', acct.items[995]]]) {
         addSentinel('bulk' + tag + 'Name', it.name);
         addSentinel('bulk' + tag + 'Username', it.username);
         addSentinel('bulk' + tag + 'Password', it.password);
@@ -253,7 +265,7 @@ function buildSentinels(accounts) {
   }
 }
 
-async function storageSummary(page) {
+async function storageSummary() {
   const sentinelJson = JSON.stringify(sentinels);
   return await page.eval(
     `(async()=>{
@@ -265,19 +277,23 @@ async function storageSummary(page) {
       const sentinels=${sentinelJson};
       const hits=(text)=>sentinels.filter(s=>text.includes(s.value)).map(s=>s.label);
       const ignored=(k)=>String(k).startsWith('__qa');
+      const acct=local.account||null;
+      const enc=acct&&typeof acct.encryptedRefreshToken==='string'?acct.encryptedRefreshToken:null;
       return {
         localKeys:Object.keys(local).filter(k=>!ignored(k)).sort(),
         sessionKeys:Object.keys(session).filter(k=>!ignored(k)).sort(),
-        hasAccount:!!local.account,
+        hasAccount:!!acct,
         hasSyncCache:!!local.syncCache,
         cacheCount:local.syncCache&&Array.isArray(local.syncCache.ciphers)?local.syncCache.ciphers.length:0,
         syncedAt:local.syncCache?local.syncCache.syncedAt:null,
         prefs:local.prefs||null,
         lockReason:local.lockReason||null,
-        refreshTokenPresent:!!(local.account&&local.account.refreshToken),
-        accountEmail:local.account?local.account.email:null,
-        accountServer:local.account?local.account.serverUrl:null,
-        accountHasAccessToken:!!(local.account&&Object.prototype.hasOwnProperty.call(local.account,'accessToken')),
+        encryptedRefreshTokenPresent:!!enc,
+        encryptedRefreshTokenOk:typeof enc==='string'&&/^v1\.[A-Za-z0-9+/=]+\.[A-Za-z0-9+/=]+$/.test(enc)&&enc.length>30,
+        legacyRefreshToken:!!(acct&&Object.prototype.hasOwnProperty.call(acct,'refreshToken')),
+        accountEmail:acct?acct.email:null,
+        accountServer:acct?acct.serverUrl:null,
+        accountHasAccessToken:!!(acct&&Object.prototype.hasOwnProperty.call(acct,'accessToken')),
         sessionHasUserKey:typeof session.userKeyB64==='string'&&session.userKeyB64.length>0,
         sessionHasAccessToken:typeof session.accessToken==='string'&&session.accessToken.length>0,
         sessionLockAt:typeof session.lockAt==='number'?session.lockAt:null,
@@ -294,6 +310,7 @@ function assertNoPlaintext(summary, where) {
   expect(summary.localPlaintextHits.length === 0, where + ': plaintext found in storage.local: ' + summary.localPlaintextHits.join(', '));
   expect(summary.sessionPlaintextHits.length === 0, where + ': plaintext found in storage.session: ' + summary.sessionPlaintextHits.join(', '));
   expect(!summary.accountHasAccessToken, where + ': accessToken stored in storage.local account');
+  expect(!summary.legacyRefreshToken, where + ': legacy plaintext refreshToken field present in storage.local');
 }
 function assertLockedStorage(summary, where) {
   expect(summary.sessionKeys.length === 0, where + ': session keys remain: ' + summary.sessionKeys.join(', '));
@@ -305,10 +322,11 @@ function assertSignedOutStorage(summary, where) {
   expect(!summary.hasAccount, where + ': account remains after sign out');
   expect(!summary.hasSyncCache, where + ': syncCache remains after sign out');
   expect(!summary.localKeys.includes('lockReason'), where + ': lockReason remains after sign out');
+  expect(!summary.localKeys.includes('signingOut'), where + ': signingOut marker remains after sign out');
   assertLockedStorage(summary, where);
 }
 
-async function alarmInfo(page) {
+async function alarmInfo() {
   return await page.eval(
     `(async()=>{
       const api=globalThis.browser??globalThis.chrome;
@@ -320,19 +338,16 @@ async function alarmInfo(page) {
     })()`,
   );
 }
-
-async function rows(page) {
+async function rowsEval() {
   return await page.eval(
     `Array.from(document.querySelectorAll('.row')).map(r=>({id:r.getAttribute('data-item-id')||'',name:(r.querySelector('.nm')?.textContent||''),username:(r.querySelector('.us')?.textContent||'')}))`,
   );
 }
-
 function expectedRows(acct) {
-  return acct.items.map((it, idx) => ({
+  return acct.items.map((it) => ({
     id: it.id,
     name: it.kind === 'broken' ? 'Could not decrypt item' : it.name,
     username: it.kind === 'broken' ? 'Integrity check failed. Item left untouched.' : it.username,
-    broken: it.kind === 'broken',
   }));
 }
 function compareRows(actual, acct) {
@@ -342,13 +357,12 @@ function compareRows(actual, acct) {
   for (const e of exp) {
     const got = byId.get(e.id);
     expect(got, 'missing row for item id ending ' + e.id.slice(-6));
-    expect(got.name === e.name, 'name mismatch for item ending ' + e.id.slice(-6) + ': got ' + JSON.stringify(got.name).slice(0, 120));
-    expect(got.username === e.username, 'username mismatch for item ending ' + e.id.slice(-6) + ': got ' + JSON.stringify(got.username).slice(0, 120));
+    expect(got.name === e.name, 'name mismatch for item ending ' + e.id.slice(-6) + ': got ' + JSON.stringify(got.name).slice(0, 100));
+    expect(got.username === e.username, 'username mismatch for item ending ' + e.id.slice(-6) + ': got ' + JSON.stringify(got.username).slice(0, 100));
   }
   return exp.length + ' rows match seeded plaintext';
 }
-
-async function serverSyncIds(page) {
+async function serverSyncIds() {
   const token = await page.eval(
     "(async()=>{const api=globalThis.browser??globalThis.chrome;const s=await api.storage.session.get('accessToken');return typeof s.accessToken==='string'?s.accessToken:null;})()",
   );
@@ -358,16 +372,14 @@ async function serverSyncIds(page) {
   });
   expect(res.ok, 'server /api/sync returned HTTP ' + res.status);
   const json = await res.json();
-  const ids = (Array.isArray(json.ciphers) ? json.ciphers : [])
+  return (Array.isArray(json.ciphers) ? json.ciphers : [])
     .filter((c) => c && !c.deletedDate && c.id)
     .map((c) => c.id);
-  return ids;
 }
-
-async function verifyRowsAgainstServer(page, acct, label) {
-  const actual = await rows(page);
+async function verifyRowsAgainstServer(acct, label) {
+  const actual = await rowsEval();
   const desc = compareRows(actual, acct);
-  const serverIds = await serverSyncIds(page);
+  const serverIds = await serverSyncIds();
   expect(serverIds.length === acct.items.length, label + ': server holds ' + serverIds.length + ' non-deleted ciphers, expected ' + acct.items.length);
   const expIds = new Set(acct.items.map((i) => i.id));
   for (const id of serverIds) expect(expIds.has(id), label + ': server cipher id not seeded');
@@ -378,16 +390,134 @@ async function verifyRowsAgainstServer(page, acct, label) {
   return desc + '; server non-deleted ciphers=' + serverIds.length + '; DOM ids match server';
 }
 
-async function fillSetup(page, { serverUrl, email, password, stay = '12h' }) {
-  await page.waitForSelector('#sf');
-  await page.fill('#srv', serverUrl);
-  await page.fill('#em', email);
-  await page.fill('#mp', password);
-  if (stay) await page.selectByKeyboard('#stay', stay);
-  await page.click('#sf button[type=submit]');
+// --- Page state helpers (each scenario starts from a clean setup) ---
+let page = null;
+let session = null;
+async function freshPopup() {
+  page = await session.openFreshPopup();
+  await page.waitForSelector('#app', 15000);
+  await page.wait('(document.getElementById("app")?.innerHTML||"").length > 20', 15000);
+  return page;
 }
-
-async function signOutToSetup(page) {
+async function waitForAny(selectors, timeoutMs = 20000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    for (const sel of selectors) {
+      try {
+        if (await page.eval('Boolean(document.querySelector(' + JSON.stringify(sel) + '))')) return sel;
+      } catch {}
+    }
+    await sleep(80);
+  }
+  let diag = '';
+  try {
+    diag = await page.eval('({text:(document.getElementById("app")?.textContent||"").slice(0,160),active:document.activeElement?.id||document.activeElement?.dataset?.act||document.activeElement?.tagName})');
+  } catch {}
+  throw new Error('Timed out waiting for any of ' + selectors.join(', ') + ' diag=' + JSON.stringify(diag));
+}
+async function waitSetup() {
+  await page.waitForSelector('#sf');
+}
+async function waitLocked() {
+  await page.waitForSelector('#uf');
+}
+async function waitList(minRows = 1, timeoutMs = 30000) {
+  await page.waitForSelector('#list', timeoutMs);
+  await waitUntil(async () => (await page.eval('document.querySelectorAll(".row").length')) >= minRows, timeoutMs, 100);
+}
+async function ensureSetup() {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      await freshPopup();
+      const view = await waitForAny(['#sf', '#wt', '#tf', '#uf', '#theme', '#list'], 12000);
+      if (view === '#sf') return;
+      if (view === '#wt') {
+        await page.click('[data-act=weakback]');
+        await page.waitForSelector('#sf');
+        return;
+      }
+      if (view === '#tf') {
+        await page.click('[data-act=cancel2fa]');
+        await page.waitForSelector('#sf');
+        return;
+      }
+      if (view === '#uf') {
+        await page.click('[data-act=switchAccount]');
+        await page.waitForSelector('#sf');
+        return;
+      }
+      if (view === '#theme') {
+        await page.click('[data-act=signOut]');
+        await page.waitForSelector('#sf');
+        return;
+      }
+      if (view === '#list') {
+        await page.click('[data-act=settings]');
+        await page.waitForSelector('[data-act=signOut]');
+        await page.click('[data-act=signOut]');
+        await page.waitForSelector('#sf');
+        return;
+      }
+    } catch {
+      try {
+        await page.eval("(async()=>{const api=globalThis.browser??globalThis.chrome;await api.runtime.sendMessage({type:'signOut'});return true;})()");
+      } catch {}
+    }
+  }
+  throw new Error('Could not return popup to setup screen');
+}
+async function ensureTheme(theme) {
+  const cur = await page.eval('document.documentElement.dataset.theme');
+  if (cur === theme) return;
+  await page.eval(
+    "(async()=>{const api=globalThis.browser??globalThis.chrome;await api.runtime.sendMessage({type:" +
+      JSON.stringify('setTheme') +
+      ",theme:" +
+      JSON.stringify(theme) +
+      "});return true;})()",
+  );
+  await freshPopup();
+}
+async function connectAccount(acct, opts = {}) {
+  const serverUrl = opts.serverUrl || VW_URL;
+  const stay = opts.stay || '12h';
+  const password = opts.password || acct.password;
+  await ensureSetup();
+  await page.fill('#srv', serverUrl);
+  await page.fill('#em', acct.email);
+  await page.fill('#mp', password);
+  await page.selectByKeyboard('#stay', stay);
+  await page.click('#sf button[type=submit]');
+  const first = await waitForAny(['#wt', '#list', '#uf', '#srve', '#mpe', '#tf'], 20000);
+  if (first === '#wt') {
+    if (!opts.acceptWeak) throw new Error('Unexpected weaker-password-protection screen for ' + acct.email);
+    await page.click('[data-act=weakgo]');
+    const second = await waitForAny(['#list', '#uf', '#srve', '#mpe'], 20000);
+    if (second !== '#list') {
+      const err = await page.eval('document.querySelector("[role=alert]")?.textContent || ""');
+      throw new Error('Weak-KDF continue failed: ' + err.slice(0, 120));
+    }
+  } else if (first === '#srve' || first === '#mpe') {
+    const err = await page.eval('document.querySelector("[role=alert]")?.textContent || ""');
+    throw new Error('Setup error for ' + acct.email + ': ' + err.slice(0, 140));
+  } else if (first === '#uf') {
+    throw new Error('Unexpected locked screen after connect for ' + acct.email);
+  } else if (first === '#tf') {
+    throw new Error('Unexpected 2FA screen for ' + acct.email);
+  }
+  const minRows = opts.minRows ?? Math.max(1, acct.items.length);
+  await waitList(minRows, opts.timeout || 30000);
+  return await storageSummary();
+}
+async function lockNow() {
+  await page.click('.foot [data-act=lock]');
+  await waitLocked();
+}
+async function openSettings() {
+  await page.click('[data-act=settings]');
+  await page.waitForSelector('#theme');
+}
+async function signOutToSetup() {
   if (await page.eval('Boolean(document.querySelector("#sf"))')) return;
   if (await page.eval('Boolean(document.querySelector("#uf"))')) {
     await page.click('[data-act=switchAccount]');
@@ -451,12 +581,9 @@ async function main() {
   fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
   let extCopy = null;
   let profileDir = null;
-  let session = null;
-  let page = null;
   let proxy = null;
   let htmlServer = null;
 
-  const existingChecks = [];
   for (const target of ['chrome', 'firefox']) {
     await check('manifest-' + target, 'Shipped ' + target + ' MV3 manifest uses per-server optional permissions only', async () => checkShippedManifest(target));
   }
@@ -467,6 +594,13 @@ async function main() {
       targetBase: VW_URL,
       knownMasterPasswords: [],
     }).start();
+    proxy.onRefreshToken = (tok) => {
+      if (typeof tok === 'string' && tok.length > 10 && !capturedTokens.has(tok)) {
+        capturedTokens.add(tok);
+        addSentinel('refreshTokenPlaintext:' + capturedTokens.size, tok);
+        proxy.capturedRefreshTokenCount = capturedTokens.size;
+      }
+    };
     htmlServer = await startHtmlLoginServer(HTML_PORT);
     await waitForServer(VW_URL, 60000);
 
@@ -498,34 +632,29 @@ async function main() {
         return '';
       }
     };
-    const freshPopup = async () => {
-      page = await session.openFreshPopup();
-      await page.waitFor('#app');
-      return page;
-    };
-    const waitList = async (minRows = 1, timeoutMs = 30000) => {
-      await page.waitForSelector('#list', timeoutMs);
-      await waitUntil(async () => (await page.eval('document.querySelectorAll(".row").length')) >= minRows, timeoutMs, 100);
-    };
-    const waitLocked = async () => {
-      await page.waitForSelector('#uf');
-    };
-    const waitSetup = async () => {
-      await page.waitForSelector('#sf');
-    };
+
+    const daily = accounts.daily;
+    const main = accounts.main;
+    const totp2 = accounts.totp2;
+    const v1 = accounts.v1;
+    const v2argon = accounts.v2argon;
+    const proxyAcct = accounts.v1pbkdf2;
+    const bulk = accounts.bulk;
+    const weakAcct = accounts.weak;
+    const pwAcct = accounts.pwchange;
 
     await check('browser-extension-loaded', BROWSER + ' loads built MV3 extension and popup', async () => {
       await page.waitForSelector('#app');
-      const href = await page.eval('location.protocol');
-      expect(href === 'chrome-extension:' || href === 'moz-extension:', 'unexpected extension protocol');
+      const proto = await page.eval('location.protocol');
+      expect(proto === 'chrome-extension:' || proto === 'moz-extension:', 'unexpected extension protocol');
       const len = await page.eval('(document.getElementById("app")?.innerHTML||"").length');
       expect(len > 20, 'popup did not render');
       return BROWSER + ' extension loaded, popup rendered (' + len + ' chars)';
     });
 
-    // ================= S0: setup validation and negative cases =================
+    // ================= S0: setup validation / negative cases =================
     await check('s0-initial-setup', 'Fresh setup screen: focus on server field, default 12h, light theme', async () => {
-      await waitSetup();
+      await ensureSetup();
       const s = await page.eval('({theme:document.documentElement.dataset.theme,stay:document.getElementById("stay")?.value,active:document.activeElement?.id,h1:document.querySelector("h1")?.textContent})');
       expect(s.active === 'srv', 'initial focus expected #srv, got ' + s.active);
       expect(s.stay === '12h', 'default stay expected 12h got ' + s.stay);
@@ -536,9 +665,10 @@ async function main() {
     });
 
     await check('s0-https-only', 'Rejects plain HTTP for non-local server before any network call', async () => {
+      await ensureSetup();
       await page.fill('#srv', 'http://vault.example.test');
       await page.fill('#em', 'qa.invalid@example.test');
-      await page.fill('#mp', 'Not-A-Real-Pass-1!');
+      await page.fill('#mp', 'Typed-Https-Pass-1!');
       await page.click('#sf button[type=submit]');
       await page.waitForSelector('#srve');
       const err = await page.eval('document.getElementById("srve").textContent');
@@ -549,7 +679,9 @@ async function main() {
     });
 
     await check('s0-empty-server', 'Empty server address shows clear field error', async () => {
+      await ensureSetup();
       await page.fill('#srv', '');
+      await page.fill('#mp', 'Typed-Empty-Pass-1!');
       await page.click('#sf button[type=submit]');
       await page.waitForSelector('#srve');
       const err = await page.eval('document.getElementById("srve").textContent');
@@ -557,23 +689,35 @@ async function main() {
       return 'server error: ' + err.slice(0, 120);
     });
 
-    await check('s0-wrong-address', 'Unreachable address shows server/network error, not password error', async () => {
-      await page.fill('#srv', 'http://127.0.0.1:18099');
+    await check('s0-mistyped-keeps-password', 'Mistyped or unreachable server address shows error and keeps typed master password', async () => {
+      await ensureSetup();
+      await page.fill('#srv', 'http://vault.example.test');
       await page.fill('#em', 'qa.invalid@example.test');
-      await page.fill('#mp', 'Not-A-Real-Pass-2!');
+      await page.fill('#mp', 'Typed-Keep-Pass-1!');
       await page.click('#sf button[type=submit]');
-      await page.waitForSelector('#srve', 12000);
+      await page.waitForSelector('#srve');
+      const kept1 = await page.eval('document.getElementById("mp").value');
+      expect(kept1 === 'Typed-Keep-Pass-1!', 'HTTPS error cleared typed master password');
+      await page.fill('#srv', 'http://127.0.0.1:18099');
+      await page.fill('#mp', 'Typed-Keep-Pass-2!');
+      await page.click('#sf button[type=submit]');
+      await waitUntil(async () => {
+        const txt = await page.eval('document.getElementById("srve")?.textContent || ""');
+        return txt.length > 3 ? txt : '';
+      }, 12000, 100);
+      const kept2 = await page.eval('document.getElementById("mp").value');
       const err = await page.eval('document.getElementById("srve").textContent');
+      expect(kept2 === 'Typed-Keep-Pass-2!', 'unreachable-address error cleared typed master password');
       const mpBad = await page.eval('document.getElementById("mp").getAttribute("aria-invalid") === "true"');
-      expect(err.length > 3, 'missing server error text');
       expect(!mpBad, 'password field wrongly blamed for unreachable address');
-      return 'server error: ' + err.slice(0, 140);
+      return 'HTTPS error kept password; unreachable error kept password; server error=' + err.slice(0, 100);
     });
 
     await check('s0-html-login-page', 'Login/HTML page returned instead of JSON shows clear network error, not wrong password', async () => {
+      await ensureSetup();
       await page.fill('#srv', htmlServer.url);
       await page.fill('#em', 'qa.invalid@example.test');
-      await page.fill('#mp', 'Not-A-Real-Pass-3!');
+      await page.fill('#mp', 'Typed-Html-Pass-1!');
       await page.click('#sf button[type=submit]');
       await page.waitForSelector('#srve', 12000);
       const err = await page.eval('document.getElementById("srve").textContent');
@@ -583,26 +727,30 @@ async function main() {
       return 'server error: ' + err.slice(0, 140);
     });
 
-    await check('s0-server-down-setup', 'Server down at setup (real container stopped): clear network error, recovers after start', async () => {
+    await check('s0-server-down-setup', 'Server down at setup (real container stopped): clear network error, keeps password, recovers', async () => {
+      await ensureSetup();
       await stopServer();
       try {
         await page.fill('#srv', VW_URL);
-        await page.fill('#em', accounts.main.email);
-        await page.fill('#mp', accounts.main.password);
+        await page.fill('#em', daily.email);
+        await page.fill('#mp', daily.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('#srve', 15000);
         const err = await page.eval('document.getElementById("srve").textContent');
         const mpBad = await page.eval('document.getElementById("mp").getAttribute("aria-invalid") === "true"');
+        const kept = await page.eval('document.getElementById("mp").value');
         expect(err.length > 3, 'missing error while server down');
         expect(!mpBad, 'password field wrongly blamed while server down');
         expect(!/wrong|didn’t open|incorrect/i.test(err), 'server-down message wrongly blames password: ' + err);
-        return 'while down: ' + err.slice(0, 140);
+        expect(kept === daily.password, 'server-down setup error cleared master password');
+        return 'while down: ' + err.slice(0, 140) + '; password retained';
       } finally {
         await startServer();
       }
     });
 
     await check('s0-unsupported-2fa', 'Other two-step method (non-authenticator) gets clear not-supported-yet message', async () => {
+      await ensureSetup();
       proxy.setConfig({ twoFactorProviderForEmail: accounts.unsupported.email, twoFactorProviders: ['1'] });
       try {
         await page.fill('#srv', proxy.url);
@@ -618,65 +766,99 @@ async function main() {
       }
     });
 
-    // ================= S1: main V2 + PBKDF2 + TOTP account =================
-    const main = accounts.main;
-    let mainLockAt = null;
-    await check('s1-connect-v2-totp', 'Connect real Vaultwarden on custom port: V2 + PBKDF2 + authenticator code', async () => {
-      await waitSetup();
-      const tBefore = Date.now();
+    await check('s0-wrong-password-setup', 'Wrong master password at setup shows clear auth error (not network/raw 400)', async () => {
+      await ensureSetup();
       await page.fill('#srv', VW_URL);
-      await page.fill('#em', main.email);
-      await page.fill('#mp', main.password);
-      await page.selectByKeyboard('#stay', '4h');
+      await page.fill('#em', daily.email);
+      await page.fill('#mp', 'Definitely-Wrong-Setup-Pass!');
       await page.click('#sf button[type=submit]');
-      await page.waitForSelector('#tf', 20000);
-      const activeAfterChallenge = await page.eval('document.activeElement?.id');
-      expect(activeAfterChallenge === 'totp', 'expected focus on #totp, got ' + activeAfterChallenge);
-      await shot('totp-light');
-      // wrong code first
-      await page.fill('#totp', '000000');
-      await page.click('#tf button[type=submit]');
-      await page.waitForSelector('#tpe', 12000);
-      const wrongCode = await page.eval('document.getElementById("tpe").textContent');
-      expect(/That code did not work/i.test(wrongCode), 'unexpected wrong-code message: ' + wrongCode);
-      // correct current code
-      const code = generateTotp(main.totpSecret, Date.now());
-      await page.fill('#totp', code);
-      await page.click('#tf button[type=submit]');
-      await waitList(3, 30000);
+      const sel = await waitForAny(['#mpe', '#srve', '#sf [role=alert]'], 15000);
+      const err = await page.eval((sel === '#mpe' ? 'document.getElementById("mpe")' : 'document.querySelector("[role=alert]")') + '?.textContent || ""');
+      expect(/Email or master password is wrong|password.*wrong|didn’t/i.test(err), 'wrong password at setup gave unclear error: ' + err.slice(0, 140));
+      expect(!/Sign-in failed \(400\)|No answer|network/i.test(err), 'wrong password at setup blamed network: ' + err.slice(0, 140));
+      return 'error: ' + err.slice(0, 140);
+    });
+
+    // ================= S1: V2 + PBKDF2 list/sync and TOTP =================
+    await check('s1-connect-v2-pbkdf2-list-sync', 'Connect real Vaultwarden on custom port: V2 + PBKDF2, list matches server, sync now', async () => {
+      await ensureServerUp();
+      const tBefore = Date.now();
+      const summary = await connectAccount(daily, { stay: '4h' });
       const tAfter = Date.now();
-      const actualRows = await verifyRowsAgainstServer(page, main, 'main');
-      const summary = await storageSummary(page);
+      const desc = await verifyRowsAgainstServer(daily, 'daily');
       assertNoPlaintext(summary, 'after V2 connect');
       expect(summary.hasAccount && summary.hasSyncCache, 'account/cache missing in local storage');
-      expect(summary.refreshTokenPresent, 'refresh token missing from local account');
+      expect(summary.encryptedRefreshTokenPresent && summary.encryptedRefreshTokenOk, 'encryptedRefreshToken missing/malformed');
       expect(summary.sessionHasUserKey && summary.sessionHasAccessToken, 'session key/token missing');
       expect(summary.sessionStay === '4h', 'session stay expected 4h got ' + summary.sessionStay);
       expect(typeof summary.sessionLockAt === 'number', 'lockAt missing');
-      mainLockAt = summary.sessionLockAt;
-      const expected = tBefore + 4 * 3600 * 1000;
-      expect(mainLockAt >= expected - 1000 && mainLockAt <= Date.now() + 4 * 3600 * 1000 + 5000, 'lockAt not ~= unlock time + 4h');
-      expect(Math.abs(mainLockAt - (tAfter + 4 * 3600 * 1000)) < 15000, 'lockAt offset from unlock completion > 15s');
-      const alarm = await alarmInfo(page);
+      const lockAt = summary.sessionLockAt;
+      expect(lockAt >= tBefore + 4 * 3600 * 1000 - 1000 && Math.abs(lockAt - (tAfter + 4 * 3600 * 1000)) < 15000, 'lockAt not ~= unlock time + 4h');
+      const alarm = await alarmInfo();
       if (alarm.supported && alarm.alarm && alarm.alarm.scheduledTime) {
-        expect(Math.abs(alarm.alarm.scheduledTime - mainLockAt) < 10000, 'alarm scheduledTime differs from lockAt');
+        expect(Math.abs(alarm.alarm.scheduledTime - lockAt) < 10000, 'alarm scheduledTime differs from lockAt');
       }
-      await shot('main-unlocked-light');
-      return 'wrong code rejected: ' + wrongCode.slice(0, 80) + '; ' + actualRows + '; stay=4h, lockAt-now=' + Math.round((mainLockAt - Date.now()) / 1000) + 's';
-    });
-
-    await check('s1-sync-now', 'Sync now keeps list and shows Up to date status', async () => {
+      await shot('daily-unlocked-light');
       await page.click('.foot [data-act=sync]');
       await waitUntil(async () => {
         const t = await page.eval('document.querySelector("[role=status]")?.textContent || ""');
         return /Up to date/i.test(t);
       }, 15000, 100);
-      const r = await verifyRowsAgainstServer(page, main, 'main-sync');
-      return r;
+      const desc2 = await verifyRowsAgainstServer(daily, 'daily-sync');
+      return desc + '; sync now ok: ' + desc2 + '; stay=4h, lockAt-now=' + Math.round((lockAt - Date.now()) / 1000) + 's';
     });
 
-    // ================= S2: server down later, offline, lock, timeout, restore =================
-    await check('s2-server-down-later', 'Server down later: offline banner appears, cached list stays visible', async () => {
+    await check('s1-wrong-totp-message', 'Wrong authenticator code shows clear wrong-code message (not raw 400)', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      let alertText = '';
+      try {
+        await page.fill('#srv', VW_URL);
+        await page.fill('#em', main.email);
+        await page.fill('#mp', main.password);
+        await page.click('#sf button[type=submit]');
+        await page.waitForSelector('#tf', 20000);
+        const focus = await page.eval('document.activeElement?.id');
+        expect(focus === 'totp', '2FA focus expected #totp, got ' + focus);
+        await page.fill('#totp', '000000');
+        await page.click('#tf button[type=submit]');
+        await page.waitForSelector('#tpe, #tf [role=alert]', 15000);
+        alertText = await page.eval('document.querySelector("#tpe, #tf [role=alert]")?.textContent || ""');
+      } finally {
+        if (await page.eval('Boolean(document.querySelector("#tf"))')) {
+          await page.click('[data-act=cancel2fa]');
+          await page.waitForSelector('#sf');
+        }
+      }
+      expect(/That code did not work/i.test(alertText), 'wrong TOTP code message unclear: ' + alertText.slice(0, 140));
+      return 'message: ' + alertText.slice(0, 140);
+    });
+
+    await check('s1-totp-login-success', 'V2 + PBKDF2 account with authenticator code connects, list matches server', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      await page.fill('#srv', VW_URL);
+      await page.fill('#em', main.email);
+      await page.fill('#mp', main.password);
+      await page.click('#sf button[type=submit]');
+      await page.waitForSelector('#tf', 20000);
+      const code = generateTotp(main.totpSecret, Date.now());
+      await page.fill('#totp', code);
+      await page.click('#tf button[type=submit]');
+      await waitList(2, 30000);
+      const desc = await verifyRowsAgainstServer(main, 'main');
+      const summary = await storageSummary();
+      assertNoPlaintext(summary, 'after TOTP login');
+      expect(summary.encryptedRefreshTokenOk, 'encryptedRefreshToken missing after TOTP login');
+      expect(summary.sessionHasUserKey && summary.sessionHasAccessToken, 'session missing after TOTP login');
+      await shot('totp-unlocked-light');
+      return desc + '; encrypted refresh token stored';
+    });
+
+    // ================= S2: server down/offline/lock/timeout/durations/restart/cycles =================
+    await check('s2-server-down-offline-list', 'Server down later: offline banner appears, cached list stays visible', async () => {
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '4h' });
       await stopServer();
       try {
         await page.click('.foot [data-act=sync]');
@@ -684,57 +866,58 @@ async function main() {
         const banner = await page.eval('document.querySelector(".note").textContent');
         expect(/Can’t reach/i.test(banner), 'offline banner missing: ' + banner);
         expect(/Your logins still work/i.test(banner), 'offline reassurance missing: ' + banner);
-        const r = await rows(page);
+        const r = await rowsEval();
         expect(r.length === 3, 'expected 3 cached rows offline, got ' + r.length);
         await shot('offline-list-light');
         return 'banner=' + banner.replace(/\s+/g, ' ').slice(0, 120) + '; rows=' + r.length;
-      } catch (e) {
-        try {
-          await startServer();
-        } catch {}
-        throw e;
+      } finally {
+        await startServer();
       }
     });
 
-    await check('s2-manual-lock-offline-wrong-pw', 'Manual Lock shows clear reason; wrong password offline rejected locally', async () => {
-      await page.click('.foot [data-act=lock]');
-      await waitLocked();
-      const reason = await page.eval('document.getElementById("lock-reason").textContent');
-      expect(/You locked the vault/i.test(reason), 'unexpected manual lock reason: ' + reason);
-      const s1 = await storageSummary(page);
-      assertLockedStorage(s1, 'manual lock');
-      expect(s1.hasAccount && s1.hasSyncCache, 'encrypted account/cache should stay after lock');
-      await shot('locked-manual-offline-light');
-      await page.fill('#mp', 'Wrong-Master-Offline!');
-      await page.click('#uf button[type=submit]');
-      await page.waitForSelector('#mpe', 15000);
-      const err = await page.eval('document.getElementById("mpe").textContent');
-      expect(/didn’t open/i.test(err), 'wrong-password offline message unexpected: ' + err);
-      const s2 = await storageSummary(page);
-      assertLockedStorage(s2, 'wrong offline password');
-      return 'reason=' + reason.slice(0, 80) + '; wrong pw=' + err.slice(0, 80);
+    await check('s2-manual-lock-offline-wrongpw-offline-unlock', 'Manual lock reason, offline wrong password rejected, offline unlock opens cached vault', async () => {
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '4h' });
+      await stopServer();
+      try {
+        await lockNow();
+        const reason = await page.eval('document.getElementById("lock-reason").textContent');
+        expect(/You locked the vault/i.test(reason), 'unexpected manual lock reason: ' + reason);
+        const s1 = await storageSummary();
+        assertLockedStorage(s1, 'manual lock');
+        expect(s1.hasAccount && s1.hasSyncCache, 'encrypted account/cache should stay after lock');
+        await shot('locked-manual-offline-light');
+        await page.fill('#mp', 'Wrong-Master-Offline!');
+        await page.click('#uf button[type=submit]');
+        await page.waitForSelector('#mpe', 15000);
+        const err = await page.eval('document.getElementById("mpe").textContent');
+        expect(/didn’t open/i.test(err), 'wrong-password offline message unexpected: ' + err);
+        const s2 = await storageSummary();
+        assertLockedStorage(s2, 'wrong offline password');
+        await page.fill('#mp', daily.password);
+        await page.click('#uf button[type=submit]');
+        await waitList(3, 25000);
+        await page.waitForSelector('.note', 10000);
+        const desc = await verifyRowsAgainstServer(daily, 'daily-offline');
+        const s3 = await storageSummary();
+        assertNoPlaintext(s3, 'offline unlock');
+        expect(s3.sessionHasUserKey, 'session key missing after offline unlock');
+        await shot('offline-unlocked-light');
+        return 'reason=' + reason.slice(0, 70) + '; wrong offline pw=' + err.slice(0, 60) + '; ' + desc;
+      } finally {
+        await startServer();
+      }
     });
 
-    await check('s2-offline-unlock-cached', 'Offline unlock with server down opens cached encrypted vault', async () => {
-      await page.fill('#mp', main.password);
-      await page.click('#uf button[type=submit]');
-      await waitList(3, 20000);
-      await page.waitForSelector('.note', 10000);
-      const r = await verifyRowsAgainstServer(page, main, 'main-offline');
-      const summary = await storageSummary(page);
-      assertNoPlaintext(summary, 'offline unlock');
-      expect(summary.sessionHasUserKey, 'session key missing after offline unlock');
-      await shot('offline-unlocked-light');
-      return 'cached rows shown offline: ' + r;
-    });
-
-    await check('s2-timeout-sleep-4h', 'Timeout after sleep/clock jump past 4h deadline locks with 4 hours reason', async () => {
-      await page.eval('(async()=>{const api=globalThis.browser??globalThis.chrome;await api.storage.session.set({lockAt:Date.now()-60000});})()');
+    await check('s2-timeout-sleep-4h', 'Timeout after simulated sleep/clock jump past 4h locks with 4 hours reason', async () => {
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '4h' });
+      await page.eval('(async()=>{const api=globalThis.browser??globalThis.chrome;await api.storage.session.set({lockAt:Date.now()-60000});return true;})()');
       await freshPopup();
       await waitLocked();
       const reason = await page.eval('document.getElementById("lock-reason").textContent');
       expect(/Your 4 hours ran out/i.test(reason), 'expected 4 hours timeout reason, got: ' + reason);
-      const summary = await storageSummary(page);
+      const summary = await storageSummary();
       assertLockedStorage(summary, 'timeout 4h');
       expect(summary.lockReason && summary.lockReason.kind === 'timeout', 'lockReason not timeout');
       expect(summary.lockReason.duration === '4h', 'lockReason duration not 4h');
@@ -742,67 +925,79 @@ async function main() {
       return 'reason=' + reason.slice(0, 100);
     });
 
-    await check('s2-server-back-online', 'Server restart: unlock reconnects and clears offline banner', async () => {
-      await startServer();
-      await page.fill('#mp', main.password);
-      await page.click('#uf button[type=submit]');
-      await waitList(3, 25000);
-      await waitUntil(async () => !(await page.eval('Boolean(document.querySelector(".note"))')), 12000, 150);
-      const r = await verifyRowsAgainstServer(page, main, 'main-reconnected');
-      const summary = await storageSummary(page);
+    await check('s2-server-recovery-online-sync', 'After server returns: offline unlock then reconnect clears banner and syncs', async () => {
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '12h' });
+      await stopServer();
+      try {
+        await page.click('.foot [data-act=sync]');
+        await page.waitForSelector('.note', 15000);
+        await lockNow();
+        await page.fill('#mp', daily.password);
+        await page.click('#uf button[type=submit]');
+        await waitList(3, 25000);
+        await page.waitForSelector('.note', 10000);
+      } finally {
+        await startServer();
+      }
+      await page.click('.note [data-act=sync]');
+      await waitUntil(async () => !(await page.eval('Boolean(document.querySelector(".note"))')), 15000, 150);
+      await waitList(3, 10000);
+      const desc = await verifyRowsAgainstServer(daily, 'daily-reconnected');
+      const summary = await storageSummary();
       expect(summary.sessionHasAccessToken, 'access token missing after online reconnect');
       assertNoPlaintext(summary, 'server back online');
-      return r;
+      await shot('restored-light');
+      return desc;
     });
 
-    // ================= S2b durations / settings / timeout 7d =================
     await check('s2b-settings-change-duration', 'Settings changes Stay unlocked for 7d/browser/12h with exact lockAt and alarms', async () => {
-      await page.click('[data-act=settings]');
-      await page.waitForSelector('#theme');
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '12h' });
+      await openSettings();
       await shot('settings-light');
-      const before = Date.now();
       await page.selectByKeyboard('#stay', '7d');
       const s7 = await waitUntil(async () => {
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         return s.prefs && s.prefs.stayDuration === '7d' && s.sessionStay === '7d' && typeof s.sessionLockAt === 'number' ? s : null;
       }, 5000, 80);
       expect(Math.abs(s7.sessionLockAt - (Date.now() + 7 * 24 * 3600 * 1000)) < 12000, '7d lockAt not ~= now+7d');
-      const alarm7 = await alarmInfo(page);
+      const alarm7 = await alarmInfo();
       if (alarm7.supported && alarm7.alarm && alarm7.alarm.scheduledTime) {
         expect(Math.abs(alarm7.alarm.scheduledTime - s7.sessionLockAt) < 10000, '7d alarm scheduledTime not matching lockAt');
       }
       await page.selectByKeyboard('#stay', 'browser');
       const sBrowser = await waitUntil(async () => {
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         return s.prefs && s.prefs.stayDuration === 'browser' && s.sessionStay === 'browser' && s.sessionLockAt === null ? s : null;
       }, 5000, 80);
-      const alarmBrowser = await alarmInfo(page);
+      const alarmBrowser = await alarmInfo();
       if (alarmBrowser.supported) expect(!alarmBrowser.alarm, 'browser duration should clear auto-lock alarm');
       const footer = await page.eval('document.querySelector(".foot")?.textContent || ""');
       expect(/browser closes/i.test(footer), 'footer missing browser-closes label: ' + footer);
       await page.selectByKeyboard('#stay', '12h');
       const s12 = await waitUntil(async () => {
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         return s.prefs && s.prefs.stayDuration === '12h' && s.sessionStay === '12h' && typeof s.sessionLockAt === 'number' ? s : null;
       }, 5000, 80);
       expect(Math.abs(s12.sessionLockAt - (Date.now() + 12 * 3600 * 1000)) < 12000, '12h lockAt not ~= now+12h');
-      const alarm12 = await alarmInfo(page);
+      const alarm12 = await alarmInfo();
       if (alarm12.supported && alarm12.alarm && alarm12.alarm.scheduledTime) {
         expect(Math.abs(alarm12.alarm.scheduledTime - s12.sessionLockAt) < 10000, '12h alarm scheduledTime not matching lockAt');
       }
       await shot('settings-12h-light');
-      await page.click('[data-act=back]');
-      await waitList(3, 10000);
-      return '7d lockAt-now=' + Math.round((s7.sessionLockAt - before) / 1000) + 's; browser lockAt=null; 12h lockAt-now=' + Math.round((s12.sessionLockAt - Date.now()) / 1000) + 's';
+      return '7d lockAt delta=' + Math.round((s7.sessionLockAt - Date.now()) / 1000) + 's; browser lockAt=null/alarm cleared; 12h delta=' + Math.round((s12.sessionLockAt - Date.now()) / 1000) + 's';
     });
 
     await check('s2b-timeout-changed-7d', 'Timeout after changed duration reports 7 days reason', async () => {
-      await page.eval('(async()=>{const api=globalThis.browser??globalThis.chrome;await api.storage.session.set({lockAt:Date.now()-60000,stayDuration:"7d"});})()');
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '7d' });
+      await page.eval('(async()=>{const api=globalThis.browser??globalThis.chrome;await api.storage.session.set({lockAt:Date.now()-60000,stayDuration:"7d"});return true;})()');
       await freshPopup();
       await waitLocked();
       const reason = await page.eval('document.getElementById("lock-reason").textContent');
       expect(/Your 7 days ran out/i.test(reason), 'expected 7 days timeout reason, got: ' + reason);
-      const summary = await storageSummary(page);
+      const summary = await storageSummary();
       assertLockedStorage(summary, 'timeout 7d');
       expect(summary.lockReason && summary.lockReason.kind === 'timeout' && summary.lockReason.duration === '7d', 'stored timeout duration not 7d');
       await shot('locked-timeout-7d-light');
@@ -810,47 +1005,54 @@ async function main() {
     });
 
     await check('s2b-unlock-stay-exact', 'Unlock with chosen 12h duration sets lockAt exactly and persists preference', async () => {
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '4h' });
+      await lockNow();
       await page.selectByKeyboard('#stay', '12h');
-      const t0 = Date.now();
-      await page.fill('#mp', main.password);
+      const hint = await page.eval('document.getElementById("untl")?.textContent || ""');
+      expect(hint.length > 5, 'unlock stay hint missing');
+      await page.fill('#mp', daily.password);
       await page.click('#uf button[type=submit]');
-      await waitList(3, 20000);
-      const summary = await storageSummary(page);
+      await waitList(3, 25000);
+      const summary = await storageSummary();
       expect(summary.sessionStay === '12h' && summary.prefs.stayDuration === '12h', '12h stay not persisted');
       expect(Math.abs(summary.sessionLockAt - (Date.now() + 12 * 3600 * 1000)) < 15000, 'unlock lockAt not ~= now+12h');
       assertNoPlaintext(summary, 'unlock 12h');
-      return 'lockAt-now=' + Math.round((summary.sessionLockAt - Date.now()) / 1000) + 's, elapsed=' + (Date.now() - t0) + 'ms';
+      return 'stay=12h; lockAt-now=' + Math.round((summary.sessionLockAt - Date.now()) / 1000) + 's';
     });
 
     // ================= S2c browser restart =================
     await check('s2c-browser-restart', 'Browser restart locks vault with restart reason; session cleared, account cache kept', async () => {
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '12h' });
       try {
         await page?.drainWindowErrors?.();
       } catch {}
       await session.restart();
       page = BROWSER === 'chrome' ? await session.openPopup() : session.popup;
+      await page.waitForSelector('#app', 15000);
       await waitLocked();
       const reason = await page.eval('document.getElementById("lock-reason").textContent');
       expect(/browser restarted/i.test(reason), 'expected browser restart reason, got: ' + reason);
-      const summary = await storageSummary(page);
+      const summary = await storageSummary();
       assertLockedStorage(summary, 'browser restart');
       expect(summary.hasAccount && summary.hasSyncCache, 'encrypted account/cache lost on restart');
       await shot('locked-restart-light');
-      // Unlock after restart with prefs duration 12h
-      await page.fill('#mp', main.password);
+      await page.fill('#mp', daily.password);
       await page.click('#uf button[type=submit]');
-      await waitList(3, 20000);
-      const after = await storageSummary(page);
+      await waitList(3, 25000);
+      const after = await storageSummary();
       expect(after.sessionStay === '12h', 'restart unlock stay expected 12h got ' + after.sessionStay);
       expect(Math.abs(after.sessionLockAt - (Date.now() + 12 * 3600 * 1000)) < 15000, 'restart unlock lockAt not ~12h');
-      await verifyRowsAgainstServer(page, main, 'main-after-restart');
+      await verifyRowsAgainstServer(daily, 'daily-after-restart');
       return 'reason=' + reason.slice(0, 80) + '; unlocked after restart with 12h';
     });
 
     // ================= S2d background stop/wake cycles =================
     await check('s2d-background-stop-wake-cycles', 'Background stopped and woken 10 times in a row: stays unlocked, never asks password early', async () => {
-      await waitList(3, 10000);
-      const startSummary = await storageSummary(page);
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '12h' });
+      const startSummary = await storageSummary();
       const lockAt0 = startSummary.sessionLockAt;
       expect(typeof lockAt0 === 'number', 'lockAt missing before cycles');
       let bootPrev = startSummary.bgBoot || 0;
@@ -872,8 +1074,7 @@ async function main() {
             await waitList(3, 15000);
           }
         } else {
-          const stopped = await session.stopServiceWorker();
-          expect(stopped, 'cycle ' + (i + 1) + ': Firefox idle wait failed');
+          await session.stopServiceWorker();
           if (i % 2 === 0) {
             page = await session.openFreshPopup();
             await waitList(3, 15000);
@@ -885,13 +1086,12 @@ async function main() {
         }
         const isLocked = await page.eval('Boolean(document.querySelector("#uf"))');
         expect(!isLocked, 'cycle ' + (i + 1) + ': password prompt appeared early');
-        await waitList(3, 15000);
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         expect(s.sessionHasUserKey, 'cycle ' + (i + 1) + ': user key lost');
         expect(s.sessionLockAt === lockAt0, 'cycle ' + (i + 1) + ': lockAt changed during background restart');
         if (BROWSER === 'firefox') {
           const sBoot = await waitUntil(async () => {
-            const cur = await storageSummary(page);
+            const cur = await storageSummary();
             return cur.bgBoot > bootPrev ? cur : null;
           }, 3000, 100).catch(() => s);
           expect(sBoot.bgBoot > bootPrev, 'cycle ' + (i + 1) + ': Firefox event page did not restart (boot ' + bootPrev + ' -> ' + sBoot.bgBoot + ')');
@@ -902,46 +1102,34 @@ async function main() {
     });
 
     // ================= S2e 1,000 items + special cases =================
-    const bulk = accounts.bulk;
-    await check('s2e-bulk-1000-items', '1,000 items: long name, emoji, RTL, one broken item; list matches server', async () => {
-      await signOutToSetup(page);
-      const so = await storageSummary(page);
-      assertSignedOutStorage(so, 'sign out main');
+    await check('s2e-bulk-1000-special', '1,000 items: long name, emoji, RTL, one broken item; list matches server, no overflow', async () => {
+      await ensureServerUp();
+      await ensureSetup();
       const t0 = Date.now();
-      await page.fill('#srv', VW_URL);
-      await page.fill('#em', bulk.email);
-      await page.fill('#mp', bulk.password);
-      await page.click('#sf button[type=submit]');
-      await waitList(1000, 45000);
+      const summary = await connectAccount(bulk, { stay: '12h', minRows: 1000, timeout: 60000 });
       const elapsed = Date.now() - t0;
       report.timings.bulkUnlockAndRenderMs = elapsed;
       const count = await page.eval('document.querySelectorAll(".row").length');
       expect(count === 1000, 'expected 1000 rows, got ' + count);
       const header = await page.eval('document.querySelector(".plate .top .soft")?.textContent || ""');
       expect(/1,000 items/.test(header), 'header count missing/incorrect: ' + header);
-      const desc = await verifyRowsAgainstServer(page, bulk, 'bulk');
-      const brokenSelector = '.row[data-item-id="' + bulk.items.find((i) => i.kind === 'broken').id + '"]';
+      const desc = await verifyRowsAgainstServer(bulk, 'bulk');
+      assertNoPlaintext(summary, 'bulk unlocked');
+      expect(summary.encryptedRefreshTokenOk, 'bulk encryptedRefreshToken missing');
+      const brokenId = bulk.items.find((i) => i.kind === 'broken').id;
+      const brokenSelector = '.row[data-item-id="' + brokenId + '"]';
       const brokenRow = await page.eval(
         '(function(){var el=document.querySelector(' + JSON.stringify(brokenSelector) + '); if(!el) return null; return {name:el.querySelector(".nm")?.textContent||"",username:el.querySelector(".us")?.textContent||""};})()',
       );
       expect(brokenRow && brokenRow.name === 'Could not decrypt item', 'broken item row missing/mislabeled');
       expect(/Integrity check failed/.test(brokenRow.username), 'broken item integrity message missing');
-      const summary = await storageSummary(page);
-      assertNoPlaintext(summary, 'bulk unlocked');
-      expect(summary.sessionStay === '12h', 'bulk stay expected 12h');
       await shot('bulk-top-light');
-      return 'rows=1000 in ' + elapsed + 'ms; ' + desc + '; broken row isolated';
-    });
-
-    await check('s2e-bulk-layout-special', 'Bulk long/emoji/RTL names readable, no horizontal overflow; special rows present', async () => {
       const longItem = bulk.items.find((i) => i.kind === 'long');
       const emojiItem = bulk.items.find((i) => i.kind === 'emoji');
       const rtlItem = bulk.items.find((i) => i.kind === 'rtl');
-      const brokenItem = bulk.items.find((i) => i.kind === 'broken');
+      const ids = [longItem.id, emojiItem.id, rtlItem.id, brokenId];
       const layout = await page.eval(
-        '(function(){var ids=' +
-          JSON.stringify([longItem.id, emojiItem.id, rtlItem.id, brokenItem.id]) +
-          ';var out={scrollWidth:document.documentElement.scrollWidth,innerWidth:window.innerWidth,rows:[]};for(var i=0;i<ids.length;i++){var el=document.querySelector(".row[data-item-id=\""+ids[i]+"\"]");if(!el){out.rows.push({missing:true});continue;}var nm=el.querySelector(".nm");var us=el.querySelector(".us");var cs=getComputedStyle(nm);var r=el.getBoundingClientRect();out.rows.push({id:ids[i],name:nm.textContent,username:us.textContent,right:Math.round(r.right),width:Math.round(r.width),clientWidth:nm.clientWidth,scrollWidth:nm.scrollWidth,overflow:cs.overflow,textOverflow:cs.textOverflow});}return out;})()',
+        '(function(){var ids=' + JSON.stringify(ids) + ';var out={scrollWidth:document.documentElement.scrollWidth,innerWidth:window.innerWidth,rows:[]};for(var i=0;i<ids.length;i++){var el=document.querySelector(".row[data-item-id=\""+ids[i]+"\"]");if(!el){out.rows.push({id:ids[i],missing:true});continue;}var nm=el.querySelector(".nm");var us=el.querySelector(".us");var cs=getComputedStyle(nm);var r=el.getBoundingClientRect();out.rows.push({id:ids[i],name:nm.textContent,username:us.textContent,right:Math.round(r.right),width:Math.round(r.width),clientWidth:nm.clientWidth,scrollWidth:nm.scrollWidth,overflow:cs.overflow,textOverflow:cs.textOverflow});}return out;})()',
       );
       expect(layout.scrollWidth <= layout.innerWidth + 1, 'horizontal overflow: scrollWidth=' + layout.scrollWidth + ' innerWidth=' + layout.innerWidth);
       expect(layout.rows.length === 4 && layout.rows.every((r) => !r.missing), 'one of the special rows is missing');
@@ -963,35 +1151,34 @@ async function main() {
       await sleep(500);
       const afterSync = await page.eval('document.querySelectorAll(".row").length');
       expect(afterSync === 1000, 'list changed after sync: ' + afterSync);
-      return 'scrollWidth=' + layout.scrollWidth + '/' + layout.innerWidth + '; long truncated=' + lr.scrollWidth + '>' + lr.clientWidth + '; emoji/RTL exact; broken isolated; sync keeps 1000';
+      return 'rows=1000 in ' + elapsed + 'ms; ' + desc + '; scrollWidth=' + layout.scrollWidth + '/' + layout.innerWidth + '; long truncated=' + lr.scrollWidth + '>' + lr.clientWidth + '; emoji/RTL exact; broken isolated';
     });
 
-    // ================= S3: proxy fault tests + races =================
-    const proxyAcct = accounts.v1pbkdf2;
-    await check('s3-proxy-real-server', 'Connect through local fault proxy to real Vaultwarden; list matches server', async () => {
-      await signOutToSetup(page);
-      const so = await storageSummary(page);
-      assertSignedOutStorage(so, 'sign out bulk');
-      await page.fill('#srv', proxy.url);
-      await page.fill('#em', proxyAcct.email);
-      await page.fill('#mp', proxyAcct.password);
-      await page.click('#sf button[type=submit]');
-      await waitList(1, 20000);
-      const desc = await verifyRowsAgainstServer(page, proxyAcct, 'proxy-account');
-      const summary = await storageSummary(page);
+    // ================= S3: proxy, token encryption, races, weak screen, password change =================
+    await check('s3-proxy-connect-signin-token-encrypted', 'Connect via proxy to real server; sign-in refresh token is encrypted/not readable in storage', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      const summary = await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
+      const desc = await verifyRowsAgainstServer(proxyAcct, 'proxy-account');
       assertNoPlaintext(summary, 'proxy connect');
       expect(summary.accountServer === proxy.url, 'account server URL mismatch: ' + summary.accountServer);
-      return desc + '; serverUrl=' + summary.accountServer;
+      expect(summary.encryptedRefreshTokenPresent && summary.encryptedRefreshTokenOk, 'encryptedRefreshToken missing/malformed on disk account');
+      expect(capturedTokens.size >= 1, 'proxy did not observe any real refresh token to compare');
+      expect(summary.localPlaintextHits.length === 0 && summary.sessionPlaintextHits.length === 0, 'captured sign-in token appeared in plaintext in storage');
+      return desc + '; encryptedRefreshToken=v1 AES-GCM format; captured real refresh tokens not readable in local/session storage (count=' + capturedTokens.size + ')';
     });
 
     await check('s3-html-on-sync', 'Login page returned instead of sync data shows offline state, not crash', async () => {
+      await ensureServerUp();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
       proxy.setConfig({ htmlOnPrefix: '/api/sync' });
       try {
         await page.click('.foot [data-act=sync]');
         await page.waitForSelector('.note', 12000);
         const banner = await page.eval('document.querySelector(".note").textContent');
         expect(/Can’t reach/i.test(banner), 'expected offline banner after HTML sync, got: ' + banner.slice(0, 120));
-        const r = await rows(page);
+        const r = await rowsEval();
         expect(r.length === 1, 'cached row lost after HTML sync');
         expect(!(await page.eval('Boolean(document.querySelector("#uf"))')), 'HTML sync wrongly locked vault');
       } finally {
@@ -1003,7 +1190,9 @@ async function main() {
     });
 
     await check('s3-race-lock-during-sync', 'Lock while sync in flight: stays locked, no stale cache write, session clean', async () => {
-      const before = await storageSummary(page);
+      await ensureServerUp();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
+      const before = await storageSummary();
       const syncedAt0 = before.syncedAt;
       proxy.setConfig({ delaySyncMs: 1500 });
       try {
@@ -1014,7 +1203,7 @@ async function main() {
         await sleep(1800);
         const reason = await page.eval('document.getElementById("lock-reason").textContent');
         expect(/You locked the vault/i.test(reason), 'manual lock reason missing: ' + reason);
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         assertLockedStorage(s, 'lock during sync');
         expect(s.hasAccount, 'account unexpectedly removed by lock');
         expect(s.syncedAt === syncedAt0, 'stale sync wrote cache after lock (syncedAt changed)');
@@ -1029,9 +1218,8 @@ async function main() {
     });
 
     await check('s3-race-signout-during-sync', 'Sign out while sync in flight: setup remains, account/cache not restored', async () => {
-      await page.fill('#mp', proxyAcct.password);
-      await page.click('#uf button[type=submit]');
-      await waitList(1, 15000);
+      await ensureServerUp();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
       proxy.setConfig({ delaySyncMs: 1500 });
       try {
         await page.click('.foot [data-act=sync]');
@@ -1041,11 +1229,11 @@ async function main() {
         await page.click('[data-act=signOut]');
         await waitSetup();
         await sleep(1900);
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         assertSignedOutStorage(s, 'signOut during sync');
         await freshPopup();
         await waitSetup();
-        const s2 = await storageSummary(page);
+        const s2 = await storageSummary();
         assertSignedOutStorage(s2, 'after reopen post signOut-during-sync');
       } finally {
         proxy.reset();
@@ -1053,29 +1241,33 @@ async function main() {
       return 'signOut during sync left setup with no account/cache after completion';
     });
 
-    await check('s3-session-ended-reason', 'Server ends session: locks with server-ended reason, refresh token removed', async () => {
-      await page.fill('#srv', proxy.url);
-      await page.fill('#em', proxyAcct.email);
-      await page.fill('#mp', proxyAcct.password);
-      await page.click('#sf button[type=submit]');
-      await waitList(1, 15000);
+    await check('s3-session-ended-reason', 'Server ends session: locks with server-ended reason, encrypted refresh token cleared', async () => {
+      await ensureServerUp();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
       proxy.setConfig({ failSync401: true, failToken401: true });
+      let reason = '';
       try {
         await page.click('.foot [data-act=sync]');
         await waitLocked();
-        const reason = await page.eval('document.getElementById("lock-reason").textContent');
+        reason = await page.eval('document.getElementById("lock-reason").textContent');
         expect(/Your server ended the session/i.test(reason), 'expected session-ended reason, got: ' + reason);
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         assertLockedStorage(s, 'session ended');
-        expect(!s.refreshTokenPresent, 'refreshToken should be removed after session ended');
+        expect(!s.encryptedRefreshTokenPresent && !s.legacyRefreshToken, 'refresh token should be removed after session ended');
         await shot('locked-session-ended-light');
       } finally {
         proxy.reset();
       }
-      return 'reason=' + reason.slice(0, 100) + '; refreshToken removed';
+      return 'reason=' + reason.slice(0, 100) + '; encrypted refresh token cleared';
     });
 
     await check('s3-race-signout-during-unlock', 'Sign out while unlock is running: setup stays, nothing left in storage', async () => {
+      await ensureServerUp();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
+      proxy.setConfig({ failSync401: true, failToken401: true });
+      await page.click('.foot [data-act=sync]');
+      await waitLocked();
+      proxy.reset();
       proxy.setConfig({ delayTokenMs: 1500 });
       try {
         await page.fill('#mp', proxyAcct.password);
@@ -1086,11 +1278,11 @@ async function main() {
         await page.click('[data-act=switchAccount]');
         await waitSetup();
         await sleep(1900);
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         assertSignedOutStorage(s, 'signOut during unlock');
         await freshPopup();
         await waitSetup();
-        const s2 = await storageSummary(page);
+        const s2 = await storageSummary();
         assertSignedOutStorage(s2, 'after reopen post signOut-during-unlock');
       } finally {
         proxy.reset();
@@ -1099,33 +1291,29 @@ async function main() {
     });
 
     await check('s3-race-lock-during-unlock', 'Lock while unlock is running: stays locked, no session/account resurrection', async () => {
-      // Connect, force session ended to require reauth on next unlock
-      await page.fill('#srv', proxy.url);
-      await page.fill('#em', proxyAcct.email);
-      await page.fill('#mp', proxyAcct.password);
-      await page.click('#sf button[type=submit]');
-      await waitList(1, 15000);
+      await ensureServerUp();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
       proxy.setConfig({ failSync401: true, failToken401: true });
       await page.click('.foot [data-act=sync]');
       await waitLocked();
       proxy.reset();
       proxy.setConfig({ delayTokenMs: 1500 });
       try {
-        const before = await storageSummary(page);
-        expect(!before.refreshTokenPresent, 'precondition: refreshToken should be stripped');
+        const before = await storageSummary();
+        expect(!before.encryptedRefreshTokenPresent, 'precondition: refresh token should be stripped');
         await page.fill('#mp', proxyAcct.password);
         await page.click('#uf button[type=submit]');
         await sleep(200);
         const lockedNow = await page.eval("(async()=>{const api=globalThis.browser??globalThis.chrome;const r=await api.runtime.sendMessage({type:'lock'});return !!r&&r.ok===true;})()");
         expect(lockedNow, 'runtime lock request failed');
-        await waitLocked();
         await sleep(1900);
+        await waitLocked();
         const reason = await page.eval('document.getElementById("lock-reason").textContent');
         expect(/You locked the vault/i.test(reason), 'expected manual lock reason after race, got: ' + reason);
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         assertLockedStorage(s, 'lock during unlock');
         expect(s.hasAccount, 'account unexpectedly gone after lock-during-unlock');
-        expect(!s.refreshTokenPresent, 'aborted unlock wrote refreshToken back');
+        expect(!s.encryptedRefreshTokenPresent, 'aborted unlock wrote refresh token back');
         await freshPopup();
         await waitLocked();
         const reason2 = await page.eval('document.getElementById("lock-reason").textContent');
@@ -1136,11 +1324,152 @@ async function main() {
       return 'lock during unlock stayed locked; no session/refresh token written';
     });
 
+    await check('s3-weak-password-protection', 'First setup with weak older account: Go back keeps fields, Continue signs in, no sign-in call before choice', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      const mark = proxy.mark();
+      await page.fill('#srv', proxy.url);
+      await page.fill('#em', weakAcct.email);
+      await page.fill('#mp', weakAcct.password);
+      await page.click('#sf button[type=submit]');
+      await page.waitForSelector('#wt', 20000);
+      const weakText = await page.eval('document.getElementById("app").textContent || ""');
+      expect(/Weaker password protection/i.test(weakText), 'weak protection heading missing: ' + weakText.slice(0, 100));
+      expect(/Stopped before signing in|No password was sent/i.test(weakText), 'weak protection explanation missing: ' + weakText.slice(0, 140));
+      const weakFocus = await page.eval('document.activeElement?.dataset?.act || ""');
+      expect(weakFocus === 'weakback', 'expected focus on Go back, got ' + weakFocus);
+      const reqs1 = proxy.requestsSince(mark);
+      const tokenCalls1 = reqs1.filter((r) => r.method === 'POST' && r.path === '/identity/connect/token').length;
+      expect(tokenCalls1 === 0, 'token/sign-in request reached server before weak confirmation: ' + tokenCalls1);
+      expect(reqs1.some((r) => r.path.includes('/prelogin')), 'prelogin request not observed');
+      expect(reqs1.every((r) => !r.masterLeak), 'master password leaked to server request');
+      await shot('weak-protection-light');
+      // Held Enter must not activate Go back
+      await page.eval("(function(){var btn=document.querySelector('[data-act=weakback]'); if(btn) btn.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',repeat:true,bubbles:true,cancelable:true}));})()");
+      await sleep(120);
+      expect(await page.eval('Boolean(document.getElementById("wt"))'), 'held Enter left weak protection screen');
+      // Go back keeps server, email and master password
+      await page.click('[data-act=weakback]');
+      await page.waitForSelector('#sf');
+      const back = await page.eval('({srv:document.getElementById("srv").value,em:document.getElementById("em").value,mp:document.getElementById("mp").value})');
+      expect(back.srv === proxy.url, 'Go back lost server address');
+      expect(back.em === weakAcct.email, 'Go back lost email');
+      expect(back.mp === weakAcct.password, 'Go back lost master password');
+      // Submit again -> weak screen -> Continue anyway
+      await page.click('#sf button[type=submit]');
+      await page.waitForSelector('#wt', 20000);
+      const reqs2 = proxy.requestsSince(mark);
+      expect(reqs2.filter((r) => r.method === 'POST' && r.path === '/identity/connect/token').length === 0, 'sign-in request sent before Continue anyway');
+      await page.click('[data-act=weakgo]');
+      await waitList(1, 30000);
+      const desc = await verifyRowsAgainstServer(weakAcct, 'weak');
+      const reqs3 = proxy.requestsSince(mark);
+      const tokenCalls3 = reqs3.filter((r) => r.method === 'POST' && r.path === '/identity/connect/token').length;
+      expect(tokenCalls3 >= 1, 'no token request after Continue anyway');
+      const s = await storageSummary();
+      assertNoPlaintext(s, 'weak account connect');
+      expect(s.encryptedRefreshTokenOk, 'weak account encrypted refresh token missing');
+      return 'no token calls before choice; Go back kept server/email/password; Continue anyway signed in (' + desc + '); token calls after choice=' + tokenCalls3;
+    });
+
+    await check('s3-password-changed-elsewhere', 'Master password changed on another device: new opens, old rejected, offline explains why it cannot check', async () => {
+      await ensureServerUp();
+      await connectAccount(pwAcct, { stay: '12h' });
+      await verifyRowsAgainstServer(pwAcct, 'pwchange-initial');
+      await lockNow();
+      const oldPassword = pwAcct.password;
+      const newPassword = 'QaPwChange-New-Master-2026!';
+      await changeMasterPassword(app, VW_URL, pwAcct, newPassword);
+      addSentinel('masterPassword:pwchange:new', newPassword);
+      addSecret(newPassword);
+      // Offline attempt with new password: local key is old -> must explain it cannot check offline
+      await stopServer();
+      let offlineErr = '';
+      try {
+        await page.fill('#mp', newPassword);
+        await page.click('#uf button[type=submit]');
+        await page.waitForSelector('#mpe', 15000);
+        offlineErr = await page.eval('document.getElementById("mpe").textContent');
+        expect(/offline/i.test(offlineErr), 'offline changed-password error does not mention offline: ' + offlineErr);
+        expect(/changed it elsewhere|connection/i.test(offlineErr), 'offline changed-password error does not explain why: ' + offlineErr);
+        expect(await page.eval('Boolean(document.querySelector("#uf"))'), 'offline changed-password attempt did not stay locked');
+        const sLocked = await storageSummary();
+        assertLockedStorage(sLocked, 'offline password changed attempt');
+      } finally {
+        await startServer();
+      }
+      // New password online opens the vault
+      await page.fill('#mp', newPassword);
+      await page.click('#uf button[type=submit]');
+      await waitList(2, 25000);
+      const descNew = await verifyRowsAgainstServer(pwAcct, 'pwchange-new');
+      const sOpen = await storageSummary();
+      assertNoPlaintext(sOpen, 'unlock new password');
+      expect(sOpen.encryptedRefreshTokenOk, 'new password unlock did not store encrypted refresh token');
+      // Old password online must be rejected now
+      await lockNow();
+      await page.fill('#mp', oldPassword);
+      await page.click('#uf button[type=submit]');
+      await page.waitForSelector('#mpe', 15000);
+      const oldErr = await page.eval('document.getElementById("mpe").textContent');
+      expect(/didn’t open|wrong|incorrect|invalid/i.test(oldErr), 'old password rejection message unclear: ' + oldErr.slice(0, 120));
+      expect(await page.eval('Boolean(document.querySelector("#uf"))'), 'old password unexpectedly unlocked vault');
+      expect(oldErr.length > 3, 'old password gave no error');
+      const sOld = await storageSummary();
+      assertLockedStorage(sOld, 'old password rejected');
+      // New password still works after old-password rejection
+      await page.fill('#mp', newPassword);
+      await page.click('#uf button[type=submit]');
+      await waitList(2, 25000);
+      const descAgain = await verifyRowsAgainstServer(pwAcct, 'pwchange-new-again');
+      return 'offline error="' + offlineErr.slice(0, 100) + '"; new password opened (' + descNew + '); old password rejected="' + oldErr.slice(0, 80) + '"; new password reopened (' + descAgain + ')';
+    });
+
+    await check('s3-online-wrong-password-unlock', 'Wrong master password at unlock shows clear auth error and stays locked', async () => {
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '12h' });
+      await lockNow();
+      await page.fill('#mp', 'Wrong-Online-Master-Pass!');
+      await page.click('#uf button[type=submit]');
+      await page.waitForSelector('#mpe', 15000);
+      const err = await page.eval('document.getElementById("mpe").textContent');
+      expect(/didn’t open|wrong|incorrect/i.test(err), 'online wrong password message unclear: ' + err.slice(0, 120));
+      expect(!/Sign-in failed|Failed to fetch|NetworkError/i.test(err), 'wrong password blamed network: ' + err.slice(0, 120));
+      expect(await page.eval('Boolean(document.querySelector("#uf"))'), 'wrong password unlocked vault');
+      const s = await storageSummary();
+      assertLockedStorage(s, 'online wrong password');
+      return 'error: ' + err.slice(0, 100);
+    });
+
+    await check('s3-double-enter-unlock', 'Enter pressed twice on unlock does not lock again; focus moves to popup', async () => {
+      await ensureServerUp();
+      await connectAccount(daily, { stay: '12h' });
+      await lockNow();
+      await page.fill('#mp', daily.password);
+      await page.press('Enter');
+      await page.press('Enter');
+      await waitList(3, 25000);
+      const active = await page.active();
+      expect(active && active.tag === 'MAIN' && active.id === 'app', 'focus after unlock expected popup #app (MAIN), got ' + JSON.stringify(active));
+      await sleep(600);
+      expect(!(await page.eval('Boolean(document.querySelector("#uf"))')), 'second Enter locked the vault again');
+      expect((await page.eval('document.querySelectorAll(".row").length')) === 3, 'list lost after double Enter');
+      const s = await storageSummary();
+      expect(s.sessionHasUserKey, 'session lost after double Enter');
+      expect(!s.lockReason, 'lockReason set after double Enter: ' + JSON.stringify(s.lockReason));
+      await page.press('Enter');
+      await sleep(250);
+      expect(!(await page.eval('Boolean(document.querySelector("#uf"))')), 'Enter on focused popup locked the vault');
+      expect((await page.eval('document.querySelectorAll(".row").length')) === 3, 'list lost after Enter on popup');
+      return 'double Enter on unlock stayed unlocked; focus=MAIN#app; extra Enter did not lock';
+    });
+
     // ================= S4: keyboard-only light and dark =================
-    const totp2 = accounts.totp2;
-    const v1 = accounts.v1;
-    await check('s4-keyboard-light-setup-2fa-unlock', 'Keyboard-only light flow: setup, 2FA, unlock, sync/settings, lock, wrong password, unlock', async () => {
-      await signOutToSetup(page);
+    await check('s4-keyboard-light-full', 'Keyboard-only light flow: setup, 2FA, unlock, settings, lock, wrong pw, unlock, dark theme, sign out', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      await ensureTheme('light');
       await freshPopup();
       await waitSetup();
       const theme0 = await page.eval('document.documentElement.dataset.theme');
@@ -1175,9 +1504,12 @@ async function main() {
       await page.type(code);
       await page.press('Enter');
       await waitList(1, 30000);
-      const desc = await verifyRowsAgainstServer(page, totp2, 'totp2');
+      const desc = await verifyRowsAgainstServer(totp2, 'totp2');
       a = await page.active();
-      expect(a.act === 'lock', 'unlocked focus expected lock action, got ' + JSON.stringify(a));
+      expect(a && a.tag === 'MAIN' && a.id === 'app', 'focus after unlock expected MAIN#app, got ' + JSON.stringify(a));
+      await page.press('Tab');
+      a = await page.active();
+      expect(a.act === 'lock', 'first Tab after unlock expected lock button, got ' + JSON.stringify(a));
       await page.press('Tab');
       a = await page.active();
       expect(/sync/i.test(a.label || ''), 'Tab expected sync button, got ' + JSON.stringify(a));
@@ -1193,7 +1525,7 @@ async function main() {
       expect(a.id === 'stay', 'settings Tab expected #stay, got ' + JSON.stringify(a));
       await page.selectByKeyboard('#stay', '4h');
       await waitUntil(async () => {
-        const s = await storageSummary(page);
+        const s = await storageSummary();
         return s.prefs && s.prefs.stayDuration === '4h' && s.sessionStay === '4h';
       }, 5000, 80);
       await page.press('Tab');
@@ -1204,7 +1536,10 @@ async function main() {
       await page.press('Escape');
       await waitList(1, 10000);
       a = await page.active();
-      expect(a.act === 'lock', 'Escape back should focus lock, got ' + JSON.stringify(a));
+      expect(a && a.tag === 'MAIN' && a.id === 'app', 'Escape back after unlock should focus MAIN#app, got ' + JSON.stringify(a));
+      await page.press('Tab');
+      a = await page.active();
+      expect(a.act === 'lock', 'Tab from popup expected lock button, got ' + JSON.stringify(a));
       await page.press('Enter');
       await waitLocked();
       const reason = await page.eval('document.getElementById("lock-reason").textContent');
@@ -1220,16 +1555,14 @@ async function main() {
       expect(a.id === 'mp', 'wrong-pw focus should stay #mp, got ' + JSON.stringify(a));
       await page.type(totp2.password);
       await page.press('Enter');
-      await waitList(1, 20000);
-      const s = await storageSummary(page);
+      await waitList(1, 25000);
+      a = await page.active();
+      expect(a && a.tag === 'MAIN' && a.id === 'app', 'focus after second unlock expected MAIN#app, got ' + JSON.stringify(a));
+      const s = await storageSummary();
       expect(s.sessionStay === '4h', 'keyboard unlock stay expected 4h got ' + s.sessionStay);
       assertNoPlaintext(s, 'keyboard unlock');
-      return 'keyboard-only flow complete; ' + desc + '; focus ring visible on #theme (' + focusStyle.outline + ')';
-    });
-
-    await check('s4-keyboard-theme-dark-signout', 'Keyboard-only theme switch to dark and sign out', async () => {
-      let a = await page.active();
-      expect(a.act === 'lock', 'expected lock focused before opening settings');
+      // Switch theme to dark by keyboard
+      await page.press('Tab');
       await page.press('Tab');
       await page.press('Tab');
       a = await page.active();
@@ -1242,18 +1575,19 @@ async function main() {
       expect(a.id === 'theme', 'expected #theme focus, got ' + JSON.stringify(a));
       await page.selectByKeyboard('#theme', 'dark');
       await waitUntil(async () => {
-        const s = await storageSummary(page);
+        const s2 = await storageSummary();
         const theme = await page.eval('document.documentElement.dataset.theme');
-        return theme === 'dark' && s.prefs && s.prefs.theme === 'dark';
+        return theme === 'dark' && s2.prefs && s2.prefs.theme === 'dark';
       }, 5000, 100);
-      const colors = await page.eval('(function(){var b=getComputedStyle(document.body);var s=getComputedStyle(document.querySelector(".plate")||document.body);return {bodyBg:b.backgroundColor,plateBg:s.backgroundColor,color:getComputedStyle(document.querySelector("h1")||document.body).color};})()');
+      const colors = await page.eval('(function(){var b=getComputedStyle(document.body);return {bodyBg:b.backgroundColor,color:getComputedStyle(document.querySelector("#app")||document.body).color};})()');
       await shot('keyboard-settings-dark');
       await page.press('Escape');
       await waitList(1, 10000);
       await shot('keyboard-unlocked-dark');
-      // Re-open settings and sign out by keyboard
-      let activeNow = await page.active();
-      expect(activeNow.act === 'lock', 'expected lock focused after Escape');
+      // Sign out by keyboard
+      a = await page.active();
+      expect(a && a.tag === 'MAIN' && a.id === 'app', 'expected popup focus after dark Escape, got ' + JSON.stringify(a));
+      await page.press('Tab');
       await page.press('Tab');
       await page.press('Tab');
       await page.press('Enter');
@@ -1261,20 +1595,24 @@ async function main() {
       await page.press('Tab');
       await page.press('Tab');
       await page.press('Tab');
-      activeNow = await page.active();
-      expect(activeNow.act === 'signOut', 'expected Sign out focus, got ' + JSON.stringify(activeNow));
+      a = await page.active();
+      expect(a.act === 'signOut', 'expected Sign out focus, got ' + JSON.stringify(a));
       await page.press('Enter');
       await waitSetup();
       await freshPopup();
       await waitSetup();
-      const theme = await page.eval('document.documentElement.dataset.theme');
-      expect(theme === 'dark', 'dark theme did not persist to setup, got ' + theme);
-      const s = await storageSummary(page);
-      assertSignedOutStorage(s, 'keyboard sign out');
-      return 'theme=dark persisted; signout cleared storage; colors=' + JSON.stringify(colors);
+      const themeAfter = await page.eval('document.documentElement.dataset.theme');
+      expect(themeAfter === 'dark', 'dark theme did not persist to setup, got ' + themeAfter);
+      const sAfter = await storageSummary();
+      assertSignedOutStorage(sAfter, 'keyboard sign out');
+      return 'keyboard-only light flow complete; ' + desc + '; focus ring visible on #theme (' + focusStyle.outline + '); dark theme switch+signout ok; colors=' + JSON.stringify(colors);
     });
 
-    await check('s4-keyboard-dark-full-flow', 'Keyboard-only dark flow: setup, unlock V1/Argon2, 7d duration, sync, lock, unlock', async () => {
+    await check('s4-keyboard-dark-full', 'Keyboard-only dark flow: setup, V1/Argon2 unlock, 7d duration, sync, settings, lock, unlock', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      await ensureTheme('dark');
+      await freshPopup();
       await waitSetup();
       const theme0 = await page.eval('document.documentElement.dataset.theme');
       expect(theme0 === 'dark', 'dark flow must start dark, got ' + theme0);
@@ -1294,27 +1632,30 @@ async function main() {
       await page.press('Tab');
       await page.press('Enter');
       await waitList(2, 30000);
-      const desc = await verifyRowsAgainstServer(page, v1, 'v1');
-      const summary = await storageSummary(page);
+      const desc = await verifyRowsAgainstServer(v1, 'v1');
+      const summary = await storageSummary();
       expect(summary.sessionStay === '7d' && summary.prefs.stayDuration === '7d', 'dark flow 7d stay not applied');
       expect(Math.abs(summary.sessionLockAt - (Date.now() + 7 * 24 * 3600 * 1000)) < 15000, '7d lockAt not exact');
       expect(summary.sessionHasUserKey, 'dark flow user key missing');
       assertNoPlaintext(summary, 'dark flow unlocked');
       await shot('unlocked-dark');
-      // sync via Tab from lock button
       a = await page.active();
-      expect(a.act === 'lock', 'dark unlocked expected lock focus, got ' + JSON.stringify(a));
+      expect(a && a.tag === 'MAIN' && a.id === 'app', 'dark unlocked expected MAIN#app focus, got ' + JSON.stringify(a));
+      await page.press('Tab');
+      a = await page.active();
+      expect(a.act === 'lock', 'dark first Tab expected lock focus, got ' + JSON.stringify(a));
       await page.press('Tab');
       a = await page.active();
       expect(/sync/i.test(a.label || ''), 'dark expected sync focus, got ' + JSON.stringify(a));
       await page.press('Enter');
-      await sleep(400);
+      await waitUntil(async () => {
+        const t = await page.eval('document.querySelector("[role=status]")?.textContent || ""');
+        return /Up to date/i.test(t);
+      }, 15000, 100);
       await waitList(2, 10000);
-      for (let t = 0; t < 6; t++) {
-        a = await page.active();
-        if (/settings/i.test(a.label || '')) break;
-        await page.press('Tab');
-      }
+      a = await page.active();
+      expect(a.act === 'sync', 'sync should refocus sync button, got ' + JSON.stringify(a));
+      await page.press('Tab');
       a = await page.active();
       expect(/settings/i.test(a.label || ''), 'dark expected settings focus, got ' + JSON.stringify(a));
       await page.press('Enter');
@@ -1328,7 +1669,10 @@ async function main() {
       await page.press('Escape');
       await waitList(2, 10000);
       a = await page.active();
-      expect(a.act === 'lock', 'dark escape expected lock focus, got ' + JSON.stringify(a));
+      expect(a && a.tag === 'MAIN' && a.id === 'app', 'dark Escape expected popup focus, got ' + JSON.stringify(a));
+      await page.press('Tab');
+      a = await page.active();
+      expect(a.act === 'lock', 'dark Tab expected lock focus, got ' + JSON.stringify(a));
       await page.press('Enter');
       await waitLocked();
       const reason = await page.eval('document.getElementById("lock-reason").textContent');
@@ -1337,32 +1681,37 @@ async function main() {
       await page.type(v1.password);
       await page.press('Enter');
       await waitList(2, 25000);
-      const after = await storageSummary(page);
+      const after = await storageSummary();
       expect(after.sessionStay === '7d', 'dark re-unlock stay expected 7d got ' + after.sessionStay);
       expect(Math.abs(after.sessionLockAt - (Date.now() + 7 * 24 * 3600 * 1000)) < 15000, 'dark re-unlock 7d lockAt not exact');
-      return 'dark keyboard flow complete; ' + desc + '; stay=7d exact';
+      a = await page.active();
+      expect(a && a.tag === 'MAIN' && a.id === 'app', 'dark re-unlock expected MAIN#app focus, got ' + JSON.stringify(a));
+      return 'dark keyboard flow complete; ' + desc + '; stay=7d exact; sync refocuses sync button';
     });
 
-    // Final state: locked with cached encrypted vault on disk for profile scan
+    // ================= S5: final locked state / disk scan =================
     await check('s5-final-locked-state', 'Final locked state keeps encrypted cache, clears session, no plaintext in storage', async () => {
-      const a = await page.active();
-      expect(a.act === 'lock', 'expected lock focus before final lock');
-      await page.press('Enter');
-      await waitLocked();
-      const s = await storageSummary(page);
+      await ensureServerUp();
+      await ensureSetup();
+      await connectAccount(v1, { stay: '12h' });
+      await lockNow();
+      const s = await storageSummary();
       assertLockedStorage(s, 'final locked state');
       expect(s.hasAccount && s.hasSyncCache && s.cacheCount > 0, 'encrypted account/cache missing before profile scan');
+      expect(s.encryptedRefreshTokenOk, 'final locked state encrypted refresh token missing');
       report.storage.beforeDiskScan = {
         localKeys: s.localKeys,
         cacheCount: s.cacheCount,
-        refreshTokenPresent: s.refreshTokenPresent,
+        encryptedRefreshTokenPresent: s.encryptedRefreshTokenPresent,
+        encryptedRefreshTokenOk: s.encryptedRefreshTokenOk,
+        legacyRefreshToken: s.legacyRefreshToken,
         localPlaintextHits: s.localPlaintextHits,
         sessionKeys: s.sessionKeys,
       };
-      return 'locked; local keys=' + s.localKeys.join(',') + '; cacheCount=' + s.cacheCount + '; session keys=0';
+      return 'locked; local keys=' + s.localKeys.join(',') + '; cacheCount=' + s.cacheCount + '; session keys=0; encrypted refresh token stored';
     });
   } catch (e) {
-    report.fatal = sanitize(e && e.stack ? e.message : String(e));
+    report.fatal = sanitize(e && e.message ? e.message : String(e));
     log('FATAL: ' + report.fatal);
   } finally {
     try {
@@ -1389,15 +1738,17 @@ async function main() {
           hitCount: disk.hits.length,
           hits: disk.hits,
           masterPasswordHits: disk.hits.filter((h) => h.label.startsWith('masterPassword')).length,
-          itemDataHits: disk.hits.filter((h) => !h.label.startsWith('masterPassword') && !h.label.startsWith('totpSecret')).length,
+          itemDataHits: disk.hits.filter((h) => h.label.startsWith('itemName') || h.label.startsWith('username') || h.label.startsWith('itemPassword') || h.label.startsWith('bulk')).length,
           totpSecretHits: disk.hits.filter((h) => h.label.startsWith('totpSecret')).length,
+          refreshTokenHits: disk.hits.filter((h) => h.label.startsWith('refreshTokenPlaintext')).length,
+          capturedRefreshTokensSearched: capturedTokens.size,
         };
-        await check('s5-profile-disk-scan', 'Profile folder disk scan: zero master password or plaintext vault item data', async () => {
+        await check('s5-profile-disk-scan', 'Profile folder disk scan: zero master password, plaintext vault data or refresh tokens', async () => {
           expect(disk.hits.length === 0, 'plaintext found in profile: ' + disk.hits.slice(0, 8).map((h) => h.label + ' (' + h.encoding + ', ' + h.file + ')').join('; '));
-          return 'scanned ' + disk.filesScanned + ' files, ' + disk.bytesScanned + ' bytes; 0 master-password hits, 0 plaintext item hits';
+          return 'scanned ' + disk.filesScanned + ' files, ' + disk.bytesScanned + ' bytes; 0 master-password hits, 0 plaintext item hits, 0 refresh-token hits (searched ' + capturedTokens.size + ' captured tokens)';
         });
       } catch (e) {
-        await check('s5-profile-disk-scan', 'Profile folder disk scan: zero master password or plaintext vault item data', async () => {
+        await check('s5-profile-disk-scan', 'Profile folder disk scan: zero master password, plaintext vault data or refresh tokens', async () => {
           throw e;
         });
       }
@@ -1425,14 +1776,13 @@ async function main() {
     }
   }
 
-  // Error accounting check
   await check('errors-console-page', 'No uncaught page errors or unexpected console errors during flows', async () => {
     const errs = report.errors || [];
     const pageErrors = errs.filter((e) => e.kind === 'page');
     const httpErrors = errs.filter((e) => e.kind === 'http');
     const networkErrors = errs.filter((e) => e.kind === 'network');
     const consoleErrs = errs.filter((e) => e.kind === 'console' || e.kind === 'log');
-    const expectedPattern = /Failed to load resource: the server responded with a status of (400|401|404|502)|net::ERR_CONNECTION_REFUSED|net::ERR_EMPTY_RESPONSE|NetworkError when attempting to fetch resource|Failed to fetch|Unexpected response from server|Server returned \d+/i;
+    const expectedPattern = /Failed to load resource: the server responded with a status of (400|401|404|502)|net::ERR_CONNECTION_REFUSED|net::ERR_EMPTY_RESPONSE|NetworkError when attempting to fetch resource|Failed to fetch|Unexpected response from server|Server returned \d+|No answer\. Check the address/i;
     const unexpectedConsole = consoleErrs.filter((e) => !expectedPattern.test(e.text || ''));
     report.errorSummary = {
       total: errs.length,

@@ -896,6 +896,23 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       case 'unlock':
         return handleUnlock(req);
 
+      case 'cancelSignIn':
+        return {
+          ok: true,
+          state: await enqueueWrite(async () => {
+            const { userKey } = await readSessionRaw();
+            if (!userKey) {
+              // Still running: a new epoch makes it drop its result when it finishes.
+              await ext.storage.local.set({ [LOCAL_EPOCH]: (await readEpochRaw()) + 1 });
+            } else if (req.mode === 'connect') {
+              await signOutInQueue(); // It finished just before, so undo it.
+            } else {
+              await lockWithReasonInQueue({ kind: 'manual', at: Date.now() });
+            }
+            return buildSnapshotInQueue();
+          }),
+        };
+
       case 'lock':
         return {
           ok: true,

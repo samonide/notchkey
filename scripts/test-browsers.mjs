@@ -765,10 +765,10 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
   async function setThemeAndShot(popup, name) {
     if (!takeShots) return;
     await popup.evalJs('document.documentElement.dataset.theme = "light"');
-    await sleep(60);
+    await sleep(250);
     await popup.screenshot(`${name}-light`);
     await popup.evalJs('document.documentElement.dataset.theme = "dark"');
-    await sleep(60);
+    await sleep(250);
     await popup.screenshot(`${name}-dark`);
     await popup.evalJs('document.documentElement.dataset.theme = "light"');
   }
@@ -791,7 +791,10 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     await waitForSelector(popup.evalJs, '#srve');
     const httpsErr = await popup.evalJs('document.getElementById("srve").textContent');
     assert(/HTTPS/i.test(httpsErr), `Expected HTTPS error, got: ${httpsErr}`);
-    console.log(`  [ok] ${browserName}: plain HTTP non-localhost rejected`);
+    // D4: mistyped address error must keep master password in field
+    const keptMp = await popup.evalJs('document.getElementById("mp").value');
+    assert(keptMp === 'Correct-V2-Password!', 'D4: setup URL error cleared master password field');
+    console.log(`  [ok] ${browserName}: plain HTTP non-localhost rejected (D4 password kept)`);
 
     // 2. Unsupported 2FA method returns clear "not supported yet" message
     await popup.evalJs(`
@@ -845,9 +848,12 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     assert(listText.includes('Acme Cloud'), `Missing decrypted V2 item Acme Cloud; got: ${listText}`);
     assert(listText.includes('alice@acme.example'), `Missing decrypted V2 username; got: ${listText}`);
     assert(listText.includes('Code Forge'), `Missing decrypted V1 compat item; got: ${listText}`);
-    assert(listText.includes('Could not decrypt item'), `Missing isolated error row for corrupt item; got: ${listText}`);
+    assert(listText.includes('Can’t read this item'), `Missing isolated error row for corrupt item; got: ${listText}`);
+    // D1: focus after unlock must land on #app, not Lock button
+    const activeId = await popup.evalJs('document.activeElement?.id || ""');
+    assert(activeId === 'app', `D1: expected focus on #app after unlock, got: ${activeId}`);
     await setThemeAndShot(popup, '04-unlocked');
-    console.log(`  [ok] ${browserName}: V2 + TOTP 2FA + first sync + per-item corruption isolation`);
+    console.log(`  [ok] ${browserName}: V2 + TOTP 2FA + first sync + D1 focus + D10 damaged item`);
 
     // 4. Verify storage security boundary (zero plaintext vault data or master password on disk)
     const storageCheck = await popup.evalJs(`(async () => {
@@ -861,6 +867,8 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
         localHasPlainSecret: localStr.includes('Acme-Secret-99'),
         localHasMasterPw: localStr.includes('Correct-V2-Password!'),
         localHasAccessToken: Boolean(local.account && 'accessToken' in local.account),
+        localHasPlainRefresh: Boolean(local.account && 'refreshToken' in local.account),
+        localHasEncRefresh: typeof local.account?.encryptedRefreshToken === 'string',
         sessHasMasterPw: sessStr.includes('Correct-V2-Password!'),
         sessHasKey: typeof sess.userKeyB64 === 'string' && sess.userKeyB64.length > 40,
       };
@@ -869,6 +877,8 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     assert(!storageCheck.localHasPlainSecret, 'Plaintext secret leaked to storage.local');
     assert(!storageCheck.localHasMasterPw, 'Master password leaked to storage.local');
     assert(!storageCheck.localHasAccessToken, 'accessToken must not be stored in storage.local (M2)');
+    assert(!storageCheck.localHasPlainRefresh, 'plaintext refreshToken must not be stored in storage.local (R3)');
+    assert(storageCheck.localHasEncRefresh, 'encryptedRefreshToken missing from storage.local (R3)');
     assert(!storageCheck.sessHasMasterPw, 'Master password leaked to storage.session');
     assert(storageCheck.sessHasKey, 'Session key missing from storage.session');
     console.log(`  [ok] ${browserName}: storage.local has zero plaintext; key only in storage.session`);

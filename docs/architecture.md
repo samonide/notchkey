@@ -4,7 +4,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 ## What works today (Step 1)
 
-- **Connect to a self-hosted Vaultwarden server:** HTTPS is required (plain HTTP is allowed only for `localhost`, `127.0.0.1`, and `[::1]`). Host permission is requested only for the server origin you enter during setup.
+- **Connect to a self-hosted Vaultwarden server:** HTTPS is required (plain HTTP is allowed only for `localhost`, `127.0.0.1`, and `[::1]`). Host permission is requested only for the server host you enter during setup. Because WebExtension match patterns cannot specify a port, the granted permission covers every port on that host.
 - **V2 and V1 accounts:** Supports Vaultwarden 1.38+ V2 accounts (`COSE_Encrypt0` with `XAES-256-GCM` and `A256GCM`) and V1 accounts (`EncType 2` AES-256-CBC + HMAC-SHA256).
 - **PBKDF2-SHA256 and Argon2id:** Both key derivation functions are supported (WebCrypto for PBKDF2, `@noble/hashes` for Argon2id).
 - **Two-step verification:** Authenticator app (TOTP, provider `0`) works at sign-in. Other two-step methods return a clear "not supported yet" message.
@@ -28,10 +28,10 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 | Storage area | Stored data | Plaintext vault data? |
 | --- | --- | --- |
 | `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `accessToken`, `lockAt`, `stayDuration` | No (key and access token only; cleared on lock, timeout, or browser restart) |
-| `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, `refreshToken`), `syncCache` (raw encrypted ciphers + `syncedAt`), `prefs` (`stayDuration`, `theme`), `lockReason`, `stateEpoch` | No (all vault items remain encrypted as received from the server) |
-| Never stored | Master password, decrypted passwords, decrypted vault items | Never written to disk, logs, or sent to any server (only the PBKDF2 login hash goes to your server) |
+| `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, `encryptedRefreshToken`), `syncCache` (raw encrypted ciphers + `syncedAt`), `prefs` (`stayDuration`, `theme`), `lockReason`, `stateEpoch` | No (all vault items and the refresh token remain encrypted on disk) |
+| Never stored | Master password, decrypted passwords, decrypted vault items, plaintext refresh token | Never written to disk, logs, or sent to any server (only the PBKDF2 login hash goes to your server) |
 
-Content scripts and web pages cannot access `storage.session` (`TRUSTED_CONTEXTS`) and messages from tabs (`sender.tab`) are rejected by the background worker.
+Content scripts and web pages cannot access `storage.session` (`TRUSTED_CONTEXTS`). The background worker uses a fail-closed sender check (`src/background/security.ts`) that accepts messages only from this extension's own ID and known extension pages (`popup.html`), whether opened in a popup or a tab, and rejects web pages and content scripts.
 
 ## Module layout
 

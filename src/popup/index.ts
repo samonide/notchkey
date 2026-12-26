@@ -151,7 +151,14 @@ function renderSetup(): string {
 
 function renderTwoFactor(): string {
   const email = ui.pending2fa?.email || ui.state?.email || '';
-  const host = ui.state?.serverHost || ui.pending2fa?.serverUrl || '';
+  let host = ui.state?.serverHost || '';
+  if (ui.pending2fa?.serverUrl) {
+    try {
+      host = new URL(ui.pending2fa.serverUrl).host;
+    } catch {
+      host = ui.pending2fa.serverUrl;
+    }
+  }
   const badTotp = ui.errorField === 'totp' && Boolean(ui.error);
   return `<section class="plate hue own gate">
     <div class="who">
@@ -161,7 +168,7 @@ function renderTwoFactor(): string {
         <div class="trunc soft" style="font-size:13px">${esc(host)}</div>
       </div>
     </div>
-    <h1 style="margin-top:36px;display:flex;align-items:center;gap:11px">${icon('lock', 32)}Two-step code</h1>
+    <h1 style="margin-top:44px;display:flex;align-items:center;gap:11px">${icon('lock', 32)}Two-step code</h1>
     <p class="soft" style="font-size:15px;padding-bottom:12px">Enter the 6-digit code from your authenticator app.</p>
     ${plateEdge('', 400, { own: true })}
   </section>
@@ -169,7 +176,7 @@ function renderTwoFactor(): string {
     <div>
       <label class="lab" for="totp">Authenticator code</label>
       <div class="box ${badTotp ? 'bad' : ''}">
-        <input id="totp" class="mono num" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="000 000" maxlength="8" ${badTotp ? 'aria-invalid="true" aria-describedby="tpe"' : ''}>
+        <input id="totp" class="mono num" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" ${badTotp ? 'aria-invalid="true" aria-describedby="tpe"' : ''}>
       </div>
       ${badTotp ? `<p class="hint bad" id="tpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     </div>
@@ -247,7 +254,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
     : '';
 
   const keyBanner = st.keyRotationWarning
-    ? `<div class="note" role="status">${icon('alert-triangle')}<p><b>Server key changed</b>Kept your verified local key. Lock and unlock again to update it.</p></div>`
+    ? `<div class="note" role="status">${icon('alert-triangle')}<p><b>Your vault key changed on the server</b>Still using the last key checked here. If you changed it, sign out and connect again.</p><button type="button" class="btn" data-act="settings">Settings</button></div>`
     : '';
 
   const body =
@@ -280,7 +287,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
 function renderSettings(st: PopupStateSnapshot): string {
   const theme = currentTheme();
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
-  return `<section class="plate hue own" style="padding-bottom:6px">
+  return `<section class="plate hue own" style="padding-bottom:10px">
     <div class="dh">
       ${ib('back', 'arrow-left', 'Back (Esc)')}
       <h1 style="font-size:19px;font-weight:700;padding-left:9px;letter-spacing:-.015em">Settings</h1>
@@ -331,21 +338,23 @@ function render(focusSelector?: string | null): void {
     setup: '#srv',
     '2fa': '#totp',
     locked: '#mp',
-    syncing: '[data-act=lock]',
-    unlocked: '[data-act=lock]',
+    syncing: '',
+    unlocked: '',
     settings: '[data-act=back]',
   };
-  const target = app.querySelector<HTMLElement>(focusSelector || defaultFocus[ui.view]);
+  const sel = focusSelector || defaultFocus[ui.view];
+  const target = sel ? app.querySelector<HTMLElement>(sel) : app;
   target?.focus({ preventScroll: true });
 }
 
-function flashStatus(msg: string): void {
+function flashStatus(msg: string, refocusSelector?: string): void {
   ui.statusMsg = msg;
   if (statusTimer) clearTimeout(statusTimer);
-  render(null);
+  render(refocusSelector ?? null);
   statusTimer = setTimeout(() => {
+    const activeAct = (document.activeElement as HTMLElement | null)?.dataset?.act;
     ui.statusMsg = '';
-    render(null);
+    render(activeAct ? `[data-act=${activeAct}]` : (refocusSelector ?? null));
   }, 1800);
 }
 
@@ -407,6 +416,8 @@ async function handleSetupSubmit(): Promise<void> {
     ui.error = err instanceof Error ? err.message : 'Enter a valid HTTPS server address.';
     ui.errorField = 'srv';
     render('#srv');
+    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+    if (nextMp) nextMp.value = masterPassword;
     return;
   }
 
@@ -416,11 +427,15 @@ async function handleSetupSubmit(): Promise<void> {
     ui.error = 'Permission to connect to that server was not granted.';
     ui.errorField = 'srv';
     render('#srv');
+    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+    if (nextMp) nextMp.value = masterPassword;
     return;
   }
 
   ui.busy = true;
   render(null);
+  const busyMp = document.getElementById('mp') as HTMLInputElement | null;
+  if (busyMp) busyMp.value = masterPassword;
 
   const res = await send({
     type: 'connect',
@@ -465,6 +480,11 @@ async function handleSetupSubmit(): Promise<void> {
         ? 'mp'
         : '';
   render(ui.errorField === 'srv' ? '#srv' : '#mp');
+  // D4: keep master password in the field on non-auth setup errors (field only, never storage).
+  if (res.errorCode !== 'auth') {
+    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+    if (nextMp) nextMp.value = masterPassword;
+  }
 }
 
 async function handleUnlockSubmit(): Promise<void> {
@@ -512,8 +532,14 @@ async function handleUnlockSubmit(): Promise<void> {
   }
 
   if (res.state) applySnapshot(res.state);
-  ui.error = res.error;
-  ui.errorField = 'mp';
+  // D8: when session ended during unlock, the Locked plate already explains it; do not repeat or turn field red.
+  if (res.errorCode === 'session_ended') {
+    ui.error = '';
+    ui.errorField = '';
+  } else {
+    ui.error = res.error;
+    ui.errorField = 'mp';
+  }
   render('#mp');
 }
 
@@ -610,12 +636,12 @@ app.addEventListener('click', (e) => {
   if (act === 'sync') {
     if (ui.state) {
       ui.state = { ...ui.state, syncing: true };
-      render(null);
+      render('[data-act=sync]');
     }
     void send({ type: 'sync' }).then((res) => {
       if (res.ok) {
         applySnapshot(res.state, ui.view === 'settings');
-        if (!res.state.offline) flashStatus('Up to date');
+        if (!res.state.offline) flashStatus('Up to date', '[data-act=sync]');
         else render('[data-act=sync]');
       } else if (res.state) {
         applySnapshot(res.state);

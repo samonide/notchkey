@@ -1,5 +1,5 @@
 html,body{margin:0;width:400px;height:600px;overflow:hidden;background:var(--bg)}
-#app{width:400px;height:600px;display:flex;flex-direction:column;background:var(--bg);overflow:hidden}
+#app{outline:none;width:400px;height:600px;display:flex;flex-direction:column;background:var(--bg);overflow:hidden}
 .scroll{flex:1;min-height:0;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent;overscroll-behavior:contain}
 .plate{padding:12px 14px 10px;flex:none}
 .under{padding-top:24px}

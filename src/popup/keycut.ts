@@ -72,7 +72,7 @@ export function tile(
   const inner = opts.own
     ? '<circle cx="12.5" cy="16" r="5"/>'
     : opts.glyph
-      ? `<g class="gl" transform="translate(3.9 6.4) scale(.8)">${ICONS[opts.glyph]}</g>`
+      ? `<g class="gl" transform="translate(${opts.blank ? 6.4 : 3.9} 6.4) scale(.8)">${ICONS[opts.glyph]}</g>`
       : `<text x="13.4" y="22">${letter}</text>`;
 
   return `<svg class="tile hue ${opts.own ? 'own' : ''} ${opts.blank ? 'blank' : ''}" style="${style}" width="${s}" height="${s}" viewBox="0 0 32 32" aria-hidden="true"><path d="${p}"/>${inner}</svg>`;

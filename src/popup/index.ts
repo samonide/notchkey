@@ -55,6 +55,23 @@ let visit = 0;
 // The sign-in this page started last. Another notchkey tab has its own.
 let signInId = '';
 
+// Counts openings of Settings, so a reply to an earlier one is ignored too.
+let settingsOpened = 0;
+
+/** Saves a setting. The new value shows at once, so nothing is lost by ignoring a late reply. */
+async function saveSetting(
+  req: Extract<BgRequest, { type: 'setStayDuration' | 'setTheme' }>,
+  change: Partial<PopupStateSnapshot>,
+): Promise<boolean> {
+  if (ui.state) ui.state = { ...ui.state, ...change };
+  const started = visit;
+  const opened = settingsOpened;
+  const res = await send(req);
+  if (!res.ok || started !== visit || opened !== settingsOpened || ui.view !== 'settings') return false;
+  applySnapshot(res.state, true);
+  return true;
+}
+
 function leaveScreen(): void {
   visit++;
   ui.busy = false;
@@ -855,6 +872,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'settings') {
+    settingsOpened++;
     ui.view = 'settings';
     render();
     return;
@@ -1002,19 +1020,17 @@ app.addEventListener('change', (e) => {
       const hint = document.getElementById('untl');
       if (hint) hint.textContent = stayHintText(nextStay);
     } else if (ui.view === 'settings') {
-      void send({ type: 'setStayDuration', stayDuration: nextStay }).then((res) => {
-        if (res.ok) {
-          applySnapshot(res.state, true);
-          render('#stay');
-        }
+      void saveSetting(
+        { type: 'setStayDuration', stayDuration: nextStay },
+        { stayDuration: nextStay, lockAt: computeLockAt(nextStay) },
+      ).then((current) => {
+        if (current) render('#stay');
       });
     }
   } else if (el.id === 'theme') {
     const nextTheme = el.value as ThemeMode;
     applyTheme(nextTheme);
-    void send({ type: 'setTheme', theme: nextTheme }).then((res) => {
-      if (res.ok) applySnapshot(res.state, true);
-    });
+    void saveSetting({ type: 'setTheme', theme: nextTheme }, { theme: nextTheme });
   }
 });
 

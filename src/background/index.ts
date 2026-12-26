@@ -533,8 +533,12 @@ ext.alarms.onAlarm.addListener((alarm) => {
 });
 
 ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Reject messages from external extensions or content scripts/web pages
-  if (sender.tab || (sender.id && ext.runtime.id && sender.id !== ext.runtime.id)) {
+  // Accept messages only from this extension's own trusted pages (never web pages or content scripts).
+  if (sender.id && ext.runtime.id && sender.id !== ext.runtime.id) {
+    return false;
+  }
+  const ownOrigin = ext.runtime.getURL('');
+  if (sender.url && !sender.url.startsWith(ownOrigin)) {
     return false;
   }
   const req = message as BgRequest;

@@ -1,0 +1,367 @@
+// End-to-end protocol & crypto test against a real pinned Vaultwarden 1.38.0 container.
+// Designed to run in GitHub Actions (services.vaultwarden). Prints no secrets, tokens, or local paths.
+import * as esbuild from 'esbuild';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+
+// Bundle our real src/ modules so we test the exact production code against Vaultwarden 1.38.0
+const bundlePath = path.join(ROOT, 'out', 'test-vw-bundle.mjs');
+fs.mkdirSync(path.dirname(bundlePath), { recursive: true });
+await esbuild.build({
+  stdin: {
+    contents: `
+      export * from './src/crypto/bytes.ts';
+      export * from './src/crypto/kdf.ts';
+      export * from './src/crypto/enc-v1.ts';
+      export * from './src/crypto/cose.ts';
+      export * from './src/crypto/vault.ts';
+      export * from './src/api/client.ts';
+    `,
+    resolveDir: ROOT,
+    loader: 'ts',
+  },
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  packages: 'external',
+  outfile: bundlePath,
+});
+const app = await import(bundlePath);
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+}
+
+async function waitForServer() {
+  for (let i = 0; i < 60; i++) {
+    try {
+      const res = await fetch(`${VW_URL}/alive`);
+      if (res.ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error('Vaultwarden server did not become ready');
+}
+
+// Minimal RFC 6238 TOTP generator for testing Vaultwarden's real authenticator 2FA
+function base32Decode(str) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = str.replace(/=+$/, '').replace(/\s+/g, '').toUpperCase();
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    if (idx < 0) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+function generateTotp(secretBase32, nowMs = Date.now()) {
+  const key = base32Decode(secretBase32);
+  const counter = Math.floor(nowMs / 1000 / 30);
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(counter));
+  const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    (((hmac[offset] & 0x7f) << 24) |
+      ((hmac[offset + 1] & 0xff) << 16) |
+      ((hmac[offset + 2] & 0xff) << 8) |
+      (hmac[offset + 3] & 0xff)) %
+    1000000;
+  return String(code).padStart(6, '0');
+}
+
+async function registerAccount({ email, password, kdf, v2 }) {
+  const mk = await app.deriveMasterKey(password, email, kdf);
+  const stretched = await app.stretchMasterKey(mk);
+  const masterPasswordHash = await app.hashMasterPassword(mk, password);
+
+  // Build user key (V2 COSE_Key or V1 64-byte symmetric key)
+  let rawUserKey;
+  if (v2) {
+    const kid = app.randomBytes(16);
+    const k = app.randomBytes(32);
+    const rawCose = app.cborEncode(
+      new Map([
+        [1, 4],
+        [2, kid],
+        [3, -70010],
+        [4, [3, 4, 5, 6]],
+        [-1, k],
+      ]),
+    );
+    const padLen = 69 - rawCose.length;
+    rawUserKey = new Uint8Array(69);
+    rawUserKey.set(rawCose);
+    rawUserKey.fill(padLen, rawCose.length);
+  } else {
+    rawUserKey = app.randomBytes(64);
+  }
+
+  const userSymmetricKey = await app.encryptV1(rawUserKey, stretched);
+
+  // Dummy RSA keypair bytes (valid SPKI/PKCS8 not needed for basic cipher sync, generate real RSA pair)
+  const rsaPair = await crypto.subtle.generateKey(
+    {
+      name: 'RSA-OAEP',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-1',
+    },
+    true,
+    ['encrypt', 'decrypt'],
+  );
+  const pubSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rsaPair.publicKey));
+  const privPkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', rsaPair.privateKey));
+
+  const encryptedPrivateKey = v2
+    ? '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(privPkcs8, rawUserKey))
+    : await app.encryptV1(privPkcs8, rawUserKey);
+
+  // Step 1: request registration token (Vaultwarden returns it directly when email verification is off)
+  const verRes = await fetch(`${VW_URL}/identity/accounts/register/send-verification-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, name: 'Test User', receiveMarketingEmails: false }),
+  });
+  assert(verRes.ok, `send-verification-email failed: ${verRes.status}`);
+  const verBody = await verRes.text();
+  const emailVerificationToken = verBody.replace(/^"|"$/g, '');
+
+  // Step 2: finish registration
+  const finishRes = await fetch(`${VW_URL}/identity/accounts/register/finish`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email,
+      name: 'Test User',
+      masterPasswordHash,
+      masterPasswordHint: null,
+      emailVerificationToken,
+      kdf: kdf.kdf,
+      kdfIterations: kdf.iterations,
+      kdfMemory: kdf.kdf === 1 ? kdf.memory : null,
+      kdfParallelism: kdf.kdf === 1 ? kdf.parallelism : null,
+      userSymmetricKey,
+      userAsymmetricKeys: {
+        publicKey: app.bytesToBase64(pubSpki),
+        encryptedPrivateKey,
+      },
+    }),
+  });
+  assert(finishRes.ok, `register/finish failed: ${finishRes.status}`);
+  return { rawUserKey, masterPasswordHash };
+}
+
+async function createCipher(accessToken, userKey, { name, username, password, uri, v2 }) {
+  let body;
+  if (v2) {
+    const cipherKey = app.randomBytes(64);
+    const wrappedKey = '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(cipherKey, userKey.rawKey));
+    const { envelope, key: cek } = await app.sealV2Item(
+      new Map([
+        ['name', name],
+        [
+          'typeData',
+          new Map([
+            ['type', 'login'],
+            ['username', username],
+            ['password', password],
+            ['uris', [new Map([['uri', uri], ['match', null]])]],
+          ]),
+        ],
+      ]),
+    );
+    const wrappedCek = await app.encryptV1(cek, cipherKey);
+    body = {
+      type: 1,
+      key: wrappedKey,
+      name: await app.encryptV1(app.utf8ToBytes(name), cipherKey),
+      data: JSON.stringify({
+        format_version: 1,
+        wrapped_cek: wrappedCek,
+        envelope: app.bytesToBase64(envelope),
+      }),
+      login: {
+        username: await app.encryptV1(app.utf8ToBytes(username), cipherKey),
+        password: await app.encryptV1(app.utf8ToBytes(password), cipherKey),
+        uris: [{ uri: await app.encryptV1(app.utf8ToBytes(uri), cipherKey), match: null }],
+      },
+    };
+  } else {
+    body = {
+      type: 1,
+      name: await app.encryptV1(app.utf8ToBytes(name), userKey.rawKey),
+      login: {
+        username: await app.encryptV1(app.utf8ToBytes(username), userKey.rawKey),
+        password: await app.encryptV1(app.utf8ToBytes(password), userKey.rawKey),
+        uris: [{ uri: await app.encryptV1(app.utf8ToBytes(uri), userKey.rawKey), match: null }],
+      },
+    };
+  }
+
+  const res = await fetch(`${VW_URL}/api/ciphers`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  assert(res.ok, `POST /api/ciphers failed: ${res.status}`);
+}
+
+await waitForServer();
+console.log('Vaultwarden server is ready.');
+
+const suffix = Date.now();
+
+// 1. V2 account + PBKDF2 + TOTP 2FA
+{
+  const email = `v2-pbkdf2-${suffix}@example.test`;
+  const password = `V2Pass-${suffix}!`;
+  const kdf = { kdf: 0, iterations: 600000 };
+  await registerAccount({ email, password, kdf, v2: true });
+
+  const prelogin = await app.fetchPrelogin(VW_URL, email);
+  assert(prelogin.kdf === 0 && prelogin.iterations === 600000, 'V2 prelogin KDF mismatch');
+
+  const mk = await app.deriveMasterKey(password, email, prelogin);
+  const stretched = await app.stretchMasterKey(mk);
+  const loginHash = await app.hashMasterPassword(mk, password);
+  const deviceId = crypto.randomUUID();
+
+  const tok = await app.requestPasswordToken({
+    serverUrl: VW_URL,
+    email,
+    passwordHash: loginHash,
+    deviceId,
+  });
+  const userKey = await app.unwrapUserKey(tok.wrappedUserKey, stretched);
+  assert(userKey.version === 2, 'Expected unwrapped V2 user key');
+
+  await createCipher(tok.accessToken, userKey, {
+    name: 'V2 Cloud App',
+    username: 'v2alice@example.test',
+    password: 'SecretValue123!',
+    uri: 'https://cloud.example.test',
+    v2: true,
+  });
+
+  const sync = await app.fetchSync(VW_URL, tok.accessToken);
+  const items = await app.decryptVaultItems(sync.ciphers, userKey);
+  assert(items.length === 1 && items[0].name === 'V2 Cloud App', 'V2 sync/decrypt mismatch');
+  assert(items[0].username === 'v2alice@example.test', 'V2 username mismatch');
+  console.log('  [ok] Vaultwarden 1.38.0: V2 + PBKDF2 login, sync, and decrypt');
+
+  // Enable real Authenticator TOTP 2FA on this account and verify our 2FA flow
+  const getAuthRes = await fetch(`${VW_URL}/api/two-factor/get-authenticator`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tok.accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ masterPasswordHash: loginHash }),
+  });
+  assert(getAuthRes.ok, `get-authenticator failed: ${getAuthRes.status}`);
+  const { key: totpSecret } = await getAuthRes.json();
+  assert(typeof totpSecret === 'string' && totpSecret.length >= 16, 'Missing TOTP setup key');
+
+  const setupCode = generateTotp(totpSecret);
+  const enableRes = await fetch(`${VW_URL}/api/two-factor/authenticator`, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${tok.accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      masterPasswordHash: loginHash,
+      key: totpSecret,
+      token: setupCode,
+    }),
+  });
+  assert(enableRes.ok, `enable authenticator failed: ${enableRes.status}`);
+
+  // Login without 2FA code must throw TwoFactorRequiredError with supportsAuthenticator=true
+  let saw2fa = false;
+  try {
+    await app.requestPasswordToken({
+      serverUrl: VW_URL,
+      email,
+      passwordHash: loginHash,
+      deviceId: crypto.randomUUID(),
+    });
+  } catch (err) {
+    if (err instanceof app.TwoFactorRequiredError && err.supportsAuthenticator) {
+      saw2fa = true;
+    } else {
+      throw err;
+    }
+  }
+  assert(saw2fa, 'Expected TwoFactorRequiredError with authenticator support');
+
+  // Login WITH valid TOTP code succeeds
+  const tok2fa = await app.requestPasswordToken({
+    serverUrl: VW_URL,
+    email,
+    passwordHash: loginHash,
+    deviceId: crypto.randomUUID(),
+    twoFactorCode: generateTotp(totpSecret),
+  });
+  assert(Boolean(tok2fa.accessToken), '2FA login did not return access token');
+  console.log('  [ok] Vaultwarden 1.38.0: real authenticator TOTP 2FA challenge and sign-in');
+}
+
+// 2. V1 account + Argon2id
+{
+  const email = `v1-argon2-${suffix}@example.test`;
+  const password = `V1Argon-${suffix}!`;
+  const kdf = { kdf: 1, iterations: 2, memory: 16, parallelism: 2 };
+  await registerAccount({ email, password, kdf, v2: false });
+
+  const prelogin = await app.fetchPrelogin(VW_URL, email);
+  assert(
+    prelogin.kdf === 1 && prelogin.memory === 16 && prelogin.parallelism === 2,
+    'Argon2id prelogin mismatch',
+  );
+
+  const mk = await app.deriveMasterKey(password, email, prelogin);
+  const stretched = await app.stretchMasterKey(mk);
+  const loginHash = await app.hashMasterPassword(mk, password);
+  const tok = await app.requestPasswordToken({
+    serverUrl: VW_URL,
+    email,
+    passwordHash: loginHash,
+    deviceId: crypto.randomUUID(),
+  });
+  const userKey = await app.unwrapUserKey(tok.wrappedUserKey, stretched);
+  assert(userKey.version === 1, 'Expected unwrapped V1 user key');
+
+  await createCipher(tok.accessToken, userKey, {
+    name: 'V1 Argon Login',
+    username: 'argonuser@example.test',
+    password: 'ArgonSecret456!',
+    uri: 'https://argon.example.test',
+    v2: false,
+  });
+
+  const sync = await app.fetchSync(VW_URL, tok.accessToken);
+  const items = await app.decryptVaultItems(sync.ciphers, userKey);
+  assert(items.length === 1 && items[0].name === 'V1 Argon Login', 'V1 Argon2id decrypt mismatch');
+  console.log('  [ok] Vaultwarden 1.38.0: V1 + Argon2id login, sync, and decrypt');
+}
+
+console.log('\nALL VAULTWARDEN 1.38.0 PROTOCOL TESTS PASSED');

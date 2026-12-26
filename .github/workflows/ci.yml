@@ -1,0 +1,118 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Unit tests (crypto known-answer vectors and lock logic)
+        run: npm test
+      - name: Build Chrome and Firefox extensions
+        run: npm run build
+      - name: Verify build outputs
+        run: |
+          test -f dist/chrome/manifest.json
+          test -f dist/chrome/background.js
+          test -f dist/chrome/popup.js
+          test -f dist/firefox/manifest.json
+          test -f dist/firefox/background.js
+          test -f dist/firefox/popup.js
+      - name: Upload built extensions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-extensions
+          path: dist/
+          retention-days: 7
+
+  browser-chrome:
+    runs-on: ubuntu-24.04
+    needs: check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Run Chrome MV3 tests and capture light/dark screenshots
+        run: node scripts/test-browsers.mjs --browser chrome --screenshots screenshots
+      - name: Upload screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: step1-screenshots
+          path: screenshots/
+          retention-days: 7
+
+  browser-firefox:
+    runs-on: ubuntu-24.04
+    needs: check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Run Firefox MV3 tests
+        run: node scripts/test-browsers.mjs --browser firefox
+
+  vaultwarden-e2e:
+    runs-on: ubuntu-24.04
+    needs: check
+    services:
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports:
+          - 8080:80
+        env:
+          DOMAIN: http://127.0.0.1:8080
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          SHOW_PASSWORD_HINT: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Vaultwarden 1.38.0 protocol tests (V2, V1, PBKDF2, Argon2id, TOTP 2FA)
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:8080
+        run: node scripts/test-vaultwarden.mjs

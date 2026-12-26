@@ -23,11 +23,12 @@ interface PermissionsApi {
 
 interface RuntimeApi {
   sendMessage<T = unknown>(message: unknown): Promise<T>;
+  getURL(path: string): string;
   onMessage: {
     addListener(
       cb: (
         message: unknown,
-        sender: { id?: string; tab?: unknown },
+        sender: { id?: string; url?: string; tab?: unknown },
         sendResponse: (response: unknown) => void,
       ) => boolean | Promise<unknown> | void,
     ): void;

@@ -845,7 +845,7 @@ const suffix = Date.now();
     const conn = await ctrl.handleMessage({
       type: 'connect',
       serverUrl: VW_URL,
-      email: plain,
+      email: plain.email,
       masterPassword: unlock.masterPassword,
       stayDuration: '4h',
     });

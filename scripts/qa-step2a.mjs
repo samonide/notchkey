@@ -753,6 +753,9 @@ async function main() {
       profileDir,
       screenshotDir: SCREENSHOT_DIR,
       secrets,
+      // Forced 3s idle is only needed for stop/wake and Back/Escape race groups; timeout/refusal
+      // groups use 30s so the product's own 15s/25s request limits fire first.
+      firefoxIdleMs: (GROUP === 'step1' || GROUP === 'interactions') ? 3000 : 30000,
     });
     session = launched.session;
     page = launched.popup;

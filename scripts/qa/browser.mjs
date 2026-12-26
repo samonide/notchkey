@@ -543,10 +543,11 @@ class BiDi {
 }
 
 class FirefoxSession {
-  constructor({ extDir, profileDir, screenshotDir }) {
+  constructor({ extDir, profileDir, screenshotDir, firefoxIdleMs }) {
     this.extDir = extDir;
     this.profileDir = profileDir;
     this.screenshotDir = screenshotDir;
+    this.firefoxIdleMs = Number(firefoxIdleMs) > 0 ? Number(firefoxIdleMs) : 3000;
     this.errors = [];
     this.bidi = null;
     this.proc = null;
@@ -566,7 +567,7 @@ class FirefoxSession {
           'user_pref("extensions.webextensions.uuids", ' +
             JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID })) +
             ');',
-          'user_pref("extensions.background.idle.timeout", 3000);',
+          'user_pref("extensions.background.idle.timeout", ' + this.firefoxIdleMs + ');',
           'user_pref("extensions.eventPages.enabled", true);',
           'user_pref("xpinstall.signatures.required", false);',
         ].join('\n') + '\n',
@@ -847,8 +848,8 @@ class FirefoxSession {
   }
 
   async stopServiceWorker() {
-    // Forced 3s idle timeout (plus grace), matching the slow-runner Firefox setup.
-    await sleep(3800);
+    // Forced idle timeout (plus grace): 3s for stop/wake races, longer for timeout checks.
+    await sleep(this.firefoxIdleMs + 800);
     return true;
   }
 

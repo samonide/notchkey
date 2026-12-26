@@ -550,7 +550,7 @@ export async function seedAll(app, vwUrl) {
     kdf: KDF.pbkdf2,
     v2: true,
     totp: true,
-    items: [{ name: 'Network 2FA Login', username: 'totp.net@example.test', password: 'TotpNet-Secret-81!', uri: 'https://totp-net.example.test' }],
+    items: [{ name: 'Network 2FA Login', username: 'login.net@example.test', password: 'TotpNet-Secret-81!', uri: 'https://totp-net.example.test' }],
   };
   specs.totpLateBack = {
     email: 'qa.totp.lateback@example.test',
@@ -558,7 +558,7 @@ export async function seedAll(app, vwUrl) {
     kdf: KDF.pbkdf2,
     v2: true,
     totp: true,
-    items: [{ name: 'Late Back Login', username: 'totp.lateback@example.test', password: 'TotpLateBack-Secret-82!', uri: 'https://totp-lateback.example.test' }],
+    items: [{ name: 'Late Back Login', username: 'login.lateback@example.test', password: 'TotpLateBack-Secret-82!', uri: 'https://totp-lateback.example.test' }],
   };
   specs.totpBack = {
     email: 'qa.totp.back@example.test',
@@ -566,7 +566,7 @@ export async function seedAll(app, vwUrl) {
     kdf: KDF.pbkdf2,
     v2: true,
     totp: true,
-    items: [{ name: 'Back 2FA Login', username: 'totp.back@example.test', password: 'TotpBack-Secret-83!', uri: 'https://totp-back.example.test' }],
+    items: [{ name: 'Back 2FA Login', username: 'login.back@example.test', password: 'TotpBack-Secret-83!', uri: 'https://totp-back.example.test' }],
   };
   specs.totpEscape = {
     email: 'qa.totp.escape@example.test',
@@ -574,7 +574,7 @@ export async function seedAll(app, vwUrl) {
     kdf: KDF.pbkdf2,
     v2: true,
     totp: true,
-    items: [{ name: 'Escape 2FA Login', username: 'totp.escape@example.test', password: 'TotpEscape-Secret-84!', uri: 'https://totp-escape.example.test' }],
+    items: [{ name: 'Escape 2FA Login', username: 'login.escape@example.test', password: 'TotpEscape-Secret-84!', uri: 'https://totp-escape.example.test' }],
   };
   specs.empty = {
     email: 'qa.empty@example.test',

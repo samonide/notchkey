@@ -1276,6 +1276,7 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
   await withBrowser({ idleMs: 1000 }, async () => {
     await check('background stops while checking a password: popup recovers, still locked', async () => {
       await connectAndLock();
+      mock.state.hang = '/prelogin';
       // Record how the browser itself ends the unanswered message
       await popup.evalJs(`{
         const api = globalThis.browser ?? globalThis.chrome;
@@ -1283,7 +1284,6 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
         api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Changed-Elsewhere!', stayDuration: '12h' })
           .then((r) => { globalThis.__raw = 'resolved with ' + typeof r; }, (e) => { globalThis.__raw = 'rejected: ' + e.message; });
       }`);
-      mock.state.hang = '/prelogin';
       await submitUnlock('Changed-Elsewhere!');
       await waitHung();
       await inst.stopServiceWorker();

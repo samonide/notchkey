@@ -115,8 +115,23 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
   let syncInFlight = false;
   let lastSyncOffline = false;
   let keyRotationWarning = false;
-  // Sign-ins the user backed out of. Memory is enough: if the background part stops, so do they.
-  const cancelledSignIns = new Set<string | undefined>();
+  // Sign-ins that are running now. Memory is enough: if the background part stops, so do they.
+  const runningSignIns = new Map<string, { cancelled: boolean }>();
+  const isCancelled = (id: string | undefined) =>
+    Boolean(id && runningSignIns.get(id)?.cancelled);
+
+  async function trackSignIn(
+    id: string | undefined,
+    run: () => Promise<BgResponse>,
+  ): Promise<BgResponse> {
+    if (!id) return run();
+    runningSignIns.set(id, { cancelled: false });
+    try {
+      return await run();
+    } finally {
+      runningSignIns.delete(id);
+    }
+  }
 
   // Single serialized queue for ALL stored-state reads-check-writes (R2).
   // Network requests and KDF hashing ALWAYS run outside this queue so lock/signOut never block.
@@ -649,7 +664,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       // R2: check epoch and commit atomically inside the write queue.
       const snapshot = await enqueueWrite(async () => {
         const curEpoch = await readEpochRaw();
-        if (curEpoch !== startEpoch || cancelledSignIns.has(req.signInId)) {
+        if (curEpoch !== startEpoch || isCancelled(req.signInId)) {
           return buildSnapshotInQueue();
         }
         const { prefs } = await readLocalAndRecoverRaw(null);
@@ -882,7 +897,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         const cur = await readLocalAndRecoverRaw(null);
         if (
           cur.epoch !== startEpoch ||
-          cancelledSignIns.has(req.signInId) ||
+          isCancelled(req.signInId) ||
           !cur.account ||
           cur.account.deviceId !== account.deviceId
         ) {
@@ -1013,18 +1028,19 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         return { ok: true, state: await enqueueWrite(() => buildSnapshotInQueue()) };
 
       case 'connect':
-        return handleConnect(req);
+        return trackSignIn(req.signInId, () => handleConnect(req));
 
       case 'unlock':
-        return handleUnlock(req);
+        return trackSignIn(req.signInId, () => handleUnlock(req));
 
       case 'cancelSignIn':
         return enqueueWrite(async () => {
           // Still running: it drops its result when it finishes.
-          cancelledSignIns.add(req.signInId);
+          const running = runningSignIns.get(req.signInId);
+          if (running) running.cancelled = true;
           // It finished just before, so undo it, unless another sign-in opened the vault since.
           const session = await ext.storage.session.get(SESSION_SIGN_IN);
-          if (session[SESSION_SIGN_IN] === req.signInId) {
+          if (req.signInId && session[SESSION_SIGN_IN] === req.signInId) {
             if (req.mode === 'connect') return signOutReply();
             await lockWithReasonInQueue({ kind: 'manual', at: Date.now() });
           }

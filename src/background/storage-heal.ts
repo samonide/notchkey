@@ -12,6 +12,11 @@
 //   back up the current encrypted storage.local snapshot to OPFS (temp file + atomic rename),
 //   clear storage.local, restore the snapshot, verify every key's full content, confirm the
 //   backup file is gone, and recreate nk-clean — all inside the single write queue.
+// - Every OPFS call inside the queue has a hard time limit. If one times out, we skip further
+//   OPFS calls for the rest of that background session so nothing behind it hangs, and any
+//   late-finishing temp/backup artifact is aborted or removed instead of promoted.
+// - If storage.local already holds a complete healthy account, OPFS errors never hide it.
+// - If signingOut is set, prepareRead never restores a backup and only attempts deletion.
 // - All new state is written after the heal finishes, never before.
 // - Vault data and keys stay in their existing encrypted form; no new permissions are needed.
 
@@ -22,19 +27,26 @@ import {
   isNotFoundError,
   OPFS_BACKUP_FILE,
   OPFS_BACKUP_FILES,
+  OPFS_BACKUP_TIMEOUT_MS,
   OPFS_BACKUP_TMP,
   OPFS_CLEAN_FILE,
   OPFS_GEN_FILE,
+  OPFS_SHORT_TIMEOUT_MS,
+  OpfsTimeoutError,
   opfsFileExists,
   removeOpfsFileChecked,
+  withOpfsTimeout,
+  type OpfsClearStatus,
 } from '../platform/opfs.js';
 import {
   LOCAL_ACCOUNT,
   LOCAL_EPOCH,
+  LOCAL_SIGNING_OUT,
   LOCAL_STORAGE_GEN,
 } from '../platform/storage-keys.js';
 
 type MoveableHandle = FileSystemFileHandle & { move?: (name: string) => Promise<void> };
+type AbortableWritable = FileSystemWritableFileStream & { abort?: () => Promise<void> };
 
 interface BackupEnvelope {
   v: 1;
@@ -48,14 +60,14 @@ export interface StorageHealer {
   readonly enabled: boolean;
   isDamaged(): boolean;
   /** Checks for a pending OPFS backup once per background start (and retries after failure). */
-  prepareRead(): Promise<'ok' | 'error'>;
+  prepareRead(opts?: { signingOut?: boolean }): Promise<'ok' | 'error'>;
   /** Checks nk-clean / nk-gen once per background start unless already marked damaged. */
   checkNeedsHeal(localGen: number): Promise<boolean>;
   markDamaged(): Promise<void>;
   markClean(gen: number): Promise<void>;
   recordGen(gen: number): Promise<void>;
-  /** Deletes OPFS backup and tmp files and confirms both are really gone. */
-  clearBackupsChecked(): Promise<boolean>;
+  /** Deletes OPFS backup and tmp files and reports whether all are gone, leftover, or OPFS unavailable. */
+  clearBackupsChecked(): Promise<OpfsClearStatus>;
   /**
    * Must only be called inside the single write queue (enqueueWrite).
    * Never clears storage.local unless the atomic OPFS backup succeeded.
@@ -138,32 +150,72 @@ function parseEnvelope(raw: string): BackupEnvelope | null {
 async function readText(
   root: FileSystemDirectoryHandle,
   name: string,
+  dataTimeoutMs: number,
+  onTimeout: () => void,
 ): Promise<{ ok: true; text: string | null } | { ok: false }> {
   try {
-    const fh = await root.getFileHandle(name);
-    const f = await fh.getFile();
-    return { ok: true, text: await f.text() };
+    const fh = await withOpfsTimeout(root.getFileHandle(name), OPFS_SHORT_TIMEOUT_MS, `getFileHandle:${name}`);
+    const f = await withOpfsTimeout(fh.getFile(), dataTimeoutMs, `getFile:${name}`);
+    const text = await withOpfsTimeout(f.text(), dataTimeoutMs, `readText:${name}`);
+    return { ok: true, text };
   } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      onTimeout();
+      return { ok: false };
+    }
     if (isNotFoundError(err)) return { ok: true, text: null };
     return { ok: false };
   }
 }
 
-async function writeText(
+async function writeTextBounded(
   root: FileSystemDirectoryHandle,
   name: string,
   text: string,
+  dataTimeoutMs: number,
+  onLateArtifact?: () => void,
 ): Promise<void> {
-  const fh = await root.getFileHandle(name, { create: true });
-  const w = await fh.createWritable();
-  await w.write(text);
-  await w.close();
+  const fh = await withOpfsTimeout(
+    root.getFileHandle(name, { create: true }),
+    OPFS_SHORT_TIMEOUT_MS,
+    `getFileHandle:${name}`,
+    () => {
+      onLateArtifact?.();
+    },
+  );
+  const w = (await withOpfsTimeout(
+    fh.createWritable(),
+    OPFS_SHORT_TIMEOUT_MS,
+    `createWritable:${name}`,
+    (lateW) => {
+      void (lateW as AbortableWritable).abort?.().catch(() => {});
+      onLateArtifact?.();
+    },
+  )) as AbortableWritable;
+  try {
+    await withOpfsTimeout(w.write(text), dataTimeoutMs, `write:${name}`, () => {
+      onLateArtifact?.();
+    });
+    await withOpfsTimeout(w.close(), dataTimeoutMs, `close:${name}`, () => {
+      onLateArtifact?.();
+    });
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      void w.abort?.().catch(() => {});
+    }
+    throw err;
+  }
+}
+
+function cleanupQuiet(root: FileSystemDirectoryHandle, name: string): void {
+  void root.removeEntry(name).catch(() => {});
 }
 
 export function createStorageHealer(ext: WebExtApi): StorageHealer {
   const enabled = isChromeOpfsAvailable(ext);
   let damaged = false;
   let damagedThisSession = false;
+  let opfsDisabledThisSession = false;
   let backupChecked = false;
   let healthChecked = false;
 
@@ -176,17 +228,40 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       markDamaged: async () => {},
       markClean: async () => {},
       recordGen: async () => {},
-      clearBackupsChecked: async () => true,
+      clearBackupsChecked: async () => 'ok',
       healNow: async () => true,
     };
+  }
+
+  const tripTimeout = () => {
+    opfsDisabledThisSession = true;
+  };
+
+  async function getRoot(): Promise<FileSystemDirectoryHandle> {
+    if (opfsDisabledThisSession) {
+      throw new OpfsTimeoutError('skipped-after-timeout', 0);
+    }
+    try {
+      return await withOpfsTimeout(
+        navigator.storage.getDirectory(),
+        OPFS_SHORT_TIMEOUT_MS,
+        'getDirectory',
+      );
+    } catch (err) {
+      if (err instanceof OpfsTimeoutError) {
+        tripTimeout();
+      }
+      throw err;
+    }
   }
 
   async function markDamaged(): Promise<void> {
     damaged = true;
     damagedThisSession = true;
+    if (opfsDisabledThisSession) return;
     try {
-      const root = await navigator.storage.getDirectory();
-      await removeOpfsFileChecked(root, OPFS_CLEAN_FILE);
+      const root = await getRoot();
+      await removeOpfsFileChecked(root, OPFS_CLEAN_FILE, { onTimeout: tripTimeout });
     } catch {
       // Best-effort; localGen vs nk-gen still catches rollback on the next restart.
     }
@@ -194,49 +269,99 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
 
   async function markClean(gen: number): Promise<void> {
     damaged = false;
+    if (opfsDisabledThisSession) return;
     try {
-      const root = await navigator.storage.getDirectory();
-      await writeText(root, OPFS_GEN_FILE, String(gen));
-      await writeText(root, OPFS_CLEAN_FILE, '1');
-    } catch {
-      // Non-fatal; missing nk-clean simply triggers a safe heal on a later write.
+      const root = await getRoot();
+      await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS);
+      await writeTextBounded(root, OPFS_CLEAN_FILE, '1', OPFS_SHORT_TIMEOUT_MS);
+    } catch (err) {
+      if (err instanceof OpfsTimeoutError) {
+        tripTimeout();
+        damaged = true;
+      }
+      // Non-fatal; missing nk-clean simply triggers a safe heal on a later restart.
     }
   }
 
   async function recordGen(gen: number): Promise<void> {
+    if (opfsDisabledThisSession) return;
     try {
-      const root = await navigator.storage.getDirectory();
-      await writeText(root, OPFS_GEN_FILE, String(gen));
+      const root = await getRoot();
+      await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS);
       if (!damaged) {
-        const hasClean = await opfsFileExists(root, OPFS_CLEAN_FILE).catch(() => true);
-        if (!hasClean) await writeText(root, OPFS_CLEAN_FILE, '1');
+        const hasClean = await opfsFileExists(root, OPFS_CLEAN_FILE).catch((err) => {
+          if (err instanceof OpfsTimeoutError) throw err;
+          return true;
+        });
+        if (!hasClean) {
+          await writeTextBounded(root, OPFS_CLEAN_FILE, '1', OPFS_SHORT_TIMEOUT_MS);
+        }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof OpfsTimeoutError) {
+        tripTimeout();
+      }
       // Non-fatal.
     }
   }
 
-  async function clearBackupsChecked(): Promise<boolean> {
-    const gone = await clearOpfsFilesChecked(OPFS_BACKUP_FILES);
-    if (gone) backupChecked = true;
-    return gone;
+  async function clearBackupsChecked(): Promise<OpfsClearStatus> {
+    if (opfsDisabledThisSession) return 'unavailable';
+    const status = await clearOpfsFilesChecked(OPFS_BACKUP_FILES, { onTimeout: tripTimeout });
+    if (status === 'ok') backupChecked = true;
+    return status;
   }
 
-  async function prepareRead(): Promise<'ok' | 'error'> {
+  async function prepareRead(opts?: { signingOut?: boolean }): Promise<'ok' | 'error'> {
     if (backupChecked) return 'ok';
-    let root: FileSystemDirectoryHandle;
+
+    let localMeta: Record<string, unknown>;
     try {
-      root = await navigator.storage.getDirectory();
+      localMeta = await ext.storage.local.get([
+        LOCAL_ACCOUNT,
+        LOCAL_STORAGE_GEN,
+        LOCAL_EPOCH,
+        LOCAL_SIGNING_OUT,
+      ]);
     } catch {
       return 'error';
     }
+    const localGen = typeof localMeta[LOCAL_STORAGE_GEN] === 'number' ? localMeta[LOCAL_STORAGE_GEN] : 0;
+    const localEpoch = typeof localMeta[LOCAL_EPOCH] === 'number' ? localMeta[LOCAL_EPOCH] : 0;
+    const localAcct = localMeta[LOCAL_ACCOUNT];
+    const completeAccount = hasCompleteAccount(localAcct);
+    const localDeviceId = completeAccount ? localAcct.deviceId : null;
+    const signingOut = opts?.signingOut === true || localMeta[LOCAL_SIGNING_OUT] === true;
+
+    // If sign-out or reset is in progress, never restore from a backup; only try to delete it.
+    if (signingOut) {
+      if (!opfsDisabledThisSession) {
+        const status = await clearBackupsChecked();
+        if (status === 'ok') backupChecked = true;
+      }
+      return 'ok';
+    }
+
+    if (opfsDisabledThisSession) {
+      return completeAccount ? 'ok' : 'error';
+    }
+
+    let root: FileSystemDirectoryHandle;
+    try {
+      root = await getRoot();
+    } catch {
+      return completeAccount ? 'ok' : 'error';
+    }
 
     // Never restore a leftover staging file; storage.local was not cleared before move().
-    await removeOpfsFileChecked(root, OPFS_BACKUP_TMP);
+    await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
+    if (opfsDisabledThisSession) {
+      return completeAccount ? 'ok' : 'error';
+    }
 
-    const read = await readText(root, OPFS_BACKUP_FILE);
+    const read = await readText(root, OPFS_BACKUP_FILE, OPFS_BACKUP_TIMEOUT_MS, tripTimeout);
     if (!read.ok) {
-      return 'error';
+      return completeAccount ? 'ok' : 'error';
     }
     if (read.text === null) {
       backupChecked = true;
@@ -245,31 +370,16 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
 
     const env = parseEnvelope(read.text);
     if (!env) {
-      // Broken/truncated backup: drop it only if storage.local still holds a complete account.
-      try {
-        const local = await ext.storage.local.get(LOCAL_ACCOUNT);
-        if (hasCompleteAccount(local[LOCAL_ACCOUNT])) {
-          const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE);
-          if (!removed) return 'error';
-          backupChecked = true;
-          return 'ok';
-        }
-      } catch {
-        return 'error';
+      // Broken/truncated backup: keep a complete healthy account usable and retry deleting later.
+      if (completeAccount) {
+        const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
+          onTimeout: tripTimeout,
+        });
+        if (removed) backupChecked = true;
+        return 'ok';
       }
       return 'error';
     }
-
-    let localMeta: Record<string, unknown>;
-    try {
-      localMeta = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_STORAGE_GEN, LOCAL_EPOCH]);
-    } catch {
-      return 'error';
-    }
-    const localGen = typeof localMeta[LOCAL_STORAGE_GEN] === 'number' ? localMeta[LOCAL_STORAGE_GEN] : 0;
-    const localEpoch = typeof localMeta[LOCAL_EPOCH] === 'number' ? localMeta[LOCAL_EPOCH] : 0;
-    const localAcct = localMeta[LOCAL_ACCOUNT];
-    const localDeviceId = hasCompleteAccount(localAcct) ? localAcct.deviceId : null;
 
     // Ignore and delete any backup older than what is already stored (or from another account at >= gen).
     const isOlder =
@@ -280,10 +390,15 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
         localDeviceId !== env.deviceId &&
         localGen >= env.gen);
     if (isOlder) {
-      const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE);
-      if (!removed) return 'error';
-      backupChecked = true;
-      return 'ok';
+      const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
+        onTimeout: tripTimeout,
+      });
+      if (removed) {
+        backupChecked = true;
+        return 'ok';
+      }
+      // Storage is strictly newer than the backup; keep it usable and retry deleting later.
+      return completeAccount ? 'ok' : 'error';
     }
 
     // Killed after restore completed but before nk-backup.json was removed: skip redundant clear().
@@ -291,14 +406,17 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       try {
         const curAll = await ext.storage.local.get(null);
         if (verifyFullContent(env.data, curAll)) {
-          const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE);
-          if (!removed) return 'error';
-          backupChecked = true;
-          await markClean(env.gen);
+          const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
+            onTimeout: tripTimeout,
+          });
+          if (removed) {
+            backupChecked = true;
+            await markClean(env.gen);
+          }
           return 'ok';
         }
       } catch {
-        return 'error';
+        return completeAccount ? 'ok' : 'error';
       }
     }
 
@@ -313,7 +431,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       if (!verifyFullContent(expected, actual)) {
         return 'error';
       }
-      const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE);
+      const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
+        onTimeout: tripTimeout,
+      });
       if (!removed) {
         return 'error';
       }
@@ -328,11 +448,12 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
 
   async function checkNeedsHeal(localGen: number): Promise<boolean> {
     if (damaged) return true;
-    if (healthChecked) return damaged;
+    if (healthChecked || opfsDisabledThisSession) return damaged;
     try {
-      const root = await navigator.storage.getDirectory();
+      const root = await getRoot();
       const hasClean = await opfsFileExists(root, OPFS_CLEAN_FILE);
-      const genRead = await readText(root, OPFS_GEN_FILE);
+      const genRead = await readText(root, OPFS_GEN_FILE, OPFS_SHORT_TIMEOUT_MS, tripTimeout);
+      if (!genRead.ok && opfsDisabledThisSession) return false;
       const opfsGen = genRead.ok && genRead.text ? Number.parseInt(genRead.text, 10) : 0;
       healthChecked = true;
       if (!hasClean) {
@@ -349,7 +470,8 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
         return true;
       }
       return false;
-    } catch {
+    } catch (err) {
+      if (err instanceof OpfsTimeoutError) tripTimeout();
       return false;
     }
   }
@@ -360,12 +482,13 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     deviceId: string | null;
   }): Promise<boolean> {
     if (!damaged) return true;
-    // Once Chrome refuses a storage.local write in this session, it keeps refusing until
-    // restart. Skip creating an OPFS backup on a potentially 0-byte disk; heal after restart.
-    if (damagedThisSession) return false;
+    // Once Chrome refuses a storage.local write or an OPFS call times out in this session,
+    // skip creating an OPFS backup until restart so nothing hangs on a 0-byte disk.
+    if (damagedThisSession || opfsDisabledThisSession) return false;
+
     let root: FileSystemDirectoryHandle;
     try {
-      root = await navigator.storage.getDirectory();
+      root = await getRoot();
     } catch {
       return false;
     }
@@ -387,24 +510,69 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     const serialized = JSON.stringify(envelope);
     const expected = (JSON.parse(serialized) as BackupEnvelope).data;
 
+    let aborted = false;
+    const dropLateTmp = () => cleanupQuiet(root, OPFS_BACKUP_TMP);
+    const dropLateBackup = () => {
+      cleanupQuiet(root, OPFS_BACKUP_FILE);
+      cleanupQuiet(root, OPFS_BACKUP_TMP);
+    };
+
     try {
-      const tmp = (await root.getFileHandle(OPFS_BACKUP_TMP, { create: true })) as MoveableHandle;
-      const w = await tmp.createWritable();
-      await w.write(serialized);
-      await w.close();
+      const tmp = (await withOpfsTimeout(
+        root.getFileHandle(OPFS_BACKUP_TMP, { create: true }),
+        OPFS_SHORT_TIMEOUT_MS,
+        'getFileHandle:tmp',
+        dropLateTmp,
+      )) as MoveableHandle;
+      const w = (await withOpfsTimeout(
+        tmp.createWritable(),
+        OPFS_SHORT_TIMEOUT_MS,
+        'createWritable:tmp',
+        (lateW) => {
+          void (lateW as AbortableWritable).abort?.().catch(() => {});
+          dropLateTmp();
+        },
+      )) as AbortableWritable;
+      try {
+        await withOpfsTimeout(w.write(serialized), OPFS_BACKUP_TIMEOUT_MS, 'write:tmp', dropLateTmp);
+        await withOpfsTimeout(w.close(), OPFS_BACKUP_TIMEOUT_MS, 'close:tmp', dropLateTmp);
+      } catch (err) {
+        if (err instanceof OpfsTimeoutError) {
+          void w.abort?.().catch(() => {});
+        }
+        throw err;
+      }
       if (typeof tmp.move === 'function') {
-        await tmp.move(OPFS_BACKUP_FILE);
+        await withOpfsTimeout(
+          tmp.move(OPFS_BACKUP_FILE),
+          OPFS_SHORT_TIMEOUT_MS,
+          'move:backup',
+          dropLateBackup,
+        );
       } else {
-        await writeText(root, OPFS_BACKUP_FILE, serialized);
-        if (!(await removeOpfsFileChecked(root, OPFS_BACKUP_TMP))) {
+        await writeTextBounded(
+          root,
+          OPFS_BACKUP_FILE,
+          serialized,
+          OPFS_BACKUP_TIMEOUT_MS,
+          dropLateBackup,
+        );
+        if (!(await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout }))) {
           return false;
         }
       }
-    } catch {
-      // No room for backup (or OPFS write failed): never clear storage.local.
-      await removeOpfsFileChecked(root, OPFS_BACKUP_TMP);
+    } catch (err) {
+      aborted = true;
+      if (err instanceof OpfsTimeoutError) {
+        tripTimeout();
+      } else {
+        // No room for backup (or OPFS write failed): never clear storage.local.
+        await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
+      }
       return false;
     }
+
+    if (aborted) return false;
 
     try {
       await ext.storage.local.clear();
@@ -423,7 +591,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       return false;
     }
 
-    const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE);
+    const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
+      onTimeout: tripTimeout,
+    });
     if (!removed) {
       backupChecked = false;
       return false;

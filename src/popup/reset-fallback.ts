@@ -9,7 +9,9 @@ import { LOCAL_ACCOUNT, LOCAL_EPOCH, LOCAL_SYNC_CACHE } from '../platform/storag
 /** Popup-only fallback when the background does not answer resetLocal at all. */
 export async function clearLocalFallback(ext: WebExtApi): Promise<void> {
   await ext.storage.session.clear().catch(() => {});
-  const opfsGone = isChromeOpfsAvailable(ext) ? await clearOpfsFilesChecked(OPFS_ALL_FILES) : true;
+  const opfsGone = isChromeOpfsAvailable(ext)
+    ? (await clearOpfsFilesChecked(OPFS_ALL_FILES)) === 'ok'
+    : true;
   await ext.storage.local.clear();
   const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
   if (Object.keys(left).length > 0 || !opfsGone) {

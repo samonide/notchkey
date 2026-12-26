@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  proof-5076005:
+  proof-eb8d071-reset:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -22,10 +22,10 @@ jobs:
       matrix:
         browser: [chrome, firefox]
     steps:
-      - name: Checkout target commit 5076005
+      - name: Checkout target commit eb8d071
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 5076005c2a7dc3af4ca2bf304cdbe59dbcb8f897
+          ref: eb8d0713f19423e6350583cfd7e16b6209a8a05d
           persist-credentials: false
       - name: Checkout QA harness from current branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,7 +37,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Install dependencies & build 5076005
+      - name: Install dependencies & build eb8d071
         run: |
           npm ci
           npm run build
@@ -46,7 +46,19 @@ jobs:
           cp qa-harness/scripts/qa-step2a2-rest.mjs scripts/qa-step2a2-rest.mjs
       - name: Start throwaway Vaultwarden 1.38.0
         run: |
-          docker run -d --name vw-qa             -p 18080:80             -v vw-qa-data:/data             -e DOMAIN=http://127.0.0.1:18080             -e SIGNUPS_ALLOWED=true             -e SIGNUPS_VERIFY=false             -e SHOW_PASSWORD_HINT=false             -e DISABLE_ADMIN_TOKEN=true             -e LOGIN_RATELIMIT_MAX_BURST=1000             -e LOGIN_RATELIMIT_SECONDS=1             -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000             -e UNAUTHENTICATED_RATELIMIT_SECONDS=1             vaultwarden/server:1.38.0
+          docker run -d --name vw-qa \
+            -p 18080:80 \
+            -v vw-qa-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
             sleep 1
@@ -57,18 +69,22 @@ jobs:
         run: |
           sudo mkdir -p /mnt/small
           sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
-      - name: Run B1-B7 proof (incl. B6 visible wait) on 5076005 (${{ matrix.browser }})
+      - name: Run reset-safety proof on eb8d071 (${{ matrix.browser }})
         env:
           VAULTWARDEN_URL: http://127.0.0.1:18080
           SMALL_DISK: /mnt/small
-          QA_LABEL: proof-5076005
+          QA_LABEL: proof-eb8d071
         run: |
-          node scripts/qa-step2a2-rest.mjs             --browser ${{ matrix.browser }}             --group dead-session-unlock             --screenshots qa-evidence/screenshots/5076005-${{ matrix.browser }}-dead-session             --report qa-evidence/report-5076005-${{ matrix.browser }}-dead-session.json
+          node scripts/qa-step2a2-rest.mjs \
+            --browser ${{ matrix.browser }} \
+            --group reset-safety \
+            --screenshots qa-evidence/screenshots/eb8d071-${{ matrix.browser }}-reset-safety \
+            --report qa-evidence/report-eb8d071-${{ matrix.browser }}-reset-safety.json
       - name: Upload proof evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-rest-proof-5076005-${{ matrix.browser }}-dead-session
+          name: qa-rest-proof-eb8d071-${{ matrix.browser }}-reset-safety
           path: qa-evidence/
           retention-days: 7
           if-no-files-found: warn

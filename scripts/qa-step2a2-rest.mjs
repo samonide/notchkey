@@ -2499,6 +2499,16 @@ async function run() {
         password: 'QaD5-Master-Password-2026!',
         items: basicItems('D5'),
       });
+      const d6Acct = await createOneAccount(app, {
+        email: `qa.d6.${tag}@example.test`,
+        password: 'QaD6-Master-Password-2026!',
+        items: basicItems('D6'),
+      });
+      const d7Acct = await createOneAccount(app, {
+        email: `qa.d7.${tag}@example.test`,
+        password: 'QaD7-Master-Password-2026!',
+        items: basicItems('D7'),
+      });
 
       const getServerCipherIds = async (acct) => {
         const res = await fetchT(`${VW_URL}/api/sync`, { headers: { Authorization: `Bearer ${acct.accessToken}` } });
@@ -2664,24 +2674,30 @@ async function run() {
             await tabA.fill('#mp', d3Acct.password);
             const mark = proxy.mark();
             proxy.setConfig({ delayTokenResponseMs: 5000 });
+            const tSubmit = Date.now();
             await tabA.click('#sf button[type=submit]');
             const tokenInFlight = await waitUntil(async () => {
               return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
             }, 15000, 50);
+            const tToken200 = Date.now() - tSubmit;
             expect(tokenInFlight, 'Sign-in token request did not reach Vaultwarden with 200');
 
             // Reset in Tab B while Tab A's sign-in is still in flight
+            const tResetClick = Date.now() - tSubmit;
             await tabB.click('[data-act=confirmReset]');
             await tabB.waitForSelector('#sf', 10000);
+            const tResetDone = Date.now() - tSubmit;
             const postResetLoc = await getLocal(tabB, ['account', 'syncCache', 'stateEpoch']);
             const postResetSess = await getSession(tabB, ['userKeyB64']);
+            process.stdout.write(`[INFO] d3 timing: token200=${tToken200}ms resetClick=${tResetClick}ms resetDone=${tResetDone}ms reqs=${JSON.stringify(proxy.requestsSince(mark))}\n`);
             process.stdout.write(`[INFO] d3 rightAfterReset: localKeys=${JSON.stringify(Object.keys(postResetLoc))} stateEpoch=${postResetLoc.stateEpoch} hasKey=${Boolean(postResetSess.userKeyB64)}\n`);
 
             // Wait for the delayed sign-in reply to arrive and settle
-            await sleep(6500);
+            await sleep(7500);
+            const tabAText = (await bodyText(tabA)).slice(0, 180);
             const loc = await getLocal(tabB, ['account', 'syncCache', 'stateEpoch']);
             const sess = await getSession(tabB, ['userKeyB64']);
-            process.stdout.write(`[INFO] d3 afterDelayedSignIn: localKeys=${JSON.stringify(Object.keys(loc))} accountEmail=${loc.account?.email || 'none'} stateEpoch=${loc.stateEpoch} hasKey=${Boolean(sess.userKeyB64)}\n`);
+            process.stdout.write(`[INFO] d3 afterDelayedSignIn: elapsed=${Date.now() - tSubmit}ms localKeys=${JSON.stringify(Object.keys(loc))} accountEmail=${loc.account?.email || 'none'} stateEpoch=${loc.stateEpoch} hasKey=${Boolean(sess.userKeyB64)} reqs=${JSON.stringify(proxy.requestsSince(mark))} tabA="${tabAText}"\n`);
             expect(!loc.account && !loc.syncCache, `In-flight sign-in brought account back after Reset! email=${loc.account?.email} keys=${JSON.stringify(Object.keys(loc))}`);
             expect(!sess.userKeyB64, 'In-flight sign-in brought userKeyB64 back after Reset!');
 
@@ -2751,6 +2767,105 @@ async function run() {
           const afterIds = await getServerCipherIds(d5Acct);
           expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
           return `Reset with 2nd tab open cleared storage, 2nd tab saw setup, new sign-in worked, server untouched (${afterIds.length} items)`;
+        }, { useSmallDisk: false });
+      }, 150000);
+
+      // D6: Reset with disk still full -> honest message, unlocking blocked, data removed once there is room, server untouched
+      await check('d6-reset-full-disk', 'Reset with full disk: honest message, unlocking blocked, clears once space is free, server untouched', async () => {
+        const RESET_FAILED_TEXT = 'notchkey couldn’t clear its data on this computer. Remove and add the extension in your browser to start fresh. Your vault on the server isn’t touched.';
+        const beforeIds = await getServerCipherIds(d6Acct);
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          try {
+            await connectViaUi(tabA, proxy.url, d6Acct, '4h');
+            await fillUntilBrowserRefuses(tabA);
+            topUpSmallDisk();
+
+            const tabB = await openUnreadableTab(session, tabA);
+            await tabB.click('[data-act=retryInit]');
+            await tabB.waitForSelector('[data-act=armReset]', 10000);
+            await tabB.click('[data-act=armReset]');
+            await tabB.waitForSelector('[data-act=confirmReset]', 5000);
+            await tabB.click('[data-act=confirmReset]');
+
+            const outcome = await waitUntil(async () => {
+              const t = await bodyText(tabB);
+              if (t.includes(RESET_FAILED_TEXT)) return 'failed_msg';
+              if (await tabB.eval(`Boolean(document.querySelector('#sf'))`)) return 'cleared';
+              return false;
+            }, 10000, 150);
+            expect(Boolean(outcome), `Unexpected Reset outcome on full disk; body="${(await bodyText(tabB)).slice(0, 220)}"`);
+            process.stdout.write(`[INFO] d6 fullDiskOutcome=${outcome}\n`);
+
+            const sessAfterReset = await getSession(tabB, ['userKeyB64']);
+            expect(!sessAfterReset.userKeyB64, 'Session key remained after Reset on full disk!');
+
+            if (outcome === 'failed_msg') {
+              // Unlocking MUST stay blocked while disk is still full
+              await tabA.eval('location.reload()');
+              await sleep(600);
+              const lockVisible = await tabA.eval(`Boolean(document.querySelector('#uf'))`);
+              if (lockVisible) {
+                await tabA.fill('#mp', d6Acct.password);
+                await tabA.click('#uf button[type=submit]');
+                await sleep(1000);
+              }
+              const stBlocked = await getState(tabA);
+              const sessBlocked = await getSession(tabA, ['userKeyB64']);
+              process.stdout.write(`[INFO] d6 whileFullUnlockAttempt: lockVisible=${lockVisible} screen=${stBlocked?.state?.screen} hasKey=${Boolean(sessBlocked.userKeyB64)}\n`);
+              expect(stBlocked?.state?.screen !== 'unlocked' && !sessBlocked.userKeyB64, `Unlock opened vault after failed Reset! screen=${stBlocked?.state?.screen} hasKey=${Boolean(sessBlocked.userKeyB64)}`);
+            }
+
+            // Free space and verify removal completes cleanly to setup
+            freeSmallDisk();
+            await tabA.eval('location.reload()');
+            const atSetup = await waitUntil(async () => (await getState(tabA))?.state?.screen === 'setup', 15000, 200);
+            expect(atSetup, `Did not clear to setup once space returned; screen=${(await getState(tabA))?.state?.screen}`);
+            const loc = await getLocal(tabA, ['account', 'syncCache', 'signingOut']);
+            const sess = await getSession(tabA, ['userKeyB64']);
+            expect(!loc.account && !loc.syncCache && !loc.signingOut && !sess.userKeyB64, `Leftover data after freeing disk: local=${JSON.stringify(Object.keys(loc))} hasKey=${Boolean(sess.userKeyB64)}`);
+
+            await connectViaUi(tabA, proxy.url, d6Acct, '4h');
+            const afterIds = await getServerCipherIds(d6Acct);
+            expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
+            return `outcome=${outcome}; keyCleared=true; unlockBlocked=${outcome === 'failed_msg' ? 'YES' : 'n/a (cleared immediately)'}; clearedAfterFree=true; newSignInOk=true; serverUntouched=${afterIds.length}`;
+          } finally {
+            freeSmallDisk();
+          }
+        });
+      }, 150000);
+
+      // D7: Reset when background does not answer resetLocal -> popup fallback clears storage, bumps epoch, fresh sign-in works
+      await check('d7-reset-bg-no-answer', 'Reset with unanswered background: popup fallback clears storage, bumps stateEpoch, server untouched', async () => {
+        const beforeIds = await getServerCipherIds(d7Acct);
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, d7Acct, '4h');
+          const tabB = await openUnreadableTab(session, tabA);
+          await tabB.click('[data-act=retryInit]');
+          await tabB.waitForSelector('[data-act=armReset]', 10000);
+          await tabB.click('[data-act=armReset]');
+          await tabB.waitForSelector('[data-act=confirmReset]', 5000);
+
+          // Drop ONLY resetLocal reply in tabB to simulate a stopped/unresponsive background
+          await tabB.eval(`(() => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            const orig = api.runtime.sendMessage.bind(api.runtime);
+            api.runtime.sendMessage = function(msg) {
+              if (msg && msg.type === 'resetLocal') return Promise.resolve(undefined);
+              return orig(msg);
+            };
+          })()`);
+          await tabB.click('[data-act=confirmReset]');
+          await tabB.waitForSelector('#sf', 10000);
+
+          const loc = await getLocal(tabB, ['account', 'syncCache', 'stateEpoch']);
+          const sess = await getSession(tabB, ['userKeyB64']);
+          expect(!loc.account && !loc.syncCache && !sess.userKeyB64, `Fallback reset left data: local=${JSON.stringify(Object.keys(loc))} hasKey=${Boolean(sess.userKeyB64)}`);
+          expect(typeof loc.stateEpoch === 'number' && loc.stateEpoch > 1000000000000, `Expected timestamp stateEpoch bump from fallback, got ${loc.stateEpoch}`);
+
+          await connectViaUi(tabB, proxy.url, d7Acct, '4h');
+          const afterIds = await getServerCipherIds(d7Acct);
+          expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
+          return `Fallback cleared storage, bumped stateEpoch=${loc.stateEpoch}, fresh sign-in ok, server untouched (${afterIds.length} items)`;
         }, { useSmallDisk: false });
       }, 150000);
     }

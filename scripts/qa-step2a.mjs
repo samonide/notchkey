@@ -3313,10 +3313,30 @@ async function main() {
           await freshPopup();
           await waitList(1, 15000);
           proxy.reset();
+          const bigSyncAt = s.syncedAt;
           await page.click('.foot [data-act=sync]');
-          await waitBgState((s) => s.screen === 'unlocked' && !s.serverNote && !s.syncing, 15000);
+          await waitUntil(async () => {
+            const cur = await storageSummary();
+            return cur.syncedAt && cur.syncedAt !== bigSyncAt;
+          }, 15000, 150);
+          await waitBgState((st) => st.screen === 'unlocked' && !st.serverNote && !st.syncing, 15000);
+          const settled = await storageSummary();
+          const settledBg = await bgState();
+          const settledDomCount = await page.eval('document.querySelectorAll(".row").length');
+          let listUpdated = false;
+          try {
+            await waitUntil(async () => {
+              return (await page.eval('document.querySelectorAll(".row").length')) === proxyAcct.items.length;
+            }, 10000, 150);
+            listUpdated = true;
+          } catch {}
+          if (!listUpdated) {
+            const finalDomCount = await page.eval('document.querySelectorAll(".row").length');
+            const finalBg = await bgState();
+            expect(false, `after recovery sync (syncedAt ${bigSyncAt} -> ${settled.syncedAt}, cacheCount=${settled.cacheCount}, bgItems=${settledBg?.items?.length}, domAtSettle=${settledDomCount}), list stayed at ${finalDomCount} rows after 10s (bgItems=${finalBg?.items?.length})`);
+          }
           await verifyRowsAgainstServer(proxyAcct, 'after-big-vault-recovery');
-          return '12 MiB vault saved cleanly with unlimitedStorage; reopened and synced back ok';
+          return `12 MiB vault saved cleanly with unlimitedStorage (bigCache=${s.cacheCount}); reopened and synced back to ${proxyAcct.items.length} row (syncedAt ${bigSyncAt} -> ${settled.syncedAt}, domAtSettle=${settledDomCount})`;
         } finally {
           proxy.reset();
         }

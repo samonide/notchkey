@@ -1503,6 +1503,178 @@ async function run() {
             fs.rmSync(profileDir, { recursive: true, force: true });
           }
         }, 210000);
+
+        // Check 6b (C, double restart while full): try to reproduce 582fb8a really-broken Firefox profile
+        await check('c6b-ff-double-restart-full-disk', 'Firefox: unfinished sign-out, TWO 0-byte restarts, then free space & Reset if still broken', async () => {
+          const UNREADABLE = 'notchkey can’t read its saved data';
+          const profileDir = fs.mkdtempSync(path.join(SMALL_DISK, 'nk-rest-ff-c6b-'));
+          let session = null;
+          const listStorageDiffFiles = () => {
+            try {
+              const stDir = path.join(profileDir, 'storage');
+              if (!fs.existsSync(stDir)) return ['missing'];
+              return fs.readdirSync(stDir, { recursive: true })
+                .map(String)
+                .filter((f) => /metadata|sqlite|wal|ls-archive/i.test(f))
+                .slice(0, 20);
+            } catch { return ['err']; }
+          };
+          const probePopup = async (p) => {
+            const text = await bodyText(p);
+            const probe = await p.eval(`(async () => {
+              const api = globalThis.browser ?? globalThis.chrome;
+              let getErr = '';
+              try { await api.storage.local.get(null); } catch (e) { getErr = String(e?.message || e); }
+              return {
+                getErr,
+                appLen: (document.getElementById('app')?.innerHTML || '').length,
+                hasRetry: Boolean(document.querySelector('[data-act=retryInit]')),
+                hasArmReset: Boolean(document.querySelector('[data-act=armReset]')),
+              };
+            })()`);
+            return { ...probe, text: text.slice(0, 240), sawUnreadable: text.includes(UNREADABLE), files: listStorageDiffFiles() };
+          };
+          const clearLocks = () => {
+            for (const lf of ['parent.lock', '.parentlock', 'lock']) {
+              try { fs.rmSync(path.join(profileDir, lf), { force: true }); } catch {}
+            }
+          };
+          try {
+            const launched = await launchBrowserSession('firefox', {
+              extDir: extCopy,
+              profileDir,
+              screenshotDir: SHOTS_DIR,
+              secrets,
+              idleMs: 30000,
+            });
+            session = launched.session;
+            await connectViaUi(launched.popup, VW_URL, acctSignOut);
+            await fillUntilBrowserRefuses(launched.popup);
+            await launched.popup.click('.foot [data-act=settings]');
+            await launched.popup.waitForSelector('[data-act=signOut]', 10000);
+            await launched.popup.click('[data-act=signOut]');
+            await sleep(1000);
+
+            // Restart 1 while still full (0 bytes free)
+            await session.stop();
+            session = null;
+            await sleep(500);
+            clearLocks();
+            topUpSmallDisk();
+            const r1 = await launchBrowserSession('firefox', {
+              extDir: extCopy,
+              profileDir,
+              screenshotDir: SHOTS_DIR,
+              secrets,
+              idleMs: 30000,
+            });
+            session = r1.session;
+            const p1 = await probePopup(r1.popup);
+            process.stdout.write(`[INFO] c6b restart1Full: appLen=${p1.appLen} getErr=${JSON.stringify(p1.getErr)} hasRetry=${p1.hasRetry} text="${p1.text}" files=${JSON.stringify(p1.files)}\n`);
+            expect(p1.appLen > 20, 'Popup was blank after 1st 0-byte restart!');
+
+            // Restart 2 while STILL full (0 bytes free)
+            await session.stop();
+            session = null;
+            await sleep(500);
+            clearLocks();
+            topUpSmallDisk();
+            const r2 = await launchBrowserSession('firefox', {
+              extDir: extCopy,
+              profileDir,
+              screenshotDir: SHOTS_DIR,
+              secrets,
+              idleMs: 30000,
+            });
+            session = r2.session;
+            const p2 = await probePopup(r2.popup);
+            process.stdout.write(`[INFO] c6b restart2Full: appLen=${p2.appLen} getErr=${JSON.stringify(p2.getErr)} hasRetry=${p2.hasRetry} text="${p2.text}" files=${JSON.stringify(p2.files)}\n`);
+            expect(p2.appLen > 20, 'Popup was blank after 2nd 0-byte restart!');
+            if (p2.sawUnreadable) {
+              for (const theme of ['light', 'dark']) {
+                await r2.popup.eval(`document.documentElement.dataset.theme = '${theme}'`);
+                await sleep(150);
+                await shot(r2.popup, `c6b-r2-unreadable-${theme}`);
+              }
+            }
+
+            // Free space and try Try again WITHOUT restart
+            freeSmallDisk();
+            const sf = fs.statfsSync(SMALL_DISK);
+            process.stdout.write(`[INFO] c6b freed disk bfree=${sf.bfree} bsize=${sf.bsize}\n`);
+            let recoveredNoRestart = false;
+            if (await r2.popup.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`)) {
+              await r2.popup.click('[data-act=retryInit]');
+              recoveredNoRestart = await waitUntil(async () => {
+                return await r2.popup.eval(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('#list'))`);
+              }, 8000, 150);
+            } else {
+              recoveredNoRestart = await r2.popup.eval(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('#list'))`);
+            }
+            const afterFreeNoRestart = await probePopup(r2.popup);
+            process.stdout.write(`[INFO] c6b afterFreeNoRestart: recovered=${recoveredNoRestart} getErr=${JSON.stringify(afterFreeNoRestart.getErr)} text="${afterFreeNoRestart.text}"\n`);
+
+            let recoveredWithRestart = false;
+            let usedReset = false;
+            let resetResult = 'n/a';
+            let signedInAfter = false;
+
+            if (!recoveredNoRestart) {
+              // Restart 3 with space free
+              await session.stop();
+              session = null;
+              await sleep(500);
+              clearLocks();
+              const r3 = await launchBrowserSession('firefox', {
+                extDir: extCopy,
+                profileDir,
+                screenshotDir: SHOTS_DIR,
+                secrets,
+                idleMs: 30000,
+              });
+              session = r3.session;
+              const p3 = await probePopup(r3.popup);
+              process.stdout.write(`[INFO] c6b restart3Free: appLen=${p3.appLen} getErr=${JSON.stringify(p3.getErr)} text="${p3.text}" files=${JSON.stringify(p3.files)}\n`);
+              expect(p3.appLen > 20, 'Popup was blank after free-space restart!');
+              if (p3.sawUnreadable) {
+                for (const theme of ['light', 'dark']) {
+                  await r3.popup.eval(`document.documentElement.dataset.theme = '${theme}'`);
+                  await sleep(150);
+                  await shot(r3.popup, `c6b-r3-unreadable-${theme}`);
+                }
+                await r3.popup.click('[data-act=retryInit]');
+                await waitUntil(async () => await r3.popup.eval(`Boolean(document.querySelector('[data-act=armReset]') || document.querySelector('#sf') || document.querySelector('#uf'))`), 10000, 150);
+                if (await r3.popup.eval(`Boolean(document.querySelector('[data-act=armReset]'))`)) {
+                  usedReset = true;
+                  await r3.popup.click('[data-act=armReset]');
+                  await r3.popup.waitForSelector('[data-act=confirmReset]', 5000);
+                  await r3.popup.click('[data-act=confirmReset]');
+                  const resetOk = await waitUntil(async () => await r3.popup.eval(`Boolean(document.querySelector('#sf'))`), 10000, 150);
+                  const afterResetProbe = await probePopup(r3.popup);
+                  process.stdout.write(`[INFO] c6b afterReset: ok=${resetOk} getErr=${JSON.stringify(afterResetProbe.getErr)} text="${afterResetProbe.text}"\n`);
+                  if (resetOk) {
+                    resetResult = 'YES (reached setup)';
+                    await connectViaUi(r3.popup, VW_URL, acctSignOut);
+                    signedInAfter = true;
+                  } else {
+                    resetResult = `NO (text="${afterResetProbe.text}")`;
+                    await shot(r3.popup, 'c6b-r3-reset-failed');
+                  }
+                } else {
+                  recoveredWithRestart = true;
+                }
+              } else {
+                recoveredWithRestart = true;
+              }
+            }
+
+            return `r1(unreadable=${p1.sawUnreadable}, getErr=${JSON.stringify(p1.getErr)}); r2(unreadable=${p2.sawUnreadable}, getErr=${JSON.stringify(p2.getErr)}); recoveredNoRestart=${recoveredNoRestart}; recoveredWithRestart=${recoveredWithRestart}; usedReset=${usedReset}; resetResult=${resetResult}; signedInAfter=${signedInAfter}`;
+          } finally {
+            freeSmallDisk();
+            if (session) await session.stop().catch(() => {});
+            fs.rmSync(profileDir, { recursive: true, force: true });
+          }
+        }, 270000);
       } else {
         // Chrome comparison row: full-disk sign-out empties storage immediately
         await check('c6-chrome-signout-full-disk', 'Chrome: full-disk sign-out removes account and syncCache cleanly', async () => {
@@ -2164,20 +2336,67 @@ async function run() {
         }, { useSmallDisk: false });
       });
 
-      // B6: server accepts and never answers -> measure exact time until saved vault opens
-      await check('b6-dead-session-unlock-hang-time', 'Dead session while locked + server hangs on refresh: measure time until saved vault opens', async () => {
+      // B6: server accepts and never answers -> measure exact time until saved vault opens (both background and visible list)
+      await check('b6-dead-session-unlock-hang-time', 'Dead session while locked + server hangs on refresh: measure bg and visible time until saved vault opens', async () => {
         return await withFreshBrowser(async ({ popup }) => {
           await lockAndDeauth(popup, b6Acct);
           proxy.setConfig({ hangRefresh: true });
-          const t0 = Date.now();
+          // Install in-page timers before clicking Unlock so visible #list time is measured without IPC interference
+          await popup.eval(`(() => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            window.__qaB6 = { t0: 0, uiListMs: null, keySetMs: null };
+            const checkList = () => {
+              if (window.__qaB6.t0 > 0 && window.__qaB6.uiListMs === null) {
+                if (document.querySelector('#list') && document.querySelectorAll('#list .row').length >= 2) {
+                  window.__qaB6.uiListMs = Math.round(performance.now() - window.__qaB6.t0);
+                }
+              }
+            };
+            const obs = new MutationObserver(checkList);
+            obs.observe(document.body, { childList: true, subtree: true });
+            window.__qaB6Timer = setInterval(checkList, 25);
+            window.__qaB6Obs = obs;
+            api.storage.onChanged.addListener((c, a) => {
+              if (a === 'session' && c.userKeyB64 && c.userKeyB64.newValue && window.__qaB6.t0 > 0 && window.__qaB6.keySetMs === null) {
+                window.__qaB6.keySetMs = Math.round(performance.now() - window.__qaB6.t0);
+              }
+            });
+            window.__qaB6KeyTimer = setInterval(async () => {
+              if (window.__qaB6.t0 > 0 && window.__qaB6.keySetMs === null) {
+                try {
+                  const s = await api.storage.session.get('userKeyB64');
+                  if (s.userKeyB64 && window.__qaB6.keySetMs === null) {
+                    window.__qaB6.keySetMs = Math.round(performance.now() - window.__qaB6.t0);
+                  }
+                } catch {}
+              }
+            }, 50);
+          })()`);
           await popup.fill('#mp', b6Acct.password);
+          const t0 = Date.now();
+          await popup.eval('window.__qaB6.t0 = performance.now()');
           await popup.click('#uf button[type=submit]');
-          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 45000, 150);
-          const openMs = Date.now() - t0;
+
+          let bgOpenMs = null;
+          const settled = await waitUntil(async () => {
+            if (bgOpenMs === null) {
+              const st = await getState(popup);
+              if (st?.state?.screen === 'unlocked') bgOpenMs = Date.now() - t0;
+            }
+            const m = await popup.eval('window.__qaB6');
+            return bgOpenMs !== null && m && m.uiListMs !== null;
+          }, 45000, 100);
+          const totalMs = Date.now() - t0;
+          const metrics = await popup.eval(`(() => {
+            clearInterval(window.__qaB6Timer);
+            clearInterval(window.__qaB6KeyTimer);
+            try { window.__qaB6Obs.disconnect(); } catch {}
+            return window.__qaB6;
+          })()`);
           const st = await getState(popup);
-          expect(opened, `Saved vault did not open after hanging refresh (${openMs}ms)`);
+          expect(settled, `Saved vault did not fully appear after hanging refresh (total=${totalMs}ms bgOpenMs=${bgOpenMs} uiListMs=${metrics?.uiListMs} keySetMs=${metrics?.keySetMs})`);
           expect(st?.state?.items?.length === 2, `Expected 2 items, got ${st?.state?.items?.length}`);
-          return `Saved vault opened in ${openMs}ms (${TEST_LABEL}; note=${st?.state?.serverNote?.kind || 'none'})`;
+          return `bgOpenMs=${bgOpenMs}ms; uiListMs=${metrics.uiListMs}ms; keySetMs=${metrics.keySetMs}ms (${TEST_LABEL}; note=${st?.state?.serverNote?.kind || 'none'})`;
         }, { useSmallDisk: false });
       });
 
@@ -2222,7 +2441,7 @@ async function run() {
     }
 
     // -----------------------------------------------------------------------
-    // Group: reset-safety (D1-D2)
+    // Group: reset-safety (D1-D5)
     // -----------------------------------------------------------------------
     if (shouldRun('reset-safety')) {
       const d1Acct = await createOneAccount(app, {
@@ -2235,6 +2454,21 @@ async function run() {
         password: 'QaD2-Master-Password-2026!',
         items: basicItems('D2'),
       });
+      const d3Acct = await createOneAccount(app, {
+        email: `qa.d3.${tag}@example.test`,
+        password: 'QaD3-Master-Password-2026!',
+        items: basicItems('D3'),
+      });
+      const d4Acct = await createOneAccount(app, {
+        email: `qa.d4.${tag}@example.test`,
+        password: 'QaD4-Master-Password-2026!',
+        items: basicItems('D4'),
+      });
+      const d5Acct = await createOneAccount(app, {
+        email: `qa.d5.${tag}@example.test`,
+        password: 'QaD5-Master-Password-2026!',
+        items: basicItems('D5'),
+      });
 
       const getServerCipherIds = async (acct) => {
         const res = await fetchT(`${VW_URL}/api/sync`, { headers: { Authorization: `Bearer ${acct.accessToken}` } });
@@ -2245,6 +2479,38 @@ async function run() {
 
       // Helper to load popup.html with initial getState returning error twice so Reset appears naturally in UI
       const openUnreadableTab = async (session, ownerPage) => {
+        const preloadFn = `function() {
+          const patch = () => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            if (!api || !api.runtime) return false;
+            if (window.__qaFailPatched) return true;
+            window.__qaFailPatched = true;
+            const orig = api.runtime.sendMessage.bind(api.runtime);
+            let fails = 2;
+            const wrapped = function(msg) {
+              window.__qaSendCount = (window.__qaSendCount || 0) + 1;
+              if (msg && msg.type === 'getState' && fails > 0) {
+                fails--;
+                return Promise.resolve({ ok: false, error: 'Simulated read failure' });
+              }
+              return orig(msg);
+            };
+            try { api.runtime.sendMessage = wrapped; }
+            catch { Object.defineProperty(api.runtime, 'sendMessage', { value: wrapped, configurable: true, writable: true }); }
+            return true;
+          };
+          window.__qaPreloadDiag = { href: location.href, hasBrowser: Boolean(globalThis.browser), hasChrome: Boolean(globalThis.chrome), patched: patch() };
+          if (!window.__qaPreloadDiag.patched) {
+            let origBrowser = globalThis.browser;
+            try {
+              Object.defineProperty(globalThis, 'browser', {
+                configurable: true,
+                get() { return origBrowser; },
+                set(v) { origBrowser = v; try { window.__qaPreloadDiag.patched = patch(); } catch {} },
+              });
+            } catch {}
+          }
+        }`;
         if (BROWSER === 'chrome') {
           const cdp = session.cdp;
           const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -2253,19 +2519,7 @@ async function run() {
           await cdp.send('Runtime.enable', {}, sessionId);
           await cdp.send('Emulation.setDeviceMetricsOverride', { width: 400, height: 600, deviceScaleFactor: 1, mobile: false }, sessionId);
           await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
-            source: `(() => {
-              const api = globalThis.browser ?? globalThis.chrome;
-              if (!api || !api.runtime) return;
-              const orig = api.runtime.sendMessage.bind(api.runtime);
-              let fails = 2;
-              api.runtime.sendMessage = function(msg) {
-                if (msg && msg.type === 'getState' && fails > 0) {
-                  fails--;
-                  return Promise.resolve({ ok: false, error: 'Simulated read failure' });
-                }
-                return orig(msg);
-              };
-            })()`,
+            source: `(${preloadFn})()`,
           }, sessionId);
           const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 15000);
           await cdp.send('Page.navigate', { url: `chrome-extension://${session.extId}/popup.html` }, sessionId);
@@ -2274,65 +2528,105 @@ async function run() {
           await p.waitForSelector('[data-act=retryInit]', 10000);
           return p;
         }
-        // Firefox: add preload script on the session BEFORE opening second popup.html tab
-        await session.bidi.send('script.addPreloadScript', {
-          functionDeclaration: `function() {
-            const api = globalThis.browser ?? globalThis.chrome;
-            if (!api || !api.runtime || window.__qaFailGetStateDone) return;
-            window.__qaFailGetStateDone = true;
-            const orig = api.runtime.sendMessage.bind(api.runtime);
-            let fails = 2;
-            api.runtime.sendMessage = function(msg) {
-              if (msg && msg.type === 'getState' && fails > 0 && !location.hash.includes('normal')) {
-                fails--;
-                return Promise.resolve({ ok: false, error: 'Simulated read failure' });
-              }
-              return orig(msg);
-            };
-          }`,
-        });
-        const p = await openExtraExtensionPage(session, ownerPage, 'popup.html');
-        await p.waitForSelector('[data-act=retryInit]', 10000);
-        return p;
+        // Firefox: open a unique qa-probe.html tab first, attach a scoped preload script
+        // to that browsing context, navigate it to popup.html, then remove the preload script.
+        const nonce = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+        const slotPath = `qa-probe.html?slot=${nonce}`;
+        const existing = await session.bidi.send('browsingContext.getTree', {});
+        const known = new Set((existing.contexts || []).map((c) => c.context));
+        const tabId = await ownerPage.eval(
+          `browser.tabs.create({ url: browser.runtime.getURL(${JSON.stringify(slotPath)}), active: true }).then(t => t.id)`,
+        );
+        let found = null;
+        for (let i = 0; i < 80 && !found; i++) {
+          const { contexts } = await session.bidi.send('browsingContext.getTree', {});
+          found = (contexts || []).find(
+            (c) => !known.has(c.context) && c.url && c.url.includes(slotPath),
+          );
+          if (!found) await sleep(100);
+        }
+        expect(Boolean(found), `Firefox slot tab not found: ${slotPath}`);
+        try {
+          await session.bidi.send('browsingContext.setViewport', {
+            context: found.context,
+            viewport: { width: 400, height: 600 },
+          });
+        } catch {}
+        let scriptId = null;
+        try {
+          const added = await session.bidi.send('script.addPreloadScript', {
+            functionDeclaration: preloadFn,
+            contexts: [found.context],
+          });
+          scriptId = added?.script || null;
+          await ownerPage.eval(
+            `browser.tabs.update(${tabId}, { url: browser.runtime.getURL('popup.html') })`,
+          );
+          const p = wrapFirefoxContext(session, found.context, tabId);
+          const ok = await waitUntil(
+            async () => await p.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`).catch(() => false),
+            10000,
+            150,
+          );
+          if (!ok) {
+            const diag = await p.eval(`({
+              href: location.href,
+              preload: window.__qaPreloadDiag || null,
+              sendCount: window.__qaSendCount || 0,
+              body: (document.body?.innerText || '').slice(0, 220),
+            })`).catch((e) => ({ err: String(e) }));
+            throw new Error(`Firefox unreadable tab missing retryInit; diag=${JSON.stringify(diag)}`);
+          }
+          return p;
+        } finally {
+          if (scriptId) {
+            await session.bidi.send('script.removePreloadScript', { script: scriptId }).catch(() => {});
+          }
+        }
       };
 
       // D1: Reset while a sync is running -> old data must NOT come back, new sign-in works, server vault untouched
       await check('d1-reset-during-sync', 'Reset while sync is running: old data does not return, new sign-in works, server untouched', async () => {
         const beforeIds = await getServerCipherIds(d1Acct);
         return await withFreshBrowser(async ({ session, popup: tabA }) => {
-          await connectViaUi(tabA, proxy.url, d1Acct, '4h');
-          const tabB = await openUnreadableTab(session, tabA);
-          await tabB.click('[data-act=retryInit]');
-          await tabB.waitForSelector('[data-act=armReset]', 10000);
+          try {
+            await connectViaUi(tabA, proxy.url, d1Acct, '4h');
+            const tabB = await openUnreadableTab(session, tabA);
+            await tabB.click('[data-act=retryInit]');
+            await tabB.waitForSelector('[data-act=armReset]', 10000);
 
-          // Start a slow sync in Tab A (delayed 5s in FaultProxy)
-          const mark = proxy.mark();
-          proxy.setConfig({ delaySyncMs: 5000 });
-          await tabA.click('.foot [data-act=sync]');
-          const syncInFlight = await waitUntil(async () => {
-            return proxy.requestsSince(mark).some((r) => r.path === '/api/sync');
-          }, 10000, 100);
-          expect(syncInFlight, 'Sync did not hit proxy before Reset');
+            // Start a slow sync in Tab A (delayed 5s in FaultProxy)
+            const mark = proxy.mark();
+            proxy.setConfig({ delaySyncMs: 5000 });
+            await tabA.click('.foot [data-act=sync]');
+            const syncInFlight = await waitUntil(async () => {
+              return proxy.requestsSince(mark).some((r) => r.path === '/api/sync');
+            }, 10000, 100);
+            expect(syncInFlight, 'Sync did not hit proxy before Reset');
 
-          // Reset in Tab B while sync is still running
-          await tabB.click('[data-act=armReset]');
-          await tabB.waitForSelector('[data-act=confirmReset]', 5000);
-          await tabB.click('[data-act=confirmReset]');
-          await tabB.waitForSelector('#sf', 10000);
+            // Reset in Tab B while sync is still running
+            await tabB.click('[data-act=armReset]');
+            await tabB.waitForSelector('[data-act=confirmReset]', 5000);
+            await tabB.click('[data-act=confirmReset]');
+            await tabB.waitForSelector('#sf', 10000);
 
-          // Wait until delayed sync finishes and settles
-          await sleep(6000);
-          const loc = await getLocal(tabB, ['account', 'syncCache']);
-          const sess = await getSession(tabB, ['userKeyB64']);
-          expect(!loc.account && !loc.syncCache, `Old data came back after sync finished! keys=${JSON.stringify(Object.keys(loc))}`);
-          expect(!sess.userKeyB64, 'Session key came back after Reset during sync!');
+            // Wait until delayed sync finishes and settles
+            await sleep(6000);
+            const loc = await getLocal(tabB, ['account', 'syncCache', 'epoch']);
+            const sess = await getSession(tabB, ['userKeyB64']);
+            process.stdout.write(`[INFO] d1 afterDelayedSync: localKeys=${JSON.stringify(Object.keys(loc))} epoch=${loc.epoch} hasKey=${Boolean(sess.userKeyB64)}\n`);
+            expect(!loc.account && !loc.syncCache, `Old data came back after sync finished! keys=${JSON.stringify(Object.keys(loc))}`);
+            expect(!sess.userKeyB64, 'Session key came back after Reset during sync!');
 
-          // New sign-in works cleanly
-          proxy.reset();
-          await connectViaUi(tabB, proxy.url, d1Acct, '4h');
-          const afterIds = await getServerCipherIds(d1Acct);
-          expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
-          return `Reset mid-sync stayed clean, new sign-in worked, server vault untouched (${afterIds.length} items)`;
+            // New sign-in works cleanly
+            proxy.reset();
+            await connectViaUi(tabB, proxy.url, d1Acct, '4h');
+            const afterIds = await getServerCipherIds(d1Acct);
+            expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
+            return `Reset mid-sync stayed clean, new sign-in worked, server vault untouched (${afterIds.length} items)`;
+          } finally {
+            proxy.reset();
+          }
         }, { useSmallDisk: false });
       }, 150000);
 
@@ -2368,6 +2662,115 @@ async function run() {
           expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
           return `Reset after unfinished sign-out cleared all local keys, new sign-in worked, server untouched (${afterIds.length} items)`;
         });
+      }, 150000);
+
+      // D3: Reset while a sign-in is running (MUST FAIL on eb8d071 because epoch 0 === 0 writes account back!)
+      await check('d3-reset-during-signin', 'Reset while sign-in is running: in-flight sign-in must not bring account back', async () => {
+        const beforeIds = await getServerCipherIds(d3Acct);
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          try {
+            // Prepare Tab B already armed at Confirm Reset before starting delayed sign-in
+            const tabB = await openUnreadableTab(session, tabA);
+            await tabB.click('[data-act=retryInit]');
+            await tabB.waitForSelector('[data-act=armReset]', 10000);
+            await tabB.click('[data-act=armReset]');
+            await tabB.waitForSelector('[data-act=confirmReset]', 5000);
+
+            // Start sign-in in Tab A with token response delayed 5s
+            await tabA.waitForSelector('#sf', 10000);
+            await tabA.fill('#srv', proxy.url);
+            await tabA.fill('#em', d3Acct.email);
+            await tabA.fill('#mp', d3Acct.password);
+            const mark = proxy.mark();
+            proxy.setConfig({ delayTokenResponseMs: 5000 });
+            await tabA.click('#sf button[type=submit]');
+            const tokenInFlight = await waitUntil(async () => {
+              return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
+            }, 15000, 50);
+            expect(tokenInFlight, 'Sign-in token request did not reach Vaultwarden with 200');
+
+            // Reset in Tab B while Tab A's sign-in is still in flight
+            await tabB.click('[data-act=confirmReset]');
+            await tabB.waitForSelector('#sf', 10000);
+            const postResetLoc = await getLocal(tabB, ['account', 'syncCache', 'epoch']);
+            const postResetSess = await getSession(tabB, ['userKeyB64']);
+            process.stdout.write(`[INFO] d3 rightAfterReset: localKeys=${JSON.stringify(Object.keys(postResetLoc))} epoch=${postResetLoc.epoch} hasKey=${Boolean(postResetSess.userKeyB64)}\n`);
+
+            // Wait for the delayed sign-in reply to arrive and settle
+            await sleep(6500);
+            const loc = await getLocal(tabB, ['account', 'syncCache', 'epoch']);
+            const sess = await getSession(tabB, ['userKeyB64']);
+            process.stdout.write(`[INFO] d3 afterDelayedSignIn: localKeys=${JSON.stringify(Object.keys(loc))} accountEmail=${loc.account?.email || 'none'} epoch=${loc.epoch} hasKey=${Boolean(sess.userKeyB64)}\n`);
+            expect(!loc.account && !loc.syncCache, `In-flight sign-in brought account back after Reset! email=${loc.account?.email} keys=${JSON.stringify(Object.keys(loc))}`);
+            expect(!sess.userKeyB64, 'In-flight sign-in brought userKeyB64 back after Reset!');
+
+            // Fresh sign-in works cleanly and server vault untouched
+            proxy.reset();
+            await connectViaUi(tabB, proxy.url, d3Acct, '4h');
+            const afterIds = await getServerCipherIds(d3Acct);
+            expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
+            return `Reset mid-sign-in stayed empty (${TEST_LABEL}), fresh sign-in worked, server vault untouched (${afterIds.length} items)`;
+          } finally {
+            proxy.reset();
+          }
+        }, { useSmallDisk: false });
+      }, 150000);
+
+      // D4: Reset twice in a row -> stays clean, new sign-in works, server untouched
+      await check('d4-reset-twice', 'Reset twice in a row: stays empty, new sign-in works, server untouched', async () => {
+        const beforeIds = await getServerCipherIds(d4Acct);
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, d4Acct, '4h');
+          for (let i = 1; i <= 2; i++) {
+            const tabB = await openUnreadableTab(session, tabA);
+            await tabB.click('[data-act=retryInit]');
+            await tabB.waitForSelector('[data-act=armReset]', 10000);
+            await tabB.click('[data-act=armReset]');
+            await tabB.waitForSelector('[data-act=confirmReset]', 5000);
+            await tabB.click('[data-act=confirmReset]');
+            await tabB.waitForSelector('#sf', 10000);
+            const loc = await getLocal(tabB, ['account', 'syncCache', 'signingOut']);
+            const sess = await getSession(tabB, ['userKeyB64']);
+            expect(!loc.account && !loc.syncCache && !loc.signingOut && !sess.userKeyB64, `Data remained after Reset #${i}`);
+          }
+          await tabA.eval('location.reload()');
+          await tabA.waitForSelector('#sf', 10000);
+          await connectViaUi(tabA, proxy.url, d4Acct, '4h');
+          const afterIds = await getServerCipherIds(d4Acct);
+          expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
+          return `Reset twice in a row stayed empty, new sign-in worked, server untouched (${afterIds.length} items)`;
+        }, { useSmallDisk: false });
+      }, 150000);
+
+      // D5: Reset with a second normal tab open -> other tab does not restore old data, new sign-in works
+      await check('d5-reset-with-second-tab', 'Reset with second open tab: storage stays empty, other tab sees setup, server untouched', async () => {
+        const beforeIds = await getServerCipherIds(d5Acct);
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, d5Acct, '4h');
+          const tabC = await openExtraExtensionPage(session, tabA, 'popup.html');
+          await tabC.waitForSelector('#list', 10000);
+
+          const tabB = await openUnreadableTab(session, tabA);
+          await tabB.click('[data-act=retryInit]');
+          await tabB.waitForSelector('[data-act=armReset]', 10000);
+          await tabB.click('[data-act=armReset]');
+          await tabB.waitForSelector('[data-act=confirmReset]', 5000);
+          await tabB.click('[data-act=confirmReset]');
+          await tabB.waitForSelector('#sf', 10000);
+          await sleep(1000);
+
+          // Check state across tabs without letting the old open tab resurrect data
+          const stC = await getState(tabC);
+          const loc = await getLocal(tabB, ['account', 'syncCache']);
+          const sess = await getSession(tabB, ['userKeyB64']);
+          expect(!loc.account && !loc.syncCache && !sess.userKeyB64, `Data remained after Reset with 2nd tab open: local=${JSON.stringify(Object.keys(loc))} hasKey=${Boolean(sess.userKeyB64)}`);
+          expect(stC?.state?.screen === 'setup', `Second tab getState did not show setup; got ${stC?.state?.screen}`);
+
+          await connectViaUi(tabB, proxy.url, d5Acct, '4h');
+          const afterIds = await getServerCipherIds(d5Acct);
+          expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
+          return `Reset with 2nd tab open cleared storage, 2nd tab saw setup, new sign-in worked, server untouched (${afterIds.length} items)`;
+        }, { useSmallDisk: false });
       }, 150000);
     }
 

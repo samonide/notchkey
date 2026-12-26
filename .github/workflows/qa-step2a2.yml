@@ -13,7 +13,7 @@ on:
       group:
         type: choice
         description: QA group for a debug run
-        options: [all, step1, refusals, interactions, limits]
+        options: [all, step1, refusals, interactions, limits, step2a2]
         default: all
 
 permissions:
@@ -212,7 +212,7 @@ jobs:
   qa-step2a2:
     runs-on: ubuntu-24.04
     needs: check
-    if: ${{ github.event_name == 'push' || inputs.group == 'all' }}
+    if: ${{ github.event_name == 'push' || inputs.group == 'all' || inputs.group == 'step2a2' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -258,11 +258,17 @@ jobs:
           docker ps -a || true
           docker logs vw-qa-2a2 || true
           exit 1
+      - name: Mount small 300 MB tmpfs disk for full-disk QA
+        if: ${{ github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser }}
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
       - name: Run step 2a2 QA checks (${{ matrix.browser }})
         if: ${{ github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser }}
         env:
           QA_CONTAINER_NAME: vw-qa-2a2
           VAULTWARDEN_URL: http://127.0.0.1:18080
+          SMALL_DISK: /mnt/small
         run: node scripts/qa-step2a2.mjs --browser ${{ matrix.browser }} --screenshots qa-evidence/screenshots/${{ matrix.browser }} --report qa-evidence/report-${{ matrix.browser }}.json
       - name: Upload step 2a2 QA evidence (${{ matrix.browser }})
         if: ${{ always() && (github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser) }}

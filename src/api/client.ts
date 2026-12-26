@@ -1,3 +1,5 @@
+import { bytesToBase64, utf8ToBytes } from '../crypto/bytes.js';
+import { validateKdfParams } from '../crypto/kdf.js';
 import type { KdfParams } from '../types/vault.js';
 
 const CLIENT_VERSION = '2026.6.0';
@@ -33,7 +35,6 @@ export interface TokenResult {
   accessToken: string;
   refreshToken: string | null;
   wrappedUserKey: string;
-  kdf: KdfParams;
 }
 
 export interface SyncResponse {
@@ -44,48 +45,66 @@ export interface SyncResponse {
   ciphers?: unknown[];
 }
 
+export async function parseJsonOrNetworkError(res: Response): Promise<Record<string, unknown>> {
+  const ct = res.headers.get('content-type') || '';
+  const text = await res.text();
+  if (ct && !/json/i.test(ct)) {
+    throw new NetworkError('Unexpected response from server. Check your network or VPN.');
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Not a JSON object');
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    throw new NetworkError('Unexpected response from server. Check your network or VPN.');
+  }
+}
+
 function parseKdfResponse(data: Record<string, unknown>): KdfParams {
   const nested =
     data.kdfSettings && typeof data.kdfSettings === 'object'
       ? (data.kdfSettings as Record<string, unknown>)
       : null;
 
-  const kdf = Number(nested?.kdfType ?? data.kdf ?? data.Kdf ?? 0);
-  const iterations = Number(
-    nested?.iterations ?? data.kdfIterations ?? data.KdfIterations ?? 600000,
-  );
+  const kdf = nested?.kdfType ?? data.kdf ?? data.Kdf;
+  const iterations = nested?.iterations ?? data.kdfIterations ?? data.KdfIterations;
+  const memory = nested?.memory ?? data.kdfMemory ?? data.KdfMemory;
+  const parallelism = nested?.parallelism ?? data.kdfParallelism ?? data.KdfParallelism;
 
-  if (kdf === 1) {
-    const memory = Number(nested?.memory ?? data.kdfMemory ?? data.KdfMemory ?? 64);
-    const parallelism = Number(
-      nested?.parallelism ?? data.kdfParallelism ?? data.KdfParallelism ?? 4,
-    );
-    return { kdf: 1, iterations, memory, parallelism };
-  }
-  return { kdf: 0, iterations };
+  return validateKdfParams({ kdf, iterations, memory, parallelism });
 }
 
-async function safeFetch(url: string, init: RequestInit): Promise<Response> {
+async function safeFetch(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
   try {
-    return await fetch(url, init);
+    return await fetchImpl(url, init);
   } catch (err) {
     throw new NetworkError(err instanceof Error ? err.message : 'Server unreachable');
   }
 }
 
-export async function fetchPrelogin(serverUrl: string, email: string): Promise<KdfParams> {
+export async function fetchPrelogin(
+  serverUrl: string,
+  email: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<KdfParams> {
   const body = JSON.stringify({ email: email.trim().toLowerCase() });
   const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
 
   // Vaultwarden 1.38+ / V2 endpoint, with fallback to legacy /identity/accounts/prelogin
-  let res = await safeFetch(`${serverUrl}/identity/accounts/prelogin/password`, {
+  let res = await safeFetch(fetchImpl, `${serverUrl}/identity/accounts/prelogin/password`, {
     method: 'POST',
     headers,
     body,
   });
 
   if (res.status === 404 || res.status === 405) {
-    res = await safeFetch(`${serverUrl}/identity/accounts/prelogin`, {
+    res = await safeFetch(fetchImpl, `${serverUrl}/identity/accounts/prelogin`, {
       method: 'POST',
       headers,
       body,
@@ -96,20 +115,24 @@ export async function fetchPrelogin(serverUrl: string, email: string): Promise<K
     throw new NetworkError(`Server returned ${res.status}`);
   }
 
-  const data = (await res.json()) as Record<string, unknown>;
+  const data = await parseJsonOrNetworkError(res);
   return parseKdfResponse(data);
 }
 
-export async function requestPasswordToken(opts: {
-  serverUrl: string;
-  email: string;
-  passwordHash: string;
-  deviceId: string;
-  twoFactorCode?: string;
-}): Promise<TokenResult> {
+export async function requestPasswordToken(
+  opts: {
+    serverUrl: string;
+    email: string;
+    passwordHash: string;
+    deviceId: string;
+    twoFactorCode?: string;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<TokenResult> {
+  const normalizedEmail = opts.email.trim().toLowerCase();
   const form = new URLSearchParams({
     grant_type: 'password',
-    username: opts.email.trim().toLowerCase(),
+    username: normalizedEmail,
     password: opts.passwordHash,
     scope: SCOPE,
     client_id: 'browser',
@@ -124,30 +147,31 @@ export async function requestPasswordToken(opts: {
     form.set('twoFactorRemember', '0');
   }
 
-  const res = await safeFetch(`${opts.serverUrl}/identity/connect/token`, {
+  const res = await safeFetch(fetchImpl, `${opts.serverUrl}/identity/connect/token`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
       Accept: 'application/json',
       'Bitwarden-Client-Version': CLIENT_VERSION,
-      'Auth-Email': btoa(opts.email.trim().toLowerCase()),
+      'Auth-Email': bytesToBase64(utf8ToBytes(normalizedEmail)),
     },
     body: form.toString(),
   });
 
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  // Always parse JSON strictly; captive portal / proxy HTML pages become NetworkError, never AuthError.
+  const data = await parseJsonOrNetworkError(res);
 
   if (!res.ok) {
-    // Check for 2FA challenge
     const providersRaw = data.TwoFactorProviders ?? data.twoFactorProviders;
     if (Array.isArray(providersRaw) && providersRaw.length > 0) {
       throw new TwoFactorRequiredError(providersRaw.map(String));
     }
-    const errDesc = String(data.error_description ?? data.error ?? '');
+    const errCode = typeof data.error === 'string' ? data.error : '';
+    const errDesc = typeof data.error_description === 'string' ? data.error_description : '';
     if (/two.?factor|invalid.*token|verification/i.test(errDesc) && opts.twoFactorCode) {
       throw new AuthError('That code did not work. Try the current 6-digit code.');
     }
-    if (res.status === 400 || res.status === 401) {
+    if ((res.status === 400 || res.status === 401) && (errCode || errDesc)) {
       throw new AuthError('Email or master password is wrong.');
     }
     throw new NetworkError(`Sign-in failed (${res.status})`);
@@ -165,28 +189,30 @@ export async function requestPasswordToken(opts: {
   );
 
   if (!accessToken || !wrappedUserKey) {
-    throw new AuthError('Server response did not include vault keys.');
+    throw new NetworkError('Server response did not include vault keys.');
   }
 
   return {
     accessToken,
     refreshToken,
     wrappedUserKey,
-    kdf: parseKdfResponse(data),
   };
 }
 
-export async function refreshAccessToken(opts: {
-  serverUrl: string;
-  refreshToken: string;
-}): Promise<{ accessToken: string; refreshToken: string | null }> {
+export async function refreshAccessToken(
+  opts: {
+    serverUrl: string;
+    refreshToken: string;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ accessToken: string; refreshToken: string | null }> {
   const form = new URLSearchParams({
     grant_type: 'refresh_token',
     client_id: 'browser',
     refresh_token: opts.refreshToken,
   });
 
-  const res = await safeFetch(`${opts.serverUrl}/identity/connect/token`, {
+  const res = await safeFetch(fetchImpl, `${opts.serverUrl}/identity/connect/token`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
@@ -196,6 +222,8 @@ export async function refreshAccessToken(opts: {
     body: form.toString(),
   });
 
+  const data = await parseJsonOrNetworkError(res);
+
   if (res.status === 400 || res.status === 401) {
     throw new SessionEndedError('Server rejected refresh token');
   }
@@ -203,7 +231,6 @@ export async function refreshAccessToken(opts: {
     throw new NetworkError(`Refresh failed (${res.status})`);
   }
 
-  const data = (await res.json()) as Record<string, unknown>;
   const accessToken = String(data.access_token ?? '');
   if (!accessToken) {
     throw new SessionEndedError('Refresh returned no access token');
@@ -214,8 +241,12 @@ export async function refreshAccessToken(opts: {
   };
 }
 
-export async function fetchSync(serverUrl: string, accessToken: string): Promise<SyncResponse> {
-  const res = await safeFetch(`${serverUrl}/api/sync`, {
+export async function fetchSync(
+  serverUrl: string,
+  accessToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SyncResponse> {
+  const res = await safeFetch(fetchImpl, `${serverUrl}/api/sync`, {
     method: 'GET',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -230,5 +261,5 @@ export async function fetchSync(serverUrl: string, accessToken: string): Promise
     throw new NetworkError(`Sync failed (${res.status})`);
   }
 
-  return (await res.json()) as SyncResponse;
+  return (await parseJsonOrNetworkError(res)) as unknown as SyncResponse;
 }

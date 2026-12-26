@@ -113,7 +113,12 @@ function buildManifest(target) {
   if (target === 'chrome') {
     return {
       ...base,
-      optional_host_permissions: ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*'],
+      optional_host_permissions: [
+        'https://*/*',
+        'http://localhost/*',
+        'http://127.0.0.1/*',
+        'http://[::1]/*',
+      ],
       background: {
         service_worker: 'background.js',
         type: 'module',
@@ -123,7 +128,12 @@ function buildManifest(target) {
 
   return {
     ...base,
-    optional_permissions: ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*'],
+    optional_permissions: [
+      'https://*/*',
+      'http://localhost/*',
+      'http://127.0.0.1/*',
+      'http://[::1]/*',
+    ],
     background: {
       scripts: ['background.js'],
       type: 'module',

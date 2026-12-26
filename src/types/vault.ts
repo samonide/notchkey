@@ -27,7 +27,6 @@ export interface StoredAccount {
   kdf: KdfParams;
   wrappedUserKey: string;
   deviceId: string;
-  accessToken: string | null;
   refreshToken: string | null;
 }
 

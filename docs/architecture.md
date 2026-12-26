@@ -27,8 +27,8 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 | Storage area | Stored data | Plaintext vault data? |
 | --- | --- | --- |
-| `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `lockAt`, `stayDuration` | No (key only; cleared on lock, timeout, or browser restart) |
-| `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, tokens), `syncCache` (raw encrypted ciphers + `syncedAt`), `prefs` (`stayDuration`, `theme`), `lockReason` | No (all vault items remain encrypted as received from the server) |
+| `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `accessToken`, `lockAt`, `stayDuration` | No (key and access token only; cleared on lock, timeout, or browser restart) |
+| `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, `refreshToken`), `syncCache` (raw encrypted ciphers + `syncedAt`), `prefs` (`stayDuration`, `theme`), `lockReason`, `stateEpoch` | No (all vault items remain encrypted as received from the server) |
 | Never stored | Master password, decrypted passwords, decrypted vault items | Never written to disk, logs, or sent to any server (only the PBKDF2 login hash goes to your server) |
 
 Content scripts and web pages cannot access `storage.session` (`TRUSTED_CONTEXTS`) and messages from tabs (`sender.tab`) are rejected by the background worker.

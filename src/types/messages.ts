@@ -18,6 +18,7 @@ export interface PopupStateSnapshot {
   syncedAt: number | null;
   offline: boolean;
   syncing: boolean;
+  keyRotationWarning?: boolean;
   theme: ThemeMode | null;
   items: VaultItemSummary[];
 }

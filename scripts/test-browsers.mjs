@@ -68,7 +68,9 @@ function checkShippedManifests() {
   assert(!cm.host_permissions, 'Chrome manifest must not declare broad host_permissions');
   assert(!fm.host_permissions, 'Firefox manifest must not declare broad host_permissions');
   assert(Array.isArray(cm.optional_host_permissions), 'Chrome must use optional_host_permissions');
+  assert(cm.optional_host_permissions.includes('http://[::1]/*'), 'Chrome must allow http://[::1]/*');
   assert(Array.isArray(fm.optional_permissions), 'Firefox must use optional_permissions');
+  assert(fm.optional_permissions.includes('http://[::1]/*'), 'Firefox must allow http://[::1]/*');
   console.log('  [ok] Shipped manifests use per-server optional host permissions');
 }
 
@@ -99,7 +101,7 @@ async function startMockServer() {
   {
     const email = 'v2user@example.test';
     const password = 'Correct-V2-Password!';
-    const kdf = { kdf: 0, iterations: 1000 };
+    const kdf = { kdf: 0, iterations: 5000 };
     const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
     const stretched = await cryptoHelper.stretchMasterKey(mk);
     const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
@@ -249,7 +251,7 @@ async function startMockServer() {
   {
     const email = 'email2fa@example.test';
     const password = 'Email2FA-Password!';
-    const kdf = { kdf: 0, iterations: 1000 };
+    const kdf = { kdf: 0, iterations: 5000 };
     const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
     const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
     accounts.set(email, {
@@ -289,7 +291,7 @@ async function startMockServer() {
     if (req.url === '/identity/accounts/prelogin/password' && req.method === 'POST') {
       const { email } = JSON.parse(bodyText);
       const acct = accounts.get(String(email).toLowerCase());
-      const kdf = acct?.kdf ?? { kdf: 0, iterations: 1000 };
+      const kdf = acct?.kdf ?? { kdf: 0, iterations: 5000 };
       return json(200, {
         kdf: kdf.kdf,
         kdfIterations: kdf.iterations,
@@ -858,6 +860,7 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
         localHasPlainName: localStr.includes('Acme Cloud'),
         localHasPlainSecret: localStr.includes('Acme-Secret-99'),
         localHasMasterPw: localStr.includes('Correct-V2-Password!'),
+        localHasAccessToken: Boolean(local.account && 'accessToken' in local.account),
         sessHasMasterPw: sessStr.includes('Correct-V2-Password!'),
         sessHasKey: typeof sess.userKeyB64 === 'string' && sess.userKeyB64.length > 40,
       };
@@ -865,6 +868,7 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     assert(!storageCheck.localHasPlainName, 'Plaintext item name leaked to storage.local');
     assert(!storageCheck.localHasPlainSecret, 'Plaintext secret leaked to storage.local');
     assert(!storageCheck.localHasMasterPw, 'Master password leaked to storage.local');
+    assert(!storageCheck.localHasAccessToken, 'accessToken must not be stored in storage.local (M2)');
     assert(!storageCheck.sessHasMasterPw, 'Master password leaked to storage.session');
     assert(storageCheck.sessHasKey, 'Session key missing from storage.session');
     console.log(`  [ok] ${browserName}: storage.local has zero plaintext; key only in storage.session`);
@@ -959,7 +963,41 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     assert(argonText.includes('Argon Mail'), `Missing decrypted V1 Argon2id item; got: ${argonText}`);
     console.log(`  [ok] ${browserName}: V1 + Argon2id account connects, syncs, and decrypts`);
 
-    // 11. Browser restart clears storage.session and shows restart lock reason
+    // 11. H3 race test: slow sync + signOut mid-sync + background stop/wake must not restore account/vault
+    mock.state.syncDelayMs = 900;
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      api.runtime.sendMessage({ type: 'sync' }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 80));
+      await api.runtime.sendMessage({ type: 'signOut' });
+    })()`);
+    await sleep(1100);
+    mock.state.syncDelayMs = 0;
+    if (inst.stopServiceWorker) {
+      await inst.stopServiceWorker();
+    }
+    const afterRace = await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      const local = await api.storage.local.get(['account', 'syncCache']);
+      return { hasAccount: Boolean(local.account), hasSyncCache: Boolean(local.syncCache) };
+    })()`);
+    assert(!afterRace.hasAccount, 'H3: stale sync restored account after signOut');
+    assert(!afterRace.hasSyncCache, 'H3: stale sync wrote syncCache after signOut');
+    console.log(`  [ok] ${browserName}: H3 stale sync after signOut + bg stop does not write back`);
+
+    // Reconnect V1 + Argon2id briefly so we can test browser restart clears session
+    await popup.close();
+    popup = await inst.openPopup();
+    await waitForSelector(popup.evalJs, '#sf');
+    await popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'v1argon@example.test';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '[data-item-id="argon-item-1"]');
+
+    // 12. Browser restart clears storage.session and shows restart lock reason
     await popup.close();
     await inst.stop();
     inst = await launchFn(extCopy, profileDir);

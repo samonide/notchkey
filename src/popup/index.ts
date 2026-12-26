@@ -246,6 +246,10 @@ function renderUnlocked(st: PopupStateSnapshot): string {
     ? `<div class="note" role="status">${icon('cloud-off')}<p><b>Can’t reach ${esc(st.serverHost || '')}</b>Your logins still work.${st.syncedAt ? ` Last synced ${formatSyncClock(st.syncedAt)}.` : ''}</p><button type="button" class="btn" data-act="sync">Try again</button></div>`
     : '';
 
+  const keyBanner = st.keyRotationWarning
+    ? `<div class="note" role="status">${icon('alert-triangle')}<p><b>Server key changed</b>Kept your verified local key. Lock and unlock again to update it.</p></div>`
+    : '';
+
   const body =
     count === 0
       ? `<div class="empty">
@@ -268,6 +272,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
     ${plateEdge('', 400, { own: true })}
   </section>
   ${offlineBanner}
+  ${keyBanner}
   <div class="scroll under" id="list">${body}</div>
   ${renderFooter(st)}`;
 }

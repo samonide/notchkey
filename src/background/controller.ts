@@ -408,7 +408,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       gone = false;
     }
 
-    await saveOrRemember({ epoch: nextEpoch });
+    await saveOrRemember({ epoch: nextEpoch, ...(!gone && { signingOut: true }) });
     if (!gone) {
       return { ok: false, error: 'Could not clear saved data on this computer.' };
     }

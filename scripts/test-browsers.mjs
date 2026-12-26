@@ -2621,6 +2621,51 @@ function fillDisk(file) {
   }
 }
 
+// Test the unreadable-data recovery and two-step reset screen in a test copy of the extension.
+async function runRecoveryScreenSuite(browserName, launchFn, extCopy) {
+  console.log(`\nRunning ${browserName} recovery screen checks...`);
+  const brokenCopy = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-broken-${browserName}-`));
+  fs.cpSync(extCopy, brokenCopy, { recursive: true });
+  const popupJsPath = path.join(brokenCopy, 'popup.js');
+  const patch =
+    `(() => { const a = globalThis.browser ?? globalThis.chrome; const o = a.runtime.sendMessage.bind(a.runtime); let n = 2; a.runtime.sendMessage = (m) => (m?.type === 'getState' && n-- > 0 ? Promise.resolve(undefined) : o(m)); })();\n`;
+  fs.writeFileSync(popupJsPath, patch + fs.readFileSync(popupJsPath, 'utf8'));
+
+  const inst = await launchFn(brokenCopy);
+  try {
+    const popup = await inst.openPopup();
+    const click = (act) => popup.evalJs(`document.querySelector('[data-act="${act}"]')?.click()`);
+    const shot = async (name) => {
+      if (browserName !== 'chrome') return;
+      for (const theme of ['light', 'dark']) {
+        await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+        await sleep(60);
+        await popup.screenshot(`${name}-${theme}`);
+      }
+      await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
+    };
+
+    await waitForSelector(popup.evalJs, '[data-act="retryInit"]');
+    const firstText = await popup.evalJs(`document.getElementById('app').innerText`);
+    assert(firstText.includes('notchkey can’t read its saved data'), `missing heading: ${firstText}`);
+    assert(firstText.includes('Free up some disk space, then restart your browser.'), `missing hint: ${firstText}`);
+    await shot('24-unreadable');
+
+    await click('retryInit');
+    await waitForSelector(popup.evalJs, '[data-act="armReset"]');
+    await click('armReset');
+    await waitForSelector(popup.evalJs, '[data-act="confirmReset"]');
+    await shot('25-unreadable-reset');
+
+    await click('confirmReset');
+    await waitForSelector(popup.evalJs, '#sf');
+    console.log(`  [ok] ${browserName}: recovery screen -> Try again -> Reset -> confirm -> Setup`);
+  } finally {
+    await inst.close().catch(() => {});
+    fs.rmSync(brokenCopy, { recursive: true, force: true });
+  }
+}
+
 // Every suite runs, so one run shows all failures
 async function runSuites(...suites) {
   const errors = [];
@@ -2643,6 +2688,7 @@ try {
       () => runInterruptionSuite(...run),
       () => runLargeVaultSuite(...run),
       () => runFullDiskSuite(...run),
+      () => runRecoveryScreenSuite('chrome', launchChrome, chromeExtCopy),
     );
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {

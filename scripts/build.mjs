@@ -121,7 +121,8 @@ function buildManifest(target) {
         '32': 'icons/icon-32.png',
       },
     },
-    permissions: ['storage', 'alarms'],
+    // unlimitedStorage: Chrome stops an extension at 10 MB without it. No warning at install.
+    permissions: ['storage', 'unlimitedStorage', 'alarms'],
     content_security_policy: {
       extension_pages: "script-src 'self'; object-src 'self';",
     },

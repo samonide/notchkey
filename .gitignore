@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+*.log
+.env
+.env.*
+*.pem
+*.key
+# vault exports and browser profiles must never be committed
+*.vault.json
+*export*.json
+*export*.csv
+profiles/
+.DS_Store

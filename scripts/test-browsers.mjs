@@ -362,6 +362,7 @@ async function startMockServer() {
   const state = {
     offline: false,
     revokeSession: false,
+    disabled: false,
     syncDelayMs: 0,
     tokens: new Map(),
     tokenCalls: 0,
@@ -452,6 +453,7 @@ async function startMockServer() {
         if (state.revokeSession) {
           return json(400, { error: 'invalid_grant' });
         }
+        if (state.disabled) return json(400, vwError('This user has been disabled'));
         const rt = params.get('refresh_token');
         const email = state.tokens.get(rt);
         if (!email) return json(400, { error: 'invalid_grant' });
@@ -466,6 +468,7 @@ async function startMockServer() {
       if (!acct || acct.loginHash !== pwHash) {
         return json(400, vwError('Username or password is incorrect. Try again'));
       }
+      if (state.disabled) return json(400, vwError('This user has been disabled'));
       if (state.refuse) return json(400, vwError(state.refuse));
       // Like the real server: V2 accounts need a client of at least 2026.10.1
       const [year, month, patch] = req.headers['bitwarden-client-version'].split('.').map(Number);
@@ -528,7 +531,7 @@ async function startMockServer() {
     if (req.url === '/api/sync' && req.method === 'GET') {
       if (state.syncStatus) return json(state.syncStatus, {});
       if (state.syncDelayMs > 0) await sleep(state.syncDelayMs);
-      if (state.revokeSession) {
+      if (state.revokeSession || state.disabled) {
         return json(401, vwError('Unauthorized'));
       }
       const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
@@ -1980,7 +1983,7 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
         el.dispatchEvent(new Event('change', { bubbles: true }));
       }`);
 
-    await check('late "Stay unlocked" reply after leaving Settings: ignored, new time already shown', async () => {
+    await check('late "Stay unlocked" reply after leaving Settings: new time shown, list left alone', async () => {
       await submitSetup();
       await waitForSelector(popup.evalJs, item);
       const before = await text('.foot [data-act=lock]');
@@ -1990,12 +1993,12 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await choose('stay', '7d');
       await click('back');
       await waitForSelector(popup.evalJs, item);
-      const label = await text('.foot [data-act=lock]');
-      assert(label !== before, `Home still says ${label}`);
       await popup.evalJs(`globalThis.__row = document.querySelector('${item}'); true`);
       await waitUntil(async () => popup.evalJs('globalThis.__letGo.length > 0'), 'the held reply');
       assert((await letGo()) === 1, 'no reply was held');
       assert(await popup.evalJs('globalThis.__row.isConnected'), 'the late reply drew the screen again');
+      const label = await text('.foot [data-act=lock]');
+      assert(label !== before, `Home still says ${label}`);
       await click('lock');
       await waitForSelector(popup.evalJs, '#uf');
     });
@@ -2250,11 +2253,16 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
         await popup.evalJs(`document.querySelector('.foot [data-act=sync]').click()`);
         await until(popup, `document.querySelector('.note')`, 'a note');
         const note = await text(popup, '.note');
-        assert(/^notchkey couldn’t save to this computer\. Free up some disk space, then try again\./.test(note), `the note says: ${note}`);
+        assert(/^notchkey couldn’t save to this computer\. Free up some disk space, then try again\. If that doesn’t help, restart your browser\./.test(note), `the note says: ${note}`);
         assert(await popup.evalJs(`Boolean(${list})`), 'the vault is gone from the screen');
         const after = await saved(popup);
         assert(after.syncedAt === before.syncedAt && after.items === before.items, `the saved copy changed: ${JSON.stringify(after)}`);
-        if (browserName === 'chrome') await popup.screenshot('19-disk-full-light');
+        for (const theme of ['light', 'dark']) {
+          await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+          await sleep(250);
+          await popup.screenshot(`19-disk-full-${theme}`);
+        }
+        await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
       });
       await check('disk full, then room again: the saved vault opens after a restart', async () => {
         fs.rmSync(filler, { force: true });
@@ -2275,6 +2283,227 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
   } else {
     say('disk full not tested, SMALL_DISK is not set');
   }
+
+  assert(failures.length === 0, `${browserName}: ${failures.length} failed: ${failures.join(' | ')}`);
+}
+
+// Everything that must stay safe when the browser cannot write at all, each in a fresh browser
+// on a disk that is really full. Browsers can shrink their own files, so it is filled again before each step.
+async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
+  const smallDisk = process.env.SMALL_DISK;
+  if (!smallDisk) return console.log(`  [info] ${browserName}: full disk not tested, SMALL_DISK is not set`);
+  console.log(`\nRunning ${browserName} full disk checks...`);
+  const failures = [];
+  const item = '[data-item-id="argon-item-1"]';
+  const password = 'Argon-V1-Password!';
+  const NO_ROOM = 'notchkey couldn’t save to this computer. Free up some disk space, then try again. If that doesn’t help, restart your browser.';
+  const STILL_HERE = 'Signing out didn’t finish. Your encrypted vault is still on this computer. Free up some disk space, then sign out again.';
+  const say = (text) => console.log(`  [info] ${browserName}: ${text}`);
+  let fillers = 0;
+  const fill = () => fillDisk(path.join(smallDisk, `filler-${fillers++}`));
+  const free = () => {
+    for (const f of fs.readdirSync(smallDisk)) if (f.startsWith('filler-')) fs.rmSync(path.join(smallDisk, f));
+  };
+
+  const check = async (name, fn) => {
+    const dir = fs.mkdtempSync(path.join(smallDisk, `${browserName}-`));
+    const t = { inst: null, popup: null };
+    const start = async () => {
+      t.inst = await launchFn(extCopy, dir, { idleMs: 30000 });
+      t.popup = await t.inst.openPopup();
+    };
+    const js = (code) => t.popup.evalJs(code);
+    Object.assign(t, {
+      js,
+      text: (sel) => js(`(document.querySelector(${JSON.stringify(sel)})?.textContent || '').replace(/\\s+/g, ' ').trim()`),
+      click: (act) => js(`document.querySelector('[data-act=${act}]').click()`),
+      see: (sel) => waitForSelector(js, sel, 15000),
+      choose: (id, value) =>
+        js(`{ const el = document.getElementById('${id}'); el.value = '${value}'; el.dispatchEvent(new Event('change', { bubbles: true })); }`),
+      connect: (stay) =>
+        js(`
+          document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+          document.getElementById('em').value = 'v1argon@example.test';
+          document.getElementById('mp').value = '${password}';
+          document.getElementById('stay').value = '${stay}';
+          document.getElementById('sf').requestSubmit();
+        `),
+      unlock: () => js(`document.getElementById('mp').value = '${password}'; document.getElementById('uf').requestSubmit();`),
+      open: async (stay = '7d') => {
+        await t.connect(stay);
+        await t.see(item);
+        await sleep(300);
+        fill();
+      },
+      reopen: async () => {
+        await t.popup.close();
+        t.popup = await t.inst.openPopup();
+      },
+      restart: async () => {
+        await t.inst.stop();
+        await sleep(500);
+        await start();
+      },
+      memory: () =>
+        js(`(globalThis.browser ?? globalThis.chrome).storage.session.get(null).then((r) =>
+          JSON.stringify({ key: Boolean(r.userKeyB64), token: Boolean(r.accessToken), lockAt: r.lockAt ?? null }))`).then(JSON.parse),
+      disk: () =>
+        js(`(globalThis.browser ?? globalThis.chrome).storage.local.get(['account', 'syncCache']).then((r) =>
+          Object.keys(r).sort().join())`),
+      locked: async (reason) => {
+        await t.see('#uf');
+        assert(reason.test(await t.text('#lock-reason')), `reason: ${await t.text('#lock-reason')}`);
+        const { key, token } = await t.memory();
+        assert(!key && !token, 'the key or token is still in memory');
+        fill();
+        await t.reopen();
+        await t.see('#uf');
+        assert(reason.test(await t.text('#lock-reason')), `reason after reopening: ${await t.text('#lock-reason')}`);
+      },
+      shot: async (name) => {
+        for (const theme of ['light', 'dark']) {
+          await js(`document.documentElement.dataset.theme = '${theme}'`);
+          await sleep(250);
+          await t.popup.screenshot(`${name}-${theme}`);
+        }
+      },
+    });
+    try {
+      await start();
+      await t.see('#sf');
+      await fn(t);
+      console.log(`  [ok] ${browserName}: ${name}`);
+    } catch (err) {
+      failures.push(name);
+      console.log(`  [FAIL] ${browserName}: ${name}: ${err.message}`);
+    } finally {
+      mock.state.revokeSession = false;
+      mock.state.disabled = false;
+      await t.inst?.stop().catch(() => {});
+      free();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  await check('full disk: Lock', async (t) => {
+    await t.open();
+    await t.click('lock');
+    await t.locked(/^You locked the vault/);
+  });
+  await check('full disk: time ran out', async (t) => {
+    await t.open();
+    await t.js(`(globalThis.browser ?? globalThis.chrome).storage.session.set({ lockAt: Date.now() - 1000 })`);
+    await t.reopen();
+    await t.locked(/ran out at/);
+  });
+  for (const [name, flag] of [['server ended the session', 'revokeSession'], ['account disabled', 'disabled']]) {
+    await check(`full disk: ${name}`, async (t) => {
+      await t.open();
+      mock.state[flag] = true;
+      await t.click('sync');
+      await t.locked(/^Your server ended the session/);
+      fill();
+      await t.unlock();
+      await sleep(2500);
+      assert(!(await t.memory()).key, 'the vault opened again');
+    });
+  }
+
+  await check('full disk: sign-out removes the data, or says that it is still here', async (t) => {
+    await t.open();
+    await t.click('settings');
+    await t.see('#theme');
+    await t.click('signOut');
+    await sleep(1500);
+    const left = await t.disk();
+    assert(!(await t.memory()).key, 'the key is still in memory');
+    say(`sign-out on a full disk leaves: ${left || 'nothing'}`);
+    if (left) {
+      await t.see('#uf');
+      assert((await t.text('form [role=alert]')) === STILL_HERE, `alert: ${await t.text('form [role=alert]')}`);
+      free();
+      for (let i = 1; i <= 3 && (await t.disk()); i++) {
+        await t.click('switchAccount');
+        await sleep(1000);
+        say(`sign out again with room, try ${i}: ${(await t.disk()) || 'nothing left'}`);
+      }
+    }
+    await t.see('#sf');
+    assert((await t.disk()) === '', 'data is still on the disk');
+    free();
+    await t.restart();
+    await t.see('#sf');
+    assert((await t.disk()) === '', 'data came back after a restart');
+  });
+
+  await check('full disk: sign-in says why and keeps nothing', async (t) => {
+    fill();
+    await t.connect('12h');
+    await t.see('form [role=alert]');
+    assert((await t.text('form [role=alert]')) === NO_ROOM, `alert: ${await t.text('form [role=alert]')}`);
+    assert((await t.disk()) === '' && !(await t.memory()).key, 'something was kept');
+    await t.shot('20-disk-full-sign-in');
+  });
+
+  await check('full disk: unlock says why, and what it takes to work again', async (t) => {
+    await t.open();
+    await t.click('lock');
+    await t.see('#uf');
+    fill();
+    await t.unlock();
+    await t.see('form [role=alert]');
+    assert((await t.text('form [role=alert]')) === NO_ROOM, `alert: ${await t.text('form [role=alert]')}`);
+    await t.shot('21-disk-full-unlock');
+    free();
+    let opened = 0;
+    for (let i = 1; i <= 3 && !opened; i++) {
+      await t.unlock();
+      await sleep(2500);
+      if (await t.js(`Boolean(document.querySelector('${item}'))`)) opened = i;
+    }
+    say(`room again, no browser restart: ${opened ? `works at try ${opened}` : 'still refused after 3 tries'}`);
+    if (!opened) {
+      await t.restart();
+      await t.see('#uf');
+      await t.unlock();
+      await t.see(item);
+      say('after a browser restart: works');
+    }
+  });
+
+  await check('full disk: a shorter time counts at once, a longer one does not, and the screen says so', async (t) => {
+    const HOUR = 3600 * 1000;
+    await t.open('12h');
+    const before = (await t.memory()).lockAt;
+    await t.click('settings');
+    await t.see('#theme');
+    await t.choose('stay', '4h');
+    await t.see('.note');
+    assert((await t.text('.note b')) === NO_ROOM, `note: ${await t.text('.note')}`);
+    assert((await t.memory()).lockAt <= Date.now() + 4 * HOUR, '4 hours is not in force');
+    assert((await t.js(`document.getElementById('stay').value`)) === '4h', 'Settings shows another time');
+    await t.shot('22-disk-full-setting');
+
+    // Longer, and leaving Settings before the answer
+    const inForce = (await t.memory()).lockAt;
+    fill();
+    await t.choose('stay', '7d');
+    await t.click('back');
+    await t.see('.note');
+    assert((await t.memory()).lockAt === inForce && inForce < before, 'a time that was not saved is in force');
+    const clock = await t.js(`new Date(${inForce}).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })`);
+    assert((await t.text('.foot [data-act=lock]')).endsWith(clock), `Home says ${await t.text('.foot [data-act=lock]')}, not ${clock}`);
+    assert((await t.text('.note')).includes(clock), `note: ${await t.text('.note')}`);
+    await t.shot('23-disk-full-setting-home');
+
+    await t.click('settings');
+    await t.see('#theme');
+    fill();
+    await t.choose('theme', 'dark');
+    await t.see('.note');
+    assert((await t.js('document.documentElement.dataset.theme')) === 'light', 'the unsaved look stayed');
+    assert((await t.js(`document.getElementById('theme').value`)) === 'light', 'Settings shows the unsaved look');
+  });
 
   assert(failures.length === 0, `${browserName}: ${failures.length} failed: ${failures.join(' | ')}`);
 }
@@ -2316,6 +2545,7 @@ try {
       () => runBrowserSuite(...run),
       () => runInterruptionSuite(...run),
       () => runLargeVaultSuite(...run),
+      () => runFullDiskSuite(...run),
     );
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
@@ -2325,6 +2555,7 @@ try {
       () => runBrowserSuite(...run),
       () => runInterruptionSuite(...run),
       () => runLargeVaultSuite(...run),
+      () => runFullDiskSuite(...run),
     );
   }
   console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);

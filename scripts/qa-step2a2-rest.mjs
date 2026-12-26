@@ -69,6 +69,70 @@ function expect(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
+
+async function probeFirefoxRaw(extDir, profileDir) {
+  const { spawn } = await import('node:child_process');
+  const { FIREFOX_BIN } = await import('./qa/browser.mjs');
+  const proc = spawn(
+    FIREFOX_BIN,
+    ['--headless', '--no-remote', '--profile', profileDir, '--remote-debugging-port=0', 'about:blank'],
+    { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } },
+  );
+  let wsUrl = '';
+  let stderr = '';
+  proc.stderr.on('data', (d) => {
+    stderr += d.toString();
+    const m = stderr.match(/WebDriver BiDi listening on (ws:\/\/[^\s]+)/);
+    if (m) wsUrl = m[1];
+  });
+  const deadline = Date.now() + 15000;
+  while (!wsUrl && Date.now() < deadline) await sleep(100);
+  if (!wsUrl) {
+    try { proc.kill('SIGKILL'); } catch {}
+    return { started: false, stderr: stderr.slice(-400) };
+  }
+  const ws = new WebSocket(wsUrl + '/session');
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  let nextId = 1;
+  const pending = new Map();
+  const logs = [];
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(String(ev.data));
+    if (m.id && pending.has(m.id)) {
+      const { res, rej } = pending.get(m.id); pending.delete(m.id);
+      if (m.type === 'error') rej(new Error(m.message || m.error)); else res(m.result);
+    } else if (m.method === 'log.entryAdded') {
+      logs.push({ level: m.params?.level, type: m.params?.type, text: String(m.params?.text || '').slice(0, 200) });
+    }
+  };
+  const send = (method, params) => new Promise((res, rej) => {
+    const id = nextId++; pending.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params }));
+  });
+  try {
+    await send('session.new', { capabilities: {} });
+    await send('session.subscribe', { events: ['log.entryAdded'] }).catch(() => {});
+    await send('webExtension.install', { extensionData: { type: 'path', path: extDir } }).catch((e) => logs.push({ level: 'install-err', text: String(e) }));
+    await sleep(2500);
+    const { contexts } = await send('browsingContext.getTree', {});
+    const ctx = (contexts || []).find((c) => c.url && c.url.endsWith('/popup.html'));
+    let storageInfo = 'no-popup-ctx';
+    if (ctx) {
+      const ev = await send('script.evaluate', {
+        expression: `(async()=>{try{const r=await Promise.race([browser.storage.local.get(null),new Promise((_,rej)=>setTimeout(()=>rej(new Error('storage.local.get timeout 3s')),3000))]);return {appLen:(document.getElementById('app')?.innerHTML||'').length,keys:Object.keys(r)};}catch(e){return {err:String(e)};}})()`,
+        target: { context: ctx.context },
+        awaitPromise: true,
+        resultOwnership: 'none',
+      }).catch((e) => ({ evalErr: String(e) }));
+      storageInfo = JSON.stringify(ev);
+    }
+    return { started: true, contexts: (contexts || []).map((c) => c.url), storageInfo, logs: logs.slice(-10), stderr: stderr.slice(-300) };
+  } finally {
+    try { await send('session.end', {}); } catch {}
+    try { ws.close(); } catch {}
+    try { proc.kill('SIGKILL'); } catch {}
+  }
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -898,7 +962,16 @@ async function run() {
               } catch (e) {
                 directCheck = `${e?.name || 'Error'}: ${e?.message || String(e)}`;
               }
-              throw new Error(`Expected disabled message after restart; reqsBefore=${JSON.stringify(reqsBefore)} reqsAfter=${JSON.stringify(reqsAfter)} directCheck=${JSON.stringify(directCheck)} pre=${JSON.stringify(preSubmit)} diag=${JSON.stringify(diag)} errs=${JSON.stringify(restarted.session.errors.slice(-5))}`);
+              // Probe a 2nd unlock attempt after restart to prove whether it shows DISABLED_TEXT on try #2
+              let secondTry = 'skipped';
+              try {
+                await restarted.popup.fill('#mp', acctDisabled.password);
+                await restarted.popup.click('#uf button[type=submit]');
+                const saw2 = await waitUntil(async () => (await bodyText(restarted.popup)).includes(DISABLED_TEXT), 8000, 150);
+                const r2 = await restarted.popup.eval(`({ saw2: ${saw2}, alert: document.querySelector('[role=alert]')?.textContent || '', replies: (window.__qaUnlockReplies || []).slice() })`);
+                secondTry = JSON.stringify(r2);
+              } catch (e) { secondTry = String(e); }
+              throw new Error(`Expected disabled message on 1st unlock after restart; reqsBefore=${JSON.stringify(reqsBefore)} reqsAfter=${JSON.stringify(reqsAfter)} directCheck=${JSON.stringify(directCheck)} secondTry=${secondTry} pre=${JSON.stringify(preSubmit)} diag=${JSON.stringify(diag)} errs=${JSON.stringify(restarted.session.errors.slice(-5))}`);
             }
             const sessRestart = await getSession(restarted.popup, ['userKeyB64']);
             expect(!sessRestart.userKeyB64, 'Session key appeared after disabled unlock post-restart');
@@ -1317,10 +1390,11 @@ async function run() {
                   idleMs: 30000,
                 });
               } catch (freeErr) {
-                // Relaunch with BiDi only? Actually inspect profileDir/extensions & report exact state
-                let freeFiles = [];
-                try { freeFiles = fs.readdirSync(profileDir).slice(0, 25); } catch {}
-                throw new Error(`c6 free-space relaunch failed (restartNote=${restartNote}; profileEntries=${JSON.stringify(freeFiles)}): ${freeErr.message}`);
+                for (const lf of ['parent.lock', '.parentlock', 'lock']) {
+                  try { fs.rmSync(path.join(profileDir, lf), { force: true }); } catch {}
+                }
+                const diag = await probeFirefoxRaw(extCopy, profileDir).catch((e) => ({ probeErr: String(e) }));
+                throw new Error(`c6 free-space relaunch failed (restartNote=${restartNote}): ${freeErr.message}; rawProbe=${JSON.stringify(diag)}`);
               }
             }
             const fp = restarted.popup;
@@ -1440,10 +1514,11 @@ async function run() {
           await tabB.click('#sf button[type=submit]');
           await tabB.waitForSelector('#tf', 25000);
 
-          // Tab B submits CORRECT 2FA code through proxy (held 6s)
+          // Tab B submits CORRECT 2FA code through proxy (held 20s, under 25s SIGN_IN limit)
           const code = await getFreshTotp(totpConnectB);
           const mark = proxy.mark();
-          proxy.setConfig({ delayTokenResponseMs: 15000 });
+          const t7a = Date.now();
+          proxy.setConfig({ delayTokenResponseMs: 20000 });
           await tabB.fill('#totp', code);
           await tabB.click('#tf button[type=submit]');
 
@@ -1451,9 +1526,20 @@ async function run() {
             return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
           }, 15000, 100);
           expect(inFlight, 'Delayed 2FA connect token request did not reach Vaultwarden with 200');
+          const t7aInFlight = Date.now() - t7a;
 
+          // Activate Tab A in Chrome so its tab is foreground while Tab B's reply is held
+          if (BROWSER === 'chrome' && session.cdp) {
+            try {
+              const { targetInfos } = await session.cdp.send('Target.getTargets', {});
+              const aInfo = (targetInfos || []).find((t) => t.url && t.url.endsWith('/popup.html'));
+              if (aInfo) await session.cdp.send('Target.activateTarget', { targetId: aInfo.targetId });
+            } catch {}
+          }
           // While Tab B's 2FA connect reply is still held at proxy, Tab A connects hostA directly to VW_URL
           await connectViaUi(tabA, VW_URL, hostA, '4h');
+          const t7aAConnected = Date.now() - t7a;
+          const locMid = await getLocal(tabA, ['account']);
           const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
 
           // Now click Back in Tab B while Tab A already has hostA open
@@ -1461,10 +1547,10 @@ async function run() {
           if (!hasCancel) {
             const bText = await bodyText(tabB);
             const reqs = proxy.requestsSince(mark);
-            throw new Error(`cancel2fa missing in Tab B; tabB=${JSON.stringify(bText.slice(0, 200))} reqs=${JSON.stringify(reqs)}`);
+            throw new Error(`cancel2fa missing in Tab B; tInFlight=${t7aInFlight}ms tAConnected=${t7aAConnected}ms midEmail=${locMid.account?.email} tabB=${JSON.stringify(bText.slice(0, 200))} reqs=${JSON.stringify(reqs)}`);
           }
           await tabB.click('[data-act=cancel2fa]');
-          await sleep(15500);
+          await sleep(Math.max(2000, 21500 - (Date.now() - t7a)));
 
           const stateA = await getState(tabA);
           const loc = await getLocal(tabA, ['account']);

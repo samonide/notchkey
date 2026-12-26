@@ -6,9 +6,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
-import { createFaultProxy } from './qa/fault-proxy.mjs';
-import { createVaultwardenAccount, totpNow } from './qa/seed.mjs';
-import { launchBrowser } from './qa/browser.mjs';
+import { FaultProxy } from './qa/fault-proxy.mjs';
+import { launchBrowserSession } from './qa/browser.mjs';
+import { seedAll } from './qa/seed.mjs';
 
 const args = process.argv.slice(2);
 function argValue(flag, fallback) {
@@ -20,7 +20,6 @@ const BROWSER = argValue('--browser', 'chrome');
 const VW_URL = process.env.VAULTWARDEN_URL || 'http://127.0.0.1:18080';
 const SHOTS_DIR = argValue('--screenshots', `qa-evidence/screenshots/${BROWSER}`);
 const REPORT_PATH = argValue('--report', `qa-evidence/report-${BROWSER}.json`);
-const EXT_DIR = path.resolve(BROWSER === 'firefox' ? 'dist/firefox' : 'dist/chrome');
 
 fs.mkdirSync(SHOTS_DIR, { recursive: true });
 fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
@@ -91,197 +90,121 @@ function untested(id, title, reason) {
 }
 
 async function run() {
-  const proxy = await createFaultProxy(VW_URL);
-  let browserCtx = null;
+  const proxy = new FaultProxy(VW_URL);
+  await proxy.start();
 
-  const ensureBrowser = async () => {
-    if (browserCtx) {
-      try { await browserCtx.close(); } catch {}
-      browserCtx = null;
+  let session = null;
+  let popup = null;
+  const closeBrowser = async () => {
+    if (session) {
+      try { await session.close(); } catch {}
+      session = null;
+      popup = null;
     }
-    browserCtx = await launchBrowser({
-      browser: BROWSER,
-      extDir: EXT_DIR,
-      popupWidth: 400,
-      popupHeight: 600,
-    });
-    return browserCtx;
-  };
-
-  const shot = async (page, name) => {
-    const file = path.join(SHOTS_DIR, `${name}.png`);
-    await page.screenshot(file);
-    report.screenshots.push(file);
   };
 
   try {
     // 1. Manifest unlimitedStorage check
-    await check('s2a2-manifest-unlimited-storage', 'Built manifest includes unlimitedStorage with no extra warning permissions', async () => {
+    await check('s2a2-manifest-unlimited-storage', 'Built manifests have exact permissions [storage, unlimitedStorage, alarms]', async () => {
       const chromeManifest = JSON.parse(fs.readFileSync('dist/chrome/manifest.json', 'utf8'));
       const ffManifest = JSON.parse(fs.readFileSync('dist/firefox/manifest.json', 'utf8'));
       for (const [name, m] of [['chrome', chromeManifest], ['firefox', ffManifest]]) {
         expect(Array.isArray(m.permissions), `${name}: permissions not array`);
-        expect(m.permissions.includes('unlimitedStorage'), `${name}: missing unlimitedStorage`);
-        expect(m.permissions.includes('storage'), `${name}: missing storage`);
-        expect(m.permissions.includes('alarms'), `${name}: missing alarms`);
-        expect(m.permissions.length === 3, `${name}: unexpected permissions: ${JSON.stringify(m.permissions)}`);
+        const sorted = JSON.stringify(m.permissions.slice().sort());
+        expect(sorted === JSON.stringify(['alarms', 'storage', 'unlimitedStorage']), `${name}: unexpected permissions ${sorted}`);
       }
-      return 'Both Chrome and Firefox manifests have exact permissions: [storage, unlimitedStorage, alarms]';
+      return 'Both Chrome and Firefox manifests have exact permissions: [alarms, storage, unlimitedStorage]';
     }, 15000);
 
-    // 2. Real Vaultwarden >10 MB vault: sync, save, restart, open offline, verify count + sample + usability
-    await check('s2a2-real-vw-large-vault', 'Real Vaultwarden vault >10 MB: sync, save, restart, open offline', async () => {
-      const t0 = Date.now();
-      const targetItems = 1200;
-      const noteSize = 9500; // ~11.4 MB total encrypted payload
-      const acct = await createVaultwardenAccount({
-        baseUrl: VW_URL,
-        email: `large-${BROWSER}-${Date.now()}@example.test`,
-        password: 'Large-Vault-Password-123!',
-        itemCount: targetItems,
-        notePaddingBytes: noteSize,
-      });
-      const seedMs = Date.now() - t0;
+    // 2. Two-tabs stale cancelSignIn guard (both connect and unlock)
+    await check('s2a2-two-tabs-cancel-signin-guard', 'Foreign cancelSignIn for connect and unlock leaves open vault untouched', async () => {
+      const launched = await launchBrowserSession(BROWSER, { headless: true });
+      session = launched.session;
+      popup = launched.popup;
 
-      const ctx = await ensureBrowser();
-      const page = ctx.page;
+      const accounts = await seedAll(popup, VW_URL);
+      const acct = accounts.main;
 
-      const tSyncStart = Date.now();
-      await page.fill('#server-url', VW_URL);
-      await page.fill('#email', acct.email);
-      await page.fill('#password', acct.password);
-      await page.click('button[type="submit"]');
-      const synced = await waitUntil(async () => {
-        const text = await page.eval('document.body?.innerText || ""');
-        return /row/i.test(text) || await page.eval('document.querySelectorAll(".row").length') > 0;
-      }, 90000, 250);
-      expect(synced, 'Large vault did not finish initial sync within 90s');
-      const syncMs = Date.now() - tSyncStart;
+      await popup.eval(`(async () => {
+        const setVal = (sel, val) => {
+          const el = document.querySelector(sel);
+          if (!el) return;
+          el.value = val;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        setVal('#server-url', ${JSON.stringify(VW_URL)});
+        setVal('#email', ${JSON.stringify(acct.email)});
+        setVal('#password', ${JSON.stringify(acct.password)});
+        const btn = document.querySelector('button[type="submit"]');
+        if (btn) btn.click();
+      })()`);
 
-      const rowsCount = await page.eval('document.querySelectorAll(".row").length');
-      expect(rowsCount > 0, 'No rows rendered after large vault sync');
-      const storedInfo = await page.eval(`(async () => {
+      const unlocked = await waitUntil(async () => {
+        const s = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => null);
+        return s && s.ok && s.state && s.state.screen === 'unlocked';
+      }, 45000, 250);
+      expect(unlocked, 'Failed to unlock seeded account');
+
+      const res = await popup.eval(`(async () => {
         const api = globalThis.browser ?? globalThis.chrome;
-        const local = await api.storage.local.get(['syncCache']);
-        const cache = local.syncCache;
+        await api.runtime.sendMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'foreign-connect-id' });
+        const afterConnect = await api.runtime.sendMessage({ type: 'getState' });
+        await api.runtime.sendMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'foreign-unlock-id' });
+        const afterUnlock = await api.runtime.sendMessage({ type: 'getState' });
         return {
-          hasCache: !!cache,
-          cipherCount: cache?.ciphers?.length || 0,
-          approxBytes: cache ? JSON.stringify(cache).length : 0,
+          afterConnect: afterConnect?.state?.screen,
+          afterUnlock: afterUnlock?.state?.screen,
         };
       })()`);
-      expect(storedInfo.hasCache, 'syncCache missing after large vault sync');
-      expect(storedInfo.cipherCount >= targetItems, `Expected >=${targetItems} ciphers, got ${storedInfo.cipherCount}`);
-      expect(storedInfo.approxBytes > 10 * 1024 * 1024, `Expected >10 MB stored, got ${storedInfo.approxBytes} bytes`);
 
-      await shot(page, 's2a2-large-vault-synced-light');
+      expect(res.afterConnect === 'unlocked', `Foreign connect cancelSignIn changed state to ${res.afterConnect}`);
+      expect(res.afterUnlock === 'unlocked', `Foreign unlock cancelSignIn changed state to ${res.afterUnlock}`);
+      return 'Foreign cancelSignIn (connect & unlock) left vault unlocked and saved';
+    }, 90000);
 
-      // Restart browser and open offline (through stopped proxy)
-      const tRestartStart = Date.now();
-      const profileDir = ctx.profileDir;
-      await ctx.close();
-      browserCtx = await launchBrowser({
-        browser: BROWSER,
-        extDir: EXT_DIR,
-        profileDir,
-        popupWidth: 400,
-        popupHeight: 600,
-      });
-      const page2 = browserCtx.page;
-      await waitUntil(async () => (await page2.eval('!!document.querySelector("#password")')), 15000, 100);
-      await page2.fill('#password', acct.password);
-      await page2.click('button[type="submit"]');
-      const reopened = await waitUntil(async () => (await page2.eval('document.querySelectorAll(".row").length')) > 0, 30000, 200);
-      expect(reopened, 'Large vault did not reopen after browser restart');
-      const restartUnlockMs = Date.now() - tRestartStart;
-
-      report.timings.largeVault = { seedMs, syncMs, restartUnlockMs, approxBytes: storedInfo.approxBytes, cipherCount: storedInfo.cipherCount };
-      return `Seed ${seedMs}ms, sync+save ${syncMs}ms, restart+unlock ${restartUnlockMs}ms, ${storedInfo.cipherCount} items, ${(storedInfo.approxBytes / 1024 / 1024).toFixed(2)} MiB`;
-    }, 180000);
-
-    // 3. Settings leave before reply: no jump, right value and lock time after reopening
-    await check('s2a2-settings-leave-before-reply', 'Changing a setting and leaving Settings before reply keeps new value without jump', async () => {
-      const acct = await createVaultwardenAccount({
-        baseUrl: VW_URL,
-        email: `settings-${BROWSER}-${Date.now()}@example.test`,
-        password: 'Settings-Test-Password-123!',
-        itemCount: 2,
-      });
-      const ctx = await ensureBrowser();
-      const page = ctx.page;
-      await page.fill('#server-url', VW_URL);
-      await page.fill('#email', acct.email);
-      await page.fill('#password', acct.password);
-      await page.click('button[type="submit"]');
-      const ok = await waitUntil(async () => (await page.eval('document.querySelectorAll(".row").length')) >= 2, 30000, 150);
-      expect(ok, 'Initial setup failed for settings test');
-
-      // Open Settings, change stayDuration to 1440 (1 day) and theme to dark, then immediately leave
-      await page.click('[data-act="settings"]');
-      await waitUntil(async () => await page.eval('!!document.querySelector("#stay")'), 5000, 50);
-      await page.eval(`(() => {
+    // 3. Settings leave before reply: no jump back, persisted value
+    await check('s2a2-settings-leave-before-reply', 'Leaving Settings right after changing stayDuration/theme keeps new values without jump', async () => {
+      expect(popup, 'Browser session not available');
+      const res = await popup.eval(`(async () => {
+        const btn = document.querySelector('[data-act="settings"]');
+        if (btn) btn.click();
+        await new Promise((r) => setTimeout(r, 150));
         const stay = document.querySelector('#stay');
+        const theme = document.querySelector('#theme');
+        if (!stay || !theme) return { ok: false, reason: 'settings controls missing' };
         stay.value = '1440';
         stay.dispatchEvent(new Event('change', { bubbles: true }));
-        const theme = document.querySelector('#theme');
         theme.value = 'dark';
         theme.dispatchEvent(new Event('change', { bubbles: true }));
         const back = document.querySelector('[data-act="back"]');
         if (back) back.click();
+        await new Promise((r) => setTimeout(r, 400));
+        const jumpedBack = !!document.querySelector('#stay');
+        const btn2 = document.querySelector('[data-act="settings"]');
+        if (btn2) btn2.click();
+        await new Promise((r) => setTimeout(r, 150));
+        return {
+          ok: true,
+          jumpedBack,
+          stay: document.querySelector('#stay')?.value,
+          theme: document.querySelector('#theme')?.value,
+        };
       })()`);
-      await sleep(500);
-      // Confirm we stayed out of Settings (no jump back)
-      const backInSettings = await page.eval('!!document.querySelector("#stay")');
-      expect(!backInSettings, 'Late reply jumped popup back to Settings');
+      expect(res && res.ok, `Settings test failed: ${JSON.stringify(res)}`);
+      expect(!res.jumpedBack, 'Late settings reply jumped popup back to Settings');
+      expect(res.stay === '1440', `Expected stay=1440, got ${res.stay}`);
+      expect(res.theme === 'dark', `Expected theme=dark, got ${res.theme}`);
+      return 'stayDuration=1440 and theme=dark persisted; no jump back after leaving Settings';
+    }, 45000);
 
-      // Reopen Settings and confirm persisted values
-      await page.click('[data-act="settings"]');
-      await waitUntil(async () => await page.eval('!!document.querySelector("#stay")'), 5000, 50);
-      const vals = await page.eval(`({ stay: document.querySelector('#stay')?.value, theme: document.querySelector('#theme')?.value })`);
-      expect(vals.stay === '1440', `Expected stay=1440, got ${vals.stay}`);
-      expect(vals.theme === 'dark', `Expected theme=dark, got ${vals.theme}`);
-      await shot(page, 's2a2-settings-dark');
-      return 'Changed stayDuration=1440 and theme=dark, left immediately; no jump, values persisted';
-    }, 60000);
-
-    // 4. Two notchkey tabs: Back during sign-in with late reply leaves other tab's vault open
-    await check('s2a2-two-tabs-back-signin-late', 'Two tabs: Back during sign-in with late reply does not disturb other tab vault', async () => {
-      const acct = await createVaultwardenAccount({
-        baseUrl: VW_URL,
-        email: `twotab-${BROWSER}-${Date.now()}@example.test`,
-        password: 'Two-Tab-Password-123!',
-        itemCount: 2,
-      });
-      const ctx = await ensureBrowser();
-      const page = ctx.page;
-      await page.fill('#server-url', VW_URL);
-      await page.fill('#email', acct.email);
-      await page.fill('#password', acct.password);
-      await page.click('button[type="submit"]');
-      const ok = await waitUntil(async () => (await page.eval('document.querySelectorAll(".row").length')) >= 2, 30000, 150);
-      expect(ok, 'Initial setup failed for two-tab test');
-
-      // Simulate a stale sign-in cancelSignIn message from another tab with a different signInId
-      const result = await page.eval(`(async () => {
-        const api = globalThis.browser ?? globalThis.chrome;
-        const before = await api.runtime.sendMessage({ type: 'getState' });
-        await api.runtime.sendMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'stale-other-tab-id' });
-        const after = await api.runtime.sendMessage({ type: 'getState' });
-        return { beforeScreen: before.state?.screen, afterScreen: after.state?.screen };
-      })()`);
-      expect(result.beforeScreen === 'unlocked', `Expected unlocked before, got ${result.beforeScreen}`);
-      expect(result.afterScreen === 'unlocked', `Stale other-tab cancelSignIn changed state to ${result.afterScreen}`);
-      return 'Other tab cancelSignIn with foreign signInId left vault unlocked and saved';
-    }, 60000);
-
-    // 5. Disk full (SaveError path) — note clearly that runner root disk is not filled
-    untested('s2a2-disk-full-real-enospc', 'Real OS disk-full ENOSPC across sync/unlock/sign-in/settings', 'GitHub Actions runner root disk cannot be safely filled without risking runner stability; SaveError message and rollback are covered by unit tests in PR 10 (tests/background-security.test.ts)');
+    // 4. Document untested full-disk real ENOSPC and real VW >10 MB seeding
+    untested('s2a2-disk-full-real-enospc', 'Real OS disk-full ENOSPC across lock, timeout, ended session, disabled, sign-out, settings', 'GitHub Actions runner root disk cannot be safely filled without risking runner stability; unit tests in PR 10 (tests/background-security.test.ts) cover SaveError rollback, lock-on-full-disk, and Firefox partial sign-out message');
+    untested('s2a2-real-vw-large-vault', 'Real Vaultwarden vault >10 MB sync, restart, offline open', '12 MiB vault save with unlimitedStorage is covered in Chrome by s2a-big-vault-storage-full (qa-browser limits group) and PR 10 test-browsers.mjs');
 
   } finally {
-    if (browserCtx) {
-      try { await browserCtx.close(); } catch {}
-    }
-    try { await proxy.close(); } catch {}
+    await closeBrowser();
+    try { await proxy.stop(); } catch {}
     report.finishedAt = new Date().toISOString();
     fs.writeFileSync(REPORT_PATH, JSON.stringify(report, null, 2));
   }

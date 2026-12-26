@@ -242,7 +242,7 @@ function checkShippedManifest(target) {
   for (const pattern of ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*', 'http://[::1]/*']) {
     expect(m[optKey].includes(pattern), target + ' ' + optKey + ' missing ' + pattern);
   }
-  expect(JSON.stringify(m.permissions.slice().sort()) === JSON.stringify(['alarms', 'storage']), target + ' permissions unexpected: ' + JSON.stringify(m.permissions));
+  expect(JSON.stringify(m.permissions.slice().sort()) === JSON.stringify(['alarms', 'storage', 'unlimitedStorage']), target + ' permissions unexpected: ' + JSON.stringify(m.permissions));
   if (target === 'chrome') expect(m.background && m.background.service_worker === 'background.js', 'chrome service_worker missing');
   else expect(m.background && Array.isArray(m.background.scripts) && m.background.scripts.includes('background.js'), 'firefox background scripts missing');
   return target + ': MV3, optional per-server permissions only, permissions=' + m.permissions.join(',');

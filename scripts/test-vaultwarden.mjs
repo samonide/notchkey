@@ -85,7 +85,7 @@ function generateTotp(secretBase32, nowMs = Date.now()) {
   return String(code).padStart(6, '0');
 }
 
-async function registerAccount({ email, password, kdf, v2 }) {
+async function registerAccount({ email, password, kdf, v2, fullV2 = false }) {
   const mk = await app.deriveMasterKey(password, email, kdf);
   const stretched = await app.stretchMasterKey(mk);
   const masterPasswordHash = await app.hashMasterPassword(mk, password);
@@ -161,6 +161,25 @@ async function registerAccount({ email, password, kdf, v2 }) {
         publicKey: app.bytesToBase64(pubSpki),
         encryptedPrivateKey,
       },
+      // What the web vault sends too. The server then marks the account as V2 and checks the
+      // client version. It stores the signature parts without reading them, so fillers will do.
+      ...(fullV2 && {
+        accountKeys: {
+          userKeyEncryptedAccountPrivateKey: encryptedPrivateKey,
+          accountPublicKey: app.bytesToBase64(pubSpki),
+          publicKeyEncryptionKeyPair: {
+            wrappedPrivateKey: encryptedPrivateKey,
+            publicKey: app.bytesToBase64(pubSpki),
+            signedPublicKey: 'filler',
+          },
+          signatureKeyPair: {
+            signatureAlgorithm: 'ed25519',
+            wrappedSigningKey: '7.filler',
+            verifyingKey: 'filler',
+          },
+          securityState: { securityState: 'filler', securityVersion: 2 },
+        },
+      }),
     }),
   });
   assert(finishRes.ok, `register/finish failed: ${finishRes.status}`);
@@ -552,6 +571,113 @@ const suffix = Date.now();
     );
     console.log('  [ok] Vaultwarden 1.38.0: R10 wrong password at setup returns plain auth message');
   }
+}
+
+// 4. Refusals that are not about the password, each triggered on the real server.
+// The throwaway container runs with its admin page open, so settings can change mid-run.
+{
+  const failures = [];
+  const admin = async (method, route, body) => {
+    const res = await fetch(`${VW_URL}/admin${route}`, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    assert(res.ok, `admin ${method} ${route} failed: ${res.status}`);
+    return res;
+  };
+  const kdf = { kdf: 0, iterations: 600000 };
+  const password = `Refusal-${suffix}!`;
+  const register = async (name, opts = { v2: false }) => {
+    const email = `${name}-${suffix}@example.test`;
+    const { masterPasswordHash } = await registerAccount({ email, password, kdf, ...opts });
+    return { email, passwordHash: masterPasswordHash };
+  };
+  const expectRefusal = async (name, account, type, message, fetchImpl = fetch) => {
+    let serverText = '';
+    const spy = async (input, init) => {
+      const res = await fetchImpl(input, init);
+      const data = await res.clone().json().catch(() => ({}));
+      serverText = data.message || data.error_description || data.error || '';
+      return res;
+    };
+    let err = null;
+    try {
+      await app.requestPasswordToken(
+        { serverUrl: VW_URL, ...account, deviceId: crypto.randomUUID() },
+        spy,
+      );
+    } catch (e) {
+      err = e;
+    }
+    if (err instanceof app[type] && err.message === message) {
+      console.log(`  [ok] Vaultwarden 1.38.0: ${name} ("${serverText}")`);
+    } else {
+      failures.push(name);
+      console.log(
+        `  [FAIL] ${name}: server said "${serverText}", expected ${type}("${message}"), got ${err?.name}("${err?.message}")`,
+      );
+    }
+  };
+
+  const disabled = await register('disabled');
+  const v2 = await register('fullv2', { v2: true, fullV2: true });
+  const plain = await register('plain');
+
+  const user = await (await admin('GET', `/users/by-mail/${disabled.email}`)).json();
+  await admin('POST', `/users/${user.id ?? user.Id}/disable`);
+  await expectRefusal(
+    'disabled account',
+    disabled,
+    'AuthError',
+    'This account is disabled. Contact whoever runs your server.',
+  );
+
+  await expectRefusal(
+    'client version too old for a V2 account',
+    v2,
+    'ServerError',
+    'This server needs a newer version of notchkey. Update notchkey, then try again.',
+    (input, init) =>
+      fetch(input, {
+        ...init,
+        headers: { ...init.headers, 'Bitwarden-Client-Version': '2026.10.0' },
+      }),
+  );
+
+  try {
+    await admin('POST', '/config', {
+      sso_enabled: true,
+      sso_only: true,
+      sso_client_id: 'none',
+      sso_client_secret: 'none',
+      sso_authority: 'http://127.0.0.1:1',
+    });
+    await expectRefusal(
+      'SSO only',
+      plain,
+      'ServerError',
+      'This server only allows single sign-on (SSO), which notchkey doesn’t support yet.',
+    );
+
+    // Mail goes to a closed port, so nothing is ever sent.
+    await admin('POST', '/config', {
+      signups_verify: true,
+      smtp_host: '127.0.0.1',
+      smtp_port: 1,
+      smtp_security: 'off',
+      smtp_from: 'server@example.test',
+    });
+    await expectRefusal(
+      'unverified email',
+      plain,
+      'ServerError',
+      'Verify your email address with your server first, then try again.',
+    );
+  } finally {
+    await admin('POST', '/config/delete');
+  }
+  assert(failures.length === 0, `wrong message for: ${failures.join(', ')}`);
 }
 
 console.log('\nALL VAULTWARDEN 1.38.0 PROTOCOL TESTS PASSED');

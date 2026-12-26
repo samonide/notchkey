@@ -317,6 +317,9 @@ async function startMockServer() {
     tokens: new Map(),
     tokenCalls: 0,
     overridePreloginKdf: null,
+    hang: null, // URL part whose requests are accepted and never answered
+    hung: [],
+    dripSyncMs: 0, // send the sync reply in 10 pieces over this time
   };
 
   // Match real Vaultwarden 1.38.0 error JSON format (src/error.rs): empty error/error_description, message in message & errorModel.message
@@ -346,6 +349,11 @@ async function startMockServer() {
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(obj));
     };
+
+    if (state.hang && req.url.includes(state.hang)) {
+      state.hung.push(req.socket);
+      return;
+    }
 
     if (req.url === '/identity/accounts/prelogin/password' && req.method === 'POST') {
       const { email } = JSON.parse(bodyText);
@@ -447,11 +455,22 @@ async function startMockServer() {
       const email = state.tokens.get(auth);
       const acct = email ? accounts.get(email) : null;
       if (!acct) return json(401, vwError('Unauthorized'));
-      return json(200, {
+      const reply = {
         profile: { email: acct.email, key: acct.wrappedUserKey },
         ciphers: acct.ciphers,
         object: 'sync',
-      });
+      };
+      if (state.dripSyncMs > 0) {
+        const text = JSON.stringify(reply);
+        const size = Math.ceil(text.length / 10);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        for (let i = 0; i < text.length; i += size) {
+          res.write(text.slice(i, i + size));
+          await sleep(state.dripSyncMs / 10);
+        }
+        return res.end();
+      }
+      return json(200, reply);
     }
 
     res.writeHead(404);
@@ -689,19 +708,19 @@ class BiDi {
   }
 }
 
-async function launchFirefox(extDir, profileDir) {
+async function launchFirefox(extDir, profileDir, { idleMs = 1000 } = {}) {
   const EXT_ID = 'notchkey@notchkey.example';
   const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 
   // Pre-seed user.js so extension UUID is deterministic across restarts
-  // and MV3 event page suspends after 1s idle so we can verify stop/wake.
+  // and MV3 event page suspends after idleMs (1s by default) so we can verify stop/wake.
   const userJs = path.join(profileDir, 'user.js');
   if (!fs.existsSync(userJs)) {
     fs.writeFileSync(
       userJs,
       [
         `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID }))});`,
-        `user_pref("extensions.background.idle.timeout", 1000);`,
+        `user_pref("extensions.background.idle.timeout", ${idleMs});`,
         `user_pref("extensions.eventPages.enabled", true);`,
         `user_pref("xpinstall.signatures.required", false);`,
       ].join('\n') + '\n',
@@ -1174,6 +1193,184 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
   }
 }
 
+// Interrupted and unanswered requests. Every check runs, so one run shows all failures.
+async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
+  console.log(`\nRunning ${browserName} interruption and time limit checks...`);
+  const failures = [];
+  const email = 'v1argon@example.test';
+  const password = 'Argon-V1-Password!';
+  const item = '[data-item-id="argon-item-1"]';
+  let inst = null;
+  let popup = null;
+
+  const release = () => {
+    mock.state.hang = null;
+    mock.state.dripSyncMs = 0;
+    for (const s of mock.state.hung.splice(0)) s.destroy();
+  };
+  const submitSetup = () =>
+    popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = '${email}';
+      document.getElementById('mp').value = '${password}';
+      document.getElementById('sf').requestSubmit();
+    `);
+  const submitUnlock = (pw) =>
+    popup.evalJs(`
+      document.getElementById('mp').value = ${JSON.stringify(pw)};
+      document.getElementById('uf').requestSubmit();
+    `);
+  const connectAndLock = async () => {
+    await submitSetup();
+    await waitForSelector(popup.evalJs, item);
+    await popup.evalJs('document.querySelector("[data-act=lock]").click()');
+    await waitForSelector(popup.evalJs, '#uf');
+  };
+  const waitHung = async () => {
+    for (let i = 0; i < 100 && mock.state.hung.length === 0; i++) await sleep(50);
+    assert(mock.state.hung.length > 0, 'the request never reached the server');
+  };
+  const text = (sel) => popup.evalJs(`document.querySelector(${JSON.stringify(sel)})?.textContent || ''`);
+  const shot = async (name) => {
+    for (const theme of ['light', 'dark']) {
+      await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+      await sleep(250);
+      await popup.screenshot(`${name}-${theme}`);
+    }
+  };
+  const check = async (name, fn) => {
+    try {
+      release();
+      popup = await inst.openPopup();
+      await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        await api.storage.session.clear();
+        await api.storage.local.clear();
+      })()`);
+      await popup.close();
+      popup = await inst.openPopup();
+      await waitForSelector(popup.evalJs, '#sf');
+      await fn();
+      console.log(`  [ok] ${browserName}: ${name}`);
+    } catch (err) {
+      failures.push(name);
+      console.log(`  [FAIL] ${browserName}: ${name}: ${err.message}`);
+    } finally {
+      release();
+      await popup?.close().catch(() => {});
+    }
+  };
+  const withBrowser = async (opts, fn) => {
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-int-${browserName}-`));
+    try {
+      inst = await launchFn(extCopy, profileDir, opts);
+      await fn();
+    } finally {
+      await inst?.stop().catch(() => {});
+      inst = null;
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    }
+  };
+
+  // Firefox stops an idle background after 1 s here. In Chrome the test stops it.
+  await withBrowser({ idleMs: 1000 }, async () => {
+    await check('background stops while checking a password: popup recovers, still locked', async () => {
+      await connectAndLock();
+      // Record how the browser itself ends the unanswered message
+      await popup.evalJs(`{
+        const api = globalThis.browser ?? globalThis.chrome;
+        globalThis.__raw = 'pending';
+        api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Changed-Elsewhere!', stayDuration: '12h' })
+          .then((r) => { globalThis.__raw = 'resolved with ' + typeof r; }, (e) => { globalThis.__raw = 'rejected: ' + e.message; });
+      }`);
+      mock.state.hang = '/prelogin';
+      await submitUnlock('Changed-Elsewhere!');
+      await waitHung();
+      await inst.stopServiceWorker();
+      await sleep(1500);
+      console.log(`  [info] ${browserName}: message to a stopped background ${await popup.evalJs('globalThis.__raw')}`);
+      const ui = await popup.evalJs(`JSON.stringify({
+        locked: Boolean(document.getElementById('uf')),
+        busy: document.querySelector('#uf [type=submit]')?.disabled,
+        error: document.getElementById('mpe')?.textContent || '',
+      })`);
+      const { locked, busy, error } = JSON.parse(ui);
+      assert(locked && busy === false, `popup stuck: ${ui}`);
+      assert(error === 'That was interrupted before it finished. Try again.', `wrong text: ${ui}`);
+      await shot('09-interrupted');
+      release();
+      await submitUnlock(password);
+      await waitForSelector(popup.evalJs, item);
+    });
+
+    await check('background stops after the vault opened: popup shows the open vault', async () => {
+      await connectAndLock();
+      mock.state.hang = '/connect/token';
+      await submitUnlock(password);
+      await waitHung();
+      await inst.stopServiceWorker();
+      await waitForSelector(popup.evalJs, item);
+    });
+
+    await check('background stops during the first sign-in: popup recovers on setup', async () => {
+      mock.state.hang = '/prelogin';
+      await submitSetup();
+      await waitHung();
+      await inst.stopServiceWorker();
+      await sleep(1500);
+      const ui = await popup.evalJs(`JSON.stringify({
+        busy: document.querySelector('#sf [type=submit]')?.disabled,
+        kept: document.getElementById('mp')?.value === '${password}',
+        error: document.querySelector('[role=alert]')?.textContent || '',
+      })`);
+      const { busy, kept, error } = JSON.parse(ui);
+      assert(busy === false && kept, `popup stuck: ${ui}`);
+      assert(error.includes('That was interrupted before it finished. Try again.'), `wrong text: ${ui}`);
+    });
+
+    await check('a slow sync finishes while data still arrives', async () => {
+      mock.state.dripSyncMs = 5000;
+      await submitSetup();
+      await waitForSelector(popup.evalJs, item, 12000);
+    });
+  });
+
+  // The normal 30 s idle limit, so the time limits are what ends these.
+  await withBrowser({ idleMs: 30000 }, async () => {
+    await check('server never answers the sign-in: clear message', async () => {
+      mock.state.hang = '/prelogin';
+      await submitSetup();
+      await waitForSelector(popup.evalJs, '#srve', 20000);
+      const msg = await text('#srve');
+      assert(msg === 'The server didn’t answer in time. Check the address, or your VPN.', `wrong text: ${msg}`);
+      await shot('10-no-answer');
+    });
+
+    await check('server never answers the first sync: clear message, then Try again works', async () => {
+      mock.state.hang = '/api/sync';
+      await submitSetup();
+      await waitForSelector(popup.evalJs, '.note', 30000);
+      const msg = await text('.note');
+      assert(msg.includes('Your vault hasn’t been downloaded yet.'), `wrong text: ${msg}`);
+      await shot('11-first-sync-failed');
+      release();
+      await popup.evalJs('document.querySelector(".note [data-act=sync]").click()');
+      await waitForSelector(popup.evalJs, item);
+    });
+
+    await check('server never answers: cached vault still opens', async () => {
+      await connectAndLock();
+      mock.state.hang = '/';
+      await submitUnlock(password);
+      await waitForSelector(popup.evalJs, item, 20000);
+      const msg = await text('.note');
+      assert(/Can’t reach/.test(msg), `expected offline note, got: ${msg}`);
+    });
+  });
+
+  assert(failures.length === 0, `${browserName}: ${failures.length} failed: ${failures.join(' | ')}`);
+}
+
 // Main
 checkShippedManifests();
 const mock = await startMockServer();
@@ -1184,10 +1381,12 @@ try {
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'chrome') {
     assert(CHROME_BIN, 'Chromium/Chrome binary not found');
     await runBrowserSuite('chrome', launchChrome, chromeExtCopy, mock);
+    await runInterruptionSuite('chrome', launchChrome, chromeExtCopy, mock);
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
     assert(FIREFOX_BIN, 'Firefox binary not found');
     await runBrowserSuite('firefox', launchFirefox, firefoxExtCopy, mock);
+    await runInterruptionSuite('firefox', launchFirefox, firefoxExtCopy, mock);
   }
   console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);
 } finally {

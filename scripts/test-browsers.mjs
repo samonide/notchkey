@@ -2468,8 +2468,8 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     assert(!(await t.memory()).key, 'the key is still in memory');
     say(`sign-out on a full disk leaves: ${left || 'nothing'}`);
     if (left) {
-      await t.see('#uf');
-      assert((await t.text('form [role=alert]')) === STILL_HERE, `alert: ${await t.text('form [role=alert]')}`);
+      await t.see('[data-act=switchAccount]');
+      assert((await t.text('[role=alert]')) === STILL_HERE, `alert: ${await t.text('[role=alert]')}`);
       free();
       for (let i = 1; i <= 3 && (await t.disk()); i++) {
         await t.click('switchAccount');

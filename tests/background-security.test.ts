@@ -1194,6 +1194,14 @@ describe('Backing out of a sign-in that is still running', () => {
     assert.equal((await screen(ctrl))?.screen, 'unlocked');
   });
 
+  it('unlocking a vault that is already open does not make it this tab’s to lock', async () => {
+    const { ctrl, connect, unlock } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ ...unlock, signInId: 'other tab' });
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'other tab' });
+    assert.equal((await screen(ctrl))?.screen, 'unlocked');
+  });
+
   it('an old setup form never replaces the account that is already here', async () => {
     const { ext, ctrl, connect } = await paused();
     await ctrl.handleMessage(connect);

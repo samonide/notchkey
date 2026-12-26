@@ -26,7 +26,7 @@ jobs:
       - name: Checkout target commit cedda7d
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: cedda7d
+          ref: cedda7d6b8e9da7b5bcb39a8959475ce898b2b8a
           persist-credentials: false
       - name: Checkout QA harness from current branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,7 +112,7 @@ jobs:
       - name: Checkout target commit 2a825a1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 2a825a1
+          ref: 2a825a1d128388f92c89918703c81371af942fee
           persist-credentials: false
       - name: Checkout QA harness from current branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

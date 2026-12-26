@@ -2567,6 +2567,27 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     assert((await t.js(`document.getElementById('theme').value`)) === 'light', 'Settings shows the unsaved look');
   });
 
+  await check('unreadable saved data: popup is never blank and probes broken profile recovery', async (t) => {
+    await t.open();
+    await t.fill();
+    await t.restart();
+    free();
+    const probe = await t.js(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      let getErr = '';
+      try { await api.storage.local.get(null); } catch (e) { getErr = String(e?.message || e); }
+      let clearErr = '';
+      if (getErr) {
+        try { await api.storage.local.clear(); } catch (e) { clearErr = String(e?.message || e); }
+      }
+      return { getErr, clearErr, text: document.getElementById('app')?.innerText?.trim() || '' };
+    })()`);
+    say(`restart-at-0-bytes probe: getErr=${JSON.stringify(probe.getErr)} clearErr=${JSON.stringify(probe.clearErr)} appLen=${probe.text.length}`);
+    if (probe.getErr) {
+      assert(probe.text.includes('notchkey can’t read its saved data'), `popup was blank or wrong: ${probe.text}`);
+    }
+  });
+
   assert(failures.length === 0, `${browserName}: ${failures.length} failed: ${failures.join(' | ')}`);
 }
 

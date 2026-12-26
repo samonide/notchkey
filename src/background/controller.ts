@@ -4,6 +4,7 @@ import {
   fetchPrelogin,
   fetchSync,
   NetworkError,
+  RedirectedError,
   RefusedError,
   refreshAccessToken,
   requestPasswordToken,
@@ -609,6 +610,9 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       }
       if (err instanceof AuthError) {
         return { ok: false, error: err.message, errorCode: 'auth' };
+      }
+      if (err instanceof RedirectedError) {
+        return { ok: false, error: err.message, errorCode: 'invalid_url' };
       }
       if (err instanceof ServerError) {
         return { ok: false, error: err.message };

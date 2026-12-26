@@ -33,6 +33,9 @@ export class ServerError extends Error {
   override readonly name = 'ServerError';
 }
 
+/** The server points somewhere else. Following it could hand the login hash or a token to another host. */
+export class RedirectedError extends ServerError {}
+
 /** The server answered and refused this sign-in, for a reason other than wrong credentials. */
 export class RefusedError extends ServerError {}
 
@@ -120,7 +123,13 @@ async function safeFetch(
   };
 
   const load = async (): Promise<Response> => {
-    const res = await fetchImpl(url, { ...init, signal: abort.signal });
+    const res = await fetchImpl(url, { ...init, signal: abort.signal, redirect: 'manual' });
+    // Browsers hide the status and target of a redirect they were told not to follow
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      throw new RedirectedError(
+        'That address redirects somewhere else. Enter your server’s final address.',
+      );
+    }
     const chunks: Uint8Array<ArrayBuffer>[] = [];
     const reader = res.body?.getReader();
     while (reader) {
@@ -140,7 +149,7 @@ async function safeFetch(
   try {
     return await Promise.race([load(), expired]);
   } catch (err) {
-    if (err instanceof NetworkError) throw err;
+    if (err instanceof NetworkError || err instanceof ServerError) throw err;
     throw new NetworkError('No answer. Check the address, or your VPN.');
   } finally {
     clearTimeout(timer);

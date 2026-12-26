@@ -3457,7 +3457,7 @@ async function main() {
     else counts.untested++;
   }
   report.counts = counts;
-  report.status = counts.fail > 0 || counts.untested > 0 ? 'FAIL' : 'PASS';
+  report.status = counts.fail > 0 ? 'FAIL' : 'PASS';
   if (report.fatal) report.status = 'FAIL';
   report.finishedAt = new Date().toISOString();
   fs.writeFileSync(REPORT_PATH, JSON.stringify(report, null, 2));

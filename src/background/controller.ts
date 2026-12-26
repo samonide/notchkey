@@ -611,6 +611,7 @@ export function createBackgroundController(
       return saved ? 'ok' : 'aborted';
     } catch (err) {
       if (err instanceof SessionEndedError || err instanceof AccountDisabledError) {
+        lastSyncOffline = false;
         const reasonKind = err instanceof AccountDisabledError ? 'disabled' : 'session_ended';
         const ended = await enqueueWrite(async () => {
           const curSession = await readSessionRaw();
@@ -1150,12 +1151,19 @@ export function createBackgroundController(
               });
               if (cur.epoch !== openedEpoch || resolved.state !== 'unlocked') return;
               if (err instanceof AccountDisabledError) {
+                lastSyncOffline = false;
                 await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
                 changed = true;
               } else if (err instanceof SessionEndedError) {
+                lastSyncOffline = false;
                 await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
                 changed = true;
-              } else if (err instanceof ServerError || err instanceof NetworkError) {
+              } else if (err instanceof ServerError) {
+                lastSyncOffline = false;
+                await ext.storage.session.set({ [SESSION_NOTE]: noteFor(err) });
+                changed = true;
+              } else if (err instanceof NetworkError) {
+                lastSyncOffline = true;
                 await ext.storage.session.set({ [SESSION_NOTE]: noteFor(err) });
                 changed = true;
               }

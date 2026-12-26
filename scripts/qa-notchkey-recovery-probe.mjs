@@ -227,12 +227,15 @@ async function createOneAccount(app, { email, password, items }) {
   const pubSpki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
   const privPkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
   const encryptedPrivateKey = await app.encryptV1(privPkcs8, rawUserKey);
-  const rv = await fetchJson(VW_URL + '/identity/accounts/register/send-verification-email', {
+  const ver = await fetchJson(VW_URL + '/identity/accounts/register/send-verification-email', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, name: 'QA Proto' }),
+    body: JSON.stringify({ email, name: 'QA Proto', receiveMarketingEmails: false }),
   });
-  expect(rv.ok, `send-verification-email failed: ${rv.status}`);
+  expect(ver.ok, `send-verification-email failed: ${ver.status}`);
+  let emailVerificationToken = ver.text.replace(/^"|"$/g, '');
+  if (ver.json && typeof ver.json === 'string') emailVerificationToken = ver.json;
+  else if (ver.json && typeof ver.json.token === 'string') emailVerificationToken = ver.json.token;
   const reg = await fetchJson(VW_URL + '/identity/accounts/register/finish', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -240,8 +243,8 @@ async function createOneAccount(app, { email, password, items }) {
       email,
       name: 'QA Proto',
       masterPasswordHash,
-      masterPasswordHint: '',
-      emailVerificationToken: rv.json?.emailVerificationToken ?? rv.json?.EmailVerificationToken,
+      masterPasswordHint: null,
+      emailVerificationToken,
       kdf: kdf.kdf,
       kdfIterations: kdf.iterations,
       kdfMemory: null,
@@ -250,7 +253,7 @@ async function createOneAccount(app, { email, password, items }) {
       userAsymmetricKeys: { publicKey: app.bytesToBase64(pubSpki), encryptedPrivateKey },
     }),
   });
-  expect(reg.ok, `register/finish failed: ${reg.status}`);
+  expect(reg.ok, `register/finish failed: ${reg.status} ${reg.text.slice(0, 180)}`);
   const tok = await app.requestPasswordToken({ serverUrl: VW_URL, email, passwordHash: masterPasswordHash, deviceId: crypto.randomUUID() });
   const userKey = { version: 1, rawKey: rawUserKey };
   for (const item of items) await postCipher(app, tok.accessToken, userKey, item);

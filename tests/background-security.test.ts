@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBackgroundController } from '../src/background/controller.js';
+import { clearLocalFallback } from '../src/popup/reset-fallback.js';
 import { deriveMasterKey, stretchMasterKey, hashMasterPassword } from '../src/crypto/kdf.js';
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { utf8ToBytes } from '../src/crypto/bytes.js';
@@ -1973,5 +1974,70 @@ describe('Local reset (P1-3) and sign-out during refresh (P3)', () => {
       1,
       `should not call password token after sign-out: ${seen.join(', ')}`,
     );
+  });
+
+  it('popup reset fallback bumps stateEpoch so a background waking up with old work cannot write back', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const base = makeServerFetch(fx);
+    const ctrl = createBackgroundController(mock.api, async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/connect/token')) await gate;
+      return base(input, init);
+    });
+
+    const pending = ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      signInId: 'c-fallback',
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    // Background didn't answer: popup runs its direct fallback
+    await clearLocalFallback(mock.api);
+    release();
+    await pending;
+
+    assert.equal(mock.localData.has('account'), false, 'old sign-in wrote account back after fallback');
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.screen, 'setup');
+  });
+
+  it('two tabs: resetLocal closes the vault for the other tab and allows a fresh sign-in', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    const connect = {
+      type: 'connect' as const,
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h' as const,
+    };
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'sync' });
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.screen, 'unlocked');
+
+    // Tab A resets
+    const reset = await ctrl.handleMessage({ type: 'resetLocal' });
+    assert.equal(reset.ok, true);
+    assert.equal(reset.state?.screen, 'setup');
+
+    // Tab B checks state and tries to sync: must not see an open vault
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.screen, 'setup');
+    const tabBSync = await ctrl.handleMessage({ type: 'sync' });
+    assert.notEqual(tabBSync.state?.screen, 'unlocked');
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+
+    // Fresh sign-in works
+    const fresh = await ctrl.handleMessage(connect);
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.state?.screen, 'syncing');
   });
 });

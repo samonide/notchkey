@@ -1,0 +1,721 @@
+import { normalizeServerUrl, serverOriginPattern } from '../api/url.js';
+import {
+  computeLockAt,
+  formatLockReason,
+  formatUntilLabel,
+  STAY_LABELS,
+} from '../lock/state.js';
+import { ext } from '../platform/ext.js';
+import type { BgRequest, BgResponse, PopupStateSnapshot } from '../types/messages.js';
+import type { StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
+import { icon, type IconName } from './icons.js';
+import { plateEdge, tile } from './keycut.js';
+
+const app = document.getElementById('app')!;
+
+type View = 'setup' | '2fa' | 'locked' | 'syncing' | 'unlocked' | 'settings';
+
+// Pending credentials live ONLY in popup memory while awaiting a 2FA code, never in storage.
+interface PendingTwoFactor {
+  mode: 'connect' | 'unlock';
+  serverUrl: string;
+  email: string;
+  masterPassword: string;
+  stayDuration: StayDuration;
+}
+
+const ui = {
+  state: null as PopupStateSnapshot | null,
+  view: 'setup' as View,
+  busy: false,
+  reveal: false,
+  error: '',
+  errorField: '' as '' | 'srv' | 'mp' | 'totp',
+  statusMsg: '',
+  setupDraft: { serverUrl: '', email: '', stayDuration: '12h' as StayDuration },
+  unlockStay: '12h' as StayDuration,
+  pending2fa: null as PendingTwoFactor | null,
+};
+
+let statusTimer: ReturnType<typeof setTimeout> | null = null;
+
+function esc(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function applyTheme(theme: ThemeMode | null): void {
+  const resolved: ThemeMode =
+    theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  document.documentElement.dataset.theme = resolved;
+}
+
+function currentTheme(): ThemeMode {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function ib(act: string, ic: IconName, label: string, disabled = false): string {
+  return `<button type="button" class="ib" data-act="${act}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled ? 'disabled' : ''}>${icon(ic)}</button>`;
+}
+
+function staySelect(selected: StayDuration): string {
+  const options = (Object.entries(STAY_LABELS) as [StayDuration, string][])
+    .map(([k, v]) => `<option value="${k}" ${k === selected ? 'selected' : ''}>${esc(v)}</option>`)
+    .join('');
+  return `<span class="sel"><select id="stay" aria-label="Stay unlocked for">${options}</select>${icon('chevron-down', 15)}</span>`;
+}
+
+function stayHintText(duration: StayDuration): string {
+  if (duration === 'browser') {
+    return 'You’ll be asked again next time you open the browser.';
+  }
+  const lockAt = computeLockAt(duration);
+  return `You won’t be asked again until ${formatUntilLabel(duration, lockAt)}.`;
+}
+
+function formatSyncClock(ts: number | null): string {
+  if (!ts) return '';
+  return new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+}
+
+function renderFooter(st: PopupStateSnapshot): string {
+  const until = formatUntilLabel(st.stayDuration, st.lockAt);
+  const syncLabel = st.offline
+    ? 'Server unreachable. Try again'
+    : st.syncing
+      ? 'Syncing'
+      : st.syncedAt
+        ? `Sync now. Last synced ${formatSyncClock(st.syncedAt)}`
+        : 'Sync now';
+
+  const left = ui.statusMsg
+    ? `<div class="msg ok" role="status">${icon('check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
+    : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
+
+  return `<footer class="foot">${left}<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>${ib('settings', 'settings', 'Settings')}</footer>`;
+}
+
+function renderItemTile(item: VaultItemSummary): string {
+  if (item.error) {
+    return tile('', '', { blank: true, glyph: 'alert-triangle' });
+  }
+  if (item.type === 2) {
+    return tile(item.host || item.name, '', { glyph: 'note' });
+  }
+  if (item.type === 3) {
+    return tile(item.host || item.name, '', { glyph: 'credit-card' });
+  }
+  const letter = (item.name.trim()[0] || '?').toUpperCase();
+  return tile(item.host || item.name, esc(letter));
+}
+
+function renderSetup(): string {
+  const badSrv = ui.errorField === 'srv' && Boolean(ui.error);
+  const badMp = ui.errorField === 'mp' && Boolean(ui.error);
+  const otherErr = ui.error && !badSrv && !badMp;
+  return `<section class="plate hue own gate" style="padding-bottom:12px">
+    <h1 style="margin:4px 0 4px;font-size:28px">Connect your server</h1>
+    <p class="soft">notchkey talks only to the address you enter here.</p>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <form class="gform" id="sf" style="padding-top:34px" novalidate>
+    <div>
+      <label class="lab" for="srv">Server address</label>
+      <div class="box ${badSrv ? 'bad' : ''}">
+        <input id="srv" type="url" value="${esc(ui.setupDraft.serverUrl)}" placeholder="https://vault.example.com" autocomplete="off" spellcheck="false" ${badSrv ? 'aria-invalid="true" aria-describedby="srve"' : ''}>
+      </div>
+      ${badSrv ? `<p class="hint bad" id="srve" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
+    </div>
+    <label class="fld">
+      <span>Email</span>
+      <div class="box">
+        <input id="em" type="email" value="${esc(ui.setupDraft.email)}" placeholder="you@example.com" autocomplete="off" spellcheck="false">
+      </div>
+    </label>
+    <div>
+      <label class="lab" for="mp">Master password</label>
+      <div class="box ${badMp ? 'bad' : ''}">
+        <input id="mp" type="${ui.reveal ? 'text' : 'password'}" autocomplete="off" ${badMp ? 'aria-invalid="true" aria-describedby="mpe"' : ''}>
+        ${ib('reveal', ui.reveal ? 'eye-off' : 'eye', ui.reveal ? 'Hide' : 'Show')}
+      </div>
+      ${badMp ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
+    </div>
+    <div class="stay"><span>Stay unlocked for</span>${staySelect(ui.setupDraft.stayDuration)}</div>
+    ${otherErr ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
+    <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Connecting…' : 'Connect and unlock'}</button>
+  </form>`;
+}
+
+function renderTwoFactor(): string {
+  const email = ui.pending2fa?.email || ui.state?.email || '';
+  const host = ui.state?.serverHost || ui.pending2fa?.serverUrl || '';
+  const badTotp = ui.errorField === 'totp' && Boolean(ui.error);
+  return `<section class="plate hue own gate">
+    <div class="who">
+      ${tile('v', '', { own: true, size: 30, inverted: true })}
+      <div style="min-width:0;line-height:1.3">
+        <div class="trunc" style="font-weight:600">${esc(email)}</div>
+        <div class="trunc soft" style="font-size:13px">${esc(host)}</div>
+      </div>
+    </div>
+    <h1 style="margin-top:36px;display:flex;align-items:center;gap:11px">${icon('lock', 32)}Two-step code</h1>
+    <p class="soft" style="font-size:15px;padding-bottom:12px">Enter the 6-digit code from your authenticator app.</p>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <form class="gform" id="tf" novalidate>
+    <div>
+      <label class="lab" for="totp">Authenticator code</label>
+      <div class="box ${badTotp ? 'bad' : ''}">
+        <input id="totp" class="mono num" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="000 000" maxlength="8" ${badTotp ? 'aria-invalid="true" aria-describedby="tpe"' : ''}>
+      </div>
+      ${badTotp ? `<p class="hint bad" id="tpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
+    </div>
+    <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Checking…' : 'Verify and unlock'}<span class="key">↵</span></button>
+    <div style="margin-top:auto" class="fine">
+      <button type="button" class="link" data-act="cancel2fa">Back</button>
+    </div>
+  </form>`;
+}
+
+function renderLocked(st: PopupStateSnapshot): string {
+  const reasonText = formatLockReason(st.lockReason);
+  const badMp = Boolean(ui.error);
+  return `<section class="plate hue own gate">
+    <div class="who">
+      ${tile('v', '', { own: true, size: 30, inverted: true })}
+      <div style="min-width:0;line-height:1.3">
+        <div class="trunc" style="font-weight:600">${esc(st.email || '')}</div>
+        <div class="trunc soft" style="font-size:13px">${esc(st.serverHost || '')}</div>
+      </div>
+    </div>
+    <h1 style="margin-top:44px;display:flex;align-items:center;gap:11px">${icon('lock', 32)}Locked</h1>
+    <p class="soft" style="font-size:15px;padding-bottom:12px" id="lock-reason">${esc(reasonText)}</p>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <form class="gform" id="uf" novalidate>
+    <div>
+      <label class="lab" for="mp">Master password</label>
+      <div class="box ${badMp ? 'bad' : ''}">
+        <input id="mp" type="${ui.reveal ? 'text' : 'password'}" autocomplete="off" ${badMp ? 'aria-invalid="true" aria-describedby="mpe"' : ''}>
+        ${ib('reveal', ui.reveal ? 'eye-off' : 'eye', ui.reveal ? 'Hide' : 'Show')}
+      </div>
+      ${
+        badMp
+          ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+          : st.offline
+            ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
+            : ''
+      }
+    </div>
+    <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Unlocking…' : 'Unlock'}<span class="key">↵</span></button>
+    <div class="stay"><span>Stay unlocked for</span>${staySelect(ui.unlockStay)}</div>
+    <p class="fine" style="margin-top:-10px" id="untl">${esc(stayHintText(ui.unlockStay))}</p>
+    <div style="margin-top:auto" class="fine">
+      <button type="button" class="link" data-act="switchAccount">Use another account or server</button>
+    </div>
+  </form>`;
+}
+
+function renderSyncing(st: PopupStateSnapshot): string {
+  const widths = [62, 48, 80, 55, 70, 44, 66];
+  const skeletons = widths
+    .map(
+      (w) =>
+        `<div class="sk">${tile('', '', { blank: true })}<span><u style="width:${w * 1.6}px"></u><u style="width:${w * 2.3}px;margin-top:7px;opacity:.55"></u></span></div>`,
+    )
+    .join('');
+  return `<section class="plate hue own">
+    <div class="top" style="min-height:40px">
+      <span style="font-size:17px;font-weight:700">notchkey</span>
+    </div>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <div class="scroll under">
+    <div style="padding:14px 18px 8px;font-weight:600" role="status">Getting your vault from ${esc(st.serverHost || '')}</div>
+    <div class="rows" aria-hidden="true">${skeletons}</div>
+  </div>
+  ${renderFooter({ ...st, syncing: true })}`;
+}
+
+function renderUnlocked(st: PopupStateSnapshot): string {
+  const count = st.items.length;
+  const offlineBanner = st.offline
+    ? `<div class="note" role="status">${icon('cloud-off')}<p><b>Can’t reach ${esc(st.serverHost || '')}</b>Your logins still work.${st.syncedAt ? ` Last synced ${formatSyncClock(st.syncedAt)}.` : ''}</p><button type="button" class="btn" data-act="sync">Try again</button></div>`
+    : '';
+
+  const keyBanner = st.keyRotationWarning
+    ? `<div class="note" role="status">${icon('alert-triangle')}<p><b>Server key changed</b>Kept your verified local key. Lock and unlock again to update it.</p></div>`
+    : '';
+
+  const body =
+    count === 0
+      ? `<div class="empty">
+          <h2>Your vault is empty</h2>
+          <p>No items were found on ${esc(st.serverHost || 'your server')} yet.</p>
+          <div class="btns"><button type="button" class="btn quiet" data-act="sync">${icon('refresh', 16)}Sync now</button></div>
+        </div>`
+      : `<div class="rows">${st.items
+          .map(
+            (item) =>
+              `<div class="row" data-item-id="${esc(item.id)}"><div class="open" style="cursor:default">${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${esc(item.name)}</span><span class="us trunc" style="display:block${item.error ? ';color:var(--bad)' : ''}">${esc(item.username || item.host)}</span></span></div></div>`,
+          )
+          .join('')}</div>`;
+
+  return `<section class="plate hue own">
+    <div class="top" style="min-height:40px;justify-content:space-between">
+      <span style="font-size:17px;font-weight:700">notchkey</span>
+      <span class="soft num" style="font-size:13px">${count.toLocaleString('en')} ${count === 1 ? 'item' : 'items'}</span>
+    </div>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  ${offlineBanner}
+  ${keyBanner}
+  <div class="scroll under" id="list">${body}</div>
+  ${renderFooter(st)}`;
+}
+
+function renderSettings(st: PopupStateSnapshot): string {
+  const theme = currentTheme();
+  const until = formatUntilLabel(st.stayDuration, st.lockAt);
+  return `<section class="plate hue own" style="padding-bottom:6px">
+    <div class="dh">
+      ${ib('back', 'arrow-left', 'Back (Esc)')}
+      <h1 style="font-size:19px;font-weight:700;padding-left:9px;letter-spacing:-.015em">Settings</h1>
+    </div>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <div class="scroll">
+    <div class="form" style="gap:0;padding-top:30px">
+      <div class="opt" style="min-height:56px">
+        <span class="g">Stay unlocked for<small>${st.stayDuration === 'browser' ? '' : `Until ${esc(until)}`}</small></span>
+        ${staySelect(st.stayDuration)}
+      </div>
+      <div class="opt" style="min-height:56px">
+        <span class="g">Look</span>
+        <span class="sel">
+          <select id="theme" aria-label="Look">
+            <option value="light" ${theme === 'light' ? 'selected' : ''}>Light</option>
+            <option value="dark" ${theme === 'dark' ? 'selected' : ''}>Dark</option>
+          </select>
+          ${icon('chevron-down', 15)}
+        </span>
+      </div>
+      <div class="opt" style="min-height:56px">
+        <span class="g trunc">${esc(st.email || '')}<small>${esc(st.serverHost || '')}</small></span>
+        <button type="button" class="btn bare danger" data-act="signOut">Sign out</button>
+      </div>
+    </div>
+  </div>
+  ${renderFooter(st)}`;
+}
+
+function render(focusSelector?: string | null): void {
+  const st = ui.state;
+  if (!st) return;
+
+  let html = '';
+  if (ui.view === 'setup') html = renderSetup();
+  else if (ui.view === '2fa') html = renderTwoFactor();
+  else if (ui.view === 'locked') html = renderLocked(st);
+  else if (ui.view === 'syncing') html = renderSyncing(st);
+  else if (ui.view === 'settings') html = renderSettings(st);
+  else html = renderUnlocked(st);
+
+  app.innerHTML = html;
+
+  if (focusSelector === null) return;
+  const defaultFocus: Record<View, string> = {
+    setup: '#srv',
+    '2fa': '#totp',
+    locked: '#mp',
+    syncing: '[data-act=lock]',
+    unlocked: '[data-act=lock]',
+    settings: '[data-act=back]',
+  };
+  const target = app.querySelector<HTMLElement>(focusSelector || defaultFocus[ui.view]);
+  target?.focus({ preventScroll: true });
+}
+
+function flashStatus(msg: string): void {
+  ui.statusMsg = msg;
+  if (statusTimer) clearTimeout(statusTimer);
+  render(null);
+  statusTimer = setTimeout(() => {
+    ui.statusMsg = '';
+    render(null);
+  }, 1800);
+}
+
+async function send(req: BgRequest): Promise<BgResponse> {
+  return ext.runtime.sendMessage<BgResponse>(req);
+}
+
+function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
+  ui.state = st;
+  ui.unlockStay = st.stayDuration;
+  applyTheme(st.theme);
+  if (!keepView) {
+    ui.view = st.screen;
+  }
+}
+
+async function ensureHostPermission(serverUrl: string): Promise<boolean> {
+  const origin = serverOriginPattern(serverUrl);
+  try {
+    const has = await ext.permissions.contains({ origins: [origin] });
+    if (has) return true;
+    return await ext.permissions.request({ origins: [origin] });
+  } catch {
+    return false;
+  }
+}
+
+async function triggerInitialSync(): Promise<void> {
+  const res = await send({ type: 'sync' });
+  if (res.ok) {
+    applySnapshot(res.state);
+    render();
+  } else if (res.state) {
+    applySnapshot(res.state);
+    ui.error = res.error;
+    render();
+  }
+}
+
+async function handleSetupSubmit(): Promise<void> {
+  const srvInput = document.getElementById('srv') as HTMLInputElement | null;
+  const emInput = document.getElementById('em') as HTMLInputElement | null;
+  const mpInput = document.getElementById('mp') as HTMLInputElement | null;
+  const stayInput = document.getElementById('stay') as HTMLSelectElement | null;
+
+  const rawServer = srvInput?.value ?? '';
+  const email = emInput?.value ?? '';
+  const masterPassword = mpInput?.value ?? '';
+  const stayDuration = (stayInput?.value as StayDuration) || '12h';
+
+  ui.setupDraft = { serverUrl: rawServer, email, stayDuration };
+  ui.error = '';
+  ui.errorField = '';
+
+  let normalizedUrl: string;
+  try {
+    normalizedUrl = normalizeServerUrl(rawServer);
+  } catch (err) {
+    ui.error = err instanceof Error ? err.message : 'Enter a valid HTTPS server address.';
+    ui.errorField = 'srv';
+    render('#srv');
+    return;
+  }
+
+  // Request per-server host permission inside the user gesture before any network call.
+  const granted = await ensureHostPermission(normalizedUrl);
+  if (!granted) {
+    ui.error = 'Permission to connect to that server was not granted.';
+    ui.errorField = 'srv';
+    render('#srv');
+    return;
+  }
+
+  ui.busy = true;
+  render(null);
+
+  const res = await send({
+    type: 'connect',
+    serverUrl: normalizedUrl,
+    email,
+    masterPassword,
+    stayDuration,
+  });
+  ui.busy = false;
+
+  if (res.ok) {
+    ui.pending2fa = null;
+    ui.reveal = false;
+    applySnapshot(res.state);
+    render();
+    if (res.state.screen === 'syncing') {
+      void triggerInitialSync();
+    }
+    return;
+  }
+
+  if (res.errorCode === '2fa_required') {
+    ui.pending2fa = {
+      mode: 'connect',
+      serverUrl: normalizedUrl,
+      email,
+      masterPassword,
+      stayDuration,
+    };
+    ui.view = '2fa';
+    ui.error = '';
+    ui.errorField = '';
+    render('#totp');
+    return;
+  }
+
+  ui.error = res.error;
+  ui.errorField =
+    res.errorCode === 'invalid_url' || res.errorCode === 'network'
+      ? 'srv'
+      : res.errorCode === 'auth'
+        ? 'mp'
+        : '';
+  render(ui.errorField === 'srv' ? '#srv' : '#mp');
+}
+
+async function handleUnlockSubmit(): Promise<void> {
+  const mpInput = document.getElementById('mp') as HTMLInputElement | null;
+  const stayInput = document.getElementById('stay') as HTMLSelectElement | null;
+  const masterPassword = mpInput?.value ?? '';
+  const stayDuration = (stayInput?.value as StayDuration) || ui.unlockStay;
+  ui.unlockStay = stayDuration;
+  ui.error = '';
+  ui.errorField = '';
+  ui.busy = true;
+  render(null);
+
+  const res = await send({
+    type: 'unlock',
+    masterPassword,
+    stayDuration,
+  });
+  ui.busy = false;
+
+  if (res.ok) {
+    ui.pending2fa = null;
+    ui.reveal = false;
+    applySnapshot(res.state);
+    render();
+    if (res.state.screen === 'syncing') {
+      void triggerInitialSync();
+    }
+    return;
+  }
+
+  if (res.errorCode === '2fa_required' && ui.state) {
+    ui.pending2fa = {
+      mode: 'unlock',
+      serverUrl: ui.state.serverUrl || '',
+      email: ui.state.email || '',
+      masterPassword,
+      stayDuration,
+    };
+    ui.view = '2fa';
+    ui.error = '';
+    ui.errorField = '';
+    render('#totp');
+    return;
+  }
+
+  if (res.state) applySnapshot(res.state);
+  ui.error = res.error;
+  ui.errorField = 'mp';
+  render('#mp');
+}
+
+async function handleTwoFactorSubmit(): Promise<void> {
+  const pending = ui.pending2fa;
+  if (!pending) return;
+  const codeInput = document.getElementById('totp') as HTMLInputElement | null;
+  const code = codeInput?.value.trim() ?? '';
+  if (!code) {
+    ui.error = 'Enter the 6-digit code from your authenticator app.';
+    ui.errorField = 'totp';
+    render('#totp');
+    return;
+  }
+
+  ui.busy = true;
+  ui.error = '';
+  render(null);
+
+  const res =
+    pending.mode === 'connect'
+      ? await send({
+          type: 'connect',
+          serverUrl: pending.serverUrl,
+          email: pending.email,
+          masterPassword: pending.masterPassword,
+          stayDuration: pending.stayDuration,
+          twoFactorCode: code,
+        })
+      : await send({
+          type: 'unlock',
+          masterPassword: pending.masterPassword,
+          stayDuration: pending.stayDuration,
+          twoFactorCode: code,
+        });
+
+  ui.busy = false;
+
+  if (res.ok) {
+    ui.pending2fa = null;
+    ui.reveal = false;
+    applySnapshot(res.state);
+    render();
+    if (res.state.screen === 'syncing') {
+      void triggerInitialSync();
+    }
+    return;
+  }
+
+  ui.error = res.error;
+  ui.errorField = 'totp';
+  render('#totp');
+}
+
+app.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const form = e.target as HTMLFormElement;
+  if (form.id === 'sf') void handleSetupSubmit();
+  else if (form.id === 'uf') void handleUnlockSubmit();
+  else if (form.id === 'tf') void handleTwoFactorSubmit();
+});
+
+app.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
+  if (!btn) return;
+  const act = btn.dataset.act;
+
+  if (act === 'reveal') {
+    const mpEl = document.getElementById('mp') as HTMLInputElement | null;
+    const srvEl = document.getElementById('srv') as HTMLInputElement | null;
+    const emEl = document.getElementById('em') as HTMLInputElement | null;
+    const mpVal = mpEl?.value ?? '';
+    if (srvEl) ui.setupDraft.serverUrl = srvEl.value;
+    if (emEl) ui.setupDraft.email = emEl.value;
+    ui.reveal = !ui.reveal;
+    render('[data-act=reveal]');
+    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+    if (nextMp) nextMp.value = mpVal;
+    return;
+  }
+
+  if (act === 'lock') {
+    void send({ type: 'lock' }).then((res) => {
+      if (res.ok) {
+        ui.error = '';
+        ui.reveal = false;
+        applySnapshot(res.state);
+        render();
+      }
+    });
+    return;
+  }
+
+  if (act === 'sync') {
+    if (ui.state) {
+      ui.state = { ...ui.state, syncing: true };
+      render(null);
+    }
+    void send({ type: 'sync' }).then((res) => {
+      if (res.ok) {
+        applySnapshot(res.state, ui.view === 'settings');
+        if (!res.state.offline) flashStatus('Up to date');
+        else render('[data-act=sync]');
+      } else if (res.state) {
+        applySnapshot(res.state);
+        render();
+      }
+    });
+    return;
+  }
+
+  if (act === 'settings') {
+    ui.view = 'settings';
+    render();
+    return;
+  }
+
+  if (act === 'back') {
+    ui.view = ui.state?.screen || 'unlocked';
+    render();
+    return;
+  }
+
+  if (act === 'cancel2fa') {
+    const prevMode = ui.pending2fa?.mode;
+    ui.pending2fa = null;
+    ui.error = '';
+    ui.errorField = '';
+    ui.view = prevMode === 'unlock' ? 'locked' : 'setup';
+    render();
+    return;
+  }
+
+  if (act === 'switchAccount' || act === 'signOut') {
+    void send({ type: 'signOut' }).then((res) => {
+      if (res.ok) {
+        ui.pending2fa = null;
+        ui.error = '';
+        ui.errorField = '';
+        ui.reveal = false;
+        ui.setupDraft = { serverUrl: '', email: '', stayDuration: '12h' };
+        applySnapshot(res.state);
+        render();
+      }
+    });
+  }
+});
+
+app.addEventListener('change', (e) => {
+  const el = e.target as HTMLSelectElement;
+  if (el.id === 'stay') {
+    const nextStay = el.value as StayDuration;
+    if (ui.view === 'setup') {
+      ui.setupDraft.stayDuration = nextStay;
+    } else if (ui.view === 'locked') {
+      ui.unlockStay = nextStay;
+      const hint = document.getElementById('untl');
+      if (hint) hint.textContent = stayHintText(nextStay);
+    } else if (ui.view === 'settings') {
+      void send({ type: 'setStayDuration', stayDuration: nextStay }).then((res) => {
+        if (res.ok) {
+          applySnapshot(res.state, true);
+          render('#stay');
+        }
+      });
+    }
+  } else if (el.id === 'theme') {
+    const nextTheme = el.value as ThemeMode;
+    applyTheme(nextTheme);
+    void send({ type: 'setTheme', theme: nextTheme }).then((res) => {
+      if (res.ok) applySnapshot(res.state, true);
+    });
+  }
+});
+
+window.addEventListener('keydown', (e: KeyboardEvent) => {
+  if (e.key === 'Escape') {
+    if (ui.view === 'settings') {
+      e.preventDefault();
+      ui.view = ui.state?.screen || 'unlocked';
+      render();
+    } else if (ui.view === '2fa') {
+      e.preventDefault();
+      const prevMode = ui.pending2fa?.mode;
+      ui.pending2fa = null;
+      ui.error = '';
+      ui.view = prevMode === 'unlock' ? 'locked' : 'setup';
+      render();
+    }
+  }
+});
+
+async function init(): Promise<void> {
+  applyTheme(null);
+  const res = await send({ type: 'getState' });
+  if (res.ok) {
+    applySnapshot(res.state);
+    render();
+    if (res.state.screen === 'syncing') {
+      void triggerInitialSync();
+    }
+  }
+}
+
+void init();

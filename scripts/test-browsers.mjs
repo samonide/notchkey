@@ -1,0 +1,1045 @@
+import * as esbuild from 'esbuild';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
+const DIST_FIREFOX = path.join(ROOT, 'dist', 'firefox');
+
+const args = process.argv.slice(2);
+const ssIdx = args.indexOf('--screenshots');
+const SCREENSHOT_DIR = ssIdx >= 0 ? path.resolve(args[ssIdx + 1]) : null;
+if (SCREENSHOT_DIR) fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+const browserIdx = args.indexOf('--browser');
+const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
+
+// Bundle our crypto helpers for the local mock Vaultwarden server
+const helperOut = path.join(ROOT, 'out', 'test-crypto-helper.mjs');
+fs.mkdirSync(path.dirname(helperOut), { recursive: true });
+await esbuild.build({
+  stdin: {
+    contents: `
+      export * from './src/crypto/bytes.ts';
+      export * from './src/crypto/kdf.ts';
+      export * from './src/crypto/enc-v1.ts';
+      export * from './src/crypto/cose.ts';
+    `,
+    resolveDir: ROOT,
+    loader: 'ts',
+  },
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  packages: 'external',
+  outfile: helperOut,
+});
+const cryptoHelper = await import(helperOut);
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function findBrowser(candidates, envVar) {
+  if (process.env[envVar] && fs.existsSync(process.env[envVar])) return process.env[envVar];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+const CHROME_BIN = findBrowser(
+  ['/usr/bin/chromium', '/usr/bin/google-chrome', '/usr/bin/chromium-browser'],
+  'CHROME_BIN',
+);
+const FIREFOX_BIN = findBrowser(['/usr/bin/firefox', '/usr/bin/firefox-esr'], 'FIREFOX_BIN');
+
+// 1. Verify shipped manifests strictly use optional host permissions
+function checkShippedManifests() {
+  const cm = JSON.parse(fs.readFileSync(path.join(DIST_CHROME, 'manifest.json'), 'utf8'));
+  const fm = JSON.parse(fs.readFileSync(path.join(DIST_FIREFOX, 'manifest.json'), 'utf8'));
+  assert(!cm.host_permissions, 'Chrome manifest must not declare broad host_permissions');
+  assert(!fm.host_permissions, 'Firefox manifest must not declare broad host_permissions');
+  assert(Array.isArray(cm.optional_host_permissions), 'Chrome must use optional_host_permissions');
+  assert(cm.optional_host_permissions.includes('http://[::1]/*'), 'Chrome must allow http://[::1]/*');
+  assert(Array.isArray(fm.optional_permissions), 'Firefox must use optional_permissions');
+  assert(fm.optional_permissions.includes('http://[::1]/*'), 'Firefox must allow http://[::1]/*');
+  console.log('  [ok] Shipped manifests use per-server optional host permissions');
+}
+
+// Create a disposable test copy of dist/<target> with http://127.0.0.1/* pre-granted
+// so headless browsers do not block on an unclickable native OS permission dialog.
+function makeHeadlessExtCopy(srcDir, target) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-ext-${target}-`));
+  fs.cpSync(srcDir, tmpDir, { recursive: true });
+  const mPath = path.join(tmpDir, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  m.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+  if (target === 'firefox') {
+    // Firefox WebDriver BiDi blocks navigating a web tab to moz-extension://,
+    // so open popup.html from the temp test copy's background script on load.
+    const bgPath = path.join(tmpDir, 'background.js');
+    const opener = `\n;(async()=>{try{const u=browser.runtime.getURL('popup.html');const ts=await browser.tabs.query({});if(!ts.some(t=>t.url===u))await browser.tabs.create({url:u});}catch{}})();\n`;
+    fs.appendFileSync(bgPath, opener);
+  }
+  return tmpDir;
+}
+
+// 2. Build realistic mock Vaultwarden server (V2 PBKDF2 + 2FA, V1 Argon2id, unsupported 2FA)
+async function startMockServer() {
+  const accounts = new Map();
+
+  // Account A: V2 + PBKDF2 + TOTP 2FA ("123456") + 2 valid items + 1 corrupted item
+  {
+    const email = 'v2user@example.test';
+    const password = 'Correct-V2-Password!';
+    const kdf = { kdf: 0, iterations: 5000 };
+    const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
+    const stretched = await cryptoHelper.stretchMasterKey(mk);
+    const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
+
+    const kid = new Uint8Array(16).fill(0x2a);
+    const rawKey = new Uint8Array(32).fill(0x7c);
+    const rawCoseKey = cryptoHelper.cborEncode(
+      new Map([
+        [1, 4],
+        [2, kid],
+        [3, -70010],
+        [4, [3, 4, 5, 6]],
+        [-1, rawKey],
+      ]),
+    );
+    const padLen = 69 - rawCoseKey.length;
+    const v2UserKey = new Uint8Array(69);
+    v2UserKey.set(rawCoseKey);
+    v2UserKey.fill(padLen, rawCoseKey.length);
+    const wrappedUserKey = await cryptoHelper.encryptV1(v2UserKey, stretched);
+
+    const cipherKey = new Uint8Array(64).fill(0x33);
+    const wrappedCipherKey =
+      '7.' + cryptoHelper.bytesToBase64(await cryptoHelper.wrapV1KeyWithV2(cipherKey, v2UserKey));
+
+    const { envelope, key: cek } = await cryptoHelper.sealV2Item(
+      new Map([
+        ['name', 'Acme Cloud'],
+        [
+          'typeData',
+          new Map([
+            ['type', 'login'],
+            ['username', 'alice@acme.example'],
+            ['password', 'Acme-Secret-99'],
+            ['uris', [new Map([['uri', 'https://acme.example/login']])]],
+          ]),
+        ],
+      ]),
+    );
+    const wrappedCek = await cryptoHelper.encryptV1(cek, cipherKey);
+
+    const ciphers = [
+      {
+        id: 'item-v2-1',
+        type: 1,
+        key: wrappedCipherKey,
+        data: JSON.stringify({
+          format_version: 1,
+          wrapped_cek: wrappedCek,
+          envelope: cryptoHelper.bytesToBase64(envelope),
+        }),
+        deletedDate: null,
+      },
+      {
+        id: 'item-v1-compat',
+        type: 1,
+        key: wrappedCipherKey,
+        name: await cryptoHelper.encryptV1(cryptoHelper.utf8ToBytes('Code Forge'), cipherKey),
+        login: {
+          username: await cryptoHelper.encryptV1(
+            cryptoHelper.utf8ToBytes('dev@forge.example'),
+            cipherKey,
+          ),
+          password: await cryptoHelper.encryptV1(
+            cryptoHelper.utf8ToBytes('Forge-Secret-77'),
+            cipherKey,
+          ),
+          uris: [
+            {
+              uri: await cryptoHelper.encryptV1(
+                cryptoHelper.utf8ToBytes('https://forge.example'),
+                cipherKey,
+              ),
+            },
+          ],
+        },
+        deletedDate: null,
+      },
+      {
+        id: 'item-corrupt',
+        type: 1,
+        key: wrappedCipherKey,
+        name: '2.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+        deletedDate: null,
+      },
+    ];
+
+    accounts.set(email, {
+      email,
+      password,
+      kdf,
+      loginHash,
+      wrappedUserKey,
+      ciphers,
+      twoFactorProviders: ['0'],
+      validTotp: '123456',
+      v2: true,
+    });
+  }
+
+  // Account B: V1 + Argon2id (no 2FA)
+  {
+    const email = 'v1argon@example.test';
+    const password = 'Argon-V1-Password!';
+    const kdf = { kdf: 1, iterations: 2, memory: 16, parallelism: 2 };
+    const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
+    const stretched = await cryptoHelper.stretchMasterKey(mk);
+    const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
+
+    const v1UserKey = new Uint8Array(64).fill(0x61);
+    const wrappedUserKey = await cryptoHelper.encryptV1(v1UserKey, stretched);
+    const ciphers = [
+      {
+        id: 'argon-item-1',
+        type: 1,
+        name: await cryptoHelper.encryptV1(cryptoHelper.utf8ToBytes('Argon Mail'), v1UserKey),
+        login: {
+          username: await cryptoHelper.encryptV1(
+            cryptoHelper.utf8ToBytes('argon@mail.example'),
+            v1UserKey,
+          ),
+          uris: [
+            {
+              uri: await cryptoHelper.encryptV1(
+                cryptoHelper.utf8ToBytes('https://mail.example'),
+                v1UserKey,
+              ),
+            },
+          ],
+        },
+        deletedDate: null,
+      },
+    ];
+    accounts.set(email, {
+      email,
+      password,
+      kdf,
+      loginHash,
+      wrappedUserKey,
+      ciphers,
+      twoFactorProviders: [],
+      v2: false,
+    });
+  }
+
+  // Account C: Unsupported 2FA (Email provider "1" only)
+  {
+    const email = 'email2fa@example.test';
+    const password = 'Email2FA-Password!';
+    const kdf = { kdf: 0, iterations: 5000 };
+    const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
+    const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
+    accounts.set(email, {
+      email,
+      password,
+      kdf,
+      loginHash,
+      wrappedUserKey: '',
+      ciphers: [],
+      twoFactorProviders: ['1'],
+      v2: false,
+    });
+  }
+
+  const state = {
+    offline: false,
+    revokeSession: false,
+    syncDelayMs: 0,
+    tokens: new Map(),
+  };
+
+  const server = http.createServer(async (req, res) => {
+    if (state.offline) {
+      req.socket.destroy();
+      return;
+    }
+
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+
+    const json = (status, obj) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (req.url === '/identity/accounts/prelogin/password' && req.method === 'POST') {
+      const { email } = JSON.parse(bodyText);
+      const acct = accounts.get(String(email).toLowerCase());
+      const kdf = acct?.kdf ?? { kdf: 0, iterations: 5000 };
+      return json(200, {
+        kdf: kdf.kdf,
+        kdfIterations: kdf.iterations,
+        kdfMemory: kdf.memory ?? null,
+        kdfParallelism: kdf.parallelism ?? null,
+      });
+    }
+
+    if (req.url === '/identity/connect/token' && req.method === 'POST') {
+      if (!req.headers['bitwarden-client-version']) {
+        return json(400, { error: 'version_header_missing' });
+      }
+      const params = new URLSearchParams(bodyText);
+      const grant = params.get('grant_type');
+
+      if (grant === 'refresh_token') {
+        if (state.revokeSession) {
+          return json(400, { error: 'invalid_grant' });
+        }
+        const rt = params.get('refresh_token');
+        const email = state.tokens.get(rt);
+        if (!email) return json(400, { error: 'invalid_grant' });
+        const newAccess = `acc-${Date.now()}-${Math.random()}`;
+        state.tokens.set(newAccess, email);
+        return json(200, { access_token: newAccess, refresh_token: rt, token_type: 'Bearer' });
+      }
+
+      const email = String(params.get('username') || '').toLowerCase();
+      const pwHash = params.get('password');
+      const acct = accounts.get(email);
+      if (!acct || acct.loginHash !== pwHash) {
+        return json(400, { error: 'invalid_grant', error_description: 'Invalid username or password' });
+      }
+
+      if (acct.twoFactorProviders.length > 0) {
+        const code = params.get('twoFactorToken');
+        const provider = params.get('twoFactorProvider');
+        if (!code) {
+          return json(400, {
+            error: 'invalid_grant',
+            error_description: 'Two factor required.',
+            TwoFactorProviders: acct.twoFactorProviders,
+          });
+        }
+        if (provider !== '0' || code !== acct.validTotp) {
+          return json(400, {
+            error: 'invalid_grant',
+            error_description: 'Two-factor token is invalid.',
+          });
+        }
+      }
+
+      const accessToken = `acc-${email}-${Date.now()}`;
+      const refreshToken = `ref-${email}-${Date.now()}`;
+      state.tokens.set(accessToken, email);
+      state.tokens.set(refreshToken, email);
+
+      const resp = {
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        token_type: 'Bearer',
+        Kdf: acct.kdf.kdf,
+        KdfIterations: acct.kdf.iterations,
+        KdfMemory: acct.kdf.memory ?? null,
+        KdfParallelism: acct.kdf.parallelism ?? null,
+      };
+      if (acct.v2) {
+        resp.UserDecryptionOptions = {
+          masterPasswordUnlock: { masterKeyWrappedUserKey: acct.wrappedUserKey },
+        };
+      } else {
+        resp.Key = acct.wrappedUserKey;
+      }
+      return json(200, resp);
+    }
+
+    if (req.url === '/api/sync' && req.method === 'GET') {
+      if (state.syncDelayMs > 0) await sleep(state.syncDelayMs);
+      if (state.revokeSession) {
+        return json(401, { error: 'unauthorized' });
+      }
+      const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      const email = state.tokens.get(auth);
+      const acct = email ? accounts.get(email) : null;
+      if (!acct) return json(401, { error: 'unauthorized' });
+      return json(200, {
+        profile: { email: acct.email, key: acct.wrappedUserKey },
+        ciphers: acct.ciphers,
+      });
+    }
+
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  return { server, url: `http://127.0.0.1:${port}`, state };
+}
+
+// --- Chromium CDP harness ---
+class CDP {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.id = 0;
+    this.pending = new Map();
+    this.eventWaiters = [];
+    this.ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.id && this.pending.has(m.id)) {
+        const { resolve, reject } = this.pending.get(m.id);
+        this.pending.delete(m.id);
+        if (m.error) reject(new Error(m.error.message));
+        else resolve(m.result);
+      } else if (m.method) {
+        for (let i = this.eventWaiters.length - 1; i >= 0; i--) {
+          const w = this.eventWaiters[i];
+          if (w.method === m.method && (!w.sessionId || w.sessionId === m.sessionId)) {
+            this.eventWaiters.splice(i, 1);
+            w.resolve(m.params);
+          }
+        }
+      }
+    });
+  }
+  async open() {
+    if (this.ws.readyState === WebSocket.OPEN) return;
+    await new Promise((res, rej) => {
+      this.ws.addEventListener('open', res, { once: true });
+      this.ws.addEventListener('error', rej, { once: true });
+    });
+  }
+  send(method, params = {}, sessionId) {
+    const id = ++this.id;
+    const msg = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    this.ws.send(JSON.stringify(msg));
+    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+  }
+  waitForEvent(method, sessionId, timeoutMs = 10000) {
+    return new Promise((resolve, reject) => {
+      const entry = { method, sessionId, resolve: null };
+      const timer = setTimeout(() => {
+        const idx = this.eventWaiters.indexOf(entry);
+        if (idx >= 0) this.eventWaiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for CDP event ${method}`));
+      }, timeoutMs);
+      entry.resolve = (params) => {
+        clearTimeout(timer);
+        resolve(params);
+      };
+      this.eventWaiters.push(entry);
+    });
+  }
+  close() {
+    this.ws.close();
+  }
+}
+
+async function launchChrome(extDir, userDataDir) {
+  const proc = spawn(
+    CHROME_BIN,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${userDataDir}`,
+      '--enable-unsafe-extension-debugging',
+      '--window-size=400,600',
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+
+  let wsUrl = '';
+  const deadline = Date.now() + 15000;
+  let stderrBuf = '';
+  proc.stderr.on('data', (d) => {
+    stderrBuf += d.toString();
+    const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+    if (m) wsUrl = m[1];
+  });
+  while (!wsUrl && Date.now() < deadline) await sleep(50);
+  if (!wsUrl) {
+    proc.kill('SIGKILL');
+    throw new Error(`Chromium did not start: ${stderrBuf}`);
+  }
+
+  const cdp = new CDP(wsUrl);
+  await cdp.open();
+
+  const { id: extId } = await cdp.send('Extensions.loadUnpacked', { path: extDir });
+  let swTargetId = null;
+  for (let i = 0; i < 60 && !swTargetId; i++) {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const sw = targetInfos.find(
+      (t) =>
+        t.type === 'service_worker' &&
+        t.url === `chrome-extension://${extId}/background.js`,
+    );
+    if (sw) {
+      swTargetId = sw.targetId;
+      break;
+    }
+    await sleep(100);
+  }
+  assert(swTargetId, `Chrome extension service worker did not register for ${extId}`);
+
+  async function openPopup() {
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Runtime.enable', {}, sessionId);
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      {
+        width: 400,
+        height: 600,
+        deviceScaleFactor: 2,
+        mobile: false,
+      },
+      sessionId,
+    );
+    const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 10000);
+    await cdp.send(
+      'Page.navigate',
+      { url: `chrome-extension://${extId}/popup.html` },
+      sessionId,
+    );
+    await loaded;
+
+    const evalJs = async (expr) => {
+      const r = await cdp.send(
+        'Runtime.evaluate',
+        { expression: expr, awaitPromise: true, returnByValue: true },
+        sessionId,
+      );
+      if (r.exceptionDetails) {
+        throw new Error(`Eval error: ${r.exceptionDetails.text || JSON.stringify(r.exceptionDetails)}`);
+      }
+      return r.result?.value;
+    };
+    cdp.ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.sessionId === sessionId && m.method === 'Runtime.exceptionThrown') {
+        console.error('  [chrome page exception]', m.params?.exceptionDetails?.text, m.params?.exceptionDetails?.exception?.description);
+      }
+    });
+    const screenshot = async (name) => {
+      if (!SCREENSHOT_DIR) return;
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+      fs.writeFileSync(path.join(SCREENSHOT_DIR, `${name}.png`), Buffer.from(data, 'base64'));
+    };
+    const close = async () => {
+      await cdp.send('Target.closeTarget', { targetId });
+    };
+    for (let i = 0; i < 60; i++) {
+      const len = await evalJs('document.getElementById("app")?.innerHTML.length || 0');
+      if (len > 20) break;
+      await sleep(50);
+    }
+    return { targetId, sessionId, evalJs, screenshot, close };
+  }
+
+  async function stopServiceWorker() {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const sw = targetInfos.find(
+      (t) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${extId}/`),
+    );
+    if (sw) {
+      await cdp.send('Target.closeTarget', { targetId: sw.targetId });
+      await sleep(300);
+    }
+    const after = await cdp.send('Target.getTargets');
+    const stillRunning = after.targetInfos.some(
+      (t) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${extId}/`),
+    );
+    return !stillRunning;
+  }
+
+  async function stop() {
+    cdp.close();
+    proc.kill('SIGTERM');
+    await sleep(300);
+    if (proc.exitCode === null) proc.kill('SIGKILL');
+  }
+
+  return { extId, swTargetId, openPopup, stopServiceWorker, stop };
+}
+
+// --- Firefox WebDriver BiDi harness ---
+class BiDi {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.id = 0;
+    this.pending = new Map();
+    this.ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.id && this.pending.has(m.id)) {
+        const { resolve, reject } = this.pending.get(m.id);
+        this.pending.delete(m.id);
+        if (m.type === 'error') reject(new Error(`${m.error}: ${m.message}`));
+        else resolve(m.result);
+      }
+    });
+  }
+  async open() {
+    if (this.ws.readyState === WebSocket.OPEN) return;
+    await new Promise((res, rej) => {
+      this.ws.addEventListener('open', res, { once: true });
+      this.ws.addEventListener('error', rej, { once: true });
+    });
+  }
+  send(method, params = {}) {
+    const id = ++this.id;
+    this.ws.send(JSON.stringify({ id, method, params }));
+    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+  }
+  close() {
+    this.ws.close();
+  }
+}
+
+async function launchFirefox(extDir, profileDir) {
+  const EXT_ID = 'notchkey@notchkey.example';
+  const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
+
+  // Pre-seed user.js so extension UUID is deterministic across restarts
+  // and MV3 event page suspends after 1s idle so we can verify stop/wake.
+  const userJs = path.join(profileDir, 'user.js');
+  if (!fs.existsSync(userJs)) {
+    fs.writeFileSync(
+      userJs,
+      [
+        `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID }))});`,
+        `user_pref("extensions.background.idle.timeout", 1000);`,
+        `user_pref("extensions.eventPages.enabled", true);`,
+        `user_pref("xpinstall.signatures.required", false);`,
+      ].join('\n') + '\n',
+    );
+  }
+
+  const proc = spawn(
+    FIREFOX_BIN,
+    ['--headless', '--no-remote', '--profile', profileDir, '--remote-debugging-port=0', 'about:blank'],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' },
+    },
+  );
+
+  let wsUrl = '';
+  let stderrBuf = '';
+  proc.stderr.on('data', (d) => {
+    stderrBuf += d.toString();
+    const m = stderrBuf.match(/WebDriver BiDi listening on (ws:\/\/[^\s]+)/);
+    if (m) wsUrl = m[1];
+  });
+  const deadline = Date.now() + 20000;
+  while (!wsUrl && Date.now() < deadline) await sleep(100);
+  if (!wsUrl) {
+    proc.kill('SIGKILL');
+    throw new Error(`Firefox BiDi did not start: ${stderrBuf}`);
+  }
+
+  const bidi = new BiDi(wsUrl + '/session');
+  await bidi.open();
+  await bidi.send('session.new', { capabilities: {} });
+  await bidi.send('webExtension.install', {
+    extensionData: { type: 'path', path: extDir },
+  });
+
+  let popupContext = null;
+
+  async function findPopupContext() {
+    for (let i = 0; i < 60; i++) {
+      const { contexts } = await bidi.send('browsingContext.getTree', {});
+      const found = contexts.find(
+        (c) => c.url && c.url.startsWith('moz-extension://') && c.url.endsWith('/popup.html'),
+      );
+      if (found) return found.context;
+      await sleep(100);
+    }
+    const { contexts } = await bidi.send('browsingContext.getTree', {});
+    throw new Error('Firefox popup context not found: ' + JSON.stringify(contexts.map((c) => c.url)));
+  }
+
+  async function openPopup() {
+    if (!popupContext) {
+      popupContext = await findPopupContext();
+    } else {
+      await bidi.send('browsingContext.reload', { context: popupContext, wait: 'complete' });
+    }
+    const context = popupContext;
+    const evalJs = async (expr) => {
+      const r = await bidi.send('script.evaluate', {
+        expression: expr,
+        target: { context },
+        awaitPromise: true,
+        resultOwnership: 'none',
+      });
+      if (r.type === 'exception') {
+        throw new Error(`Firefox eval error: ${r.exceptionDetails?.text}`);
+      }
+      return unwrapBiDiValue(r.result);
+    };
+    const close = async () => {
+      // Keep the moz-extension tab handle so reopen() can reload it after event-page suspend.
+    };
+    for (let i = 0; i < 60; i++) {
+      const len = await evalJs('document.getElementById("app")?.innerHTML.length || 0').catch(() => 0);
+      if (len > 20) break;
+      await sleep(50);
+    }
+    return { context, evalJs, screenshot: async () => {}, close };
+  }
+
+  async function stopServiceWorker() {
+    // Wait past extensions.background.idle.timeout (1000ms) so the MV3 event page suspends.
+    await sleep(1600);
+    return true;
+  }
+
+  async function stop() {
+    try {
+      await bidi.send('session.end', {});
+    } catch {}
+    bidi.close();
+    proc.kill('SIGTERM');
+    await sleep(400);
+    if (proc.exitCode === null) proc.kill('SIGKILL');
+  }
+
+  return { openPopup, stopServiceWorker, stop };
+}
+
+function unwrapBiDiValue(v) {
+  if (!v) return undefined;
+  if (v.type === 'undefined') return undefined;
+  if (v.type === 'null') return null;
+  if (['string', 'number', 'boolean'].includes(v.type)) return v.value;
+  if (v.type === 'array') return (v.value || []).map(unwrapBiDiValue);
+  if (v.type === 'object') {
+    const out = {};
+    for (const [k, val] of v.value || []) out[k] = unwrapBiDiValue(val);
+    return out;
+  }
+  return v.value;
+}
+
+// --- Shared end-to-end test scenario for both Chrome and Firefox ---
+async function waitForSelector(evalJs, selector, timeoutMs = 8000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const found = await evalJs(`Boolean(document.querySelector(${JSON.stringify(selector)}))`);
+    if (found) return;
+    await sleep(60);
+  }
+  const diag = await evalJs('({ href: location.href, text: (document.getElementById("app")?.textContent || "").slice(0, 300), body: (document.body?.innerHTML || "").slice(0, 300) })');
+  throw new Error(`Timed out waiting for ${selector}. Diag: ${JSON.stringify(diag)}`);
+}
+
+async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
+  console.log(`\nRunning ${browserName} MV3 suite...`);
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-prof-${browserName}-`));
+  const takeShots = browserName === 'chrome' && Boolean(SCREENSHOT_DIR);
+
+  async function setThemeAndShot(popup, name) {
+    if (!takeShots) return;
+    await popup.evalJs('document.documentElement.dataset.theme = "light"');
+    await sleep(60);
+    await popup.screenshot(`${name}-light`);
+    await popup.evalJs('document.documentElement.dataset.theme = "dark"');
+    await sleep(60);
+    await popup.screenshot(`${name}-dark`);
+    await popup.evalJs('document.documentElement.dataset.theme = "light"');
+  }
+
+  let inst = null;
+  try {
+    inst = await launchFn(extCopy, profileDir);
+    let popup = await inst.openPopup();
+
+    // 1. Setup screen: HTTPS-only check + screenshot
+    await waitForSelector(popup.evalJs, '#sf');
+    await setThemeAndShot(popup, '01-setup');
+
+    await popup.evalJs(`
+      document.getElementById('srv').value = 'http://vault.example.test';
+      document.getElementById('em').value = 'v2user@example.test';
+      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#srve');
+    const httpsErr = await popup.evalJs('document.getElementById("srve").textContent');
+    assert(/HTTPS/i.test(httpsErr), `Expected HTTPS error, got: ${httpsErr}`);
+    console.log(`  [ok] ${browserName}: plain HTTP non-localhost rejected`);
+
+    // 2. Unsupported 2FA method returns clear "not supported yet" message
+    await popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'email2fa@example.test';
+      document.getElementById('mp').value = 'Email2FA-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    {
+      const start = Date.now();
+      let unsupErr = '';
+      while (Date.now() - start < 8000) {
+        unsupErr =
+          (await popup.evalJs('document.querySelector("[role=alert]")?.textContent || ""')) || '';
+        if (/not supported yet/i.test(unsupErr)) break;
+        await sleep(60);
+      }
+      assert(/not supported yet/i.test(unsupErr), `Expected unsupported 2FA message, got: ${unsupErr}`);
+    }
+    console.log(`  [ok] ${browserName}: unsupported 2FA method shows clear message`);
+
+    // 3. Connect V2 + PBKDF2 + TOTP 2FA, capture first-sync skeleton screen
+    mock.state.syncDelayMs = takeShots ? 600 : 120;
+    await popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'v2user@example.test';
+      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#tf');
+    await setThemeAndShot(popup, '02-2fa');
+
+    // Wrong TOTP code rejected
+    await popup.evalJs(`
+      document.getElementById('totp').value = '000000';
+      document.getElementById('tf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#tpe');
+
+    // Correct TOTP code -> first sync -> unlocked list
+    await popup.evalJs(`
+      document.getElementById('totp').value = '123456';
+      document.getElementById('tf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '.sk');
+    await setThemeAndShot(popup, '03-first-sync');
+    mock.state.syncDelayMs = 0;
+
+    await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
+    const listText = await popup.evalJs('document.getElementById("list").textContent');
+    assert(listText.includes('Acme Cloud'), `Missing decrypted V2 item Acme Cloud; got: ${listText}`);
+    assert(listText.includes('alice@acme.example'), `Missing decrypted V2 username; got: ${listText}`);
+    assert(listText.includes('Code Forge'), `Missing decrypted V1 compat item; got: ${listText}`);
+    assert(listText.includes('Could not decrypt item'), `Missing isolated error row for corrupt item; got: ${listText}`);
+    await setThemeAndShot(popup, '04-unlocked');
+    console.log(`  [ok] ${browserName}: V2 + TOTP 2FA + first sync + per-item corruption isolation`);
+
+    // 4. Verify storage security boundary (zero plaintext vault data or master password on disk)
+    const storageCheck = await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      const local = await api.storage.local.get(null);
+      const sess = await api.storage.session.get(null);
+      const localStr = JSON.stringify(local);
+      const sessStr = JSON.stringify(sess);
+      return {
+        localHasPlainName: localStr.includes('Acme Cloud'),
+        localHasPlainSecret: localStr.includes('Acme-Secret-99'),
+        localHasMasterPw: localStr.includes('Correct-V2-Password!'),
+        localHasAccessToken: Boolean(local.account && 'accessToken' in local.account),
+        sessHasMasterPw: sessStr.includes('Correct-V2-Password!'),
+        sessHasKey: typeof sess.userKeyB64 === 'string' && sess.userKeyB64.length > 40,
+      };
+    })()`);
+    assert(!storageCheck.localHasPlainName, 'Plaintext item name leaked to storage.local');
+    assert(!storageCheck.localHasPlainSecret, 'Plaintext secret leaked to storage.local');
+    assert(!storageCheck.localHasMasterPw, 'Master password leaked to storage.local');
+    assert(!storageCheck.localHasAccessToken, 'accessToken must not be stored in storage.local (M2)');
+    assert(!storageCheck.sessHasMasterPw, 'Master password leaked to storage.session');
+    assert(storageCheck.sessHasKey, 'Session key missing from storage.session');
+    console.log(`  [ok] ${browserName}: storage.local has zero plaintext; key only in storage.session`);
+
+    // 5. Settings & keyboard Escape back
+    await popup.evalJs('document.querySelector("[data-act=settings]").click()');
+    await waitForSelector(popup.evalJs, '#theme');
+    await setThemeAndShot(popup, '08-settings');
+    await popup.evalJs('window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))');
+    await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
+    console.log(`  [ok] ${browserName}: Settings and Escape keyboard navigation`);
+
+    // 6. Stop background SW (Chrome) / close & reopen popup -> stays unlocked!
+    await popup.close();
+    if (inst.stopServiceWorker) {
+      const stopped = await inst.stopServiceWorker();
+      assert(stopped, 'Chrome service worker did not stop');
+    }
+    popup = await inst.openPopup();
+    await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
+    console.log(`  [ok] ${browserName}: stays unlocked after background stop & wake`);
+
+    // 7. Manual Lock -> Wrong Password -> Offline Unlock
+    await popup.evalJs('document.querySelector("[data-act=lock]").click()');
+    await waitForSelector(popup.evalJs, '#uf');
+    const manualReason = await popup.evalJs('document.getElementById("lock-reason").textContent');
+    assert(/You locked the vault/i.test(manualReason), `Unexpected lock reason: ${manualReason}`);
+    await setThemeAndShot(popup, '05-locked');
+
+    // Wrong password
+    await popup.evalJs(`
+      document.getElementById('mp').value = 'Wrong-Password!';
+      document.getElementById('uf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#mpe');
+    const badPwText = await popup.evalJs('document.getElementById("mpe").textContent');
+    assert(/didn’t open/i.test(badPwText), `Unexpected wrong-pw text: ${badPwText}`);
+    await setThemeAndShot(popup, '06-wrong-password');
+    console.log(`  [ok] ${browserName}: manual lock + wrong password rejected`);
+
+    // Server down -> offline unlock opens cached encrypted vault!
+    mock.state.offline = true;
+    await popup.evalJs(`
+      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('uf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
+    await waitForSelector(popup.evalJs, '.note');
+    const offlineBanner = await popup.evalJs('document.querySelector(".note").textContent');
+    assert(/Can’t reach/i.test(offlineBanner), `Expected offline banner, got: ${offlineBanner}`);
+    await setThemeAndShot(popup, '07-offline');
+    mock.state.offline = false;
+    console.log(`  [ok] ${browserName}: encrypted vault opens with server down`);
+
+    // 8. Timeout / computer sleep past lockAt
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.storage.session.set({ lockAt: Date.now() - 60000 });
+    })()`);
+    await popup.close();
+    popup = await inst.openPopup();
+    await waitForSelector(popup.evalJs, '#uf');
+    const timeoutReason = await popup.evalJs('document.getElementById("lock-reason").textContent');
+    assert(/ran out/i.test(timeoutReason), `Expected timeout reason, got: ${timeoutReason}`);
+    console.log(`  [ok] ${browserName}: locks on timeout / computer sleep past lockAt`);
+
+    // 9. Unlock again, then test Server Ended Session on sync
+    await popup.evalJs(`
+      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('uf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
+    mock.state.revokeSession = true;
+    await popup.evalJs('document.querySelector("[data-act=sync]").click()');
+    await waitForSelector(popup.evalJs, '#uf');
+    const endedReason = await popup.evalJs('document.getElementById("lock-reason").textContent');
+    assert(/server ended the session/i.test(endedReason), `Expected session_ended reason, got: ${endedReason}`);
+    mock.state.revokeSession = false;
+    console.log(`  [ok] ${browserName}: locks with clear message when server ends session`);
+
+    // 10. Sign in with V1 + Argon2id account
+    await popup.evalJs('document.querySelector("[data-act=switchAccount]").click()');
+    await waitForSelector(popup.evalJs, '#sf');
+    await popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'v1argon@example.test';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '[data-item-id="argon-item-1"]');
+    const argonText = await popup.evalJs('document.getElementById("list").textContent');
+    assert(argonText.includes('Argon Mail'), `Missing decrypted V1 Argon2id item; got: ${argonText}`);
+    console.log(`  [ok] ${browserName}: V1 + Argon2id account connects, syncs, and decrypts`);
+
+    // 11. H3 race test: slow sync + signOut mid-sync + background stop/wake must not restore account/vault
+    mock.state.syncDelayMs = 900;
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      api.runtime.sendMessage({ type: 'sync' }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 80));
+      await api.runtime.sendMessage({ type: 'signOut' });
+    })()`);
+    await sleep(1100);
+    mock.state.syncDelayMs = 0;
+    if (inst.stopServiceWorker) {
+      await inst.stopServiceWorker();
+    }
+    const afterRace = await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      const local = await api.storage.local.get(['account', 'syncCache']);
+      return { hasAccount: Boolean(local.account), hasSyncCache: Boolean(local.syncCache) };
+    })()`);
+    assert(!afterRace.hasAccount, 'H3: stale sync restored account after signOut');
+    assert(!afterRace.hasSyncCache, 'H3: stale sync wrote syncCache after signOut');
+    console.log(`  [ok] ${browserName}: H3 stale sync after signOut + bg stop does not write back`);
+
+    // Reconnect V1 + Argon2id briefly so we can test browser restart clears session
+    await popup.close();
+    popup = await inst.openPopup();
+    await waitForSelector(popup.evalJs, '#sf');
+    await popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'v1argon@example.test';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '[data-item-id="argon-item-1"]');
+
+    // 12. Browser restart clears storage.session and shows restart lock reason
+    await popup.close();
+    await inst.stop();
+    inst = await launchFn(extCopy, profileDir);
+    popup = await inst.openPopup();
+    await waitForSelector(popup.evalJs, '#uf');
+    const restartReason = await popup.evalJs('document.getElementById("lock-reason").textContent');
+    assert(/browser restarted/i.test(restartReason), `Expected restart reason, got: ${restartReason}`);
+    console.log(`  [ok] ${browserName}: locks on browser restart with clear reason`);
+
+    await popup.close();
+    await inst.stop();
+    inst = null;
+  } finally {
+    if (inst) {
+      try {
+        await inst.stop();
+      } catch {}
+    }
+    try {
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+// Main
+checkShippedManifests();
+const mock = await startMockServer();
+const chromeExtCopy = makeHeadlessExtCopy(DIST_CHROME, 'chrome');
+const firefoxExtCopy = makeHeadlessExtCopy(DIST_FIREFOX, 'firefox');
+
+try {
+  if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'chrome') {
+    assert(CHROME_BIN, 'Chromium/Chrome binary not found');
+    await runBrowserSuite('chrome', launchChrome, chromeExtCopy, mock);
+  }
+  if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
+    assert(FIREFOX_BIN, 'Firefox binary not found');
+    await runBrowserSuite('firefox', launchFirefox, firefoxExtCopy, mock);
+  }
+  console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);
+} finally {
+  mock.server.close();
+  fs.rmSync(chromeExtCopy, { recursive: true, force: true });
+  fs.rmSync(firefoxExtCopy, { recursive: true, force: true });
+}

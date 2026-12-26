@@ -291,6 +291,21 @@ export function createBackgroundController(
     ]);
 
     const kept = await readUnsaved();
+    if (kept) {
+      try {
+        await ext.storage.local.set({
+          [LOCAL_EPOCH]: kept.epoch,
+          ...(kept.lockReason && { [LOCAL_LOCK_REASON]: kept.lockReason }),
+          ...(kept.signingOut && { [LOCAL_SIGNING_OUT]: true }),
+        });
+        await forgetUnsaved();
+      } catch {
+        // Disk still full; keep the unsaved record in session memory.
+      }
+    }
+    if (sessionUserKey && raw[LOCAL_LOCK_REASON]) {
+      await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
+    }
     const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
     const epoch = Math.max(saved, kept?.epoch ?? 0, highestEpoch);
     highestEpoch = epoch;
@@ -339,14 +354,18 @@ export function createBackgroundController(
 
   // Must only be called inside enqueueWrite!
   async function lockWithReasonInQueue(reason: LockReason): Promise<void> {
+    const wasOpen = Boolean((await readSessionRaw()).userKey);
     const kept = await readUnsaved(); // Now in memory, so clearing the session does not lose it
-    const diskReason = await ext.storage.local
-      .get(LOCAL_LOCK_REASON)
-      .then((r) => (r[LOCAL_LOCK_REASON] as LockReason | undefined) ?? null)
-      .catch(() => null);
-    const existing = kept?.lockReason ?? diskReason;
-    // P1-3: never overwrite a known disabled reason with manual, timeout, or session_ended.
-    const nextReason = existing?.kind === 'disabled' ? existing : reason;
+    let nextReason = reason;
+    if (!wasOpen) {
+      const diskReason = await ext.storage.local
+        .get(LOCAL_LOCK_REASON)
+        .then((r) => (r[LOCAL_LOCK_REASON] as LockReason | undefined) ?? null)
+        .catch(() => null);
+      const existing = kept?.lockReason ?? diskReason;
+      // Preserve an existing disabled reason when already locked (e.g. Lock in a second popup).
+      if (existing?.kind === 'disabled') nextReason = existing;
+    }
     // Clear session key FIRST so if background dies mid-lock, vault is already locked.
     await clearSessionRaw();
     await saveOrRemember({
@@ -1082,13 +1101,13 @@ export function createBackgroundController(
             [LOCAL_ACCOUNT]: updatedAccount,
             [LOCAL_PREFS]: nextPrefs,
           });
-          // A reason left behind does no harm: it only shows while locked, and locking replaces it.
+          // Clear any old lock reason (such as a stale disabled reason); if the disk refuses, the next read retries.
           await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
           await forgetUnsaved();
         } catch (err) {
           if (!(err instanceof SaveError)) throw err;
           // Full disk must not lock the user out of their saved vault: open from memory with the disk note.
-          // P3-2: still try removing any stale lockReason (such as an old disabled reason) best-effort.
+          // Still try removing any stale lockReason (such as an old disabled reason) best-effort.
           await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
           await saveOrRemember({ epoch: nextEpoch });
           serverNote = noteFor(err);
@@ -1172,7 +1191,7 @@ export function createBackgroundController(
               } else if (err instanceof SessionEndedError) {
                 lastSyncOffline = false;
                 await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
-                // P2-2: strip dead refresh token best-effort after locking.
+                // Strip dead refresh token best-effort after locking.
                 await saveLocal({
                   [LOCAL_ACCOUNT]: { ...cur.account, encryptedRefreshToken: null },
                 }).catch(() => {});

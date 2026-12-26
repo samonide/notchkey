@@ -383,7 +383,10 @@ export async function adminUser(vwUrl, email, action = null) {
   const id = user.id ?? user.Id;
   assert(id, 'admin user response missing id');
   if (!action) return user;
-  const act = await fetch(base + '/admin/users/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
+  const act = await fetch(base + '/admin/users/' + encodeURIComponent(id) + '/' + action, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
   assert(act.ok, 'admin ' + action + ' failed with status ' + act.status);
   return true;
 }
@@ -391,7 +394,10 @@ export async function adminUser(vwUrl, email, action = null) {
 export async function adminConfig(vwUrl, config) {
   const base = normalizeBase(vwUrl);
   if (config === null) {
-    const res = await fetch(base + '/admin/config/delete', { method: 'POST' });
+    const res = await fetch(base + '/admin/config/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    });
     assert(res.ok, 'admin config delete failed with status ' + res.status);
     return true;
   }

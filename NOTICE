@@ -1,0 +1,22 @@
+notchkey
+Copyright (c) 2026 notchkey contributors
+Licensed under the MIT License. See LICENSE.
+
+Third-party attributions:
+
+1. BW Lite (https://github.com/yowmamasita/bw-lite)
+   Licensed under the MIT License.
+   The CBOR/COSE V2 decryption and XAES-256-GCM implementation in
+   src/crypto/cose.ts is adapted from BW Lite's cose.js.
+
+2. @noble/hashes (https://github.com/paulmillr/noble-hashes)
+   Copyright (c) 2022 Paul Miller (https://paulmillr.com)
+   Licensed under the MIT License.
+   Used for Argon2id key derivation.
+
+3. Tabler Icons 3.2.0 (https://tabler.io/icons)
+   Licensed under the MIT License. See design/LICENSE-tabler.txt.
+
+4. Atkinson Hyperlegible Next and Atkinson Hyperlegible Mono
+   Licensed under the SIL Open Font License 1.1.
+   See design/fonts/OFL-next.txt and design/fonts/OFL-mono.txt.

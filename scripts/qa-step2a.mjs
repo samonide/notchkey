@@ -3329,7 +3329,7 @@ async function main() {
       untested('s2a-big-vault-storage-full', 'Vault too big for browser storage (10 MB in Chrome)', 'Specified for Chrome storage quota; Firefox storage quota differs and is outside this check');
     }
 
-    untested('s2a-redirect-https-to-http', 'HTTPS to HTTP redirect refused', 'Throwaway server is plain HTTP on 127.0.0.1; no trusted HTTPS origin/certificate is available in the test environment');
+    untested('s2a-redirect-https-to-http', 'HTTPS to HTTP redirect refused', 'Throwaway server is plain HTTP on 127.0.0.1; no trusted HTTPS origin/certificate is available in the test environment; unit tests cover redirect scheme downgrade');
 
     // ================= S5: final locked state / disk scan =================
     await check('s5-final-locked-state', 'Final locked state keeps encrypted cache, clears session, no plaintext in storage', async () => {

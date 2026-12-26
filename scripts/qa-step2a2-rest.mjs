@@ -2787,14 +2787,22 @@ async function run() {
             await tabB.waitForSelector('[data-act=confirmReset]', 5000);
             await tabB.click('[data-act=confirmReset]');
 
-            const outcome = await waitUntil(async () => {
+            let outcome = '';
+            const gotOutcome = await waitUntil(async () => {
               const t = await bodyText(tabB);
-              if (t.includes(RESET_FAILED_TEXT)) return 'failed_msg';
-              if (await tabB.eval(`Boolean(document.querySelector('#sf'))`)) return 'cleared';
+              if (t.includes(RESET_FAILED_TEXT)) {
+                outcome = 'failed_msg';
+                return true;
+              }
+              if (await tabB.eval(`Boolean(document.querySelector('#sf'))`)) {
+                outcome = 'cleared';
+                return true;
+              }
               return false;
             }, 10000, 150);
-            expect(Boolean(outcome), `Unexpected Reset outcome on full disk; body="${(await bodyText(tabB)).slice(0, 220)}"`);
-            process.stdout.write(`[INFO] d6 fullDiskOutcome=${outcome}\n`);
+            expect(gotOutcome && outcome, `Unexpected Reset outcome on full disk; body="${(await bodyText(tabB)).slice(0, 220)}"`);
+            const afterResetKeys = Object.keys(await getLocal(tabB).catch(() => ({})));
+            process.stdout.write(`[INFO] d6 fullDiskOutcome=${outcome} localKeys=${JSON.stringify(afterResetKeys)}\n`);
 
             const sessAfterReset = await getSession(tabB, ['userKeyB64']);
             expect(!sessAfterReset.userKeyB64, 'Session key remained after Reset on full disk!');

@@ -59,7 +59,13 @@ jobs:
         with:
           name: dist-extensions
           path: dist/
+      - name: Make a small disk, to test running out of room
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
       - name: Run Chrome MV3 tests and capture light/dark screenshots
+        env:
+          SMALL_DISK: /mnt/small
         run: node scripts/test-browsers.mjs --browser chrome --screenshots screenshots
       - name: Upload screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -86,7 +92,13 @@ jobs:
         with:
           name: dist-extensions
           path: dist/
+      - name: Make a small disk, to test running out of room
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
       - name: Run Firefox MV3 tests
+        env:
+          SMALL_DISK: /mnt/small
         run: node scripts/test-browsers.mjs --browser firefox
 
   vaultwarden-e2e:

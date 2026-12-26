@@ -409,15 +409,47 @@ const suffix = Date.now();
       runtime: { id: 'vw-test', getURL: (p) => `chrome-extension://vw-test/${p}`, sendMessage: async () => {}, onMessage: { addListener() {} } },
     };
 
-    const ctrl = app.createBackgroundController(fakeExt, fetch);
-    const conn = await ctrl.handleMessage({
+    // R6: weak older Argon2id (2 passes, 16 MiB) pauses before sending password hash
+    let tokenCalls = 0;
+    const countingFetch = async (input, init) => {
+      if (String(input).includes('/connect/token')) tokenCalls++;
+      return fetch(input, init);
+    };
+    const ctrl = app.createBackgroundController(fakeExt, countingFetch);
+    const firstConn = await ctrl.handleMessage({
       type: 'connect',
       serverUrl: VW_URL,
       email,
       masterPassword: password,
       stayDuration: '12h',
     });
-    assert(conn.ok, 'D12 connect failed');
+    assert(!firstConn.ok && firstConn.errorCode === 'weak_kdf', `R6 expected weak_kdf for Argon2id 2/16, got: ${JSON.stringify(firstConn)}`);
+    assert(tokenCalls === 0, 'R6 must not call /connect/token before confirmation');
+
+    // Mismatched acceptedWeakKdf must stop again without calling /connect/token
+    const mismatchConn = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: VW_URL,
+      email,
+      masterPassword: password,
+      stayDuration: '12h',
+      acceptedWeakKdf: { kdf: 1, iterations: 2, memory: 32, parallelism: 2 },
+    });
+    assert(!mismatchConn.ok && mismatchConn.errorCode === 'weak_kdf', 'R6 expected stop on KDF mismatch');
+    assert(tokenCalls === 0, 'R6 must not call /connect/token on KDF mismatch');
+
+    // Exact confirmed weak KDF proceeds and connects
+    const conn = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: VW_URL,
+      email,
+      masterPassword: password,
+      stayDuration: '12h',
+      acceptedWeakKdf: firstConn.weakKdf,
+    });
+    assert(conn.ok, `D12/R6 connect failed: ${JSON.stringify(conn)}`);
+    assert(tokenCalls === 1, 'Expected exactly one token request after weak KDF confirmation');
+    console.log('  [ok] Vaultwarden 1.38.0: R6 weak older Argon2id stops before token request and connects on exact confirmation');
     await ctrl.handleMessage({ type: 'lock' });
 
     // Change master password on real Vaultwarden 1.38.0
@@ -459,6 +491,78 @@ const suffix = Date.now();
     assert(!unlockOld.ok, 'D12 old password must be rejected after password change');
     console.log('  [ok] Vaultwarden 1.38.0: D12 master password changed elsewhere unlocks with new and rejects old');
   }
+}
+
+// 4. R6: weak older PBKDF2 account (100,000 iterations) on real Vaultwarden 1.38.0
+{
+  const email = `old-pbkdf2-${suffix}@example.test`;
+  const password = `OldPbkdf2-${suffix}!`;
+  const kdf = { kdf: 0, iterations: 100000 };
+  await registerAccount({ email, password, kdf, v2: false });
+
+  const localMap = new Map();
+  const sessionMap = new Map();
+  const makeArea = (m) => ({
+    async get(keys) {
+      const out = {};
+      if (!keys) {
+        for (const [k, v] of m) out[k] = structuredClone(v);
+        return out;
+      }
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        if (m.has(k)) out[k] = structuredClone(m.get(k));
+      }
+      return out;
+    },
+    async set(itemsObj) {
+      for (const [k, v] of Object.entries(itemsObj)) m.set(k, structuredClone(v));
+    },
+    async remove(keys) {
+      for (const k of Array.isArray(keys) ? keys : [keys]) m.delete(k);
+    },
+    async clear() {
+      m.clear();
+    },
+    async setAccessLevel() {},
+  });
+  const fakeExt = {
+    storage: { local: makeArea(localMap), session: makeArea(sessionMap) },
+    alarms: { async create() {}, async clear() { return true; }, onAlarm: { addListener() {} } },
+    permissions: { async contains() { return true; }, async request() { return true; } },
+    runtime: { id: 'vw-test-weak', getURL: (p) => `chrome-extension://vw-test-weak/${p}`, sendMessage: async () => {}, onMessage: { addListener() {} } },
+  };
+
+  let tokenCalls = 0;
+  const countingFetch = async (input, init) => {
+    if (String(input).includes('/connect/token')) tokenCalls++;
+    return fetch(input, init);
+  };
+  const ctrl = app.createBackgroundController(fakeExt, countingFetch);
+
+  const stopped = await ctrl.handleMessage({
+    type: 'connect',
+    serverUrl: VW_URL,
+    email,
+    masterPassword: password,
+    stayDuration: '12h',
+  });
+  assert(
+    !stopped.ok && stopped.errorCode === 'weak_kdf' && stopped.weakKdf?.iterations === 100000,
+    `R6 expected weak_kdf for PBKDF2 100k, got: ${JSON.stringify(stopped)}`,
+  );
+  assert(tokenCalls === 0, 'R6 must not send token request for weak PBKDF2 before confirmation');
+
+  const continued = await ctrl.handleMessage({
+    type: 'connect',
+    serverUrl: VW_URL,
+    email,
+    masterPassword: password,
+    stayDuration: '12h',
+    acceptedWeakKdf: stopped.weakKdf,
+  });
+  assert(continued.ok, `R6 weak PBKDF2 continue failed: ${JSON.stringify(continued)}`);
+  assert(tokenCalls === 1, 'Expected one token request after PBKDF2 weak confirmation');
+  console.log('  [ok] Vaultwarden 1.38.0: R6 weak older PBKDF2 (100k) stops before token request and connects on exact confirmation');
 }
 
 console.log('\nALL VAULTWARDEN 1.38.0 PROTOCOL TESTS PASSED');

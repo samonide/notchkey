@@ -5,6 +5,7 @@ import { deriveMasterKey, stretchMasterKey, hashMasterPassword } from '../src/cr
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { utf8ToBytes } from '../src/crypto/bytes.js';
 import type { WebExtApi } from '../src/platform/ext.js';
+import type { KdfParams } from '../src/types/vault.js';
 
 interface HookCtrl {
   onLocalSet?: (items: Record<string, unknown>) => Promise<void> | void;
@@ -104,8 +105,13 @@ function createMockExt(hooks: HookCtrl = {}) {
   return { api, localData, sessionData, alarms, hooks };
 }
 
-async function makeFixture(pw = 'Master-Pass-123!', email = 'alice@example.test', iterations = 5000) {
-  const kdf = { kdf: 0 as const, iterations };
+async function makeFixture(
+  pw = 'Master-Pass-123!',
+  email = 'alice@example.test',
+  kdfOrIterations: number | KdfParams = 600000,
+) {
+  const kdf: KdfParams =
+    typeof kdfOrIterations === 'number' ? { kdf: 0, iterations: kdfOrIterations } : kdfOrIterations;
   const mk = await deriveMasterKey(pw, email, kdf);
   const stretched = await stretchMasterKey(mk);
   const loginHash = await hashMasterPassword(mk, pw);
@@ -127,7 +133,16 @@ function makeServerFetch(
     const url = String(input);
     if (url.endsWith('/prelogin/password')) {
       if (opts.onPrelogin) return opts.onPrelogin();
-      return new Response(JSON.stringify({ kdf: fx.kdf.kdf, kdfIterations: fx.kdf.iterations }), {
+      const body =
+        fx.kdf.kdf === 1
+          ? {
+              kdf: 1,
+              kdfIterations: fx.kdf.iterations,
+              kdfMemory: fx.kdf.memory,
+              kdfParallelism: fx.kdf.parallelism,
+            }
+          : { kdf: 0, kdfIterations: fx.kdf.iterations };
+      return new Response(JSON.stringify(body), {
         headers: { 'Content-Type': 'application/json' },
       });
     }
@@ -531,7 +546,7 @@ describe('R2: deterministic paused-step races & crash recovery', () => {
 describe('D12: master password changed elsewhere', () => {
   it('D12: unlocks with new password from server, updates stored key, and rejects old password', async () => {
     const oldFx = await makeFixture('Old-Master-Pass!');
-    const newFx = await makeFixture('New-Master-Pass!', oldFx.email, 6000);
+    const newFx = await makeFixture('New-Master-Pass!', oldFx.email, 650000);
     let currentFx = oldFx;
     let tokenAttempts = 0;
 
@@ -643,5 +658,155 @@ describe('D12: master password changed elsewhere', () => {
     if (!res.ok) {
       assert.match(res.error, /connection|online|server/i);
     }
+  });
+});
+
+describe('R6: weaker password protection at first setup', () => {
+  it('R6: stops weak PBKDF2 before sending password hash, allows exact confirmation, and stops again if server changes KDF', async () => {
+    const fx = await makeFixture('Master-Pass-123!', 'weak@example.test', {
+      kdf: 0,
+      iterations: 100000,
+    });
+    let serverKdf: KdfParams = { kdf: 0, iterations: 100000 };
+    let tokenCalls = 0;
+
+    const fetchImpl = makeServerFetch(fx, {
+      onPrelogin: () =>
+        new Response(JSON.stringify({ kdf: serverKdf.kdf, kdfIterations: serverKdf.iterations }), {
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      onToken: () => {
+        tokenCalls++;
+        return new Response(
+          JSON.stringify({ access_token: 'acc-1', refresh_token: 'tok-1', Key: fx.wrappedUserKey }),
+          { headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, fetchImpl);
+
+    // 1. First setup pauses before /connect/token
+    const first = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(first.ok, false);
+    assert.equal(tokenCalls, 0, 'must not send password hash before confirmation');
+    if (!first.ok) {
+      assert.equal(first.errorCode, 'weak_kdf');
+      assert.deepEqual(first.weakKdf, { kdf: 0, iterations: 100000 });
+    }
+
+    // 2. If server changes its prelogin answer after user confirmed, stop again!
+    serverKdf = { kdf: 0, iterations: 50000 };
+    const changed = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+      acceptedWeakKdf: { kdf: 0, iterations: 100000 },
+    });
+    assert.equal(changed.ok, false);
+    assert.equal(tokenCalls, 0, 'must not send password hash when server KDF changed');
+    if (!changed.ok) {
+      assert.equal(changed.errorCode, 'weak_kdf');
+      assert.deepEqual(changed.weakKdf, { kdf: 0, iterations: 50000 });
+    }
+
+    // 3. Exact confirmed settings proceed and unlock
+    serverKdf = { kdf: 0, iterations: 100000 };
+    const confirmed = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+      acceptedWeakKdf: { kdf: 0, iterations: 100000 },
+    });
+    assert.equal(confirmed.ok, true);
+    assert.equal(tokenCalls, 1);
+  });
+
+  it('R6: stops weak Argon2id (passes or memory), allows 3/64 with any valid lanes, and refuses below hard limits', async () => {
+    // Weak Argon2id (memory 32 < 64)
+    const weakArgon = await makeFixture('Master-Pass-123!', 'argon-weak@example.test', {
+      kdf: 1,
+      iterations: 3,
+      memory: 32,
+      parallelism: 4,
+    });
+    let tokenCalls = 0;
+    const ctrl1 = createBackgroundController(
+      createMockExt().api,
+      makeServerFetch(weakArgon, {
+        onToken: () => {
+          tokenCalls++;
+          return new Response(
+            JSON.stringify({ access_token: 'acc-1', refresh_token: 'tok-1', Key: weakArgon.wrappedUserKey }),
+            { headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      }),
+    );
+    const resWeak = await ctrl1.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: weakArgon.email,
+      masterPassword: weakArgon.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(resWeak.ok, false);
+    assert.equal(tokenCalls, 0);
+    if (!resWeak.ok) assert.equal(resWeak.errorCode, 'weak_kdf');
+
+    // Recommended Argon2id (3 passes, 64 MiB, 1 lane) connects without weak warning
+    const okArgon = await makeFixture('Master-Pass-123!', 'argon-ok@example.test', {
+      kdf: 1,
+      iterations: 3,
+      memory: 64,
+      parallelism: 1,
+    });
+    const ctrl2 = createBackgroundController(createMockExt().api, makeServerFetch(okArgon));
+    const resOk = await ctrl2.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: okArgon.email,
+      masterPassword: okArgon.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(resOk.ok, true);
+
+    // Below hard limit (PBKDF2 4999) stays refused even if acceptedWeakKdf is passed
+    let hardTokenCalls = 0;
+    const ctrl3 = createBackgroundController(
+      createMockExt().api,
+      makeServerFetch(okArgon, {
+        onPrelogin: () =>
+          new Response(JSON.stringify({ kdf: 0, kdfIterations: 4999 }), {
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        onToken: () => {
+          hardTokenCalls++;
+          return new Response('{}', { status: 500 });
+        },
+      }),
+    );
+    const resHard = await ctrl3.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: 'hard@example.test',
+      masterPassword: 'Master-Pass-123!',
+      stayDuration: '12h',
+      acceptedWeakKdf: { kdf: 0, iterations: 4999 },
+    });
+    assert.equal(resHard.ok, false);
+    assert.equal(hardTokenCalls, 0);
+    if (!resHard.ok) assert.notEqual(resHard.errorCode, 'weak_kdf');
   });
 });

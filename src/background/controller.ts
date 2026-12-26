@@ -14,6 +14,8 @@ import {
   assertKdfNotWeakened,
   deriveMasterKey,
   hashMasterPassword,
+  isWeakKdf,
+  kdfParamsEqual,
   stretchMasterKey,
 } from '../crypto/kdf.js';
 import {
@@ -476,12 +478,24 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
 
     try {
       const kdf = await fetchPrelogin(serverUrl, email, fetchImpl);
-      if (
+      const isSameExistingAccount = Boolean(
         existingAccount &&
-        existingAccount.serverUrl === serverUrl &&
-        existingAccount.email === email
-      ) {
+          existingAccount.serverUrl === serverUrl &&
+          existingAccount.email === email,
+      );
+      if (isSameExistingAccount && existingAccount) {
         assertKdfNotWeakened(existingAccount.kdf, kdf);
+      } else if (isWeakKdf(kdf)) {
+        // R6: First setup pauses before deriving or sending anything from the password.
+        // Confirmation only covers the exact KDF settings the user reviewed.
+        if (!req.acceptedWeakKdf || !kdfParamsEqual(req.acceptedWeakKdf, kdf)) {
+          return {
+            ok: false,
+            error: 'This server protects your master password less than is recommended today.',
+            errorCode: 'weak_kdf',
+            weakKdf: kdf,
+          };
+        }
       }
 
       const masterKey = await deriveMasterKey(req.masterPassword, email, kdf);

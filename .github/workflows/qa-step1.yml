@@ -61,6 +61,10 @@ jobs:
             -e SIGNUPS_ALLOWED=true \
             -e SIGNUPS_VERIFY=false \
             -e SHOW_PASSWORD_HINT=false \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
             vaultwarden/server:1.38.0
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
@@ -114,6 +118,10 @@ jobs:
             -e SIGNUPS_ALLOWED=true \
             -e SIGNUPS_VERIFY=false \
             -e SHOW_PASSWORD_HINT=false \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
             vaultwarden/server:1.38.0
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi

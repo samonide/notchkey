@@ -346,8 +346,8 @@ async function rowsEval() {
 function expectedRows(acct) {
   return acct.items.map((it) => ({
     id: it.id,
-    name: it.kind === 'broken' ? 'Could not decrypt item' : it.name,
-    username: it.kind === 'broken' ? 'Integrity check failed. Item left untouched.' : it.username,
+    name: it.kind === 'broken' ? 'Can’t read this item' : it.name,
+    username: it.kind === 'broken' ? 'It may be damaged. Nothing was changed.' : it.username,
   }));
 }
 function compareRows(actual, acct) {
@@ -891,7 +891,8 @@ async function main() {
         await page.click('#uf button[type=submit]');
         await page.waitForSelector('#mpe', 15000);
         const err = await page.eval('document.getElementById("mpe").textContent');
-        expect(/didn’t open/i.test(err), 'wrong-password offline message unexpected: ' + err);
+        expect(/offline/i.test(err), 'wrong-password offline message should explain offline check: ' + err);
+        expect(/changed it elsewhere|connection|didn’t open/i.test(err), 'wrong-password offline message unclear: ' + err);
         const s2 = await storageSummary();
         assertLockedStorage(s2, 'wrong offline password');
         await page.fill('#mp', daily.password);
@@ -1121,8 +1122,8 @@ async function main() {
       const brokenRow = await page.eval(
         '(function(){var el=document.querySelector(' + JSON.stringify(brokenSelector) + '); if(!el) return null; return {name:el.querySelector(".nm")?.textContent||"",username:el.querySelector(".us")?.textContent||""};})()',
       );
-      expect(brokenRow && brokenRow.name === 'Could not decrypt item', 'broken item row missing/mislabeled');
-      expect(/Integrity check failed/.test(brokenRow.username), 'broken item integrity message missing');
+      expect(brokenRow && brokenRow.name === 'Can’t read this item', 'broken item row missing/mislabeled: ' + JSON.stringify(brokenRow));
+      expect(/damaged|Nothing was changed/i.test(brokenRow.username), 'broken item explanation missing: ' + JSON.stringify(brokenRow));
       await shot('bulk-top-light');
       const longItem = bulk.items.find((i) => i.kind === 'long');
       const emojiItem = bulk.items.find((i) => i.kind === 'emoji');

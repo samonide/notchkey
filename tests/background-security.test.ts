@@ -1054,3 +1054,136 @@ describe('The note on an open cached vault gives the true reason', () => {
     assert.equal(mock.sessionData.size, 0);
   });
 });
+
+describe('Backing out of a sign-in that is still running', () => {
+  // Pauses the sign-in at the server, so the test decides what happens first
+  async function paused() {
+    const fx = await makeFixture();
+    const gate = { on: false, reached: () => {}, open: () => {} };
+    const base = makeServerFetch(fx);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (gate.on && String(input).endsWith('/connect/token')) {
+        const wait = new Promise<void>((r) => (gate.open = r));
+        gate.reached();
+        await wait;
+      }
+      return base(input, init);
+    };
+    const ext = createMockExt();
+    const ctrl = createBackgroundController(ext.api, fetchImpl);
+    const connect = {
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    } as const;
+    const unlock = { type: 'unlock', masterPassword: fx.pw, stayDuration: '12h' } as const;
+    const pause = () => {
+      gate.on = true;
+      return new Promise<void>((r) => (gate.reached = r));
+    };
+    const go = () => {
+      gate.on = false;
+      gate.open();
+    };
+    const dropToken = () => {
+      const account = ext.localData.get('account') as Record<string, unknown>;
+      ext.localData.set('account', { ...account, encryptedRefreshToken: null });
+      ext.localData.set('lockReason', { kind: 'session_ended', at: 1 });
+    };
+    return { ext, ctrl, connect, unlock, pause, go, dropToken };
+  }
+  const screen = async (ctrl: ReturnType<typeof createBackgroundController>) =>
+    (await ctrl.handleMessage({ type: 'getState' })).state;
+
+  it('setup: a sign-in that finishes later stores nothing and unlocks nothing', async () => {
+    const { ext, ctrl, connect, pause, go } = await paused();
+    const reached = pause();
+    const pending = ctrl.handleMessage(connect);
+    await reached;
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect' });
+    go();
+    await pending;
+    assert.equal((await screen(ctrl))?.screen, 'setup');
+    assert.equal(ext.localData.has('account'), false);
+    assert.equal(ext.sessionData.size, 0);
+  });
+
+  it('setup: a sign-in that just finished is undone', async () => {
+    const { ext, ctrl, connect } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect' });
+    assert.equal((await screen(ctrl))?.screen, 'setup');
+    assert.equal(ext.localData.has('account'), false);
+    assert.equal(ext.sessionData.size, 0);
+  });
+
+  it('unlock: stays locked with the same reason, and can be unlocked again', async () => {
+    const { ext, ctrl, connect, unlock, pause, go, dropToken } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'lock' });
+    dropToken();
+    const reached = pause();
+    const pending = ctrl.handleMessage(unlock);
+    await reached;
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock' });
+    go();
+    await pending;
+    const state = await screen(ctrl);
+    assert.equal(state?.screen, 'locked');
+    assert.equal(state?.lockReason?.kind, 'session_ended');
+    assert.equal(ext.sessionData.size, 0);
+    assert.equal((await ctrl.handleMessage(unlock)).state?.screen, 'unlocked');
+  });
+
+  it('unlock: one that just finished is locked again, and the account is kept', async () => {
+    const { ext, ctrl, connect, unlock } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'lock' });
+    await ctrl.handleMessage(unlock);
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock' });
+    assert.equal((await screen(ctrl))?.screen, 'locked');
+    assert.equal(ext.sessionData.size, 0);
+    assert.equal(ext.localData.has('account'), true);
+  });
+});
+
+describe('A sync that is stopped leaves the saved vault as it was', () => {
+  it('redirect, too much data, and a vault that cannot be saved each give their own note', async () => {
+    const fx = await makeFixture();
+    let sync: (() => Response) | null = null;
+    const base = makeServerFetch(fx);
+    const hooks: HookCtrl = {};
+    const mock = createMockExt(hooks);
+    const ctrl = createBackgroundController(mock.api, async (input, init) =>
+      sync && String(input).endsWith('/api/sync') ? sync() : base(input, init),
+    );
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    const saved = structuredClone(mock.localData.get('syncCache'));
+
+    const expectNote = async (message: string) => {
+      const { state } = await ctrl.handleMessage({ type: 'sync' });
+      assert.deepEqual(state?.serverNote, { kind: 'problem', message });
+      assert.equal(state?.screen, 'unlocked');
+      assert.equal(state?.items.length, 1);
+      assert.deepEqual(mock.localData.get('syncCache'), saved);
+    };
+    sync = () => new Response(null, { status: 308, headers: { Location: 'https://other.example.test' } });
+    await expectNote('That address redirects somewhere else. Enter your server’s final address.');
+    sync = () => new Response(new Uint8Array(65 * 1024 * 1024));
+    await expectNote('The server sent more data than expected, so notchkey stopped.');
+    sync = null;
+    hooks.onLocalSet = (items) => {
+      if ('syncCache' in items) throw new Error('QuotaExceededError');
+    };
+    await expectNote('Something went wrong while syncing. Try again.');
+  });
+});

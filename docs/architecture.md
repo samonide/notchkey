@@ -14,6 +14,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 - **Time limits:** Every server request ends in a clear message if the server goes quiet (see below).
 - **Plain refusals:** "Email or master password is wrong." appears only when the server says exactly that. A disabled account, an SSO-only server, an unverified email address, a client version refusal and any other refusal each get their own message. Text from the server is never shown.
 - **Why a vault is not in sync:** An open cached vault says "Can’t reach" only for network failures and time limits. If the server refused the sign-in or had a fault, the note says that instead. The note stays until a sign-in or sync works, or the vault is locked. When only the master password can bring sync back, the note offers "Sign in again" and the sync button is hidden. A disabled account does not open at all.
+- **Leaving a sign-in:** Replies that arrive after the user went back, locked, signed out or switched account are ignored. Going back also tells the background part, which drops the sign-in, or undoes it if it had just finished.
 - **Interrupted requests:** If the browser stops the background part before it answers, the popup asks for the true state, shows it, and lets the user try again. The master password stays in the input field for that, and nowhere else. It is cleared after a wrong password, on unlock, on lock, on account switch and when the popup closes.
 - **Per-item integrity:** MAC/AEAD integrity is checked before decrypting. A corrupted item shows an error row for that item without breaking the rest of the vault or overwriting server data.
 - **Plain vault list and theme:** Shows decrypted item names and usernames in light or dark mode, usable by keyboard.
@@ -37,17 +38,19 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 Content scripts and web pages cannot access `storage.session` (`TRUSTED_CONTEXTS`). The background worker uses a fail-closed sender check (`src/background/security.ts`) that accepts messages only from this extension's own ID and known extension pages (`popup.html`), whether opened in a popup or a tab, and rejects web pages and content scripts.
 
-## Time limits
+## Limits on server requests
 
-| Request | Limit | Why |
-| --- | --- | --- |
-| Prelogin, token refresh | 15 s for the whole reply | Small lookups on the server |
-| Sign-in | 25 s for the whole reply | Vaultwarden can wait up to 15 s on its mail server before it answers |
-| Sync | 25 s without any data | A big vault takes time to build. The clock starts again with every piece that arrives, so a slow sync is not cut off |
+| Request | Time | Size | Why |
+| --- | --- | --- | --- |
+| Prelogin, token refresh | 15 s for the whole reply | 1 MiB | Small lookups on the server |
+| Sign-in | 25 s for the whole reply | 1 MiB | Vaultwarden can wait up to 15 s on its mail server before it answers |
+| Sync | 25 s without any data, 4 minutes in total | 64 MiB | A big vault takes time to build. The 25 s start again with every piece that arrives. Chrome ends any single task after 5 minutes, so 4 leaves room for the requests before it |
 
-All stay under 30 s, when Chrome stops a background part whose request has no answer yet and Firefox stops an idle one. Firefox also counts waiting for the network as idle, so each new request and each arriving piece of a sync makes a harmless extension call that restarts its clock. A silent server cannot keep the background part running.
+Waiting without an answer always ends before 30 s, when Chrome stops a background part whose request has no answer yet and Firefox stops an idle one. Firefox also counts waiting for the network as idle, so each new request and each arriving piece of a sync makes a harmless extension call that restarts its clock. A silent server cannot keep the background part running.
 
-A time limit counts as "server unreachable", so the cached vault still opens offline.
+No answer in time counts as "server unreachable". A sync that is too big or takes too long in total gets its own message. The cached vault still opens in every case, and a stopped sync never changes it.
+
+Redirects are never followed, not even on the same host. Following one could hand the login hash or a refresh token to another server. The user is asked for the final address instead. Requests skip the browser cache, so a fixed redirect is not remembered.
 
 ## Module layout
 

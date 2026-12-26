@@ -4,6 +4,7 @@ import {
   fetchPrelogin,
   fetchSync,
   NetworkError,
+  RedirectedError,
   RefusedError,
   refreshAccessToken,
   requestPasswordToken,
@@ -71,7 +72,9 @@ function bindingFor(account: Pick<StoredAccount, 'serverUrl' | 'email' | 'device
 function noteFor(err: unknown): ServerNote {
   if (err instanceof RefusedError) return { kind: 'refused', message: err.message };
   if (err instanceof ServerError) return { kind: 'problem', message: err.message };
-  return { kind: 'offline' };
+  if (err instanceof NetworkError) return { kind: 'offline' };
+  // For example, the browser had no room to save the vault
+  return { kind: 'problem', message: 'Something went wrong while syncing. Try again.' };
 }
 
 export function createBackgroundController(ext: WebExtApi, networkFetch: typeof fetch = fetch) {
@@ -610,6 +613,9 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       if (err instanceof AuthError) {
         return { ok: false, error: err.message, errorCode: 'auth' };
       }
+      if (err instanceof RedirectedError) {
+        return { ok: false, error: err.message, errorCode: 'invalid_url' };
+      }
       if (err instanceof ServerError) {
         return { ok: false, error: err.message };
       }
@@ -895,6 +901,23 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
 
       case 'unlock':
         return handleUnlock(req);
+
+      case 'cancelSignIn':
+        return {
+          ok: true,
+          state: await enqueueWrite(async () => {
+            const { userKey } = await readSessionRaw();
+            if (!userKey) {
+              // Still running: a new epoch makes it drop its result when it finishes.
+              await ext.storage.local.set({ [LOCAL_EPOCH]: (await readEpochRaw()) + 1 });
+            } else if (req.mode === 'connect') {
+              await signOutInQueue(); // It finished just before, so undo it.
+            } else {
+              await lockWithReasonInQueue({ kind: 'manual', at: Date.now() });
+            }
+            return buildSnapshotInQueue();
+          }),
+        };
 
       case 'lock':
         return {

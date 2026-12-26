@@ -49,6 +49,22 @@ const ui = {
 
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 
+// Goes up whenever the user leaves a screen. A reply to something started before that is ignored.
+let visit = 0;
+
+function leaveScreen(): void {
+  visit++;
+  ui.busy = false;
+  ui.statusMsg = '';
+  if (statusTimer) clearTimeout(statusTimer);
+}
+
+/** For leaving a sign-in screen: the background must not finish what the user backed out of. */
+function leaveSignIn(mode: 'connect' | 'unlock'): void {
+  if (ui.busy) void trySend({ type: 'cancelSignIn', mode });
+  leaveScreen();
+}
+
 function esc(s: string): string {
   return s
     .replace(/&/g, '&amp;')
@@ -507,11 +523,14 @@ async function ensureHostPermission(serverUrl: string): Promise<boolean> {
 }
 
 async function triggerInitialSync(): Promise<void> {
+  if (ui.state?.needsSignIn) return; // Nothing to sync with until the password is entered
   if (ui.state) {
     ui.state = { ...ui.state, syncing: true };
     render();
   }
+  const started = visit;
   const res = await send({ type: 'sync' });
+  if (started !== visit) return;
   if (res.ok) {
     applySnapshot(res.state);
     render();
@@ -559,6 +578,7 @@ async function handleSetupSubmit(): Promise<void> {
     return;
   }
 
+  const started = visit;
   ui.busy = true;
   render(null);
   const busyMp = document.getElementById('mp') as HTMLInputElement | null;
@@ -571,6 +591,7 @@ async function handleSetupSubmit(): Promise<void> {
     masterPassword,
     stayDuration,
   });
+  if (started !== visit) return;
   ui.busy = false;
 
   if (res.ok) {
@@ -638,6 +659,7 @@ async function handleUnlockSubmit(): Promise<void> {
   ui.unlockStay = stayDuration;
   ui.error = '';
   ui.errorField = '';
+  const started = visit;
   ui.busy = true;
   render(null);
 
@@ -646,6 +668,7 @@ async function handleUnlockSubmit(): Promise<void> {
     masterPassword,
     stayDuration,
   });
+  if (started !== visit) return;
   ui.busy = false;
 
   if (res.ok) {
@@ -703,6 +726,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
     return;
   }
 
+  const started = visit;
   ui.busy = true;
   ui.error = '';
   render(null);
@@ -725,6 +749,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
           twoFactorCode: code,
         });
 
+  if (started !== visit) return;
   ui.busy = false;
 
   if (res.ok) {
@@ -789,6 +814,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'lock') {
+    leaveScreen();
     void send({ type: 'lock' }).then((res) => {
       if (res.ok) {
         ui.error = '';
@@ -806,7 +832,9 @@ app.addEventListener('click', (e) => {
       ui.state = { ...ui.state, syncing: true };
       render('[data-act=sync]');
     }
+    const started = visit;
     void send({ type: 'sync' }).then((res) => {
+      if (started !== visit) return;
       if (res.ok) {
         applySnapshot(res.state, ui.view === 'settings');
         if (!res.state.serverNote) flashStatus('Up to date', '[data-act=sync]');
@@ -832,12 +860,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'cancel2fa') {
-    const prevMode = ui.pending2fa?.mode;
-    ui.pending2fa = null;
-    ui.error = '';
-    ui.errorField = '';
-    ui.view = prevMode === 'unlock' ? 'locked' : 'setup';
-    render();
+    goBackFromTwoFactor();
     return;
   }
 
@@ -852,6 +875,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'switchAccount' || act === 'signOut') {
+    leaveScreen();
     void send({ type: 'signOut' }).then((res) => {
       if (res.ok) {
         ui.pending2fa = null;
@@ -867,7 +891,18 @@ app.addEventListener('click', (e) => {
   }
 });
 
+function goBackFromTwoFactor(): void {
+  const mode = ui.pending2fa?.mode ?? 'connect';
+  leaveSignIn(mode);
+  ui.pending2fa = null;
+  ui.error = '';
+  ui.errorField = '';
+  ui.view = mode === 'unlock' ? 'locked' : 'setup';
+  render();
+}
+
 function goBackFromWeak(): void {
+  leaveSignIn('connect');
   const savedPw = ui.pendingWeak?.masterPassword ?? '';
   ui.pendingWeak = null;
   ui.error = '';
@@ -881,6 +916,7 @@ function goBackFromWeak(): void {
 async function continueFromWeak(): Promise<void> {
   const pending = ui.pendingWeak;
   if (!pending || ui.busy) return;
+  const started = visit;
   ui.busy = true;
   render(null);
 
@@ -892,6 +928,7 @@ async function continueFromWeak(): Promise<void> {
     stayDuration: pending.stayDuration,
     acceptedWeakKdf: pending.kdf,
   });
+  if (started !== visit) return;
   ui.busy = false;
 
   if (res.ok) {
@@ -992,11 +1029,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       render();
     } else if (ui.view === '2fa') {
       e.preventDefault();
-      const prevMode = ui.pending2fa?.mode;
-      ui.pending2fa = null;
-      ui.error = '';
-      ui.view = prevMode === 'unlock' ? 'locked' : 'setup';
-      render();
+      goBackFromTwoFactor();
     }
   }
 });

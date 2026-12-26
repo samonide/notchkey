@@ -856,9 +856,22 @@ const suffix = Date.now();
 
     await adminUser(plain, 'disable');
     try {
-      // (a) Fast server: vault stays shut with disabled message
+      // (b) Held server (> fastCheckMs): opens saved vault early, then late invalid_grant locks it
+      holdMs = 500;
+      const heldRes = await ctrl.handleMessage(unlock);
+      assert(heldRes.ok && heldRes.state?.screen === 'unlocked', `expected early open in (b), got: ${JSON.stringify(heldRes)}`);
+      await new Promise((r) => setTimeout(r, 800));
+      const afterHeld = await ctrl.handleMessage({ type: 'getState' });
+      assert(
+        afterHeld.ok && afterHeld.state?.screen === 'locked' && afterHeld.state?.lockReason?.kind === 'session_ended',
+        `expected session_ended after late reply in (b), got: ${JSON.stringify(afterHeld)}`,
+      );
+      assert(afterHeld.state?.offline === false, 'late lock must not claim offline');
+      holdMs = 0;
+
+      // (a) Next unlock with server reachable: password sign-in reports disabled and stays shut
       const fastRes = await ctrl.handleMessage(unlock);
-      console.log(`  [info] Vaultwarden 1.38.0 disabled fast replies: ${recorded.join(' | ')}`);
+      console.log(`  [info] Vaultwarden 1.38.0 disabled replies: ${recorded.join(' | ')}`);
       assert(
         !fastRes.ok && /disabled/i.test(fastRes.error),
         `expected disabled error in (a), got: ${JSON.stringify(fastRes)}`,
@@ -880,7 +893,7 @@ const suffix = Date.now();
         `re-enable unlock failed: ${JSON.stringify(reEnabled)}`,
       );
       console.log(
-        '  [ok] Vaultwarden 1.38.0: disabled account stays shut (fast + offline/restart) and unlocks after re-enable',
+        '  [ok] Vaultwarden 1.38.0: disabled account (held + fast + offline/restart) and unlocks after re-enable',
       );
     } finally {
       await adminUser(plain, 'enable').catch(() => {});

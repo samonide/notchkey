@@ -2232,6 +2232,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     const after = await ctrl.handleMessage({ type: 'getState' });
     assert.equal(after.state?.screen, 'locked');
     assert.equal(after.state?.lockReason?.kind, 'session_ended');
+    assert.equal(after.state?.offline, false, 'locked screen must not say offline after server answered');
   });
 
   it('locks with disabled if a silent server turns out disabled later, and stays shut afterwards', async () => {
@@ -2290,6 +2291,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     const after = await ctrl.handleMessage({ type: 'getState' });
     assert.equal(after.state?.screen, 'locked');
     assert.equal(after.state?.lockReason?.kind, 'disabled');
+    assert.equal(after.state?.offline, false, 'locked screen must not say offline after disabled reply');
 
     // Known disabled account must NEVER open offline
     offlineNow = true;

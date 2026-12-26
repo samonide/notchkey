@@ -2125,6 +2125,10 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
         assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0, 'items left on screen after late lock');
         const lockReason = await text('#lock-reason');
         assert(/ended the session/i.test(lockReason), `expected ended-session reason, got: ${lockReason}`);
+        assert(
+          !(await popup.evalJs(`document.getElementById('app').innerText.includes('Server unreachable')`)),
+          'locked screen must not show Server unreachable after server answered',
+        );
         if (browserName === 'chrome') {
           for (const theme of ['light', 'dark']) {
             await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);

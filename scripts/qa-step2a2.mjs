@@ -8,6 +8,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
 import { FaultProxy } from './qa/fault-proxy.mjs';
 import { launchBrowserSession } from './qa/browser.mjs';
 import { seedAll } from './qa/seed.mjs';
@@ -228,11 +230,32 @@ async function run() {
   };
 
   try {
-    // Seed real Vaultwarden accounts once using a temp browser context
-    let seeded;
-    await withFreshBrowser(async ({ popup }) => {
-      seeded = await seedAll(popup, VW_URL);
+    // Build crypto/API bundle used to seed made-up fixtures server-side
+    const outDir = path.join(ROOT, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+    const bundlePath = path.join(outDir, `qa2a2-crypto-${BROWSER}.mjs`);
+    await esbuild.build({
+      stdin: {
+        contents: `export * from './src/crypto/bytes.ts';
+export * from './src/crypto/kdf.ts';
+export * from './src/crypto/enc-v1.ts';
+export * from './src/crypto/cose.ts';
+export * from './src/crypto/vault.ts';
+export * from './src/api/client.ts';`,
+        resolveDir: ROOT,
+        loader: 'ts',
+      },
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      target: 'node20',
+      packages: 'external',
+      outfile: bundlePath,
     });
+    const app = await import(pathToFileURL(bundlePath).href);
+
+    // Seed real Vaultwarden accounts once using app crypto bundle
+    const seeded = await seedAll(app, VW_URL);
     const acct = seeded.v1 || seeded.argon || seeded.main || Object.values(seeded)[0];
     expect(acct && acct.email && acct.password, 'No usable seeded account');
 

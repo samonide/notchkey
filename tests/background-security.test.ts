@@ -1077,8 +1077,14 @@ describe('Backing out of a sign-in that is still running', () => {
       email: fx.email,
       masterPassword: fx.pw,
       stayDuration: '12h',
+      signInId: 'mine',
     } as const;
-    const unlock = { type: 'unlock', masterPassword: fx.pw, stayDuration: '12h' } as const;
+    const unlock = {
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+      signInId: 'mine',
+    } as const;
     const pause = () => {
       gate.on = true;
       return new Promise<void>((r) => (gate.reached = r));
@@ -1102,7 +1108,7 @@ describe('Backing out of a sign-in that is still running', () => {
     const reached = pause();
     const pending = ctrl.handleMessage(connect);
     await reached;
-    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect' });
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'mine' });
     go();
     await pending;
     assert.equal((await screen(ctrl))?.screen, 'setup');
@@ -1113,7 +1119,7 @@ describe('Backing out of a sign-in that is still running', () => {
   it('setup: a sign-in that just finished is undone', async () => {
     const { ext, ctrl, connect } = await paused();
     await ctrl.handleMessage(connect);
-    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect' });
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'mine' });
     assert.equal((await screen(ctrl))?.screen, 'setup');
     assert.equal(ext.localData.has('account'), false);
     assert.equal(ext.sessionData.size, 0);
@@ -1127,14 +1133,15 @@ describe('Backing out of a sign-in that is still running', () => {
     const reached = pause();
     const pending = ctrl.handleMessage(unlock);
     await reached;
-    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock' });
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'mine' });
     go();
     await pending;
     const state = await screen(ctrl);
     assert.equal(state?.screen, 'locked');
     assert.equal(state?.lockReason?.kind, 'session_ended');
     assert.equal(ext.sessionData.size, 0);
-    assert.equal((await ctrl.handleMessage(unlock)).state?.screen, 'unlocked');
+    const again = { ...unlock, signInId: 'next try' };
+    assert.equal((await ctrl.handleMessage(again)).state?.screen, 'unlocked');
   });
 
   it('unlock: one that just finished is locked again, and the account is kept', async () => {
@@ -1142,12 +1149,66 @@ describe('Backing out of a sign-in that is still running', () => {
     await ctrl.handleMessage(connect);
     await ctrl.handleMessage({ type: 'lock' });
     await ctrl.handleMessage(unlock);
-    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock' });
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'mine' });
     assert.equal((await screen(ctrl))?.screen, 'locked');
     assert.equal(ext.sessionData.size, 0);
     assert.equal(ext.localData.has('account'), true);
   });
+
+  it('a sign-in in another tab is left alone, running or finished', async () => {
+    const { ext, ctrl, connect, unlock, pause, go, dropToken } = await paused();
+    const cancelOther = (mode: 'connect' | 'unlock') =>
+      ctrl.handleMessage({ type: 'cancelSignIn', mode, signInId: 'other tab' });
+
+    let reached = pause();
+    let pending = ctrl.handleMessage(connect);
+    await reached;
+    await cancelOther('connect');
+    go();
+    await pending;
+    assert.equal((await screen(ctrl))?.screen, 'syncing', 'the running sign-in was dropped');
+    await ctrl.handleMessage({ type: 'sync' });
+    await cancelOther('connect');
+    await cancelOther('unlock');
+    assert.equal((await screen(ctrl))?.screen, 'unlocked', 'the open vault was closed');
+
+    await ctrl.handleMessage({ type: 'lock' });
+    dropToken();
+    reached = pause();
+    pending = ctrl.handleMessage(unlock);
+    await reached;
+    await cancelOther('unlock');
+    await cancelOther('connect');
+    go();
+    await pending;
+    assert.equal((await screen(ctrl))?.screen, 'unlocked', 'the running unlock was dropped');
+    assert.equal(ext.localData.has('syncCache'), true);
+  });
+
+  it('a finished sign-in is not undone once the vault was locked and opened again elsewhere', async () => {
+    const { ctrl, connect, unlock } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'lock' });
+    await ctrl.handleMessage({ ...unlock, signInId: 'other tab' });
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'mine' });
+    assert.equal((await screen(ctrl))?.screen, 'unlocked');
+  });
+
+  it('an old setup form never replaces the account that is already here', async () => {
+    const { ext, ctrl, connect } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'sync' });
+    const before = structuredClone(Object.fromEntries(ext.localData));
+    const late = { ...connect, email: 'someone-else@example.test', signInId: 'other tab' };
+    const res = await ctrl.handleMessage(late);
+    assert.equal(res.ok && res.state.email, connect.email);
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'other tab' });
+    assert.deepEqual(Object.fromEntries(ext.localData), before);
+    assert.equal((await screen(ctrl))?.screen, 'unlocked');
+  });
 });
+
+const NO_ROOM = 'notchkey couldn’t save to this computer. Free up some disk space, then try again.';
 
 describe('A sync that is stopped leaves the saved vault as it was', () => {
   it('redirect, too much data, and a vault that cannot be saved each give their own note', async () => {
@@ -1184,6 +1245,30 @@ describe('A sync that is stopped leaves the saved vault as it was', () => {
     hooks.onLocalSet = (items) => {
       if ('syncCache' in items) throw new Error('QuotaExceededError');
     };
-    await expectNote('Something went wrong while syncing. Try again.');
+    await expectNote(NO_ROOM);
+  });
+
+  it('no room on the disk: unlocking says so, and the saved vault stays', async () => {
+    const fx = await makeFixture();
+    const hooks: HookCtrl = {};
+    const mock = createMockExt(hooks);
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    const saved = structuredClone(mock.localData.get('syncCache'));
+    hooks.onLocalSet = () => {
+      throw new Error('IO error: /profile/000003.log: Unable to write (ChromeMethodBFE: 14)');
+    };
+    const res = await ctrl.handleMessage({ type: 'unlock', masterPassword: fx.pw, stayDuration: '12h' });
+    assert.equal(!res.ok && res.error, NO_ROOM);
+    assert.equal(mock.sessionData.size, 0);
+    assert.deepEqual(mock.localData.get('syncCache'), saved);
   });
 });

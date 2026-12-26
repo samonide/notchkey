@@ -42,6 +42,8 @@ export type BgRequest =
       stayDuration: StayDuration;
       twoFactorCode?: string;
       acceptedWeakKdf?: KdfParams;
+      /** Names this one attempt, so that only it can be cancelled. */
+      signInId?: string;
     }
   | {
       type: 'unlock';
@@ -49,9 +51,11 @@ export type BgRequest =
       stayDuration: StayDuration;
       twoFactorCode?: string;
       acceptedWeakKdf?: KdfParams;
+      /** Names this one attempt, so that only it can be cancelled. */
+      signInId?: string;
     }
   /** The user left the screen while a sign-in was still running. */
-  | { type: 'cancelSignIn'; mode: 'connect' | 'unlock' }
+  | { type: 'cancelSignIn'; mode: 'connect' | 'unlock'; signInId?: string }
   | { type: 'lock' }
   | { type: 'sync' }
   | { type: 'setStayDuration'; stayDuration: StayDuration }

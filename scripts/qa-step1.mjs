@@ -1308,10 +1308,21 @@ async function main() {
         await page.fill('#mp', proxyAcct.password);
         await page.click('#uf button[type=submit]');
         await sleep(200);
+        const busy = await page.eval('document.querySelector("#uf button[type=submit]")?.disabled === true');
+        expect(busy, 'unlock did not enter busy state before lock race');
         const lockedNow = await page.eval("(async()=>{const api=globalThis.browser??globalThis.chrome;const r=await api.runtime.sendMessage({type:'lock'});return !!r&&r.ok===true;})()");
         expect(lockedNow, 'runtime lock request failed');
-        await waitUntil(async () => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 8000, 100);
-        await waitUntil(async () => /You locked the vault/i.test(await page.eval('document.getElementById("lock-reason")?.textContent || ""')), 6000, 120);
+        try {
+          await waitUntil(async () => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 8000, 100);
+        } catch {
+          throw new Error('unlock token request did not complete; proxy requests=' + JSON.stringify(proxy.requestsSince(mark)));
+        }
+        try {
+          await waitUntil(async () => /You locked the vault/i.test(await page.eval('document.getElementById("lock-reason")?.textContent || ""')), 6000, 120);
+        } catch {
+          const diag = await page.eval('({reason:document.getElementById("lock-reason")?.textContent||"",busy:document.querySelector("#uf button[type=submit]")?.disabled===true,view:document.querySelector("#uf")?"locked":document.querySelector("#list")?"unlocked":"other"})');
+          throw new Error('manual lock reason did not appear after race; dom=' + JSON.stringify(diag));
+        }
         await waitLocked();
         const reason = await page.eval('document.getElementById("lock-reason").textContent');
         expect(/You locked the vault/i.test(reason), 'expected manual lock reason after race, got: ' + reason);

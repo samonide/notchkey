@@ -34,6 +34,14 @@ import {
   type UnwrappedUserKey,
 } from '../crypto/vault.js';
 import { computeLockAt, resolveSessionStatus } from '../lock/state.js';
+import {
+  LOCAL_ACCOUNT,
+  LOCAL_EPOCH,
+  LOCAL_LOCK_REASON,
+  LOCAL_PREFS,
+  LOCAL_SIGNING_OUT,
+  LOCAL_SYNC_CACHE,
+} from '../platform/storage-keys.js';
 import type { WebExtApi } from '../platform/ext.js';
 import type { BgRequest, BgResponse, PopupStateSnapshot, ServerNote } from '../types/messages.js';
 import type {
@@ -46,13 +54,6 @@ import type {
 } from '../types/vault.js';
 
 export const ALARM_AUTOLOCK = 'notchkey-autolock';
-
-const LOCAL_ACCOUNT = 'account';
-const LOCAL_SYNC_CACHE = 'syncCache';
-const LOCAL_PREFS = 'prefs';
-const LOCAL_LOCK_REASON = 'lockReason';
-const LOCAL_EPOCH = 'stateEpoch';
-const LOCAL_SIGNING_OUT = 'signingOut';
 
 const SESSION_KEY_B64 = 'userKeyB64';
 const SESSION_KEY_VER = 'userKeyVersion';
@@ -165,6 +166,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
 
   // Kept in memory and in the session, so it also outlives a stopped background part.
   let unsaved: Unsaved | null = null;
+  let highestEpoch = 0;
 
   async function readUnsaved(): Promise<Unsaved | null> {
     unsaved ??=
@@ -197,7 +199,9 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
   async function readEpochRaw(): Promise<number> {
     const raw = await ext.storage.local.get(LOCAL_EPOCH);
     const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
-    return Math.max(saved, (await readUnsaved())?.epoch ?? 0);
+    const epoch = Math.max(saved, (await readUnsaved())?.epoch ?? 0, highestEpoch);
+    highestEpoch = epoch;
+    return epoch;
   }
 
   interface SessionData {
@@ -279,7 +283,8 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
 
     const kept = await readUnsaved();
     const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
-    const epoch = Math.max(saved, kept?.epoch ?? 0);
+    const epoch = Math.max(saved, kept?.epoch ?? 0, highestEpoch);
+    highestEpoch = epoch;
     const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',
@@ -373,6 +378,41 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
     const gone = await signOutInQueue();
     const state = await buildSnapshotInQueue();
     return gone ? { ok: true, state } : { ok: false, error: STILL_HERE, state };
+  }
+
+  // Must only be called inside enqueueWrite!
+  async function resetLocalInQueue(): Promise<BgResponse> {
+    // Clear session key FIRST and cancel every running sign-in.
+    await clearSessionRaw();
+    for (const entry of runningSignIns.values()) {
+      entry.cancelled = true;
+    }
+    let prevEpoch = highestEpoch;
+    try {
+      prevEpoch = Math.max(prevEpoch, await readEpochRaw());
+    } catch {
+      // Storage is unreadable; use a high epoch so no in-flight work can write back.
+      prevEpoch = Math.max(prevEpoch, Date.now());
+    }
+    const nextEpoch = prevEpoch + 1;
+    highestEpoch = nextEpoch;
+    lastSyncOffline = false;
+    keyRotationWarning = false;
+
+    let gone = false;
+    try {
+      await ext.storage.local.clear();
+      const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
+      gone = Object.keys(left).length === 0;
+    } catch {
+      gone = false;
+    }
+
+    await saveOrRemember({ epoch: nextEpoch, ...(!gone && { signingOut: true }) });
+    if (!gone) {
+      return { ok: false, error: 'Could not clear saved data on this computer.' };
+    }
+    return { ok: true, state: await buildSnapshotInQueue() };
   }
 
   async function buildSnapshotInQueue(): Promise<PopupStateSnapshot> {
@@ -836,6 +876,19 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       }
 
       if (needsServerAuth && !isCancelled(req.signInId)) {
+        const stillValid = await enqueueWrite(async () => {
+          const cur = await readLocalAndRecoverRaw(null);
+          return (
+            cur.epoch === startEpoch &&
+            !cur.signingOut &&
+            Boolean(cur.account) &&
+            cur.account!.deviceId === account.deviceId
+          );
+        });
+        if (!stillValid) {
+          const snap = await enqueueWrite(() => buildSnapshotInQueue());
+          return { ok: true, state: snap };
+        }
         try {
           const incomingKdf = await fetchPrelogin(account.serverUrl, account.email, fetchImpl);
           assertKdfNotWeakened(account.kdf, incomingKdf);
@@ -1150,6 +1203,9 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
 
       case 'signOut':
         return enqueueWrite(signOutReply);
+
+      case 'resetLocal':
+        return enqueueWrite(resetLocalInQueue);
     }
   }
 

@@ -7,6 +7,16 @@ const DEVICE_TYPE = '2'; // Chrome / browser extension
 const DEVICE_NAME = 'notchkey';
 const SCOPE = 'api offline_access';
 
+// Both limits stay under 30 s: Chrome stops a background part whose fetch has no answer by then,
+// and Firefox stops an idle one.
+// Prelogin and token refresh are small lookups on the server.
+const QUICK_LIMIT_MS = 15_000;
+// Sign-in can wait on the server's mail (Vaultwarden gives that 15 s), and a big vault takes time to build.
+const SLOW_LIMIT_MS = 25_000;
+
+/** `totalMs` covers the whole reply. `silenceMs` starts again with every piece that arrives. */
+type TimeLimit = { totalMs: number } | { silenceMs: number };
+
 export class NetworkError extends Error {
   override readonly name = 'NetworkError';
 }
@@ -80,15 +90,53 @@ function parseKdfResponse(data: Record<string, unknown>): KdfParams {
   return validateKdfParams({ kdf, iterations, memory, parallelism });
 }
 
+// Reads the whole reply here, so the time limit also covers a server that stops halfway.
 async function safeFetch(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
+  limit: TimeLimit,
+  onData?: () => void,
 ): Promise<Response> {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expire: () => void = () => {};
+  const expired = new Promise<never>((_, reject) => {
+    expire = () => {
+      reject(new NetworkError('The server didn’t answer in time. Check the address, or your VPN.'));
+      abort.abort();
+    };
+  });
+  const startTimer = (ms: number) => {
+    clearTimeout(timer);
+    timer = setTimeout(expire, ms);
+  };
+
+  const load = async (): Promise<Response> => {
+    const res = await fetchImpl(url, { ...init, signal: abort.signal });
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    const reader = res.body?.getReader();
+    while (reader) {
+      if ('silenceMs' in limit) startTimer(limit.silenceMs);
+      onData?.();
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+    return new Response(chunks.length > 0 ? new Blob(chunks) : null, {
+      status: res.status,
+      headers: res.headers,
+    });
+  };
+
+  startTimer('totalMs' in limit ? limit.totalMs : limit.silenceMs);
   try {
-    return await fetchImpl(url, init);
-  } catch {
+    return await Promise.race([load(), expired]);
+  } catch (err) {
+    if (err instanceof NetworkError) throw err;
     throw new NetworkError('No answer. Check the address, or your VPN.');
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -135,14 +183,14 @@ export async function fetchPrelogin(
     method: 'POST',
     headers,
     body,
-  });
+  }, { totalMs: QUICK_LIMIT_MS });
 
   if (res.status === 404 || res.status === 405) {
     res = await safeFetch(fetchImpl, `${serverUrl}/identity/accounts/prelogin`, {
       method: 'POST',
       headers,
       body,
-    });
+    }, { totalMs: QUICK_LIMIT_MS });
   }
 
   if (!res.ok) {
@@ -191,7 +239,7 @@ export async function requestPasswordToken(
       'Auth-Email': bytesToBase64(utf8ToBytes(normalizedEmail)),
     },
     body: form.toString(),
-  });
+  }, { totalMs: SLOW_LIMIT_MS });
 
   // Check 429 / 5xx before JSON parsing so reverse-proxy rate-limit or error pages
   // report the true server condition instead of looking offline.
@@ -208,7 +256,21 @@ export async function requestPasswordToken(
       throw new TwoFactorRequiredError(providersRaw.map(String));
     }
     const detail = extractServerErrorText(data);
-    if (/disabled|locked|not\s+enabled|account\s+is\s+not/i.test(detail)) {
+    const code = typeof data.error === 'string' ? data.error : '';
+    if (code === 'invalid_client_version' || code === 'version_header_missing') {
+      throw new ServerError(
+        'This server needs a newer version of notchkey. Update notchkey, then try again.',
+      );
+    }
+    if (/\bsso\b|single sign-on/i.test(detail)) {
+      throw new ServerError(
+        'This server only allows single sign-on (SSO), which notchkey doesn’t support yet.',
+      );
+    }
+    if (/verify your email|email.*not.*verified/i.test(detail)) {
+      throw new ServerError('Verify your email address with your server first, then try again.');
+    }
+    if (/\b(user|account) (has been|is) (disabled|locked)/i.test(detail)) {
       throw new AuthError('This account is disabled. Contact whoever runs your server.');
     }
     if (
@@ -217,12 +279,11 @@ export async function requestPasswordToken(
     ) {
       throw new AuthError('That code did not work. Try the current 6-digit code.');
     }
-    if (res.status === 400 || res.status === 401) {
-      if (detail) {
-        throw new AuthError('Email or master password is wrong.');
-      }
+    if (/(username|email) or (master )?password is (incorrect|invalid|wrong)/i.test(detail)) {
+      throw new AuthError('Email or master password is wrong.');
     }
-    throw new ServerError('Sign-in was refused by the server.');
+    // Never blame the password for a refusal we don't recognise.
+    throw new ServerError('The server refused the sign-in. Contact whoever runs your server.');
   }
 
   const accessToken = String(data.access_token ?? '');
@@ -268,7 +329,7 @@ export async function refreshAccessToken(
       'Bitwarden-Client-Version': CLIENT_VERSION,
     },
     body: form.toString(),
-  });
+  }, { totalMs: QUICK_LIMIT_MS });
 
   if (!res.ok && res.status !== 400 && res.status !== 401) {
     throwForHttpStatus(res.status);
@@ -297,6 +358,7 @@ export async function fetchSync(
   serverUrl: string,
   accessToken: string,
   fetchImpl: typeof fetch = fetch,
+  onData?: () => void,
 ): Promise<SyncResponse> {
   const res = await safeFetch(fetchImpl, `${serverUrl}/api/sync`, {
     method: 'GET',
@@ -304,7 +366,7 @@ export async function fetchSync(
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/json',
     },
-  });
+  }, { silenceMs: SLOW_LIMIT_MS }, onData);
 
   if (res.status === 401) {
     throw new SessionEndedError('Access token expired');

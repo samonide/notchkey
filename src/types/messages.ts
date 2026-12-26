@@ -60,7 +60,8 @@ export type BgResponse =
         | '2fa_required'
         | '2fa_unsupported'
         | 'session_ended'
-        | 'weak_kdf';
+        | 'weak_kdf'
+        | 'interrupted';
       weakKdf?: KdfParams;
       state?: PopupStateSnapshot;
     };

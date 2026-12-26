@@ -65,7 +65,18 @@ function bindingFor(account: Pick<StoredAccount, 'serverUrl' | 'email' | 'device
   };
 }
 
-export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fetch = fetch) {
+export function createBackgroundController(ext: WebExtApi, networkFetch: typeof fetch = fetch) {
+  // Browsers stop an idle background part, and waiting for the network counts as idle.
+  // Any extension call restarts that clock. Only new requests and arriving data do this, so a
+  // server that says nothing can't keep the background running.
+  const keepAwake = () => {
+    void ext.runtime.getPlatformInfo?.().catch(() => {});
+  };
+  const fetchImpl: typeof fetch = (input, init) => {
+    keepAwake();
+    return networkFetch(input, init);
+  };
+
   let syncInFlight = false;
   let lastSyncOffline = false;
   let keyRotationWarning = false;
@@ -324,7 +335,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
 
       try {
         if (!token) throw new SessionEndedError('No access token');
-        syncData = await fetchSync(account.serverUrl, token, fetchImpl);
+        syncData = await fetchSync(account.serverUrl, token, fetchImpl, keepAwake);
       } catch (err) {
         if (err instanceof SessionEndedError && plainRefreshToken) {
           const refreshed = await refreshAccessToken(
@@ -374,7 +385,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
 
           if (commitAction === 'aborted') return 'aborted';
           token = refreshed.accessToken;
-          syncData = await fetchSync(account.serverUrl, token, fetchImpl);
+          syncData = await fetchSync(account.serverUrl, token, fetchImpl, keepAwake);
         } else {
           throw err;
         }

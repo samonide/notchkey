@@ -281,11 +281,16 @@ function renderSyncing(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
-  <div class="scroll under">
+  ${
+    st.syncing
+      ? `<div class="scroll under">
     <div style="padding:14px 18px 8px;font-weight:600" role="status">Getting your vault from ${esc(st.serverHost || '')}</div>
     <div class="rows" aria-hidden="true">${skeletons}</div>
-  </div>
-  ${renderFooter({ ...st, syncing: true })}`;
+  </div>`
+      : `<div class="note" role="status">${icon('cloud-off')}<p><b>Can’t reach ${esc(st.serverHost || '')}</b>Your vault hasn’t been downloaded yet.</p><button type="button" class="btn" data-act="sync">Try again</button></div>
+  <div class="scroll"></div>`
+  }
+  ${renderFooter(st)}`;
 }
 
 function renderUnlocked(st: PopupStateSnapshot): string {
@@ -401,8 +406,32 @@ function flashStatus(msg: string, refocusSelector?: string): void {
   }, 1800);
 }
 
+// If the background part stops before it answers, Chrome rejects the message and Firefox resolves it
+// with nothing. Null covers both.
+async function trySend(req: BgRequest): Promise<BgResponse | null> {
+  try {
+    return (await ext.runtime.sendMessage<BgResponse | undefined>(req)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function send(req: BgRequest): Promise<BgResponse> {
-  return ext.runtime.sendMessage<BgResponse>(req);
+  const res = await trySend(req);
+  if (res) return res;
+  // Interrupted: asking again starts the background part, which knows the true state.
+  const state = (await trySend({ type: 'getState' }))?.state;
+  const unfinished =
+    req.type === 'sync' ||
+    (req.type === 'connect' && state?.screen === 'setup') ||
+    (req.type === 'unlock' && state?.screen === 'locked');
+  if (state && !unfinished) return { ok: true, state };
+  return {
+    ok: false,
+    error: 'That was interrupted before it finished. Try again.',
+    errorCode: 'interrupted',
+    state: state ?? (ui.state ? { ...ui.state, syncing: false } : undefined),
+  };
 }
 
 function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
@@ -426,6 +455,10 @@ async function ensureHostPermission(serverUrl: string): Promise<boolean> {
 }
 
 async function triggerInitialSync(): Promise<void> {
+  if (ui.state) {
+    ui.state = { ...ui.state, syncing: true };
+    render();
+  }
   const res = await send({ type: 'sync' });
   if (res.ok) {
     applySnapshot(res.state);

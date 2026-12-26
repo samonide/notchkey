@@ -216,7 +216,7 @@ function makePlainExt() {
     action: { default_popup: 'popup.html' },
   }));
   fs.writeFileSync(path.join(dir, 'background.js'), 'chrome.runtime.onInstalled.addListener(() => {});\n');
-  fs.writeFileSync(path.join(dir, 'popup.html'), '<!doctype html><html><body><div id="app">plain</div></body></html>\n');
+  fs.writeFileSync(path.join(dir, 'popup.html'), '<!doctype html><html><body><div id="app">plain storage probe page ready</div></body></html>\n');
   return dir;
 }
 

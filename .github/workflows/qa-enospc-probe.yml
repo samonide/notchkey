@@ -22,18 +22,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - mode: chrome-pr11
-            ref: d5cde0ee5f9ecf1e281b8ad5c421503b55b40652
-            needs_vw: true
-          - mode: chrome-main
-            ref: 1223dfe6053ce27ed839a49524857d7f6b2bbbfc
-            needs_vw: true
           - mode: chrome-plain-ext
             ref: d5cde0ee5f9ecf1e281b8ad5c421503b55b40652
             needs_vw: false
-          - mode: firefox-pr11
-            ref: d5cde0ee5f9ecf1e281b8ad5c421503b55b40652
-            needs_vw: true
     steps:
       - name: Checkout target commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -118,6 +118,8 @@ async function safeFetch(
   onData?: () => void,
 ): Promise<Response> {
   const abort = new AbortController();
+  let finished = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>> | undefined;
   let silence: ReturnType<typeof setTimeout> | undefined;
   let stop: (err: Error) => void = () => {};
   const stopped = new Promise<never>((_, reject) => {
@@ -143,8 +145,9 @@ async function safeFetch(
     }
     const chunks: Uint8Array<ArrayBuffer>[] = [];
     let size = 0;
-    const reader = res.body?.getReader();
-    while (reader) {
+    reader = res.body?.getReader();
+    // A piece can still arrive after a limit ended the request, so check before going on
+    while (reader && !finished) {
       waitForData();
       onData?.();
       const { done, value } = await reader.read();
@@ -177,6 +180,8 @@ async function safeFetch(
     if (err instanceof NetworkError || err instanceof ServerError) throw err;
     throw new NetworkError('No answer. Check the address, or your VPN.');
   } finally {
+    finished = true;
+    void reader?.cancel().catch(() => {});
     clearTimeout(silence);
     clearTimeout(total);
   }

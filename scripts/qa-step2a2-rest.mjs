@@ -809,7 +809,7 @@ async function run() {
       // Check 2
       await check('c2-full-disk-account-disabled', 'Full disk: disabled account locks and stays shut, including after restart', async () => {
         return await withFreshBrowser(async ({ session, popup, profileDir }) => {
-          await connectViaUi(popup, VW_URL, acctDisabled);
+          await connectViaUi(popup, proxy.url, acctDisabled);
           await adminUser(VW_URL, acctDisabled.email, 'disable');
           await adminUser(VW_URL, acctDisabled.email, 'deauth');
 
@@ -824,6 +824,7 @@ async function run() {
           expect(locked, `Disabled account did not lock on full disk; sessionKeyPresent=${Boolean(sessAfter.userKeyB64)}`);
           expect(!sessAfter.userKeyB64, 'userKeyB64 still present in storage.session');
 
+          const markBefore = proxy.mark();
           // Try unlocking with the right master password while disk is still full
           await popup.waitForSelector('#uf', 10000);
           await popup.fill('#mp', acctDisabled.password);
@@ -861,6 +862,8 @@ async function run() {
                 return p;
               };
             })()`);
+            const reqsBefore = proxy.requestsSince(markBefore).map(r => `${r.method} ${r.path} -> ${r.status}`);
+            const markAfter = proxy.mark();
             await restarted.popup.fill('#mp', acctDisabled.password);
             const preSubmit = await restarted.popup.eval(`({ mpLen: (document.getElementById('mp')?.value || '').length, btnDisabled: !!document.querySelector('#uf button[type=submit]')?.disabled })`);
             await restarted.popup.click('#uf button[type=submit]');
@@ -883,7 +886,19 @@ async function run() {
                 };
               })()`);
               await shot(restarted.popup, 'c2-disabled-after-restart-fail');
-              throw new Error(`Expected disabled message after restart; pre=${JSON.stringify(preSubmit)} diag=${JSON.stringify(diag)} errs=${JSON.stringify(restarted.session.errors.slice(-5))}`);
+              const reqsAfter = proxy.requestsSince(markAfter).map(r => `${r.method} ${r.path} -> ${r.status}`);
+              // Probe Vaultwarden directly to see what it says for a fresh token request on this disabled user
+              let directCheck = 'skipped';
+              try {
+                const pre = await app.fetchPrelogin(VW_URL, acctDisabled.email);
+                const mk = await app.deriveMasterKey(acctDisabled.password, acctDisabled.email, pre);
+                const ph = await app.hashMasterPassword(mk, acctDisabled.password);
+                await app.requestPasswordToken({ serverUrl: VW_URL, email: acctDisabled.email, passwordHash: ph, deviceId: crypto.randomUUID() });
+                directCheck = 'UNEXPECTED_200_TOKEN';
+              } catch (e) {
+                directCheck = `${e?.name || 'Error'}: ${e?.message || String(e)}`;
+              }
+              throw new Error(`Expected disabled message after restart; reqsBefore=${JSON.stringify(reqsBefore)} reqsAfter=${JSON.stringify(reqsAfter)} directCheck=${JSON.stringify(directCheck)} pre=${JSON.stringify(preSubmit)} diag=${JSON.stringify(diag)} errs=${JSON.stringify(restarted.session.errors.slice(-5))}`);
             }
             const sessRestart = await getSession(restarted.popup, ['userKeyB64']);
             expect(!sessRestart.userKeyB64, 'Session key appeared after disabled unlock post-restart');
@@ -1273,17 +1288,21 @@ async function run() {
               }
               restartNote = `restarted cleanly on full disk (screen=${afterScreen}, keys=${JSON.stringify(afterRestartKeys)}, text="${afterRestartText.slice(0, 160)}")`;
             } catch (err) {
-              let probeDiag = '';
+              restartNote = `Firefox could not render popup after restart on 0-byte tmpfs (err=${err.message})`;
               try {
-                // Attempt to query why #app stayed empty by checking contexts if BiDi started
-                probeDiag = ` (err=${err.message})`;
+                const stDir = path.join(profileDir, 'storage');
+                const entries = fs.existsSync(stDir) ? fs.readdirSync(stDir, { recursive: true }).slice(0, 20) : ['missing'];
+                process.stdout.write(`[INFO] c6 full-disk profile storage entries: ${JSON.stringify(entries)}\n`);
               } catch {}
-              restartNote = `Firefox could not render popup after restart on 0-byte tmpfs${probeDiag}`;
             }
 
             process.stdout.write(`[INFO] c6 restartFullDisk: ${restartNote}; openedOldVault=${openedOldVault}\n`);
             // Now free space and sign out cleanly
             freeSmallDisk();
+            try {
+              const sf = fs.statfsSync(SMALL_DISK);
+              process.stdout.write(`[INFO] c6 after freeSmallDisk bfree=${sf.bfree} bsize=${sf.bsize}\n`);
+            } catch {}
             if (!restarted) {
               for (const lf of ['parent.lock', '.parentlock', 'lock']) {
                 try { fs.rmSync(path.join(profileDir, lf), { force: true }); } catch {}
@@ -1298,8 +1317,10 @@ async function run() {
                   idleMs: 30000,
                 });
               } catch (freeErr) {
-                // Re-try on a clean profile check? No: report exact error with profileDir intact
-                throw new Error(`c6 free-space relaunch failed (restartNote=${restartNote}): ${freeErr.message}`);
+                // Relaunch with BiDi only? Actually inspect profileDir/extensions & report exact state
+                let freeFiles = [];
+                try { freeFiles = fs.readdirSync(profileDir).slice(0, 25); } catch {}
+                throw new Error(`c6 free-space relaunch failed (restartNote=${restartNote}; profileEntries=${JSON.stringify(freeFiles)}): ${freeErr.message}`);
               }
             }
             const fp = restarted.popup;
@@ -1422,7 +1443,7 @@ async function run() {
           // Tab B submits CORRECT 2FA code through proxy (held 6s)
           const code = await getFreshTotp(totpConnectB);
           const mark = proxy.mark();
-          proxy.setConfig({ delayTokenResponseMs: 6000 });
+          proxy.setConfig({ delayTokenResponseMs: 15000 });
           await tabB.fill('#totp', code);
           await tabB.click('#tf button[type=submit]');
 
@@ -1436,8 +1457,14 @@ async function run() {
           const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
 
           // Now click Back in Tab B while Tab A already has hostA open
+          const hasCancel = await tabB.eval(`Boolean(document.querySelector('[data-act=cancel2fa]'))`);
+          if (!hasCancel) {
+            const bText = await bodyText(tabB);
+            const reqs = proxy.requestsSince(mark);
+            throw new Error(`cancel2fa missing in Tab B; tabB=${JSON.stringify(bText.slice(0, 200))} reqs=${JSON.stringify(reqs)}`);
+          }
           await tabB.click('[data-act=cancel2fa]');
-          await sleep(6800);
+          await sleep(15500);
 
           const stateA = await getState(tabA);
           const loc = await getLocal(tabA, ['account']);
@@ -1566,7 +1593,8 @@ async function run() {
 
           // Start delayed server unlock in Tab B choosing 7d (held 8s so Tab A strictly finishes first)
           const mark = proxy.mark();
-          proxy.setConfig({ delayTokenResponseMs: 8000 });
+          const t0 = Date.now();
+          proxy.setConfig({ delayTokenResponseMs: 20000 });
           await selectStay(tabB, '7d');
           await tabB.fill('#mp', lateUnlockAcct.password);
           await tabB.click('#uf button[type=submit]');
@@ -1575,6 +1603,7 @@ async function run() {
             return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
           }, 15000, 100);
           expect(inFlight, 'Delayed Tab B unlock did not reach Vaultwarden with 200');
+          const tInFlight = Date.now() - t0;
 
           // While Tab B waits, unlock Tab A offline with 4h
           proxy.setConfig({ offline: true });
@@ -1587,15 +1616,17 @@ async function run() {
           expect(aOpen, 'Tab A did not unlock offline');
           proxy.setConfig({ offline: false });
 
+          const tAOpen = Date.now() - t0;
           const before = await getSession(tabA, ['lockAt', 'stayDuration']);
           if (before.stayDuration !== '4h') {
             const tabAStay = await tabA.eval(`document.querySelector('#stay')?.value || null`);
             const reqs = proxy.requestsSince(mark);
-            throw new Error(`Expected A stayDuration=4h, got ${before.stayDuration} (tabAStay=${tabAStay}, reqs=${JSON.stringify(reqs)})`);
+            throw new Error(`Expected A stayDuration=4h, got ${before.stayDuration} (tInFlight=${tInFlight}ms, tAOpen=${tAOpen}ms, tabAStay=${tabAStay}, reqs=${JSON.stringify(reqs)})`);
           }
 
-          // Wait for Tab B's 8s delayed unlock response to complete and settle
-          await sleep(9500);
+          // Wait for Tab B's delayed unlock response to release and settle
+          const remaining = Math.max(2000, 21500 - (Date.now() - t0));
+          await sleep(remaining);
           const after = await getSession(tabA, ['lockAt', 'stayDuration']);
           expect(after.stayDuration === '4h', `Late unlock in B overwrote stayDuration: before=4h after=${after.stayDuration}`);
           expect(after.lockAt === before.lockAt, `Late unlock in B changed lockAt: before=${before.lockAt} after=${after.lockAt}`);

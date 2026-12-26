@@ -1,7 +1,10 @@
 name: qa step2a3 rerun
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [spike/qa-step2a3]
+    paths:
+      - .github/workflows/qa-step2a3-rerun.yml
 
 permissions:
   contents: read

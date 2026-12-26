@@ -1,0 +1,318 @@
+name: qa step2a2 rest
+
+on:
+  push:
+    branches: [spike/qa-step2a2-rest]
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Which run set to execute
+        options: [final, proof-cedda7d, proof-2a825a1, all]
+        default: final
+      browser:
+        type: choice
+        description: Browser filter
+        options: [both, chrome, firefox]
+        default: both
+      group:
+        type: choice
+        description: Check group filter
+        options: [all, disk-lock, disk-stay, disk-auth, two-tabs, large-vault, settings-leave]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-step2a2-rest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  final:
+    if: ${{ github.event_name == 'push' || inputs.mode == 'final' || inputs.mode == 'all' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+        group: [disk-lock, disk-stay, disk-auth, two-tabs, large-vault, settings-leave]
+    steps:
+      - name: Skip non-matching matrix slice
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif ( [ "${{ inputs.browser }}" = "both" ] || [ "${{ inputs.browser }}" = "${{ matrix.browser }}" ] ) && \
+               ( [ "${{ inputs.group }}" = "all" ] || [ "${{ inputs.group }}" = "${{ matrix.group }}" ] ); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.filter.outputs.run == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.filter.outputs.run == 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        if: steps.filter.outputs.run == 'true'
+        run: npm ci
+      - name: Build extensions
+        if: steps.filter.outputs.run == 'true'
+        run: npm run build
+      - name: Start throwaway Vaultwarden 1.38.0
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          docker run -d --name vw-qa \
+            -p 18080:80 \
+            -v vw-qa-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-qa || true
+          exit 1
+      - name: Mount small 300 MB tmpfs at /mnt/small
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run QA group (${{ matrix.browser }} / ${{ matrix.group }})
+        if: steps.filter.outputs.run == 'true'
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+          SMALL_DISK: /mnt/small
+          QA_LABEL: final-582fb8a
+        run: |
+          node scripts/qa-step2a2-rest.mjs \
+            --browser ${{ matrix.browser }} \
+            --group ${{ matrix.group }} \
+            --screenshots qa-evidence/screenshots/${{ matrix.browser }}-${{ matrix.group }} \
+            --report qa-evidence/report-${{ matrix.browser }}-${{ matrix.group }}.json
+      - name: Upload evidence
+        if: always() && steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-rest-final-${{ matrix.browser }}-${{ matrix.group }}
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden
+        if: always() && steps.filter.outputs.run == 'true'
+        run: |
+          docker rm -fv vw-qa || true
+          docker volume rm -f vw-qa-data || true
+
+  proof-cedda7d:
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'proof-cedda7d' || inputs.mode == 'all') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+        group: [disk-lock, disk-stay, two-tabs]
+    steps:
+      - name: Skip non-matching matrix slice
+        id: filter
+        run: |
+          if ( [ "${{ inputs.browser }}" = "both" ] || [ "${{ inputs.browser }}" = "${{ matrix.browser }}" ] ) && \
+             ( [ "${{ inputs.group }}" = "all" ] || [ "${{ inputs.group }}" = "${{ matrix.group }}" ] ); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout target commit cedda7d
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: cedda7d
+          persist-credentials: false
+      - name: Checkout QA harness from current branch
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: qa-harness
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.filter.outputs.run == 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies & build cedda7d
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          npm ci
+          npm run build
+          cp -r qa-harness/scripts/qa scripts/qa
+          cp qa-harness/scripts/qa-step2a2-rest.mjs scripts/qa-step2a2-rest.mjs
+      - name: Start throwaway Vaultwarden 1.38.0
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          docker run -d --name vw-qa \
+            -p 18080:80 \
+            -v vw-qa-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-qa || true
+          exit 1
+      - name: Mount small 300 MB tmpfs at /mnt/small
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run proof checks on cedda7d (${{ matrix.browser }} / ${{ matrix.group }})
+        if: steps.filter.outputs.run == 'true'
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+          SMALL_DISK: /mnt/small
+          QA_LABEL: proof-cedda7d
+        run: |
+          node scripts/qa-step2a2-rest.mjs \
+            --browser ${{ matrix.browser }} \
+            --group ${{ matrix.group }} \
+            --screenshots qa-evidence/screenshots/cedda7d-${{ matrix.browser }}-${{ matrix.group }} \
+            --report qa-evidence/report-cedda7d-${{ matrix.browser }}-${{ matrix.group }}.json
+      - name: Upload proof evidence
+        if: always() && steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-rest-proof-cedda7d-${{ matrix.browser }}-${{ matrix.group }}
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden
+        if: always() && steps.filter.outputs.run == 'true'
+        run: |
+          docker rm -fv vw-qa || true
+          docker volume rm -f vw-qa-data || true
+
+  proof-2a825a1:
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'proof-2a825a1' || inputs.mode == 'all') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chrome
+            group: two-tabs
+          - browser: firefox
+            group: two-tabs
+          - browser: chrome
+            group: large-vault
+    steps:
+      - name: Skip non-matching matrix slice
+        id: filter
+        run: |
+          if ( [ "${{ inputs.browser }}" = "both" ] || [ "${{ inputs.browser }}" = "${{ matrix.browser }}" ] ) && \
+             ( [ "${{ inputs.group }}" = "all" ] || [ "${{ inputs.group }}" = "${{ matrix.group }}" ] ); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout target commit 2a825a1
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2a825a1
+          persist-credentials: false
+      - name: Checkout QA harness from current branch
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: qa-harness
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.filter.outputs.run == 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies & build 2a825a1
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          npm ci
+          npm run build
+          cp -r qa-harness/scripts/qa scripts/qa
+          cp qa-harness/scripts/qa-step2a2-rest.mjs scripts/qa-step2a2-rest.mjs
+      - name: Start throwaway Vaultwarden 1.38.0
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          docker run -d --name vw-qa \
+            -p 18080:80 \
+            -v vw-qa-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-qa || true
+          exit 1
+      - name: Mount small 300 MB tmpfs at /mnt/small
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run proof checks on 2a825a1 (${{ matrix.browser }} / ${{ matrix.group }})
+        if: steps.filter.outputs.run == 'true'
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+          SMALL_DISK: /mnt/small
+          QA_LABEL: proof-2a825a1
+        run: |
+          node scripts/qa-step2a2-rest.mjs \
+            --browser ${{ matrix.browser }} \
+            --group ${{ matrix.group }} \
+            --screenshots qa-evidence/screenshots/2a825a1-${{ matrix.browser }}-${{ matrix.group }} \
+            --report qa-evidence/report-2a825a1-${{ matrix.browser }}-${{ matrix.group }}.json
+      - name: Upload proof evidence
+        if: always() && steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-rest-proof-2a825a1-${{ matrix.browser }}-${{ matrix.group }}
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden
+        if: always() && steps.filter.outputs.run == 'true'
+        run: |
+          docker rm -fv vw-qa || true
+          docker volume rm -f vw-qa-data || true

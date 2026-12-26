@@ -1,0 +1,1732 @@
+#!/usr/bin/env node
+/**
+ * Independent QA checks (rest of step 2a2) against real Vaultwarden 1.38.0
+ * in real Chrome and Firefox.
+ *
+ * Groups:
+ *   disk-lock      Checks 1, 2, 3 (session ended, disabled account, real lock alarm)
+ *   disk-stay      Check 4 (7d->4h immediate + leaving Settings, 4h->7d refused)
+ *   disk-auth      Checks 5, 6 (first sign-in & unlock on full disk; FF sign-out restart)
+ *   two-tabs       Check 7 (two real popup.html tabs with real 2FA and delayed replies)
+ *   large-vault    Check 8 (11-12 MB real Vaultwarden vault, restart, offline open)
+ *   settings-leave Check 9 (leaving Settings before real delayed reply: 4h/12h/7d/browser)
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+import { FaultProxy } from './qa/fault-proxy.mjs';
+import { launchBrowserSession, unwrapBiDiValue } from './qa/browser.mjs';
+import { KDF, adminUser, generateTotp, waitForServer } from './qa/seed.mjs';
+
+const ROOT = process.cwd();
+const args = process.argv.slice(2);
+function argValue(flag, fallback) {
+  const idx = args.indexOf(flag);
+  return idx >= 0 && args[idx + 1] ? args[idx + 1] : fallback;
+}
+
+const BROWSER = argValue('--browser', 'chrome');
+const GROUP = argValue('--group', 'all');
+const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+const PROXY_PORT = Number(process.env.QA_PROXY_PORT || '19081');
+const SHOTS_DIR = path.resolve(argValue('--screenshots', `qa-evidence/screenshots/${BROWSER}-${GROUP}`));
+const REPORT_PATH = path.resolve(argValue('--report', `qa-evidence/report-${BROWSER}-${GROUP}.json`));
+const SMALL_DISK = process.env.SMALL_DISK || '';
+const TEST_LABEL = process.env.QA_LABEL || 'target';
+
+fs.mkdirSync(SHOTS_DIR, { recursive: true });
+fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
+
+const NO_ROOM =
+  'notchkey couldn\u2019t save to this computer. Free up some disk space, then try again. If that doesn\u2019t help, restart your browser.';
+const STILL_HERE =
+  'Signing out didn\u2019t finish. Your encrypted vault is still on this computer. Free up some disk space, then sign out again.';
+const DISABLED_TEXT = 'This account is disabled. Contact whoever runs your server.';
+const ALARM_NAME = 'notchkey-autolock';
+
+const report = {
+  browser: BROWSER,
+  group: GROUP,
+  label: TEST_LABEL,
+  testedCommit: (() => {
+    try {
+      return execSync('git rev-parse --short HEAD').toString().trim();
+    } catch {
+      return 'unknown';
+    }
+  })(),
+  startedAt: new Date().toISOString(),
+  checks: [],
+  screenshots: [],
+  errors: [],
+};
+
+function expect(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitUntil(fn, timeoutMs = 15000, stepMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await fn()) return true;
+    await sleep(stepMs);
+  }
+  return false;
+}
+
+async function withTimeout(name, ms, fn) {
+  let timer;
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Watchdog timeout after ${ms}ms in ${name}`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchT(url, opts = {}, timeoutMs = 30000) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...opts, signal: ac.signal });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Small disk management (/mnt/small tmpfs only - never touch runner root disk)
+// ---------------------------------------------------------------------------
+let fillerIdx = 0;
+let keepFullTimer = null;
+
+function fillDiskChunk(filePath) {
+  const chunk = Buffer.alloc(1024 * 1024, 0x58);
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'w');
+    while (true) {
+      try {
+        fs.writeSync(fd, chunk);
+      } catch {
+        break;
+      }
+    }
+    const small = Buffer.alloc(4096, 0x59);
+    for (let i = 0; i < 512; i++) {
+      try {
+        fs.writeSync(fd, small);
+      } catch {
+        break;
+      }
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function topUpSmallDisk() {
+  if (!SMALL_DISK) return;
+  try {
+    if (fs.statfsSync(SMALL_DISK).bfree > 0) {
+      fillDiskChunk(path.join(SMALL_DISK, `qa-filler-${fillerIdx++}`));
+    }
+  } catch {}
+}
+
+function startKeepFull() {
+  expect(Boolean(SMALL_DISK), 'SMALL_DISK is not set; mount tmpfs at /mnt/small');
+  keepFullTimer ??= setInterval(topUpSmallDisk, 10);
+  topUpSmallDisk();
+}
+
+function freeSmallDisk() {
+  if (keepFullTimer) {
+    clearInterval(keepFullTimer);
+    keepFullTimer = null;
+  }
+  if (!SMALL_DISK) return;
+  try {
+    for (const f of fs.readdirSync(SMALL_DISK)) {
+      if (f.startsWith('qa-filler-')) {
+        try {
+          fs.rmSync(path.join(SMALL_DISK, f), { force: true });
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+async function fillUntilBrowserRefuses(popup) {
+  startKeepFull();
+  for (let i = 0, refused = 0; i < 400; i++) {
+    topUpSmallDisk();
+    const ok = await popup
+      .eval(
+        `(globalThis.browser ?? globalThis.chrome).storage.local.set({ ['__qaPad' + Date.now() + '_' + Math.random()]: 'x'.repeat(700) }).then(() => true, () => false)`,
+      )
+      .catch(() => false);
+    refused = ok ? 0 : refused + 1;
+    if (refused >= 2) return;
+    await sleep(25);
+  }
+  throw new Error('Browser storage.local.set never refused while filling SMALL_DISK');
+}
+
+// ---------------------------------------------------------------------------
+// Disposable extension copy with read-only qa-probe.html (no controller calls)
+// ---------------------------------------------------------------------------
+function makeTestExtCopy() {
+  const src = path.join(ROOT, 'dist', BROWSER);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `nk-qa2a2-rest-${BROWSER}-`));
+  fs.cpSync(src, tmp, { recursive: true });
+  const mPath = path.join(tmp, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  m.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+
+  // Read-only probe page so alarm test can inspect storage.session with all popup.html tabs closed.
+  fs.writeFileSync(
+    path.join(tmp, 'qa-probe.html'),
+    '<!doctype html><html><head><meta charset="utf-8"><title>probe</title></head><body><div id="p">ok</div><script src="qa-probe.js"></script></body></html>',
+  );
+  fs.writeFileSync(path.join(tmp, 'qa-probe.js'), 'window.__qaProbeReady = true;\n');
+
+  if (BROWSER === 'firefox') {
+    const bgPath = path.join(tmp, 'background.js');
+    const extra =
+      "\n;(async()=>{try{const u=browser.runtime.getURL('popup.html');const ts=await browser.tabs.query({});if(!ts.some(t=>t.url===u))await browser.tabs.create({url:u});}catch{}})();\n";
+    fs.appendFileSync(bgPath, extra);
+  }
+  return tmp;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-tab / probe wrappers for Chrome (CDP) and Firefox (WebDriver BiDi)
+// ---------------------------------------------------------------------------
+async function openExtraChromePage(session, relPath) {
+  const cdp = session.cdp;
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  await cdp.send('Page.enable', {}, sessionId);
+  await cdp.send('Runtime.enable', {}, sessionId);
+  await cdp.send(
+    'Emulation.setDeviceMetricsOverride',
+    { width: 400, height: 600, deviceScaleFactor: 1, mobile: false },
+    sessionId,
+  );
+  const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 15000);
+  await cdp.send('Page.navigate', { url: `chrome-extension://${session.extId}/${relPath}` }, sessionId);
+  await loaded;
+  const page = session.makeChromePage({ targetId, sessionId });
+  page.targetId = targetId;
+  return page;
+}
+
+function wrapFirefoxContext(session, contextId, tabId = null) {
+  const bidi = session.bidi;
+  const evalJs = async (expr) => {
+    const r = await bidi.send('script.evaluate', {
+      expression: expr,
+      target: { context: contextId },
+      awaitPromise: true,
+      resultOwnership: 'none',
+    });
+    if (r.type === 'exception') {
+      throw new Error(
+        (r.exceptionDetails?.exception?.description || r.exceptionDetails?.text || 'Evaluation error').slice(0, 400),
+      );
+    }
+    return unwrapBiDiValue(r.result);
+  };
+  const getRect = async (selector) => {
+    const rect = await evalJs(
+      '(function(){var el=document.querySelector(' +
+        JSON.stringify(selector) +
+        ');if(!el)return null;el.scrollIntoView({block:"center",inline:"center"});var r=el.getBoundingClientRect();return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),w:r.width,h:r.height};})()',
+    );
+    if (!rect || rect.w <= 0 || rect.h <= 0) throw new Error('Element not clickable: ' + selector);
+    return rect;
+  };
+  const page = {
+    context: contextId,
+    tabId,
+    eval: evalJs,
+    async wait(expr, timeoutMs = 10000) {
+      const start = Date.now();
+      let lastErr = '';
+      while (Date.now() < start + timeoutMs) {
+        try {
+          if (await evalJs(expr)) return true;
+        } catch (e) {
+          lastErr = e.message;
+        }
+        await sleep(70);
+      }
+      throw new Error(`Timeout waiting for ${String(expr).slice(0, 120)}${lastErr ? ' err=' + lastErr : ''}`);
+    },
+    async waitForSelector(sel, timeoutMs = 10000) {
+      await page.wait(`Boolean(document.querySelector(${JSON.stringify(sel)}))`, timeoutMs);
+    },
+    async click(sel) {
+      const rect = await getRect(sel);
+      await bidi.send('input.performActions', {
+        context: contextId,
+        actions: [
+          {
+            type: 'pointer',
+            id: 'qa-mouse',
+            parameters: { pointerType: 'mouse' },
+            actions: [
+              { type: 'pointerMove', x: rect.x, y: rect.y, origin: 'viewport' },
+              { type: 'pointerDown', button: 0 },
+              { type: 'pointerUp', button: 0 },
+            ],
+          },
+        ],
+      });
+      await sleep(80);
+    },
+    async fill(sel, text) {
+      await page.click(sel);
+      const val = await evalJs(
+        `(function(){var el=document.querySelector(${JSON.stringify(sel)});return el?String(el.value||""):"";})()`,
+      );
+      if (val) {
+        await bidi.send('input.performActions', {
+          context: contextId,
+          actions: [
+            {
+              type: 'key',
+              id: 'qa-kb',
+              actions: [
+                { type: 'keyDown', value: '\uE009' },
+                { type: 'keyDown', value: 'a' },
+                { type: 'keyUp', value: 'a' },
+                { type: 'keyUp', value: '\uE009' },
+                { type: 'keyDown', value: '\uE003' },
+                { type: 'keyUp', value: '\uE003' },
+              ],
+            },
+          ],
+        });
+      }
+      const actions = [];
+      for (const ch of Array.from(text)) {
+        actions.push({ type: 'keyDown', value: ch }, { type: 'keyUp', value: ch });
+      }
+      if (actions.length) {
+        await bidi.send('input.performActions', {
+          context: contextId,
+          actions: [{ type: 'key', id: 'qa-kb', actions }],
+        });
+      }
+      await sleep(60);
+    },
+    async selectOption(sel, value) {
+      await evalJs(`(function(){
+        var el=document.querySelector(${JSON.stringify(sel)});
+        if(!el) throw new Error('Select missing: ' + ${JSON.stringify(sel)});
+        el.value=${JSON.stringify(value)};
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await sleep(60);
+    },
+    async screenshot(name) {
+      const r = await bidi.send('browsingContext.captureScreenshot', { context: contextId, origin: 'viewport' });
+      let data = r.data || '';
+      if (data.startsWith('data:')) data = data.split(',')[1] || '';
+      fs.writeFileSync(path.join(SHOTS_DIR, `${name}.png`), Buffer.from(data, 'base64'));
+      report.screenshots.push(`${name}.png`);
+      return `${name}.png`;
+    },
+  };
+  return page;
+}
+
+async function openExtraExtensionPage(session, ownerPage, relPath) {
+  if (BROWSER === 'chrome') {
+    const p = await openExtraChromePage(session, relPath);
+    if (relPath === 'popup.html') {
+      await p.waitForSelector('#app');
+      await p.wait('(document.getElementById("app")?.innerHTML||"").length > 20');
+    } else {
+      await p.wait('window.__qaProbeReady === true', 15000);
+    }
+    return p;
+  }
+  const existing = await session.bidi.send('browsingContext.getTree', {});
+  const known = new Set((existing.contexts || []).map((c) => c.context));
+  const tabId = await ownerPage.eval(
+    `browser.tabs.create({ url: browser.runtime.getURL(${JSON.stringify(relPath)}), active: true }).then(t => t.id)`,
+  );
+  let found = null;
+  for (let i = 0; i < 80 && !found; i++) {
+    const { contexts } = await session.bidi.send('browsingContext.getTree', {});
+    found = (contexts || []).find(
+      (c) => !known.has(c.context) && c.url && c.url.endsWith('/' + relPath),
+    );
+    if (!found) await sleep(100);
+  }
+  expect(Boolean(found), `Firefox extra page not found: ${relPath}`);
+  try {
+    await session.bidi.send('browsingContext.setViewport', {
+      context: found.context,
+      viewport: { width: 400, height: 600 },
+    });
+  } catch {}
+  const page = wrapFirefoxContext(session, found.context, tabId);
+  if (relPath === 'popup.html') {
+    await page.waitForSelector('#app');
+    await page.wait('(document.getElementById("app")?.innerHTML||"").length > 20');
+  } else {
+    await page.wait('window.__qaProbeReady === true', 15000);
+  }
+  return page;
+}
+
+async function selectStay(page, value) {
+  await page.eval(`(function(){
+    var el=document.querySelector('#stay');
+    if(!el) throw new Error('#stay missing');
+    var opts=Array.from(el.options).map(o=>o.value);
+    if(!opts.includes(${JSON.stringify(value)})) throw new Error('Option not in #stay: ' + ${JSON.stringify(value)} + ' available=' + opts.join(','));
+    el.value=${JSON.stringify(value)};
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await sleep(60);
+}
+
+async function shot(page, name) {
+  try {
+    await page.screenshot(name);
+    if (!report.screenshots.includes(`${name}.png`)) report.screenshots.push(`${name}.png`);
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Account seeding helpers (minimal per-group accounts, PBKDF2 for CI speed)
+// ---------------------------------------------------------------------------
+async function buildCryptoBundle() {
+  const outDir = path.join(ROOT, 'out');
+  fs.mkdirSync(outDir, { recursive: true });
+  const bundlePath = path.join(outDir, `qa2a2-rest-crypto-${BROWSER}-${GROUP}.mjs`);
+  await esbuild.build({
+    stdin: {
+      contents: `export * from './src/crypto/bytes.ts';
+export * from './src/crypto/kdf.ts';
+export * from './src/crypto/enc-v1.ts';
+export * from './src/crypto/cose.ts';
+export * from './src/crypto/vault.ts';
+export * from './src/api/client.ts';`,
+      resolveDir: ROOT,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    packages: 'external',
+    outfile: bundlePath,
+  });
+  return await import(pathToFileURL(bundlePath).href);
+}
+
+async function createOneAccount(app, { email, password, v2 = false, totp = false, items = [] }) {
+  const kdf = KDF.pbkdf2;
+  const mk = await app.deriveMasterKey(password, email, kdf);
+  const stretched = await app.stretchMasterKey(mk);
+  const masterPasswordHash = await app.hashMasterPassword(mk, password);
+  let rawUserKey;
+  if (v2) {
+    const kid = app.randomBytes(16);
+    const k = app.randomBytes(32);
+    const rawCose = app.cborEncode(
+      new Map([
+        [1, 4],
+        [2, kid],
+        [3, -70010],
+        [4, [3, 4, 5, 6]],
+        [-1, k],
+      ]),
+    );
+    const padLen = 69 - rawCose.length;
+    rawUserKey = new Uint8Array(69);
+    rawUserKey.set(rawCose);
+    rawUserKey.fill(padLen, rawCose.length);
+  } else {
+    rawUserKey = app.randomBytes(64);
+  }
+  const userSymmetricKey = await app.encryptV1(rawUserKey, stretched);
+  const rsaPair = await crypto.subtle.generateKey(
+    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-1' },
+    true,
+    ['encrypt', 'decrypt'],
+  );
+  const pubSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rsaPair.publicKey));
+  const privPkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', rsaPair.privateKey));
+  const encryptedPrivateKey = v2
+    ? '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(privPkcs8, rawUserKey))
+    : await app.encryptV1(privPkcs8, rawUserKey);
+
+  const verRes = await fetchT(`${VW_URL}/identity/accounts/register/send-verification-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, name: 'QA Test', receiveMarketingEmails: false }),
+  });
+  expect(verRes.ok, `send-verification-email failed: ${verRes.status}`);
+  const verBody = await verRes.text();
+  let emailVerificationToken = verBody.replace(/^"|"$/g, '');
+  try {
+    const parsed = JSON.parse(verBody);
+    if (typeof parsed === 'string') emailVerificationToken = parsed;
+    else if (parsed && typeof parsed.token === 'string') emailVerificationToken = parsed.token;
+  } catch {}
+
+  const finishRes = await fetchT(`${VW_URL}/identity/accounts/register/finish`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email,
+      name: 'QA Test',
+      masterPasswordHash,
+      masterPasswordHint: null,
+      emailVerificationToken,
+      kdf: kdf.kdf,
+      kdfIterations: kdf.iterations,
+      kdfMemory: null,
+      kdfParallelism: null,
+      userSymmetricKey,
+      userAsymmetricKeys: {
+        publicKey: app.bytesToBase64(pubSpki),
+        encryptedPrivateKey,
+      },
+      ...(v2 && {
+        accountKeys: {
+          userKeyEncryptedAccountPrivateKey: encryptedPrivateKey,
+          accountPublicKey: app.bytesToBase64(pubSpki),
+          publicKeyEncryptionKeyPair: {
+            wrappedPrivateKey: encryptedPrivateKey,
+            publicKey: app.bytesToBase64(pubSpki),
+            signedPublicKey: 'filler',
+          },
+          signatureKeyPair: {
+            signatureAlgorithm: 'ed25519',
+            wrappedSigningKey: '7.filler',
+            verifyingKey: 'filler',
+          },
+          securityState: { securityState: 'filler', securityVersion: 2 },
+        },
+      }),
+    }),
+  });
+  expect(finishRes.ok, `register/finish failed: ${finishRes.status}`);
+
+  const prelogin = await app.fetchPrelogin(VW_URL, email);
+  const mk2 = await app.deriveMasterKey(password, email, prelogin);
+  const stretched2 = await app.stretchMasterKey(mk2);
+  const loginHash = await app.hashMasterPassword(mk2, password);
+  const tok = await app.requestPasswordToken({
+    serverUrl: VW_URL,
+    email,
+    passwordHash: loginHash,
+    deviceId: crypto.randomUUID(),
+  });
+  const userKey = await app.unwrapUserKey(tok.wrappedUserKey, stretched2);
+
+  for (const item of items) {
+    await postCipher(app, tok.accessToken, userKey, item, v2);
+  }
+
+  let totpSecret = null;
+  if (totp) {
+    const authRes = await fetchT(`${VW_URL}/api/two-factor/get-authenticator`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ masterPasswordHash: loginHash }),
+    });
+    expect(authRes.ok, `get-authenticator failed: ${authRes.status}`);
+    const authJson = await authRes.json();
+    const inner = authJson.authenticator ?? authJson.Authenticator ?? authJson;
+    totpSecret = inner?.key ?? inner?.Key ?? inner?.secret ?? inner?.Secret;
+    expect(typeof totpSecret === 'string' && totpSecret.length >= 16, 'missing TOTP setup key');
+    const setupCode = generateTotp(totpSecret, Date.now() - 30_000);
+    const body = { masterPasswordHash: loginHash, key: totpSecret, token: setupCode };
+    if (authJson.userVerificationToken) body.userVerificationToken = authJson.userVerificationToken;
+    const enableRes = await fetchT(`${VW_URL}/api/two-factor/authenticator`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    expect(enableRes.ok, `enable authenticator failed: ${enableRes.status}`);
+  }
+
+  return { email, password, v2, totpSecret, accessToken: tok.accessToken, userKey, items, lastTotpStep: -1 };
+}
+
+async function postCipher(app, token, userKey, item, v2) {
+  let body;
+  if (v2) {
+    const cipherKey = app.randomBytes(64);
+    const wrappedKey = '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(cipherKey, userKey.rawKey));
+    const { envelope, key: cek } = await app.sealV2Item(
+      new Map([
+        ['name', item.name],
+        [
+          'typeData',
+          new Map([
+            ['type', 'login'],
+            ['username', item.username],
+            ['password', item.password],
+            ['uris', [new Map([['uri', item.uri], ['match', null]])]],
+          ]),
+        ],
+      ]),
+    );
+    const wrappedCek = await app.encryptV1(cek, cipherKey);
+    body = {
+      type: 1,
+      key: wrappedKey,
+      name: await app.encryptV1(app.utf8ToBytes(item.name), cipherKey),
+      data: JSON.stringify({
+        format_version: 1,
+        wrapped_cek: wrappedCek,
+        envelope: app.bytesToBase64(envelope),
+      }),
+      login: {
+        username: await app.encryptV1(app.utf8ToBytes(item.username), cipherKey),
+        password: await app.encryptV1(app.utf8ToBytes(item.password), cipherKey),
+        uris: [{ uri: await app.encryptV1(app.utf8ToBytes(item.uri), cipherKey), match: null }],
+      },
+    };
+  } else {
+    body = {
+      type: 1,
+      name: await app.encryptV1(app.utf8ToBytes(item.name), userKey.rawKey),
+      ...(item.notes ? { notes: await app.encryptV1(app.utf8ToBytes(item.notes), userKey.rawKey) } : {}),
+      login: {
+        username: await app.encryptV1(app.utf8ToBytes(item.username), userKey.rawKey),
+        password: await app.encryptV1(app.utf8ToBytes(item.password), userKey.rawKey),
+        uris: [{ uri: await app.encryptV1(app.utf8ToBytes(item.uri), userKey.rawKey), match: null }],
+      },
+    };
+  }
+  const res = await fetchT(`${VW_URL}/api/ciphers`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  expect(res.ok, `POST /api/ciphers failed: ${res.status}`);
+  return (await res.json()).id;
+}
+
+async function getFreshTotp(acct) {
+  let step = Math.floor(Date.now() / 30000);
+  if (step === acct.lastTotpStep) {
+    const waitMs = (step + 1) * 30000 - Date.now() + 800;
+    await sleep(Math.max(500, waitMs));
+    step = Math.floor(Date.now() / 30000);
+  }
+  acct.lastTotpStep = step;
+  return generateTotp(acct.totpSecret, step * 30000 + 5000);
+}
+
+// ---------------------------------------------------------------------------
+// Popup UI helpers (real clicks and inputs)
+// ---------------------------------------------------------------------------
+async function getState(page) {
+  return await page.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => null);
+}
+
+async function getSession(page, keys) {
+  return await page.eval(`(globalThis.browser ?? globalThis.chrome).storage.session.get(${JSON.stringify(keys)})`);
+}
+
+async function getLocal(page, keys = null) {
+  return await page.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.get(${JSON.stringify(keys)})`);
+}
+
+async function connectViaUi(page, serverUrl, acct, stay = '12h') {
+  await page.waitForSelector('#sf', 15000);
+  await page.fill('#srv', serverUrl);
+  await page.fill('#em', acct.email);
+  await page.fill('#mp', acct.password);
+  if (stay !== '12h') await selectStay(page, stay);
+  await page.click('#sf button[type=submit]');
+
+  if (acct.totpSecret) {
+    await page.waitForSelector('#tf', 25000);
+    const code = await getFreshTotp(acct);
+    await page.fill('#totp', code);
+    await page.click('#tf button[type=submit]');
+  }
+
+  const ok = await waitUntil(async () => {
+    const s = await getState(page);
+    return s && s.ok && s.state && s.state.screen === 'unlocked';
+  }, 45000, 200);
+  expect(ok, `Account ${acct.email} did not reach unlocked state`);
+  await page.waitForSelector('#list', 15000);
+}
+
+async function lockViaUi(page) {
+  await page.click('.foot [data-act=lock]');
+  await page.waitForSelector('#uf', 15000);
+}
+
+async function bodyText(page) {
+  return await page.eval(`(document.body?.innerText || '').replace(/\\s+/g, ' ').trim()`);
+}
+
+async function run() {
+  await waitForServer(VW_URL, 60000);
+  const proxy = new FaultProxy({ listenPort: PROXY_PORT, targetBase: VW_URL });
+  await proxy.start();
+  const extCopy = makeTestExtCopy();
+  const secrets = [];
+
+  const withFreshBrowser = async (fn, { useSmallDisk = true, idleMs = 30000 } = {}) => {
+    const baseDir = useSmallDisk && SMALL_DISK ? SMALL_DISK : os.tmpdir();
+    const profileDir = fs.mkdtempSync(path.join(baseDir, `nk-rest-${BROWSER}-`));
+    let session = null;
+    try {
+      const launched = await launchBrowserSession(BROWSER, {
+        extDir: extCopy,
+        profileDir,
+        screenshotDir: SHOTS_DIR,
+        secrets,
+        idleMs,
+      });
+      session = launched.session;
+      return await fn({ session, popup: launched.popup, profileDir });
+    } finally {
+      freeSmallDisk();
+      if (session) {
+        try {
+          await session.stop();
+        } catch {}
+      }
+      try {
+        fs.rmSync(profileDir, { recursive: true, force: true });
+      } catch {}
+    }
+  };
+
+  async function check(id, title, fn, timeoutMs = 150000) {
+    const started = Date.now();
+    process.stdout.write(`[START] ${BROWSER} (${TEST_LABEL}) ${id}: ${title}\n`);
+    try {
+      const detail = await withTimeout(id, timeoutMs, fn);
+      const ms = Date.now() - started;
+      report.checks.push({ id, title, status: 'PASS', ms, detail: detail || '' });
+      process.stdout.write(`[PASS]  ${BROWSER} (${TEST_LABEL}) ${id} (${ms}ms) ${detail || ''}\n`);
+    } catch (err) {
+      const ms = Date.now() - started;
+      const message = err && err.message ? err.message : String(err);
+      report.checks.push({ id, title, status: 'FAIL', ms, detail: message });
+      process.stdout.write(`[FAIL]  ${BROWSER} (${TEST_LABEL}) ${id} (${ms}ms): ${message}\n`);
+    } finally {
+      proxy.reset();
+      freeSmallDisk();
+    }
+  }
+
+  const shouldRun = (g) => GROUP === 'all' || GROUP === g;
+
+  try {
+    const app = await buildCryptoBundle();
+    const tag = `${BROWSER}.${Date.now().toString(36)}`;
+    const basicItems = (prefix) => [
+      { name: `${prefix} One`, username: `${prefix.toLowerCase()}.one@example.test`, password: `Pw-${prefix}-1!`, uri: `https://${prefix.toLowerCase()}-1.example.test` },
+      { name: `${prefix} Two`, username: `${prefix.toLowerCase()}.two@example.test`, password: `Pw-${prefix}-2!`, uri: `https://${prefix.toLowerCase()}-2.example.test` },
+    ];
+
+    // -----------------------------------------------------------------------
+    // Group: disk-lock (Checks 1, 2, 3)
+    // -----------------------------------------------------------------------
+    if (shouldRun('disk-lock')) {
+      const acctEnded = await createOneAccount(app, {
+        email: `qa.c1.${tag}@example.test`,
+        password: 'QaC1-Master-Password-2026!',
+        items: basicItems('Ended'),
+      });
+      const acctDisabled = await createOneAccount(app, {
+        email: `qa.c2.${tag}@example.test`,
+        password: 'QaC2-Master-Password-2026!',
+        items: basicItems('Disabled'),
+      });
+      const acctAlarm = await createOneAccount(app, {
+        email: `qa.c3.${tag}@example.test`,
+        password: 'QaC3-Master-Password-2026!',
+        items: basicItems('Alarm'),
+      });
+
+      // Check 1
+      await check('c1-full-disk-session-ended', 'Full disk: server ends session, Sync locks and clears session key', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, VW_URL, acctEnded);
+          const beforeSess = await getSession(popup, ['userKeyB64']);
+          expect(Boolean(beforeSess.userKeyB64), 'Expected session key before deauth');
+
+          await adminUser(VW_URL, acctEnded.email, 'deauth');
+          await fillUntilBrowserRefuses(popup);
+          await popup.click('.foot [data-act=sync]');
+
+          const locked = await waitUntil(async () => {
+            const st = await getState(popup);
+            return st && st.state && st.state.screen === 'locked';
+          }, 15000, 150);
+          const sessAfter = await getSession(popup, ['userKeyB64', 'accessToken']);
+          expect(locked, `Vault did not lock after session ended on full disk; sessionKeyPresent=${Boolean(sessAfter.userKeyB64)}`);
+          expect(!sessAfter.userKeyB64, 'userKeyB64 still present in storage.session after session ended');
+          await popup.waitForSelector('#lock-reason', 10000);
+          const reason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          expect(/server ended the session/i.test(reason), `Unexpected lock reason: ${reason}`);
+          await shot(popup, 'c1-session-ended-locked');
+          return `locked=true; sessionKeyCleared=true; reason="${reason}"`;
+        });
+      });
+
+      // Check 2
+      await check('c2-full-disk-account-disabled', 'Full disk: disabled account locks and stays shut, including after restart', async () => {
+        return await withFreshBrowser(async ({ session, popup, profileDir }) => {
+          await connectViaUi(popup, VW_URL, acctDisabled);
+          await adminUser(VW_URL, acctDisabled.email, 'disable');
+          await adminUser(VW_URL, acctDisabled.email, 'deauth');
+
+          await fillUntilBrowserRefuses(popup);
+          await popup.click('.foot [data-act=sync]');
+
+          const locked = await waitUntil(async () => {
+            const st = await getState(popup);
+            return st && st.state && st.state.screen === 'locked';
+          }, 15000, 150);
+          const sessAfter = await getSession(popup, ['userKeyB64']);
+          expect(locked, `Disabled account did not lock on full disk; sessionKeyPresent=${Boolean(sessAfter.userKeyB64)}`);
+          expect(!sessAfter.userKeyB64, 'userKeyB64 still present in storage.session');
+
+          // Try unlocking with the right master password while disk is still full
+          await popup.waitForSelector('#uf', 10000);
+          await popup.fill('#mp', acctDisabled.password);
+          await popup.click('#uf button[type=submit]');
+          const sawDisabled = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
+          expect(sawDisabled, `Expected disabled message on unlock; body=${(await bodyText(popup)).slice(0, 220)}`);
+          const sessAfterUnlockTry = await getSession(popup, ['userKeyB64']);
+          expect(!sessAfterUnlockTry.userKeyB64, 'Session key appeared after disabled unlock attempt');
+          await shot(popup, 'c2-disabled-locked');
+
+          // Free space, restart browser, verify locked & stays shut on unlock
+          freeSmallDisk();
+          await session.stop();
+          await sleep(400);
+          const restarted = await launchBrowserSession(BROWSER, {
+            extDir: extCopy,
+            profileDir,
+            screenshotDir: SHOTS_DIR,
+            secrets,
+            idleMs: 30000,
+          });
+          try {
+            const st2 = await getState(restarted.popup);
+            expect(st2?.state?.screen === 'locked', `Expected locked after restart, got ${st2?.state?.screen}`);
+            await restarted.popup.waitForSelector('#uf', 10000);
+            await restarted.popup.fill('#mp', acctDisabled.password);
+            await restarted.popup.click('#uf button[type=submit]');
+            const sawDisabled2 = await waitUntil(async () => (await bodyText(restarted.popup)).includes(DISABLED_TEXT), 15000, 150);
+            expect(sawDisabled2, `Expected disabled message after restart; body=${(await bodyText(restarted.popup)).slice(0, 220)}`);
+            const sessRestart = await getSession(restarted.popup, ['userKeyB64']);
+            expect(!sessRestart.userKeyB64, 'Session key appeared after disabled unlock post-restart');
+          } finally {
+            await restarted.session.stop().catch(() => {});
+          }
+          return 'locked on full disk, refused unlock with disabled message, stayed shut after restart';
+        });
+      }, 180000);
+
+      // Check 3
+      await check('c3-full-disk-real-alarm', 'Full disk: real lock alarm fires with popup closed and clears key + keeps timeout reason', async () => {
+        return await withFreshBrowser(async ({ session, popup }) => {
+          await connectViaUi(popup, VW_URL, acctAlarm, '12h');
+          const probe = await openExtraExtensionPage(session, popup, 'qa-probe.html');
+
+          await fillUntilBrowserRefuses(probe);
+          const targetLockAt = Date.now() + 3000;
+          const alarmResult = await probe.eval(`(async () => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            await api.storage.session.set({ lockAt: ${targetLockAt} });
+            let created = true;
+            let err = '';
+            try {
+              await api.alarms.create(${JSON.stringify(ALARM_NAME)}, { when: ${targetLockAt} });
+            } catch (e) {
+              created = false;
+              err = String(e);
+            }
+            const info = await api.alarms.get(${JSON.stringify(ALARM_NAME)}).catch(() => null);
+            return { created, err, scheduledTime: info?.scheduledTime ?? null };
+          })()`);
+
+          // Close all popup.html tabs so alarm must fire on its own (no getState call).
+          const closedPopups = await probe.eval(`(async () => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            const url = api.runtime.getURL('popup.html');
+            const tabs = await api.tabs.query({});
+            const popups = tabs.filter(t => t.url === url);
+            await Promise.all(popups.map(t => api.tabs.remove(t.id)));
+            return popups.length;
+          })()`);
+          expect(closedPopups >= 1, 'Expected at least 1 popup.html tab to close');
+
+          const waitStart = Date.now();
+          const keyGone = await waitUntil(async () => {
+            const s = await probe.eval(`(globalThis.browser ?? globalThis.chrome).storage.session.get(['userKeyB64', 'lockAt'])`);
+            return !s.userKeyB64;
+          }, 65000, 300);
+          const elapsed = Date.now() - waitStart;
+          expect(keyGone, `Alarm did not clear userKeyB64 within 65s (popup closed); alarmResult=${JSON.stringify(alarmResult)}`);
+
+          // Only NOW reopen popup.html and check lock reason
+          const reopened = await openExtraExtensionPage(session, probe, 'popup.html');
+          await reopened.waitForSelector('#lock-reason', 10000);
+          const reason = await reopened.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          await shot(reopened, 'c3-alarm-locked');
+          expect(/ran out/i.test(reason), `Expected timeout lock reason after alarm on full disk, got "${reason}"`);
+          return `popupClosed=true; alarmClearedKeyIn=${elapsed}ms; alarmScheduled=${alarmResult.scheduledTime}; reason="${reason}"`;
+        });
+      }, 150000);
+    }
+
+    // -----------------------------------------------------------------------
+    // Group: disk-stay (Check 4)
+    // -----------------------------------------------------------------------
+    if (shouldRun('disk-stay')) {
+      const acctStayA = await createOneAccount(app, {
+        email: `qa.c4a.${tag}@example.test`,
+        password: 'QaC4a-Master-Password-2026!',
+        items: basicItems('StayA'),
+      });
+      const acctStayB = await createOneAccount(app, {
+        email: `qa.c4b.${tag}@example.test`,
+        password: 'QaC4b-Master-Password-2026!',
+        items: basicItems('StayB'),
+      });
+      const acctStayC = await createOneAccount(app, {
+        email: `qa.c4c.${tag}@example.test`,
+        password: 'QaC4c-Master-Password-2026!',
+        items: basicItems('StayC'),
+      });
+
+      await check('c4a-full-disk-stay-7d-to-4h', 'Full disk: 7d -> 4h counts at once; screen and stored lockAt agree', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, VW_URL, acctStayA, '7d');
+          const before = await getSession(popup, ['lockAt', 'stayDuration']);
+          expect(before.stayDuration === '7d', `Expected initial stayDuration=7d, got ${before.stayDuration}`);
+
+          await fillUntilBrowserRefuses(popup);
+          await popup.click('.foot [data-act=settings]');
+          await popup.waitForSelector('#stay', 10000);
+          await selectStay(popup, '4h');
+
+          const gotNote = await waitUntil(async () => (await bodyText(popup)).includes(NO_ROOM), 10000, 100);
+          const after = await getSession(popup, ['lockAt', 'stayDuration']);
+          const stayUi = await popup.eval(`document.querySelector('#stay')?.value || ''`);
+          const now = Date.now();
+          const fourHours = 4 * 60 * 60 * 1000;
+          await shot(popup, 'c4a-stay-7d-to-4h');
+
+          expect(after.stayDuration === '4h', `Expected stored stayDuration=4h, got ${after.stayDuration} (lockAt before=${before.lockAt} after=${after.lockAt})`);
+          expect(typeof after.lockAt === 'number' && Math.abs(after.lockAt - (now + fourHours)) < 120000, `lockAt did not drop to ~4h: ${after.lockAt} vs now+4h=${now + fourHours}`);
+          expect(stayUi === '4h', `Expected #stay UI value 4h, got ${stayUi}`);
+          expect(gotNote, `Expected NO_ROOM message on full disk; body=${(await bodyText(popup)).slice(0, 260)}`);
+          const footOrNote = await bodyText(popup);
+          expect(footOrNote.includes('Unlocked until'), 'Missing Unlocked until text');
+          return `stayDuration: 7d->4h; lockAt delta=${Math.round((before.lockAt - after.lockAt) / 3600000)}h; NO_ROOM shown; UI=#stay=${stayUi}`;
+        });
+      });
+
+      await check('c4b-full-disk-stay-7d-to-4h-leave', 'Full disk: 7d -> 4h leaving Settings straight away counts and shows disk message', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, VW_URL, acctStayB, '7d');
+          const before = await getSession(popup, ['lockAt', 'stayDuration']);
+          await fillUntilBrowserRefuses(popup);
+          await popup.click('.foot [data-act=settings]');
+          await popup.waitForSelector('#stay', 10000);
+
+          // Delay ONLY delivery of the reply back to popup so Back definitely runs before reply arrives.
+          await popup.eval(`(function(){
+            const api = globalThis.browser ?? globalThis.chrome;
+            const orig = api.runtime.sendMessage.bind(api.runtime);
+            api.runtime.sendMessage = function(msg) {
+              const p = orig(msg);
+              if (msg && msg.type === 'setStayDuration') {
+                return p.then(res => new Promise(r => setTimeout(() => r(res), 600)));
+              }
+              return p;
+            };
+          })()`);
+
+          await selectStay(popup, '4h');
+          await popup.click('[data-act=back]');
+          const leftSettings = await waitUntil(async () => await popup.eval(`!document.querySelector('#stay')`), 5000, 50);
+          expect(leftSettings, 'Did not leave Settings after clicking Back');
+
+          const gotNote = await waitUntil(async () => (await bodyText(popup)).includes(NO_ROOM), 10000, 100);
+          const stayedOffSettings = await popup.eval(`!document.querySelector('#stay')`);
+          const after = await getSession(popup, ['lockAt', 'stayDuration']);
+          const st = await getState(popup);
+          const now = Date.now();
+          const fourHours = 4 * 60 * 60 * 1000;
+          await shot(popup, 'c4b-stay-7d-to-4h-left');
+
+          expect(stayedOffSettings, 'Late reply jumped popup back to Settings');
+          expect(after.stayDuration === '4h', `Expected stored stayDuration=4h, got ${after.stayDuration}`);
+          expect(typeof after.lockAt === 'number' && Math.abs(after.lockAt - (now + fourHours)) < 120000, `lockAt did not drop to ~4h: ${after.lockAt}`);
+          expect(st?.state?.stayDuration === '4h', `Snapshot stayDuration expected 4h, got ${st?.state?.stayDuration}`);
+          expect(gotNote, `Expected NO_ROOM message after leaving Settings; body=${(await bodyText(popup)).slice(0, 260)}`);
+          return `stayed on unlocked list; lockAt=4h; delta=${Math.round((before.lockAt - after.lockAt) / 3600000)}h; NO_ROOM shown`;
+        });
+      });
+
+      await check('c4c-full-disk-stay-4h-to-7d', 'Full disk: 4h -> 7d is NOT applied and screen says so', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, VW_URL, acctStayC, '4h');
+          const before = await getSession(popup, ['lockAt', 'stayDuration']);
+          expect(before.stayDuration === '4h', `Expected initial stayDuration=4h, got ${before.stayDuration}`);
+
+          await fillUntilBrowserRefuses(popup);
+          await popup.click('.foot [data-act=settings]');
+          await popup.waitForSelector('#stay', 10000);
+          await selectStay(popup, '7d');
+
+          const gotNote = await waitUntil(async () => (await bodyText(popup)).includes(NO_ROOM), 10000, 100);
+          const after = await getSession(popup, ['lockAt', 'stayDuration']);
+          const stayUi = await popup.eval(`document.querySelector('#stay')?.value || ''`);
+          await shot(popup, 'c4c-stay-4h-to-7d');
+
+          expect(after.stayDuration === '4h', `4h->7d MUST NOT be applied on full disk, got stayDuration=${after.stayDuration}`);
+          expect(after.lockAt === before.lockAt, `lockAt changed on refused 4h->7d: before=${before.lockAt} after=${after.lockAt}`);
+          expect(stayUi === '4h', `Expected #stay UI to revert to 4h, got ${stayUi}`);
+          expect(gotNote, `Expected NO_ROOM message on refused 4h->7d; body=${(await bodyText(popup)).slice(0, 260)}`);
+          return `4h->7d rejected; lockAt unchanged; #stay=${stayUi}; NO_ROOM shown`;
+        });
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // Group: disk-auth (Checks 5, 6)
+    // -----------------------------------------------------------------------
+    if (shouldRun('disk-auth')) {
+      const acctSignIn = await createOneAccount(app, {
+        email: `qa.c5a.${tag}@example.test`,
+        password: 'QaC5a-Master-Password-2026!',
+        items: basicItems('SignIn'),
+      });
+      const acctUnlock = await createOneAccount(app, {
+        email: `qa.c5b.${tag}@example.test`,
+        password: 'QaC5b-Master-Password-2026!',
+        items: basicItems('Unlock'),
+      });
+      const acctSignOut = await createOneAccount(app, {
+        email: `qa.c6.${tag}@example.test`,
+        password: 'QaC6-Master-Password-2026!',
+        items: basicItems('SignOut'),
+      });
+
+      // Check 5a: First sign-in on full disk + recovery
+      await check('c5a-full-disk-first-signin', 'Full disk: first sign-in fails cleanly with no key/half-saved state; check recovery', async () => {
+        return await withFreshBrowser(async ({ session, popup, profileDir }) => {
+          await popup.waitForSelector('#sf', 15000);
+          await fillUntilBrowserRefuses(popup);
+          await popup.fill('#srv', VW_URL);
+          await popup.fill('#em', acctSignIn.email);
+          await popup.fill('#mp', acctSignIn.password);
+          await popup.click('#sf button[type=submit]');
+
+          const sawNoRoom = await waitUntil(async () => (await bodyText(popup)).includes(NO_ROOM), 25000, 150);
+          const sess = await getSession(popup, ['userKeyB64', 'accessToken']);
+          const loc = await getLocal(popup, ['account', 'syncCache']);
+          await shot(popup, 'c5a-first-signin-full');
+
+          expect(sawNoRoom, `Expected NO_ROOM on first sign-in; body=${(await bodyText(popup)).slice(0, 260)}`);
+          expect(!sess.userKeyB64, 'userKeyB64 left in storage.session after failed first sign-in');
+          expect(!loc.account && !loc.syncCache, `Half-saved local state after failed first sign-in: ${JSON.stringify(Object.keys(loc))}`);
+
+          // Free space and test without restart
+          freeSmallDisk();
+          await popup.fill('#mp', acctSignIn.password);
+          await popup.click('#sf button[type=submit]');
+          const okNoRestart = await waitUntil(async () => {
+            const st = await getState(popup);
+            return st?.state?.screen === 'unlocked';
+          }, 15000, 250);
+
+          let recovery = '';
+          if (okNoRestart) {
+            recovery = 'recovered WITHOUT restart';
+          } else {
+            const bodyNoRestart = (await bodyText(popup)).slice(0, 160);
+            await session.stop();
+            await sleep(400);
+            const restarted = await launchBrowserSession(BROWSER, {
+              extDir: extCopy,
+              profileDir,
+              screenshotDir: SHOTS_DIR,
+              secrets,
+              idleMs: 30000,
+            });
+            try {
+              await connectViaUi(restarted.popup, VW_URL, acctSignIn);
+              recovery = `did NOT recover without restart ("${bodyNoRestart}"); recovered WITH restart`;
+            } finally {
+              await restarted.session.stop().catch(() => {});
+            }
+          }
+          return `NO_ROOM shown; no account/syncCache/key left; ${recovery}`;
+        });
+      }, 180000);
+
+      // Check 5b: Unlock on full disk + recovery
+      await check('c5b-full-disk-unlock', 'Full disk: unlock fails cleanly with no key and old vault intact; check recovery', async () => {
+        return await withFreshBrowser(async ({ session, popup, profileDir }) => {
+          await connectViaUi(popup, VW_URL, acctUnlock);
+          const cacheBefore = await getLocal(popup, ['syncCache']);
+          const beforeCount = cacheBefore.syncCache?.ciphers?.length || 0;
+          const beforeSyncedAt = cacheBefore.syncCache?.syncedAt || 0;
+          await lockViaUi(popup);
+
+          await fillUntilBrowserRefuses(popup);
+          await popup.fill('#mp', acctUnlock.password);
+          await popup.click('#uf button[type=submit]');
+
+          const sawNoRoom = await waitUntil(async () => (await bodyText(popup)).includes(NO_ROOM), 25000, 150);
+          const sess = await getSession(popup, ['userKeyB64']);
+          const cacheAfter = await getLocal(popup, ['syncCache']);
+          await shot(popup, 'c5b-unlock-full');
+
+          expect(sawNoRoom, `Expected NO_ROOM on unlock; body=${(await bodyText(popup)).slice(0, 260)}`);
+          expect(!sess.userKeyB64, 'userKeyB64 left in storage.session after failed unlock');
+          expect(
+            (cacheAfter.syncCache?.ciphers?.length || 0) === beforeCount &&
+              (cacheAfter.syncCache?.syncedAt || 0) === beforeSyncedAt,
+            'syncCache changed during failed unlock on full disk',
+          );
+
+          freeSmallDisk();
+          await popup.fill('#mp', acctUnlock.password);
+          await popup.click('#uf button[type=submit]');
+          const okNoRestart = await waitUntil(async () => {
+            const st = await getState(popup);
+            return st?.state?.screen === 'unlocked';
+          }, 15000, 250);
+
+          let recovery = '';
+          if (okNoRestart) {
+            recovery = 'recovered WITHOUT restart';
+          } else {
+            const bodyNoRestart = (await bodyText(popup)).slice(0, 160);
+            await session.stop();
+            await sleep(400);
+            const restarted = await launchBrowserSession(BROWSER, {
+              extDir: extCopy,
+              profileDir,
+              screenshotDir: SHOTS_DIR,
+              secrets,
+              idleMs: 30000,
+            });
+            try {
+              await restarted.popup.waitForSelector('#uf', 15000);
+              await restarted.popup.fill('#mp', acctUnlock.password);
+              await restarted.popup.click('#uf button[type=submit]');
+              const okRestart = await waitUntil(async () => {
+                const st = await getState(restarted.popup);
+                return st?.state?.screen === 'unlocked';
+              }, 25000, 250);
+              expect(okRestart, 'Unlock did not recover even after browser restart');
+              recovery = `did NOT recover without restart ("${bodyNoRestart}"); recovered WITH restart`;
+            } finally {
+              await restarted.session.stop().catch(() => {});
+            }
+          }
+          return `NO_ROOM shown; old syncCache intact; no key left; ${recovery}`;
+        });
+      }, 180000);
+
+      // Check 6: Firefox unfinished sign-out + restart with disk STILL full, then free space and sign out
+      if (BROWSER === 'firefox') {
+        await check('c6-ff-signout-restart-full-disk', 'Firefox: unfinished sign-out, restart with disk STILL full (observe), then free & sign out', async () => {
+          const profileDir = fs.mkdtempSync(path.join(SMALL_DISK, 'nk-rest-ff-c6-'));
+          let session = null;
+          let restarted = null;
+          try {
+            const launched = await launchBrowserSession('firefox', {
+              extDir: extCopy,
+              profileDir,
+              screenshotDir: SHOTS_DIR,
+              secrets,
+              idleMs: 30000,
+            });
+            session = launched.session;
+            const popup = launched.popup;
+            await connectViaUi(popup, VW_URL, acctSignOut);
+
+            await fillUntilBrowserRefuses(popup);
+            await popup.click('.foot [data-act=settings]');
+            await popup.waitForSelector('[data-act=signOut]', 10000);
+            await popup.click('[data-act=signOut]');
+            await sleep(1000);
+
+            const beforeRestartKeys = Object.keys(await getLocal(popup));
+            const beforeRestartText = await bodyText(popup);
+            const beforeRestartState = (await getState(popup))?.state?.screen;
+            await shot(popup, 'c6-before-restart');
+
+            // Stop Firefox while keeping SMALL_DISK STILL FULL (do not call freeSmallDisk).
+            await session.stop();
+            session = null;
+            await sleep(500);
+            topUpSmallDisk();
+
+            let restartNote = '';
+            let openedOldVault = 'n/a';
+            let afterRestartKeys = [];
+            let afterRestartText = '';
+            try {
+              restarted = await launchBrowserSession('firefox', {
+                extDir: extCopy,
+                profileDir,
+                screenshotDir: SHOTS_DIR,
+                secrets,
+                idleMs: 30000,
+              });
+              const rp = restarted.popup;
+              afterRestartKeys = Object.keys(await getLocal(rp));
+              afterRestartText = await bodyText(rp);
+              const afterScreen = (await getState(rp))?.state?.screen;
+              await shot(rp, 'c6-after-restart-full');
+
+              // Try unlocking the old vault while disk is still full
+              if (afterScreen === 'locked') {
+                await rp.fill('#mp', acctSignOut.password);
+                await rp.click('#uf button[type=submit]');
+                await sleep(3000);
+                const postUnlockScreen = (await getState(rp))?.state?.screen;
+                const postUnlockText = await bodyText(rp);
+                openedOldVault =
+                  postUnlockScreen === 'unlocked'
+                    ? `YES (opened unlocked, text="${postUnlockText.slice(0, 120)}")`
+                    : `NO (screen=${postUnlockScreen}, text="${postUnlockText.slice(0, 160)}")`;
+                await shot(rp, 'c6-after-unlock-attempt-full');
+              } else {
+                openedOldVault = `screen was ${afterScreen}`;
+              }
+              restartNote = `restarted cleanly on full disk (screen=${afterScreen}, keys=${JSON.stringify(afterRestartKeys)}, text="${afterRestartText.slice(0, 160)}")`;
+            } catch (err) {
+              restartNote = `Firefox could not restart on 0-byte tmpfs: ${err.message}`;
+            }
+
+            // Now free space and sign out cleanly
+            freeSmallDisk();
+            if (!restarted) {
+              restarted = await launchBrowserSession('firefox', {
+                extDir: extCopy,
+                profileDir,
+                screenshotDir: SHOTS_DIR,
+                secrets,
+                idleMs: 30000,
+              });
+            }
+            const fp = restarted.popup;
+            await sleep(300);
+            const curScreen = (await getState(fp))?.state?.screen;
+            if (curScreen === 'unlocked' || curScreen === 'syncing') {
+              await fp.click('.foot [data-act=settings]');
+              await fp.waitForSelector('[data-act=signOut]', 10000);
+              await fp.click('[data-act=signOut]');
+            } else if (curScreen === 'locked') {
+              await fp.click('[data-act=switchAccount]');
+            }
+            const signedOut = await waitUntil(async () => {
+              const s = await getState(fp);
+              return s?.state?.screen === 'setup';
+            }, 15000, 200);
+            expect(signedOut, `Expected setup screen after freeing space and signing out; screen=${(await getState(fp))?.state?.screen}`);
+
+            const finalLocal = await getLocal(fp);
+            const finalSession = await getSession(fp, ['userKeyB64', 'accessToken']);
+            const remainingData = ['account', 'syncCache', 'signingOut'].filter((k) => k in finalLocal);
+            await shot(fp, 'c6-after-free-signout');
+            expect(remainingData.length === 0, `Data remained after free-space sign-out: ${JSON.stringify(remainingData)}`);
+            expect(!finalSession.userKeyB64, 'userKeyB64 remained in storage.session after free-space sign-out');
+
+            return `before(screen=${beforeRestartState}, keys=${JSON.stringify(beforeRestartKeys)}, hasStillHere=${beforeRestartText.includes(STILL_HERE)}); ${restartNote}; openedOldVault=${openedOldVault}; afterFreeSignOut(localKeys=${JSON.stringify(Object.keys(finalLocal))}, sessionKey=false)`;
+          } finally {
+            freeSmallDisk();
+            if (session) await session.stop().catch(() => {});
+            if (restarted) await restarted.session.stop().catch(() => {});
+            fs.rmSync(profileDir, { recursive: true, force: true });
+          }
+        }, 180000);
+      } else {
+        // Chrome comparison row: full-disk sign-out empties storage immediately
+        await check('c6-chrome-signout-full-disk', 'Chrome: full-disk sign-out removes account and syncCache cleanly', async () => {
+          return await withFreshBrowser(async ({ popup }) => {
+            await connectViaUi(popup, VW_URL, acctSignOut);
+            await fillUntilBrowserRefuses(popup);
+            await popup.click('.foot [data-act=settings]');
+            await popup.waitForSelector('[data-act=signOut]', 10000);
+            await popup.click('[data-act=signOut]');
+            await sleep(800);
+            const localKeys = Object.keys(await getLocal(popup));
+            const sess = await getSession(popup, ['userKeyB64']);
+            expect(!localKeys.includes('account') && !localKeys.includes('syncCache'), `Chrome kept data: ${JSON.stringify(localKeys)}`);
+            expect(!sess.userKeyB64, 'Chrome kept userKeyB64');
+            return `Chrome removed account/syncCache and session key on full disk (remaining=${JSON.stringify(localKeys)})`;
+          });
+        });
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Group: two-tabs (Check 7)
+    // -----------------------------------------------------------------------
+    if (shouldRun('two-tabs')) {
+      const hostA = await createOneAccount(app, {
+        email: `qa.c7a.${tag}@example.test`,
+        password: 'QaC7a-Master-Password-2026!',
+        items: basicItems('TabHostA'),
+      });
+      const totpConnectB = await createOneAccount(app, {
+        email: `qa.c7b1.${tag}@example.test`,
+        password: 'QaC7b1-Master-Password-2026!',
+        v2: true,
+        totp: true,
+        items: basicItems('TabConnB'),
+      });
+      const totpUnlockB = await createOneAccount(app, {
+        email: `qa.c7b2.${tag}@example.test`,
+        password: 'QaC7b2-Master-Password-2026!',
+        v2: true,
+        totp: true,
+        items: basicItems('TabUnlkB'),
+      });
+      const totpCancelConn = await createOneAccount(app, {
+        email: `qa.c7c1.${tag}@example.test`,
+        password: 'QaC7c1-Master-Password-2026!',
+        v2: true,
+        totp: true,
+        items: basicItems('CancelConn'),
+      });
+      const totpCancelUnlk = await createOneAccount(app, {
+        email: `qa.c7c2.${tag}@example.test`,
+        password: 'QaC7c2-Master-Password-2026!',
+        v2: true,
+        totp: true,
+        items: basicItems('CancelUnlk'),
+      });
+      const lateUnlockAcct = await createOneAccount(app, {
+        email: `qa.c7d.${tag}@example.test`,
+        password: 'QaC7d-Master-Password-2026!',
+        items: basicItems('LateUnlk'),
+      });
+
+      // 7a: A has vault open, B starts connect with CORRECT 2FA + delayed reply, click Back in B
+      await check('c7a-two-tabs-connect-2fa-back', 'Two tabs: A open, B connect with real 2FA + delayed reply, Back in B keeps A open & saved', async () => {
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
+          await tabB.waitForSelector('#sf', 10000);
+          await connectViaUi(tabA, proxy.url, hostA, '4h');
+          const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
+
+          await tabB.fill('#srv', proxy.url);
+          await tabB.fill('#em', totpConnectB.email);
+          await tabB.fill('#mp', totpConnectB.password);
+          await tabB.click('#sf button[type=submit]');
+          await tabB.waitForSelector('#tf', 25000);
+
+          const code = await getFreshTotp(totpConnectB);
+          const mark = proxy.mark();
+          proxy.setConfig({ delayTokenResponseMs: 3500 });
+          await tabB.fill('#totp', code);
+          await tabB.click('#tf button[type=submit]');
+
+          const inFlight = await waitUntil(async () => {
+            return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
+          }, 15000, 100);
+          expect(inFlight, 'Delayed 2FA token request did not reach Vaultwarden with 200');
+          await tabB.click('[data-act=cancel2fa]');
+          await sleep(4500);
+
+          const stateA = await getState(tabA);
+          const loc = await getLocal(tabA, ['account']);
+          const sess = await getSession(tabA, ['userKeyB64', 'lockAt']);
+          expect(stateA?.state?.screen === 'unlocked', `Tab A locked/changed: ${stateA?.state?.screen}`);
+          expect(loc.account?.email === hostA.email, `Account overwritten: ${loc.account?.email}`);
+          expect(Boolean(sess.userKeyB64), 'Tab A session key wiped');
+          expect(sess.lockAt === lockAtA, `Tab A lockAt changed: before=${lockAtA} after=${sess.lockAt}`);
+          await shot(tabA, 'c7a-tabA-still-open');
+          return `Tab A stayed unlocked (${hostA.email}), lockAt unchanged`;
+        }, { useSmallDisk: false });
+      });
+
+      // 7b: A has vault open, B starts unlock with CORRECT 2FA + delayed reply, click Back in B
+      await check('c7b-two-tabs-unlock-2fa-back', 'Two tabs: A open, B unlock with real 2FA + delayed reply, Back in B keeps A open & saved', async () => {
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, totpUnlockB, '4h');
+          await lockViaUi(tabA);
+          const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
+          await tabB.waitForSelector('#uf', 10000);
+
+          // Unlock Tab A offline so Tab B gets to use the real TOTP code without collision
+          proxy.setConfig({ offline: true });
+          await tabA.fill('#mp', totpUnlockB.password);
+          await tabA.click('#uf button[type=submit]');
+          const aUnlocked = await waitUntil(async () => (await getState(tabA))?.state?.screen === 'unlocked', 15000, 150);
+          expect(aUnlocked, 'Tab A failed to unlock offline');
+          const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
+
+          proxy.setConfig({ offline: false });
+          await tabB.fill('#mp', totpUnlockB.password);
+          await tabB.click('#uf button[type=submit]');
+          await tabB.waitForSelector('#tf', 25000);
+
+          const code = await getFreshTotp(totpUnlockB);
+          const mark = proxy.mark();
+          proxy.setConfig({ delayTokenResponseMs: 3500 });
+          await tabB.fill('#totp', code);
+          await tabB.click('#tf button[type=submit]');
+
+          const inFlight = await waitUntil(async () => {
+            return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
+          }, 15000, 100);
+          expect(inFlight, 'Delayed 2FA unlock token request did not reach Vaultwarden with 200');
+          await tabB.click('[data-act=cancel2fa]');
+          await sleep(4500);
+
+          const stateA = await getState(tabA);
+          const sess = await getSession(tabA, ['userKeyB64', 'lockAt']);
+          expect(stateA?.state?.screen === 'unlocked', `Tab A locked/changed: ${stateA?.state?.screen}`);
+          expect(Boolean(sess.userKeyB64), 'Tab A session key wiped');
+          expect(sess.lockAt === lockAtA, `Tab A lockAt changed: before=${lockAtA} after=${sess.lockAt}`);
+          return 'Tab A stayed unlocked with original lockAt after Back in Tab B during delayed 2FA unlock';
+        }, { useSmallDisk: false });
+      });
+
+      // 7c: Back in B still cancels B's own connect and unlock when nothing else is open
+      await check('c7c-back-cancels-own-signin', 'Back still cancels own connect and unlock (real 2FA + delayed reply) when nothing else is open', async () => {
+        // Connect cancel
+        await withFreshBrowser(async ({ popup }) => {
+          await popup.waitForSelector('#sf', 15000);
+          await popup.fill('#srv', proxy.url);
+          await popup.fill('#em', totpCancelConn.email);
+          await popup.fill('#mp', totpCancelConn.password);
+          await popup.click('#sf button[type=submit]');
+          await popup.waitForSelector('#tf', 25000);
+
+          const code = await getFreshTotp(totpCancelConn);
+          const mark = proxy.mark();
+          proxy.setConfig({ delayTokenResponseMs: 3500 });
+          await popup.fill('#totp', code);
+          await popup.click('#tf button[type=submit]');
+          const inFlight = await waitUntil(async () => {
+            return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
+          }, 15000, 100);
+          expect(inFlight, 'Delayed connect 2FA token request did not reach Vaultwarden with 200');
+          await popup.click('[data-act=cancel2fa]');
+          await sleep(4500);
+
+          const loc = await getLocal(popup, ['account']);
+          const sess = await getSession(popup, ['userKeyB64']);
+          const st = await getState(popup);
+          expect(!loc.account, 'Own connect was not cancelled: account saved');
+          expect(!sess.userKeyB64, 'Own connect was not cancelled: session key present');
+          expect(st?.state?.screen === 'setup', `Expected setup screen, got ${st?.state?.screen}`);
+        }, { useSmallDisk: false });
+
+        proxy.reset();
+
+        // Unlock cancel
+        await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, proxy.url, totpCancelUnlk, '4h');
+          await lockViaUi(popup);
+          await popup.fill('#mp', totpCancelUnlk.password);
+          await popup.click('#uf button[type=submit]');
+          await popup.waitForSelector('#tf', 25000);
+
+          const code = await getFreshTotp(totpCancelUnlk);
+          const mark = proxy.mark();
+          proxy.setConfig({ delayTokenResponseMs: 3500 });
+          await popup.fill('#totp', code);
+          await popup.click('#tf button[type=submit]');
+          const inFlight = await waitUntil(async () => {
+            return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
+          }, 15000, 100);
+          expect(inFlight, 'Delayed unlock 2FA token request did not reach Vaultwarden with 200');
+          await popup.click('[data-act=cancel2fa]');
+          await sleep(4500);
+
+          const sess = await getSession(popup, ['userKeyB64']);
+          const st = await getState(popup);
+          expect(!sess.userKeyB64, 'Own unlock was not cancelled: session key present');
+          expect(st?.state?.screen === 'locked', `Expected locked screen, got ${st?.state?.screen}`);
+        }, { useSmallDisk: false });
+
+        return 'Both own connect and own unlock cancelled cleanly on Back';
+      }, 180000);
+
+      // 7d: Late unlock in B doesn't change A's lock time
+      await check('c7d-late-unlock-preserves-lock-time', 'Late unlock in B (7d) does not change A lock time (4h)', async () => {
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, lateUnlockAcct, '4h');
+          await lockViaUi(tabA);
+          const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
+          await tabB.waitForSelector('#uf', 10000);
+
+          // Start delayed unlock in Tab B choosing 7d
+          const mark = proxy.mark();
+          proxy.setConfig({ delayTokenResponseMs: 3500 });
+          await selectStay(tabB, '7d');
+          await tabB.fill('#mp', lateUnlockAcct.password);
+          await tabB.click('#uf button[type=submit]');
+
+          const inFlight = await waitUntil(async () => {
+            return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
+          }, 15000, 100);
+          expect(inFlight, 'Delayed Tab B unlock did not reach Vaultwarden with 200');
+
+          // While Tab B waits, unlock Tab A offline with 4h
+          const origOffline = { ...proxy.config };
+          proxy.setConfig({ offline: true });
+          await selectStay(tabA, '4h');
+          await tabA.fill('#mp', lateUnlockAcct.password);
+          await tabA.click('#uf button[type=submit]');
+          const aOpen = await waitUntil(async () => (await getState(tabA))?.state?.screen === 'unlocked', 15000, 150);
+          expect(aOpen, 'Tab A did not unlock offline');
+          proxy.setConfig({ offline: origOffline.offline });
+
+          const before = await getSession(tabA, ['lockAt', 'stayDuration']);
+          expect(before.stayDuration === '4h', `Expected A stayDuration=4h, got ${before.stayDuration}`);
+
+          // Wait for Tab B's late unlock response to finish and settle
+          await sleep(4800);
+          const after = await getSession(tabA, ['lockAt', 'stayDuration']);
+          expect(after.stayDuration === '4h', `Late unlock in B overwrote stayDuration: before=4h after=${after.stayDuration}`);
+          expect(after.lockAt === before.lockAt, `Late unlock in B changed lockAt: before=${before.lockAt} after=${after.lockAt}`);
+          return `A stayed unlocked with stayDuration=4h and exact lockAt=${after.lockAt} after late 7d unlock in B`;
+        }, { useSmallDisk: false });
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // Group: large-vault (Check 8)
+    // -----------------------------------------------------------------------
+    if (shouldRun('large-vault')) {
+      await check('c8-large-vault-11mb-real', '11-12 MB real Vaultwarden vault: sync, restart, offline open, count & samples', async () => {
+        const acctLarge = await createOneAccount(app, {
+          email: `qa.c8.${tag}@example.test`,
+          password: 'QaC8-Master-Password-2026!',
+          v2: false,
+          items: [],
+        });
+        const TOTAL_ITEMS = 265;
+        const NOTE_LEN = 33600;
+        const padBase = 'L'.repeat(NOTE_LEN);
+        const makeItem = (i) => {
+          if (i === 0) return { name: 'Sentinel First Alpha', username: 'first@example.test', password: 'Pw-First-1!', uri: 'https://first.example.test', notes: `FIRST-${padBase}` };
+          if (i === 132) return { name: 'Sentinel Middle Bravo', username: 'middle@example.test', password: 'Pw-Middle-2!', uri: 'https://middle.example.test', notes: `MIDDLE-${padBase}` };
+          if (i === TOTAL_ITEMS - 1) return { name: 'Sentinel Last Charlie', username: 'last@example.test', password: 'Pw-Last-3!', uri: 'https://last.example.test', notes: `LAST-${padBase}` };
+          const n = String(i).padStart(3, '0');
+          return { name: `Bulk Note Item ${n}`, username: `bulk.${n}@example.test`, password: `Pw-${n}!`, uri: `https://bulk-${n}.example.test`, notes: `${n}-${padBase}` };
+        };
+
+        // Seed concurrently in batches of 8 via real POST /api/ciphers
+        const indices = Array.from({ length: TOTAL_ITEMS }, (_, i) => i);
+        for (let i = 0; i < indices.length; i += 8) {
+          const slice = indices.slice(i, i + 8);
+          await Promise.all(slice.map((idx) => postCipher(app, acctLarge.accessToken, acctLarge.userKey, makeItem(idx), false)));
+        }
+
+        const syncRes = await fetchT(`${VW_URL}/api/sync`, {
+          headers: { Authorization: `Bearer ${acctLarge.accessToken}` },
+        }, 60000);
+        expect(syncRes.ok, `Verify GET /api/sync failed: ${syncRes.status}`);
+        const syncBytes = Buffer.byteLength(await syncRes.text(), 'utf8');
+        const syncMiB = (syncBytes / (1024 * 1024)).toFixed(2);
+        expect(syncBytes >= 11 * 1024 * 1024 && syncBytes <= 13 * 1024 * 1024, `Expected 11-12 MiB vault payload, got ${syncMiB} MiB (${syncBytes} bytes)`);
+
+        return await withFreshBrowser(async ({ session, popup, profileDir }) => {
+          await popup.waitForSelector('#sf', 15000);
+          await popup.fill('#srv', proxy.url);
+          await popup.fill('#em', acctLarge.email);
+          await popup.fill('#mp', acctLarge.password);
+          await popup.click('#sf button[type=submit]');
+
+          const unlocked = await waitUntil(async () => {
+            const st = await getState(popup);
+            if (st?.state?.screen === 'unlocked') return true;
+            const txt = await bodyText(popup);
+            if (txt.includes(NO_ROOM) || txt.includes('couldn\u2019t save')) {
+              throw new Error(`Large vault sync refused to save: ${txt.slice(0, 200)}`);
+            }
+            return false;
+          }, 90000, 500);
+          expect(unlocked, `Large vault did not reach unlocked state; body=${(await bodyText(popup)).slice(0, 220)}`);
+
+          const cacheInfo = await popup.eval(`(async () => {
+            const r = await (globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache');
+            return {
+              count: r.syncCache?.ciphers?.length || 0,
+              bytes: r.syncCache ? JSON.stringify(r.syncCache).length : 0,
+            };
+          })()`);
+          expect(cacheInfo.count === TOTAL_ITEMS, `Expected ${TOTAL_ITEMS} cached ciphers, got ${cacheInfo.count}`);
+          expect(cacheInfo.bytes > 10 * 1024 * 1024, `Cached syncCache unexpectedly small: ${cacheInfo.bytes} bytes`);
+          await shot(popup, 'c8-large-vault-synced');
+
+          // Stop browser, take server offline, restart, unlock offline
+          await session.stop();
+          await sleep(500);
+          proxy.setConfig({ offline: true });
+
+          const restarted = await launchBrowserSession(BROWSER, {
+            extDir: extCopy,
+            profileDir,
+            screenshotDir: SHOTS_DIR,
+            secrets,
+            idleMs: 30000,
+          });
+          try {
+            await restarted.popup.waitForSelector('#uf', 20000);
+            await restarted.popup.fill('#mp', acctLarge.password);
+            await restarted.popup.click('#uf button[type=submit]');
+            const reopened = await waitUntil(async () => (await getState(restarted.popup))?.state?.screen === 'unlocked', 60000, 400);
+            expect(reopened, `Offline unlock of large vault failed; body=${(await bodyText(restarted.popup)).slice(0, 220)}`);
+
+            const checkRes = await restarted.popup.eval(`(async () => {
+              const s = await (globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' });
+              const items = s?.state?.items || [];
+              const names = new Set(items.map(i => i.name));
+              return {
+                count: items.length,
+                hasFirst: names.has('Sentinel First Alpha'),
+                hasMiddle: names.has('Sentinel Middle Bravo'),
+                hasLast: names.has('Sentinel Last Charlie'),
+              };
+            })()`);
+            await shot(restarted.popup, 'c8-large-vault-offline');
+            expect(checkRes.count === TOTAL_ITEMS, `Offline count mismatch: expected ${TOTAL_ITEMS}, got ${checkRes.count}`);
+            expect(checkRes.hasFirst && checkRes.hasMiddle && checkRes.hasLast, `Missing sentinel items offline: ${JSON.stringify(checkRes)}`);
+            return `syncBytes=${syncMiB} MiB; cachedBytes=${(cacheInfo.bytes / (1024 * 1024)).toFixed(2)} MiB; count=${checkRes.count}; samples=3/3 OK offline`;
+          } finally {
+            await restarted.session.stop().catch(() => {});
+          }
+        }, { useSmallDisk: false });
+      }, 240000);
+    }
+
+    // -----------------------------------------------------------------------
+    // Group: settings-leave (Check 9)
+    // -----------------------------------------------------------------------
+    if (shouldRun('settings-leave')) {
+      const acctSettings = await createOneAccount(app, {
+        email: `qa.c9.${tag}@example.test`,
+        password: 'QaC9-Master-Password-2026!',
+        items: basicItems('Settings'),
+      });
+
+      await check('c9-settings-leave-before-delayed-reply', 'Leaving Settings before real delayed reply (4h, 7d, browser, dark) stays off Settings and persists', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, VW_URL, acctSettings, '12h');
+
+          // Delay ONLY reply delivery to popup while real background write runs immediately.
+          await popup.eval(`(function(){
+            const api = globalThis.browser ?? globalThis.chrome;
+            const orig = api.runtime.sendMessage.bind(api.runtime);
+            api.runtime.sendMessage = function(msg) {
+              const p = orig(msg);
+              if (msg && (msg.type === 'setStayDuration' || msg.type === 'setTheme')) {
+                return p.then(res => new Promise(r => setTimeout(() => r(res), 600)));
+              }
+              return p;
+            };
+          })()`);
+
+          const results = [];
+          for (const stayVal of ['4h', '7d', 'browser']) {
+            await popup.click('.foot [data-act=settings]');
+            await popup.waitForSelector('#stay', 10000);
+            await selectStay(popup, stayVal);
+            if (stayVal === '4h') {
+              await popup.eval(`(function(){
+                const el = document.querySelector('#theme');
+                el.value = 'dark';
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              })()`);
+            }
+            await popup.click('[data-act=back]');
+            const left = await waitUntil(async () => await popup.eval(`!document.querySelector('#stay')`), 5000, 50);
+            expect(left, `Did not leave Settings for ${stayVal}`);
+            await sleep(950);
+
+            const jumpedBack = await popup.eval(`Boolean(document.querySelector('#stay'))`);
+            expect(!jumpedBack, `Late reply jumped popup back to Settings for ${stayVal}`);
+            const sess = await getSession(popup, ['stayDuration', 'lockAt']);
+            const loc = await getLocal(popup, ['prefs']);
+            expect(sess.stayDuration === stayVal, `Expected session stayDuration=${stayVal}, got ${sess.stayDuration}`);
+            expect(loc.prefs?.stayDuration === stayVal, `Expected persisted prefs.stayDuration=${stayVal}, got ${loc.prefs?.stayDuration}`);
+            if (stayVal === 'browser') {
+              expect(sess.lockAt === null, `Expected lockAt=null for browser, got ${sess.lockAt}`);
+            }
+            if (stayVal === '4h') {
+              expect(loc.prefs?.theme === 'dark', `Expected persisted theme=dark, got ${loc.prefs?.theme}`);
+            }
+            await popup.click('.foot [data-act=settings]');
+            await popup.waitForSelector('#stay', 10000);
+            const uiStay = await popup.eval(`document.querySelector('#stay')?.value || ''`);
+            const uiTheme = await popup.eval(`document.querySelector('#theme')?.value || ''`);
+            expect(uiStay === stayVal, `Reopened Settings showed stay=${uiStay}, expected ${stayVal}`);
+            if (stayVal === '4h') expect(uiTheme === 'dark', `Reopened Settings showed theme=${uiTheme}, expected dark`);
+            await popup.click('[data-act=back]');
+            await waitUntil(async () => await popup.eval(`!document.querySelector('#stay')`), 5000, 50);
+            results.push(stayVal);
+          }
+
+          return `Verified delayed-reply leave for [${results.join(', ')}] + dark theme; no jump back; persisted`;
+        }, { useSmallDisk: false });
+      });
+    }
+  } finally {
+    freeSmallDisk();
+    try {
+      await proxy.stop();
+    } catch {}
+    try {
+      fs.rmSync(extCopy, { recursive: true, force: true });
+    } catch {}
+    report.finishedAt = new Date().toISOString();
+    fs.writeFileSync(REPORT_PATH, JSON.stringify(report, null, 2));
+  }
+
+  const failed = report.checks.filter((c) => c.status === 'FAIL').length;
+  process.exit(failed > 0 ? 1 : 0);
+}
+
+run().catch((err) => {
+  console.error('Fatal error:', err);
+  process.exit(1);
+});

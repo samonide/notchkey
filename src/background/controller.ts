@@ -997,6 +997,16 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
     return { ok: true, state };
   }
 
+  // Null when saved. If not, the reply holds what is really in force. Only inside enqueueWrite!
+  async function savePrefs(prefs: StoredPrefs): Promise<BgResponse | null> {
+    try {
+      await saveLocal({ [LOCAL_PREFS]: prefs });
+      return null;
+    } catch (err) {
+      return { ok: false, error: (err as SaveError).message, state: await buildSnapshotInQueue() };
+    }
+  }
+
   async function handleMessage(req: BgRequest): Promise<BgResponse> {
     switch (req.type) {
       case 'getState':
@@ -1034,48 +1044,41 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         return handleSync();
 
       case 'setStayDuration':
-        return {
-          ok: true,
-          state: await enqueueWrite(async () => {
-            const session = await readSessionRaw();
-            const loc = await readLocalAndRecoverRaw(session.userKey);
-            const resolved = resolveSessionStatus({
-              hasAccount: Boolean(loc.account),
-              hasSessionKey: Boolean(session.userKey),
-              lockAt: session.lockAt,
-              stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
-              storedLockReason: loc.lockReason,
-            });
-            if (resolved.expiredNow && resolved.lockReason) {
-              await lockWithReasonInQueue(resolved.lockReason);
-              return buildSnapshotInQueue();
-            }
-            const nextPrefs: StoredPrefs = { ...loc.prefs, stayDuration: req.stayDuration };
-            await saveLocal({ [LOCAL_PREFS]: nextPrefs });
-            if (resolved.state === 'unlocked' && session.userKey) {
-              const nextLockAt = computeLockAt(req.stayDuration);
-              await writeSessionRaw(
-                session.userKey,
-                session.accessToken,
-                req.stayDuration,
-                nextLockAt,
-              );
-            }
-            return buildSnapshotInQueue();
-          }),
-        };
+        return enqueueWrite(async () => {
+          const session = await readSessionRaw();
+          const loc = await readLocalAndRecoverRaw(session.userKey);
+          const resolved = resolveSessionStatus({
+            hasAccount: Boolean(loc.account),
+            hasSessionKey: Boolean(session.userKey),
+            lockAt: session.lockAt,
+            stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+            storedLockReason: loc.lockReason,
+          });
+          if (resolved.expiredNow && resolved.lockReason) {
+            await lockWithReasonInQueue(resolved.lockReason);
+            return { ok: true, state: await buildSnapshotInQueue() };
+          }
+          const nextLockAt = computeLockAt(req.stayDuration);
+          const apply = async () => {
+            if (resolved.state !== 'unlocked' || !session.userKey) return;
+            await writeSessionRaw(session.userKey, session.accessToken, req.stayDuration, nextLockAt);
+          };
+          // Locking sooner never waits for the disk. Staying open longer needs to be saved first.
+          const sooner = nextLockAt !== null && nextLockAt < (session.lockAt ?? Infinity);
+          if (sooner) await apply();
+          const failed = await savePrefs({ ...loc.prefs, stayDuration: req.stayDuration });
+          if (failed) return failed;
+          if (!sooner) await apply();
+          return { ok: true, state: await buildSnapshotInQueue() };
+        });
 
       case 'setTheme':
-        return {
-          ok: true,
-          state: await enqueueWrite(async () => {
-            const s = await readSessionRaw();
-            const loc = await readLocalAndRecoverRaw(s.userKey);
-            const nextPrefs: StoredPrefs = { ...loc.prefs, theme: req.theme };
-            await saveLocal({ [LOCAL_PREFS]: nextPrefs });
-            return buildSnapshotInQueue();
-          }),
-        };
+        return enqueueWrite(async () => {
+          const s = await readSessionRaw();
+          const loc = await readLocalAndRecoverRaw(s.userKey);
+          const failed = await savePrefs({ ...loc.prefs, theme: req.theme });
+          return failed ?? { ok: true, state: await buildSnapshotInQueue() };
+        });
 
       case 'signOut':
         return enqueueWrite(signOutReply);

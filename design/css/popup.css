@@ -1,5 +1,5 @@
 html,body{margin:0;width:400px;height:600px;overflow:hidden;background:var(--bg)}
-#app{width:400px;height:600px;display:flex;flex-direction:column;background:var(--bg);overflow:hidden}
+#app{outline:none;width:400px;height:600px;display:flex;flex-direction:column;background:var(--bg);overflow:hidden}
 .scroll{flex:1;min-height:0;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent;overscroll-behavior:contain}
 .plate{padding:12px 14px 10px;flex:none}
 .under{padding-top:24px}
@@ -87,6 +87,14 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 .gform .btn.solid{height:46px;font-size:15px}
 .stay{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .tight .gate h1{margin:14px 0 4px;font-size:28px}.tight .gform{padding-top:32px;gap:12px}
+
+/* weaker password protection, first setup */
+.weak{padding-top:34px;gap:16px}
+.weak b{display:block;font-weight:600}
+.weak .opts{display:grid;gap:12px;padding-top:14px;border-top:1px solid var(--line)}
+.weak .case{color:var(--ink-2)}.weak .case b{color:var(--ink)}
+.weak .acts2{display:grid;gap:8px;margin-top:auto}
+.weak .btn{height:46px;font-size:15px}
 
 /* empty */
 .empty{padding:34px 26px 10px;display:grid;gap:10px;justify-items:start}

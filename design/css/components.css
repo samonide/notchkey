@@ -45,6 +45,7 @@
 .plate .ib{color:var(--plate-ink)!important}
 .plate .ib:hover{background:color-mix(in oklch,var(--plate-ink) 13%,transparent)}
 .ib.ok{color:var(--good)!important}
+.ib:focus-visible,.foot .msg:focus-visible{outline-offset:-2px}
 .key{font:600 11px/18px var(--sans);min-width:18px;height:18px;padding:0 5px;border-radius:5px;text-align:center;background:color-mix(in oklch,currentColor 16%,transparent);display:inline-block}
 
 /* Fields */

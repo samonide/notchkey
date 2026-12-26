@@ -2,7 +2,7 @@
 
 A fast, good-looking browser extension for self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden).
 
-> **Status: design stage.** There is no working extension yet. This repo has a clickable mockup with invented data. Don't put real passwords in it. "notchkey" is a working name; the mockup still says "Vault".
+> **Status: early development (Step 1: connect, unlock, stay unlocked, sync).** Personal testing only. Don't use with a production vault until security review is complete.
 
 <p>
   <img src="docs/images/popup-light.png" width="260" alt="Popup showing logins for the current site, light theme">
@@ -14,33 +14,56 @@ A fast, good-looking browser extension for self-hosted [Vaultwarden](https://git
 
 Every site gets its own cut key: a colour and a notch pattern made from its domain, never from your password. You recognise the site before you read it.
 
-## What it should do
+## What works now
 
-- Suggest the right login under the field, on Chrome and Firefox
-- Offer to save new logins, and keep the offer when the page changes
-- Stay unlocked for as long as you choose
-- Warn you before filling a login that belongs to another site
+- Connect to a self-hosted Vaultwarden server (HTTPS only, except localhost)
+- Unlock V2 (COSE/XAES-256-GCM) and V1 (AES-256-CBC + HMAC-SHA256) accounts, with PBKDF2 or Argon2id
+- Authenticator app (TOTP) two-step verification at sign-in
+- Stay unlocked across Chrome service worker and Firefox event page restarts, with exact auto-lock deadlines (4 hours, 12 hours, 7 days, or until browser closes)
+- Open the cached encrypted vault when the server is unreachable
+- Plain list of decrypted item names and usernames in light and dark themes
 
-## Try the mockup
+Search, login details, copying, autofill, and saving new logins are planned for later steps. See [docs/architecture.md](docs/architecture.md) for details.
 
-Clone the repo and open `design/index.html` in a browser. There is nothing to build or install.
+## Build and test
+
+Requires Node.js 20+.
+
+```sh
+npm ci
+npm run typecheck
+npm test
+npm run build
+```
+
+`npm run build` outputs loadable Manifest V3 extensions to:
+
+- `dist/chrome/` (Chrome / Chromium: load unpacked via `chrome://extensions`)
+- `dist/firefox/` (Firefox: load temporary add-on via `about:debugging`)
+
+## Try the design mockup
+
+Open `design/index.html` in a browser to browse the full clickable UI mockup (invented data only).
 
 ## Plan
 
 - [x] Design: popup, on-page suggestions, save prompt, unlock, import
-- [ ] Feasibility tests: staying unlocked, Vaultwarden sync, newer account encryption
-- [ ] Extension for personal testing
-- [ ] Security review
-- [ ] Public release, then Android
+- [x] Feasibility tests: staying unlocked, Vaultwarden sync, V2 encryption
+- [x] Step 1: project setup, connect to server, unlock, stay unlocked, sync
+- [ ] Step 2: popup home, search, login detail, copy, 2FA codes, generator
+- [ ] Step 3: on-page suggestions and filling
+- [ ] Step 4: save and update prompt
+- [ ] Security review and public release
 
 ## Docs
 
+- [Architecture](docs/architecture.md): what works, what doesn't, and where data lives
 - [How we work](CONTRIBUTING.md): branches, commits and what must never be committed
 - [Security](SECURITY.md)
-- [Third-party fonts and icons](design/LICENSES.md)
+- [Third-party licences](NOTICE) and [design assets](design/LICENSES.md)
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). Fonts and icons keep their own licences.
+MIT, see [LICENSE](LICENSE). Fonts, icons, and third-party notices keep their own licences.
 
 Not affiliated with Bitwarden, Inc. or the Vaultwarden project.

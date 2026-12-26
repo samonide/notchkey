@@ -26,7 +26,7 @@ const REPORT_PATH = arg('--report', '');
 const PROXY_PORT = 19183;
 const DISABLED_TEXT = 'This account is disabled. Contact whoever runs your server.';
 const UNREADABLE_TEXT = 'notchkey can’t read its saved data';
-const SECRET_ITEM = 'TopSecretBankItem2a4';
+const PROBE_ITEM_NAME = 'BankItem2a4';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitUntil(fn, timeoutMs = 15000, stepMs = 120) {
@@ -493,7 +493,7 @@ async function main() {
 
     if (!IS_FIREFOX) {
       // 2. Kill at every step + OPFS plaintext check
-      const aKill = await mkAcct('killsteps', SECRET_ITEM);
+      const aKill = await mkAcct('killsteps', PROBE_ITEM_NAME);
       await record('chrome-kill-at-every-step-and-opfs-plaintext', () => withBrowser(extDir, async ({ session, popup }) => {
         await connectViaUi(popup, proxy.url, aKill);
         const pw = aKill.password;
@@ -509,7 +509,7 @@ async function main() {
             return out;
           })()`);
           for (const { k, t } of texts) {
-            if (t.includes(SECRET_ITEM) || t.includes(pw)) leakHits.push(`${label}:${k}`);
+            if (t.includes(PROBE_ITEM_NAME) || t.includes(pw)) leakHits.push(`${label}:${k}`);
           }
         };
         const verifyOpensOffline = async (label) => {
@@ -727,6 +727,7 @@ async function main() {
           const mPath = path.join(targetDir, 'manifest.json');
           const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
           m.host_permissions = ['http://127.0.0.1/*'];
+          m.version = '0.2.0';
           fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
         };
 
@@ -741,6 +742,7 @@ async function main() {
             overwriteExtInPlace(upgDirH, distDir);
             return await withBrowser(upgDirH, async ({ popup }) => {
               await popup.waitForSelector('#uf', 15000);
+              await getState(popup);
               const files = await listOpfs(popup);
               proxy.setConfig({ offline: true });
               await submitUnlock(popup, aUpg.password);
@@ -766,20 +768,21 @@ async function main() {
             }, sharedDmgProfile);
             overwriteExtInPlace(upgDirD, distDir);
             // Upgrade to HEAD: R1 writes storageGen+1 to both local (lost) and OPFS (kept); R2 detects & heals!
-            return await withBrowser(upgDirD, async ({ session, popup }) => {
-              await popup.waitForSelector('#uf', 15000);
-              await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
-              await restartSession(session);
-              let p = await session.openFreshPopup();
-              await p.waitForSelector('#uf', 15000);
-              const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
-              await restartSession(session);
-              p = await session.openFreshPopup();
-              await p.waitForSelector('#uf', 15000);
-              const st = (await getState(p))?.state;
-              expect(r?.ok === true && st?.theme === 'light', `damaged upgrade did not heal by R2: ok=${r?.ok} theme=${st?.theme}`);
-              return { r2WriteOk: r.ok, survivedR3Theme: st.theme };
-            }, sharedDmgProfile);
+              return await withBrowser(upgDirD, async ({ session, popup }) => {
+                await popup.waitForSelector('#uf', 15000);
+                const r1Files = await listOpfs(popup);
+                await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+                await restartSession(session);
+                let p = await session.openFreshPopup();
+                await p.waitForSelector('#uf', 15000);
+                const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
+                await restartSession(session);
+                p = await session.openFreshPopup();
+                await p.waitForSelector('#uf', 15000);
+                const st = (await getState(p))?.state;
+                expect(r?.ok === true && st?.theme === 'light', `damaged upgrade did not heal by R2: ok=${r?.ok} theme=${st?.theme} r1Files=${r1Files}`);
+                return { r1Files, r2WriteOk: r.ok, survivedR3Theme: st.theme };
+              }, sharedDmgProfile);
           });
         } finally {
           try { fs.rmSync(sharedDmgProfile, { recursive: true, force: true }); } catch {}

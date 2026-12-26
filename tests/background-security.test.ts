@@ -2078,3 +2078,210 @@ describe('Local reset (P1-3) and sign-out during refresh (P3)', () => {
     assert.equal(mock.localData.has('account'), false);
   });
 });
+
+describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
+  it('opens the saved vault from memory on a full disk with the disk note and chosen lock time', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+
+    const full = () => {
+      throw new Error('QuotaExceededError: storage quota exceeded');
+    };
+    mock.hooks.onLocalSet = mock.hooks.onLocalRemove = mock.hooks.onLocalClear = full;
+
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'unlocked');
+    assert.equal(res.state?.stayDuration, '4h');
+    assert.equal(res.state?.serverNote?.kind, 'problem');
+    if (res.state?.serverNote?.kind === 'problem') {
+      assert.match(res.state.serverNote.message, /disk space/i);
+    }
+  });
+
+  it('opens the saved vault after the soft wait on a silent server, then syncs when it answers', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    let live = true;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const base = makeServerFetch(fx);
+    const ctrl = createBackgroundController(
+      mock.api,
+      async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const body = typeof init?.body === 'string' ? init.body : '';
+        if (!live && url.includes('/connect/token') && body.includes('refresh_token')) {
+          await gate;
+        }
+        return base(input, init);
+      },
+      { fastCheckMs: 40 },
+    );
+
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    live = false;
+
+    const t0 = Date.now();
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'unlocked');
+    assert.ok(elapsed < 1000, `unlock waited too long: ${elapsed}ms`);
+
+    // Server answers fine later -> syncs and clears note
+    release();
+    await new Promise((r) => setTimeout(r, 80));
+    const after = await ctrl.handleMessage({ type: 'getState' });
+    assert.equal(after.ok, true);
+    assert.equal(after.state?.screen, 'unlocked');
+    assert.equal(after.state?.serverNote, null);
+  });
+
+  it('locks with session_ended if a silent server turns out dead later', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    let live = true;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const base = makeServerFetch(fx);
+    const ctrl = createBackgroundController(
+      mock.api,
+      async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const body = typeof init?.body === 'string' ? init.body : '';
+        if (!live && url.includes('/connect/token') && body.includes('refresh_token')) {
+          await gate;
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return base(input, init);
+      },
+      { fastCheckMs: 40 },
+    );
+
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    live = false;
+
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'unlocked');
+
+    release();
+    await new Promise((r) => setTimeout(r, 80));
+    const after = await ctrl.handleMessage({ type: 'getState' });
+    assert.equal(after.state?.screen, 'locked');
+    assert.equal(after.state?.lockReason?.kind, 'session_ended');
+  });
+
+  it('locks with disabled if a silent server turns out disabled later, and stays shut afterwards', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    let live = true;
+    let offlineNow = false;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const base = makeServerFetch(fx);
+    const ctrl = createBackgroundController(
+      mock.api,
+      async (input, init) => {
+        if (offlineNow) throw new TypeError('Failed to fetch');
+        const url = typeof input === 'string' ? input : input.toString();
+        const body = typeof init?.body === 'string' ? init.body : '';
+        if (!live && url.includes('/connect/token') && body.includes('refresh_token')) {
+          await gate;
+          return new Response(
+            JSON.stringify({
+              error: 'invalid_grant',
+              error_description: 'This user has been disabled.',
+            }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return base(input, init);
+      },
+      { fastCheckMs: 40 },
+    );
+
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    live = false;
+
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'unlocked');
+
+    release();
+    await new Promise((r) => setTimeout(r, 80));
+    const after = await ctrl.handleMessage({ type: 'getState' });
+    assert.equal(after.state?.screen, 'locked');
+    assert.equal(after.state?.lockReason?.kind, 'disabled');
+
+    // Known disabled account must NEVER open offline
+    offlineNow = true;
+    const retry = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(retry.ok, false);
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+  });
+});

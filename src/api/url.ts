@@ -32,7 +32,8 @@ export function normalizeServerUrl(raw: string): string {
 
 export function serverOriginPattern(serverUrl: string): string {
   const parsed = new URL(serverUrl);
-  return `${parsed.origin}/*`;
+  // WebExtension match patterns forbid ports and automatically match all ports on the host.
+  return `${parsed.protocol}//${parsed.hostname}/*`;
 }
 
 export function serverDisplayHost(serverUrl: string): string {

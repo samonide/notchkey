@@ -767,8 +767,9 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     await popup.evalJs('document.documentElement.dataset.theme = "light"');
   }
 
+  let inst = null;
   try {
-    let inst = await launchFn(extCopy, profileDir);
+    inst = await launchFn(extCopy, profileDir);
     let popup = await inst.openPopup();
 
     // 1. Setup screen: HTTPS-only check + screenshot
@@ -793,9 +794,17 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
       document.getElementById('mp').value = 'Email2FA-Password!';
       document.getElementById('sf').requestSubmit();
     `);
-    await waitForSelector(popup.evalJs, '[role="alert"]');
-    const unsupErr = await popup.evalJs('document.querySelector("[role=alert]").textContent');
-    assert(/not supported yet/i.test(unsupErr), `Expected unsupported 2FA message, got: ${unsupErr}`);
+    {
+      const start = Date.now();
+      let unsupErr = '';
+      while (Date.now() - start < 8000) {
+        unsupErr =
+          (await popup.evalJs('document.querySelector("[role=alert]")?.textContent || ""')) || '';
+        if (/not supported yet/i.test(unsupErr)) break;
+        await sleep(60);
+      }
+      assert(/not supported yet/i.test(unsupErr), `Expected unsupported 2FA message, got: ${unsupErr}`);
+    }
     console.log(`  [ok] ${browserName}: unsupported 2FA method shows clear message`);
 
     // 3. Connect V2 + PBKDF2 + TOTP 2FA, capture first-sync skeleton screen
@@ -958,8 +967,16 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
 
     await popup.close();
     await inst.stop();
+    inst = null;
   } finally {
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    if (inst) {
+      try {
+        await inst.stop();
+      } catch {}
+    }
+    try {
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    } catch {}
   }
 }
 

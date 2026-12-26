@@ -59,6 +59,12 @@ jobs:
         with:
           name: dist-extensions
           path: dist/
+      - name: Install Chrome for Testing (supports --load-extension)
+        run: |
+          URL=$(curl -sSf https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));console.log(d.channels.Stable.downloads.chrome.find(x=>x.platform==='linux64').url)")
+          curl -sSfL -o "$RUNNER_TEMP/chrome.zip" "$URL"
+          unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP/cft"
+          echo "CHROME_BIN=$RUNNER_TEMP/cft/chrome-linux64/chrome" >> "$GITHUB_ENV"
       - name: Run Chrome MV3 tests and capture light/dark screenshots
         run: node scripts/test-browsers.mjs --browser chrome --screenshots screenshots
       - name: Upload screenshots

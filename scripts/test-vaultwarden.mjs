@@ -277,7 +277,8 @@ const suffix = Date.now();
     body: JSON.stringify({ masterPasswordHash: loginHash }),
   });
   assert(getAuthRes.ok, `get-authenticator failed: ${getAuthRes.status}`);
-  const { key: totpSecret } = await getAuthRes.json();
+  const authJson = await getAuthRes.json();
+  const totpSecret = authJson.Key ?? authJson.key;
   assert(typeof totpSecret === 'string' && totpSecret.length >= 16, 'Missing TOTP setup key');
 
   const setupCode = generateTotp(totpSecret);

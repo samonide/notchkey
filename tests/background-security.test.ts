@@ -2232,6 +2232,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     const after = await ctrl.handleMessage({ type: 'getState' });
     assert.equal(after.state?.screen, 'locked');
     assert.equal(after.state?.lockReason?.kind, 'session_ended');
+    assert.equal(after.state?.offline, false, 'locked screen must not say offline after server answered');
   });
 
   it('locks with disabled if a silent server turns out disabled later, and stays shut afterwards', async () => {
@@ -2290,6 +2291,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     const after = await ctrl.handleMessage({ type: 'getState' });
     assert.equal(after.state?.screen, 'locked');
     assert.equal(after.state?.lockReason?.kind, 'disabled');
+    assert.equal(after.state?.offline, false, 'locked screen must not say offline after disabled reply');
 
     // Known disabled account must NEVER open offline
     offlineNow = true;
@@ -2300,5 +2302,115 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     });
     assert.equal(retry.ok, false);
     assert.equal(mock.sessionData.has('userKeyB64'), false);
+  });
+
+  it('review-6 P1-1, P1-3, P2-1, P2-2: disabled error text, disabled survives manual lock/timeout/restart/full-disk, strict matcher, and late session_ended strips token', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    let live = true;
+    let mode: 'ok' | 'pw-login-disabled' | 'user-disabled' | 'ended' = 'ok';
+    let release!: () => void;
+    let gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const base = makeServerFetch(fx);
+    const ctrl = createBackgroundController(
+      mock.api,
+      async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const body = typeof init?.body === 'string' ? init.body : '';
+        if (live) return base(input, init);
+        if (url.includes('/connect/token') && body.includes('refresh_token')) {
+          if (mode === 'pw-login-disabled') {
+            return new Response(
+              JSON.stringify({ message: 'Password login is disabled for this account.' }),
+              { status: 400, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (mode === 'user-disabled') {
+            return new Response(
+              JSON.stringify({ message: 'This user has been disabled' }),
+              { status: 400, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (mode === 'ended') {
+            await gate;
+            return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+        }
+        return base(input, init);
+      },
+      { fastCheckMs: 40 },
+    );
+
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    live = false;
+
+    // P2-1: "Password login is disabled" must NOT be classified as AccountDisabledError
+    mode = 'pw-login-disabled';
+    const pwDisabledRes = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(pwDisabledRes.ok, true, 'Password login is disabled must not lock out via AccountDisabledError');
+    await ctrl.handleMessage({ type: 'lock' });
+
+    // P1-1: AccountDisabledError on refresh must have non-empty default message and return state
+    mode = 'user-disabled';
+    const disRes = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(disRes.ok, false);
+    if (!disRes.ok) {
+      assert.match(disRes.error, /disabled/i, 'AccountDisabledError must have non-empty message');
+      assert.equal(disRes.state?.lockReason?.kind, 'disabled', 'must return updated state');
+    }
+
+    // P1-3: manual lock (e.g. from second tab) and restart must NOT overwrite disabled
+    await ctrl.handleMessage({ type: 'lock' });
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.lockReason?.kind, 'disabled');
+    mock.sessionData.clear();
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.lockReason?.kind, 'disabled');
+
+    // Re-enable (live=true) clears disabled
+    live = true;
+    const reEnabled = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(reEnabled.ok, true);
+    await ctrl.handleMessage({ type: 'lock' });
+
+    // P2-2: late session_ended strips encryptedRefreshToken
+    live = false;
+    mode = 'ended';
+    gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const early = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(early.ok, true);
+    release();
+    await new Promise((r) => setTimeout(r, 80));
+    const acctAfter = mock.localData.get('account') as { encryptedRefreshToken: string | null };
+    assert.equal(acctAfter.encryptedRefreshToken, null, 'late session_ended must strip encryptedRefreshToken');
   });
 });

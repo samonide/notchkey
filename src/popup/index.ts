@@ -1218,7 +1218,9 @@ async function loadInitialState(): Promise<void> {
 
 async function init(): Promise<void> {
   applyTheme(null);
-  ext.runtime.onMessage?.addListener((msg) => {
+  ext.runtime.onMessage?.addListener((msg, sender) => {
+    // P3-1: only accept stateChanged from our own extension background, never from a tab.
+    if (sender.id !== ext.runtime.id || sender.tab) return;
     if ((msg as { type?: string } | null)?.type !== 'stateChanged' || ui.busy) return;
     void trySend({ type: 'getState' }).then((res) => {
       if (!res?.ok || ui.busy) return;
@@ -1227,8 +1229,18 @@ async function init(): Promise<void> {
         applySnapshot(res.state);
         render();
       } else if (ui.view === 'unlocked') {
+        const scrollTop = app.querySelector<HTMLElement>('.scroll')?.scrollTop ?? 0;
+        const active = document.activeElement as HTMLElement | null;
+        const act = active?.dataset?.act;
+        const itemId = active?.dataset?.itemId;
         applySnapshot(res.state);
         render(null);
+        const nextScroll = app.querySelector<HTMLElement>('.scroll');
+        if (nextScroll) nextScroll.scrollTop = scrollTop;
+        if (act) app.querySelector<HTMLElement>(`[data-act="${act}"]`)?.focus({ preventScroll: true });
+        else if (itemId) {
+          app.querySelector<HTMLElement>(`[data-item-id="${itemId}"]`)?.focus({ preventScroll: true });
+        }
       }
     });
   });

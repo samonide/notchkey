@@ -72,7 +72,9 @@ function bindingFor(account: Pick<StoredAccount, 'serverUrl' | 'email' | 'device
 function noteFor(err: unknown): ServerNote {
   if (err instanceof RefusedError) return { kind: 'refused', message: err.message };
   if (err instanceof ServerError) return { kind: 'problem', message: err.message };
-  return { kind: 'offline' };
+  if (err instanceof NetworkError) return { kind: 'offline' };
+  // For example, the browser had no room to save the vault
+  return { kind: 'problem', message: 'Something went wrong while syncing. Try again.' };
 }
 
 export function createBackgroundController(ext: WebExtApi, networkFetch: typeof fetch = fetch) {

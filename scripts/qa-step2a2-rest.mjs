@@ -849,6 +849,18 @@ async function run() {
             const st2 = await getState(restarted.popup);
             expect(st2?.state?.screen === 'locked', `Expected locked after restart, got ${st2?.state?.screen}`);
             await restarted.popup.waitForSelector('#uf', 10000);
+            await restarted.popup.eval(`(function(){
+              const api = globalThis.browser ?? globalThis.chrome;
+              const orig = api.runtime.sendMessage.bind(api.runtime);
+              window.__qaUnlockReplies = [];
+              api.runtime.sendMessage = function(msg) {
+                const p = orig(msg);
+                if (msg && msg.type === 'unlock') {
+                  p.then(r => window.__qaUnlockReplies.push({ ok: r?.ok, error: r?.error, errorCode: r?.errorCode }), e => window.__qaUnlockReplies.push({ rejected: String(e) }));
+                }
+                return p;
+              };
+            })()`);
             await restarted.popup.fill('#mp', acctDisabled.password);
             const preSubmit = await restarted.popup.eval(`({ mpLen: (document.getElementById('mp')?.value || '').length, btnDisabled: !!document.querySelector('#uf button[type=submit]')?.disabled })`);
             await restarted.popup.click('#uf button[type=submit]');
@@ -859,13 +871,15 @@ async function run() {
                 const loc = await api.storage.local.get(['lockReason', 'account']);
                 const st = await api.runtime.sendMessage({ type: 'getState' });
                 return {
+                  replies: window.__qaUnlockReplies || [],
                   alert: document.querySelector('[role=alert]')?.textContent || '',
-                  body: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 260),
+                  body: (document.body?.innerText || '').split(/\s+/).join(' ').trim().slice(0, 260),
                   screen: st?.state?.screen,
                   lockReason: loc.lockReason || null,
                   hasRefresh: Boolean(loc.account?.encryptedRefreshToken),
                   mpLenAfter: (document.getElementById('mp')?.value || '').length,
                   btnText: document.querySelector('#uf button[type=submit]')?.textContent || '',
+                  qaErrs: window.__qaErrors || [],
                 };
               })()`);
               await shot(restarted.popup, 'c2-disabled-after-restart-fail');
@@ -1259,7 +1273,12 @@ async function run() {
               }
               restartNote = `restarted cleanly on full disk (screen=${afterScreen}, keys=${JSON.stringify(afterRestartKeys)}, text="${afterRestartText.slice(0, 160)}")`;
             } catch (err) {
-              restartNote = `Firefox could not restart on 0-byte tmpfs: ${err.message}`;
+              let probeDiag = '';
+              try {
+                // Attempt to query why #app stayed empty by checking contexts if BiDi started
+                probeDiag = ` (err=${err.message})`;
+              } catch {}
+              restartNote = `Firefox could not render popup after restart on 0-byte tmpfs${probeDiag}`;
             }
 
             process.stdout.write(`[INFO] c6 restartFullDisk: ${restartNote}; openedOldVault=${openedOldVault}\n`);
@@ -1270,13 +1289,18 @@ async function run() {
                 try { fs.rmSync(path.join(profileDir, lf), { force: true }); } catch {}
               }
               await sleep(600);
-              restarted = await launchBrowserSession('firefox', {
-                extDir: extCopy,
-                profileDir,
-                screenshotDir: SHOTS_DIR,
-                secrets,
-                idleMs: 30000,
-              });
+              try {
+                restarted = await launchBrowserSession('firefox', {
+                  extDir: extCopy,
+                  profileDir,
+                  screenshotDir: SHOTS_DIR,
+                  secrets,
+                  idleMs: 30000,
+                });
+              } catch (freeErr) {
+                // Re-try on a clean profile check? No: report exact error with profileDir intact
+                throw new Error(`c6 free-space relaunch failed (restartNote=${restartNote}): ${freeErr.message}`);
+              }
             }
             const fp = restarted.popup;
             await sleep(300);
@@ -1388,21 +1412,17 @@ async function run() {
           const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
           await tabB.waitForSelector('#sf', 10000);
 
-          // Put Tab B on the 2FA screen before Tab A saves hostA
+          // Put Tab B on the 2FA screen first
           await tabB.fill('#srv', proxy.url);
           await tabB.fill('#em', totpConnectB.email);
           await tabB.fill('#mp', totpConnectB.password);
           await tabB.click('#sf button[type=submit]');
           await tabB.waitForSelector('#tf', 25000);
 
-          // Now Tab A connects hostA and keeps the vault open
-          await connectViaUi(tabA, proxy.url, hostA, '4h');
-          const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
-
-          // Tab B submits CORRECT 2FA code with a delayed token response, then clicks Back
+          // Tab B submits CORRECT 2FA code through proxy (held 6s)
           const code = await getFreshTotp(totpConnectB);
           const mark = proxy.mark();
-          proxy.setConfig({ delayTokenResponseMs: 3500 });
+          proxy.setConfig({ delayTokenResponseMs: 6000 });
           await tabB.fill('#totp', code);
           await tabB.click('#tf button[type=submit]');
 
@@ -1410,8 +1430,14 @@ async function run() {
             return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
           }, 15000, 100);
           expect(inFlight, 'Delayed 2FA connect token request did not reach Vaultwarden with 200');
+
+          // While Tab B's 2FA connect reply is still held at proxy, Tab A connects hostA directly to VW_URL
+          await connectViaUi(tabA, VW_URL, hostA, '4h');
+          const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
+
+          // Now click Back in Tab B while Tab A already has hostA open
           await tabB.click('[data-act=cancel2fa]');
-          await sleep(4500);
+          await sleep(6800);
 
           const stateA = await getState(tabA);
           const loc = await getLocal(tabA, ['account']);
@@ -1553,6 +1579,8 @@ async function run() {
           // While Tab B waits, unlock Tab A offline with 4h
           proxy.setConfig({ offline: true });
           await selectStay(tabA, '4h');
+          const stayValA = await tabA.eval(`document.querySelector('#stay')?.value || ''`);
+          expect(stayValA === '4h', `Tab A #stay did not select 4h, got ${stayValA}`);
           await tabA.fill('#mp', lateUnlockAcct.password);
           await tabA.click('#uf button[type=submit]');
           const aOpen = await waitUntil(async () => (await getState(tabA))?.state?.screen === 'unlocked', 15000, 150);
@@ -1560,7 +1588,11 @@ async function run() {
           proxy.setConfig({ offline: false });
 
           const before = await getSession(tabA, ['lockAt', 'stayDuration']);
-          expect(before.stayDuration === '4h', `Expected A stayDuration=4h, got ${before.stayDuration}`);
+          if (before.stayDuration !== '4h') {
+            const tabAStay = await tabA.eval(`document.querySelector('#stay')?.value || null`);
+            const reqs = proxy.requestsSince(mark);
+            throw new Error(`Expected A stayDuration=4h, got ${before.stayDuration} (tabAStay=${tabAStay}, reqs=${JSON.stringify(reqs)})`);
+          }
 
           // Wait for Tab B's 8s delayed unlock response to complete and settle
           await sleep(9500);

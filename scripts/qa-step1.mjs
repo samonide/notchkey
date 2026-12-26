@@ -119,7 +119,8 @@ await esbuild.build({
 export * from './src/crypto/kdf.ts';
 export * from './src/crypto/enc-v1.ts';
 export * from './src/crypto/cose.ts';
-export * from './src/crypto/vault.ts';`,
+export * from './src/crypto/vault.ts';
+export * from './src/api/client.ts';`,
     resolveDir: ROOT,
     loader: 'ts',
   },

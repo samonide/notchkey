@@ -368,6 +368,7 @@ async function startMockServer() {
     tokenCalls: 0,
     overridePreloginKdf: null,
     hang: null, // URL part whose requests are accepted and never answered
+    delayTokenMs: 0,
     hung: [],
     hold: null, // URL part whose requests wait until the test lets them go
     held: [],
@@ -416,6 +417,9 @@ async function startMockServer() {
     }
     if (state.hold && req.url.includes(state.hold)) {
       await new Promise((go) => state.held.push(go));
+    }
+    if (state.delayTokenMs > 0 && req.url.includes('/connect/token')) {
+      await sleep(state.delayTokenMs);
     }
     if (state.hang && req.url.includes(state.hang)) {
       state.hung.push(req.socket);
@@ -2106,10 +2110,16 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       assert(/Can’t reach/.test(msg), `expected offline note, got: ${msg}`);
 
       // Open popup must follow the late answer without reopening:
-      // release the hung refresh with an ended session -> popup switches to Locked with 0 items
+      // delay refresh past 3 s, then answer with ended session -> popup switches to Locked with 0 items
       mock.state.hang = null;
+      for (const s of mock.state.hung.splice(0)) s.destroy();
+      await click('lock');
+      await waitForSelector(popup.evalJs, '#uf');
+      mock.state.delayTokenMs = 3800;
       mock.state.sessionEnded = true;
-      mock.releaseHung();
+      await submitUnlock(password);
+      await waitForSelector(popup.evalJs, item, 8000);
+      // Now wait for the late 400 to arrive and lock the already-open popup
       await waitForSelector(popup.evalJs, '#uf', 6000);
       assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0, 'items left on screen after late lock');
       const lockReason = await text('#lock-reason');
@@ -2122,6 +2132,7 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
         }
         await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
       }
+      mock.state.delayTokenMs = 0;
       mock.state.sessionEnded = false;
     });
   });
@@ -2469,7 +2480,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       await t.open();
       mock.state[flag] = true;
       await t.click('sync');
-      await t.locked(/^Your server ended the session/);
+      await t.locked(flag === 'disabled' ? /^This account is disabled/ : /^Your server ended the session/);
       await t.fill();
       await t.unlock();
       await sleep(2500);

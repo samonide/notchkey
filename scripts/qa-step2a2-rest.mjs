@@ -632,7 +632,10 @@ async function postCipher(app, token, userKey, item, v2) {
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  expect(res.ok, `POST /api/ciphers failed: ${res.status}`);
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`POST /api/ciphers failed: ${res.status} ${errText.slice(0, 200)}`);
+  }
   return (await res.json()).id;
 }
 
@@ -847,9 +850,27 @@ async function run() {
             expect(st2?.state?.screen === 'locked', `Expected locked after restart, got ${st2?.state?.screen}`);
             await restarted.popup.waitForSelector('#uf', 10000);
             await restarted.popup.fill('#mp', acctDisabled.password);
+            const preSubmit = await restarted.popup.eval(`({ mpLen: (document.getElementById('mp')?.value || '').length, btnDisabled: !!document.querySelector('#uf button[type=submit]')?.disabled })`);
             await restarted.popup.click('#uf button[type=submit]');
             const sawDisabled2 = await waitUntil(async () => (await bodyText(restarted.popup)).includes(DISABLED_TEXT), 15000, 150);
-            expect(sawDisabled2, `Expected disabled message after restart; body=${(await bodyText(restarted.popup)).slice(0, 220)}`);
+            if (!sawDisabled2) {
+              const diag = await restarted.popup.eval(`(async () => {
+                const api = globalThis.browser ?? globalThis.chrome;
+                const loc = await api.storage.local.get(['lockReason', 'account']);
+                const st = await api.runtime.sendMessage({ type: 'getState' });
+                return {
+                  alert: document.querySelector('[role=alert]')?.textContent || '',
+                  body: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 260),
+                  screen: st?.state?.screen,
+                  lockReason: loc.lockReason || null,
+                  hasRefresh: Boolean(loc.account?.encryptedRefreshToken),
+                  mpLenAfter: (document.getElementById('mp')?.value || '').length,
+                  btnText: document.querySelector('#uf button[type=submit]')?.textContent || '',
+                };
+              })()`);
+              await shot(restarted.popup, 'c2-disabled-after-restart-fail');
+              throw new Error(`Expected disabled message after restart; pre=${JSON.stringify(preSubmit)} diag=${JSON.stringify(diag)} errs=${JSON.stringify(restarted.session.errors.slice(-5))}`);
+            }
             const sessRestart = await getSession(restarted.popup, ['userKeyB64']);
             expect(!sessRestart.userKeyB64, 'Session key appeared after disabled unlock post-restart');
           } finally {
@@ -1194,6 +1215,7 @@ async function run() {
             const beforeRestartKeys = Object.keys(await getLocal(popup));
             const beforeRestartText = await bodyText(popup);
             const beforeRestartState = (await getState(popup))?.state?.screen;
+            process.stdout.write(`[INFO] c6 beforeRestart: screen=${beforeRestartState} keys=${JSON.stringify(beforeRestartKeys)} hasStillHere=${beforeRestartText.includes(STILL_HERE)} text="${beforeRestartText.slice(0, 200)}"\n`);
             await shot(popup, 'c6-before-restart');
 
             // Stop Firefox while keeping SMALL_DISK STILL FULL (do not call freeSmallDisk).
@@ -1240,9 +1262,14 @@ async function run() {
               restartNote = `Firefox could not restart on 0-byte tmpfs: ${err.message}`;
             }
 
+            process.stdout.write(`[INFO] c6 restartFullDisk: ${restartNote}; openedOldVault=${openedOldVault}\n`);
             // Now free space and sign out cleanly
             freeSmallDisk();
             if (!restarted) {
+              for (const lf of ['parent.lock', '.parentlock', 'lock']) {
+                try { fs.rmSync(path.join(profileDir, lf), { force: true }); } catch {}
+              }
+              await sleep(600);
               restarted = await launchBrowserSession('firefox', {
                 extDir: extCopy,
                 profileDir,
@@ -1345,20 +1372,34 @@ async function run() {
         items: basicItems('LateUnlk'),
       });
 
-      // 7a: A has vault open, B starts connect with CORRECT 2FA + delayed reply, click Back in B
-      await check('c7a-two-tabs-connect-2fa-back', 'Two tabs: A open, B connect with real 2FA + delayed reply, Back in B keeps A open & saved', async () => {
+      // Helper: lock an account by ending its server session so unlock requires server auth (+ 2FA if enabled)
+      async function lockBySessionEnd(page, acct) {
+        await adminUser(VW_URL, acct.email, 'deauth');
+        await page.click('.foot [data-act=sync]');
+        await page.waitForSelector('#uf', 20000);
+        await page.waitForSelector('#lock-reason', 10000);
+        const reason = await page.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+        expect(/server ended the session/i.test(reason), `Expected session_ended lock, got "${reason}"`);
+      }
+
+      // 7a: B starts connect -> reaches 2FA screen, A opens vault, B submits CORRECT 2FA + delayed reply, click Back in B
+      await check('c7a-two-tabs-connect-2fa-back', 'Two tabs: B on 2FA connect, A opens vault, B submits real 2FA + delayed reply, Back in B keeps A open & saved', async () => {
         return await withFreshBrowser(async ({ session, popup: tabA }) => {
           const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
           await tabB.waitForSelector('#sf', 10000);
-          await connectViaUi(tabA, proxy.url, hostA, '4h');
-          const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
 
+          // Put Tab B on the 2FA screen before Tab A saves hostA
           await tabB.fill('#srv', proxy.url);
           await tabB.fill('#em', totpConnectB.email);
           await tabB.fill('#mp', totpConnectB.password);
           await tabB.click('#sf button[type=submit]');
           await tabB.waitForSelector('#tf', 25000);
 
+          // Now Tab A connects hostA and keeps the vault open
+          await connectViaUi(tabA, proxy.url, hostA, '4h');
+          const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
+
+          // Tab B submits CORRECT 2FA code with a delayed token response, then clicks Back
           const code = await getFreshTotp(totpConnectB);
           const mark = proxy.mark();
           proxy.setConfig({ delayTokenResponseMs: 3500 });
@@ -1368,7 +1409,7 @@ async function run() {
           const inFlight = await waitUntil(async () => {
             return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
           }, 15000, 100);
-          expect(inFlight, 'Delayed 2FA token request did not reach Vaultwarden with 200');
+          expect(inFlight, 'Delayed 2FA connect token request did not reach Vaultwarden with 200');
           await tabB.click('[data-act=cancel2fa]');
           await sleep(4500);
 
@@ -1384,15 +1425,20 @@ async function run() {
         }, { useSmallDisk: false });
       });
 
-      // 7b: A has vault open, B starts unlock with CORRECT 2FA + delayed reply, click Back in B
-      await check('c7b-two-tabs-unlock-2fa-back', 'Two tabs: A open, B unlock with real 2FA + delayed reply, Back in B keeps A open & saved', async () => {
+      // 7b: session_ended lock -> B enters password -> reaches 2FA screen, A unlocks offline, B submits CORRECT 2FA + delayed reply, click Back in B
+      await check('c7b-two-tabs-unlock-2fa-back', 'Two tabs: B on 2FA unlock, A opens vault offline, B submits real 2FA + delayed reply, Back in B keeps A open & saved', async () => {
         return await withFreshBrowser(async ({ session, popup: tabA }) => {
           await connectViaUi(tabA, proxy.url, totpUnlockB, '4h');
-          await lockViaUi(tabA);
+          await lockBySessionEnd(tabA, totpUnlockB);
           const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
           await tabB.waitForSelector('#uf', 10000);
 
-          // Unlock Tab A offline so Tab B gets to use the real TOTP code without collision
+          // Put Tab B on the 2FA screen first (before Tab A opens the vault)
+          await tabB.fill('#mp', totpUnlockB.password);
+          await tabB.click('#uf button[type=submit]');
+          await tabB.waitForSelector('#tf', 25000);
+
+          // Unlock Tab A offline so Tab B still has a fresh TOTP code and Tab A holds the open vault
           proxy.setConfig({ offline: true });
           await tabA.fill('#mp', totpUnlockB.password);
           await tabA.click('#uf button[type=submit]');
@@ -1400,14 +1446,9 @@ async function run() {
           expect(aUnlocked, 'Tab A failed to unlock offline');
           const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
 
-          proxy.setConfig({ offline: false });
-          await tabB.fill('#mp', totpUnlockB.password);
-          await tabB.click('#uf button[type=submit]');
-          await tabB.waitForSelector('#tf', 25000);
-
+          proxy.setConfig({ offline: false, delayTokenResponseMs: 3500 });
           const code = await getFreshTotp(totpUnlockB);
           const mark = proxy.mark();
-          proxy.setConfig({ delayTokenResponseMs: 3500 });
           await tabB.fill('#totp', code);
           await tabB.click('#tf button[type=submit]');
 
@@ -1460,10 +1501,10 @@ async function run() {
 
         proxy.reset();
 
-        // Unlock cancel
+        // Unlock cancel (locked by session_ended so unlock hits server and asks for 2FA)
         await withFreshBrowser(async ({ popup }) => {
           await connectViaUi(popup, proxy.url, totpCancelUnlk, '4h');
-          await lockViaUi(popup);
+          await lockBySessionEnd(popup, totpCancelUnlk);
           await popup.fill('#mp', totpCancelUnlk.password);
           await popup.click('#uf button[type=submit]');
           await popup.waitForSelector('#tf', 25000);
@@ -1489,17 +1530,17 @@ async function run() {
         return 'Both own connect and own unlock cancelled cleanly on Back';
       }, 180000);
 
-      // 7d: Late unlock in B doesn't change A's lock time
+      // 7d: Late unlock in B (7d, held 10s in proxy) doesn't change A's lock time (4h)
       await check('c7d-late-unlock-preserves-lock-time', 'Late unlock in B (7d) does not change A lock time (4h)', async () => {
         return await withFreshBrowser(async ({ session, popup: tabA }) => {
           await connectViaUi(tabA, proxy.url, lateUnlockAcct, '4h');
-          await lockViaUi(tabA);
+          await lockBySessionEnd(tabA, lateUnlockAcct);
           const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
           await tabB.waitForSelector('#uf', 10000);
 
-          // Start delayed unlock in Tab B choosing 7d
+          // Start delayed server unlock in Tab B choosing 7d (held 8s so Tab A strictly finishes first)
           const mark = proxy.mark();
-          proxy.setConfig({ delayTokenResponseMs: 3500 });
+          proxy.setConfig({ delayTokenResponseMs: 8000 });
           await selectStay(tabB, '7d');
           await tabB.fill('#mp', lateUnlockAcct.password);
           await tabB.click('#uf button[type=submit]');
@@ -1510,20 +1551,19 @@ async function run() {
           expect(inFlight, 'Delayed Tab B unlock did not reach Vaultwarden with 200');
 
           // While Tab B waits, unlock Tab A offline with 4h
-          const origOffline = { ...proxy.config };
           proxy.setConfig({ offline: true });
           await selectStay(tabA, '4h');
           await tabA.fill('#mp', lateUnlockAcct.password);
           await tabA.click('#uf button[type=submit]');
           const aOpen = await waitUntil(async () => (await getState(tabA))?.state?.screen === 'unlocked', 15000, 150);
           expect(aOpen, 'Tab A did not unlock offline');
-          proxy.setConfig({ offline: origOffline.offline });
+          proxy.setConfig({ offline: false });
 
           const before = await getSession(tabA, ['lockAt', 'stayDuration']);
           expect(before.stayDuration === '4h', `Expected A stayDuration=4h, got ${before.stayDuration}`);
 
-          // Wait for Tab B's late unlock response to finish and settle
-          await sleep(4800);
+          // Wait for Tab B's 8s delayed unlock response to complete and settle
+          await sleep(9500);
           const after = await getSession(tabA, ['lockAt', 'stayDuration']);
           expect(after.stayDuration === '4h', `Late unlock in B overwrote stayDuration: before=4h after=${after.stayDuration}`);
           expect(after.lockAt === before.lockAt, `Late unlock in B changed lockAt: before=${before.lockAt} after=${after.lockAt}`);
@@ -1543,21 +1583,38 @@ async function run() {
           v2: false,
           items: [],
         });
-        const TOTAL_ITEMS = 265;
-        const NOTE_LEN = 33600;
+        // Keep each encrypted note well below Vaultwarden's per-field limit (~10k chars),
+        // then compute the exact item count to land squarely in 11-12 MiB.
+        const NOTE_LEN = 5000;
         const padBase = 'L'.repeat(NOTE_LEN);
+        const firstId = await postCipher(app, acctLarge.accessToken, acctLarge.userKey, {
+          name: 'Sentinel First Alpha',
+          username: 'first@example.test',
+          password: 'Pw-First-1!',
+          uri: 'https://first.example.test',
+          notes: `FIRST-${padBase}`,
+        }, false);
+        const sampleRes = await fetchT(`${VW_URL}/api/ciphers/${encodeURIComponent(firstId)}`, {
+          headers: { Authorization: `Bearer ${acctLarge.accessToken}` },
+        });
+        expect(sampleRes.ok, `GET sample cipher failed: ${sampleRes.status}`);
+        const oneBytes = Buffer.byteLength(await sampleRes.text(), 'utf8') + 1;
+        const TARGET_BYTES = Math.floor(11.5 * 1024 * 1024);
+        const TOTAL_ITEMS = Math.max(50, Math.round(TARGET_BYTES / oneBytes));
+        const MID_IDX = Math.floor(TOTAL_ITEMS / 2);
+        process.stdout.write(`[INFO] c8 seeding ${TOTAL_ITEMS} ciphers (~${oneBytes} bytes each)\n`);
+
         const makeItem = (i) => {
-          if (i === 0) return { name: 'Sentinel First Alpha', username: 'first@example.test', password: 'Pw-First-1!', uri: 'https://first.example.test', notes: `FIRST-${padBase}` };
-          if (i === 132) return { name: 'Sentinel Middle Bravo', username: 'middle@example.test', password: 'Pw-Middle-2!', uri: 'https://middle.example.test', notes: `MIDDLE-${padBase}` };
+          if (i === MID_IDX) return { name: 'Sentinel Middle Bravo', username: 'middle@example.test', password: 'Pw-Middle-2!', uri: 'https://middle.example.test', notes: `MIDDLE-${padBase}` };
           if (i === TOTAL_ITEMS - 1) return { name: 'Sentinel Last Charlie', username: 'last@example.test', password: 'Pw-Last-3!', uri: 'https://last.example.test', notes: `LAST-${padBase}` };
-          const n = String(i).padStart(3, '0');
+          const n = String(i).padStart(4, '0');
           return { name: `Bulk Note Item ${n}`, username: `bulk.${n}@example.test`, password: `Pw-${n}!`, uri: `https://bulk-${n}.example.test`, notes: `${n}-${padBase}` };
         };
 
-        // Seed concurrently in batches of 8 via real POST /api/ciphers
-        const indices = Array.from({ length: TOTAL_ITEMS }, (_, i) => i);
-        for (let i = 0; i < indices.length; i += 8) {
-          const slice = indices.slice(i, i + 8);
+        // Seed concurrently in batches of 16 via real POST /api/ciphers
+        const indices = Array.from({ length: TOTAL_ITEMS - 1 }, (_, i) => i + 1);
+        for (let i = 0; i < indices.length; i += 16) {
+          const slice = indices.slice(i, i + 16);
           await Promise.all(slice.map((idx) => postCipher(app, acctLarge.accessToken, acctLarge.userKey, makeItem(idx), false)));
         }
 

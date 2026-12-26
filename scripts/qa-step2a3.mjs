@@ -1529,10 +1529,24 @@ async function run() {
 
       const verifyChromeClearAfterRestart = async (session, rp, acct, label) => {
         proxy.reset();
+        const diag = async (tag) => {
+          const d = await rp.eval(`(async () => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            const loc = await api.storage.local.get(['lockReason', 'epoch']).catch((e) => ({ err: String(e) }));
+            const sess = await api.storage.session.get(['unsaved', 'serverNote']).catch((e) => ({ err: String(e) }));
+            const probe = await api.storage.local.set({ __qaProbe: Date.now() }).then(() => 'ok', (e) => String(e));
+            await api.storage.local.remove('__qaProbe').catch(() => {});
+            return { loc, sess, probe };
+          })()`);
+          process.stdout.write(`[INFO] ${label} ${tag}: ${JSON.stringify(d)}\n`);
+        };
+        await diag('beforeOnline');
         await submitUnlockAndWait(rp, acct.password, { viaProxy: true });
         const opened = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 20000, 150);
         expect(opened, `${label}: Chrome online unlock after restart did not open`);
+        await diag('afterOnline');
         await lockViaUi(rp);
+        await diag('afterLock1');
         const manualSt = (await getState(rp))?.state;
         expect(manualSt?.lockReason?.kind === 'manual', `${label}: expected manual after recovery Lock, got ${JSON.stringify(manualSt?.lockReason)}`);
         proxy.setConfig({ offline: true });

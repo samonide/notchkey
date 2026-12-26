@@ -102,6 +102,11 @@ export function formatUntilLabel(
   if (target.toDateString() === current.toDateString()) {
     return time;
   }
+  // D11: from 6 days ahead, show the calendar date ("2 January 18:05") instead of weekday.
+  if (lockAt - now >= 6 * 24 * 60 * 60 * 1000) {
+    const date = target.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
+    return `${date} ${time}`;
+  }
   const weekday = target.toLocaleDateString('en-GB', { weekday: 'long' });
   return `${weekday} ${time}`;
 }

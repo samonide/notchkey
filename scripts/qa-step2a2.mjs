@@ -187,9 +187,9 @@ async function connectAccount(popup, serverUrl, acct) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
     };
-    setVal('#server', ${JSON.stringify(serverUrl)});
-    setVal('#email', ${JSON.stringify(acct.email)});
-    setVal('#password', ${JSON.stringify(acct.password)});
+    setVal('#srv', ${JSON.stringify(serverUrl)});
+    setVal('#em', ${JSON.stringify(acct.email)});
+    setVal('#mp', ${JSON.stringify(acct.password)});
     const btn = document.querySelector('button[type="submit"]');
     if (btn) btn.click();
   })()`);

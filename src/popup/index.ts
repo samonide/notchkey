@@ -41,6 +41,7 @@ const ui = {
   error: '',
   errorField: '' as '' | 'srv' | 'mp' | 'totp',
   statusMsg: '',
+  saveError: '',
   setupDraft: { serverUrl: '', email: '', stayDuration: '12h' as StayDuration },
   unlockStay: '12h' as StayDuration,
   pending2fa: null as PendingTwoFactor | null,
@@ -55,34 +56,57 @@ let visit = 0;
 // The sign-in this page started last. Another notchkey tab has its own.
 let signInId = '';
 
-// Counts openings of Settings, so a reply to an earlier one is ignored too.
-let settingsOpened = 0;
-
-/** Saves a setting. The new value shows at once, so nothing is lost by ignoring a late reply. */
+/** Saves a setting. Always ends showing what is really in force, also after leaving Settings. */
 async function saveSetting(
   req: Extract<BgRequest, { type: 'setStayDuration' | 'setTheme' }>,
-  change: Partial<PopupStateSnapshot>,
-): Promise<boolean> {
-  if (ui.state) ui.state = { ...ui.state, ...change };
+  focus: string,
+): Promise<void> {
+  ui.saveError = '';
   const started = visit;
-  const opened = settingsOpened;
   const res = await send(req);
-  if (!res.ok || started !== visit || opened !== settingsOpened || ui.view !== 'settings') return false;
+  if (started !== visit || !res.state) return; // Locked or signed out since
   applySnapshot(res.state, true);
-  return true;
+  ui.saveError = res.ok ? '' : res.error;
+  if (ui.view === 'settings') {
+    render(focus);
+  } else if (ui.saveError) {
+    render();
+  } else {
+    // Only the lock time can have changed. Leave the list and its scroll position alone.
+    const foot = app.querySelector('.foot');
+    const act = (document.activeElement as HTMLElement | null)?.dataset?.act;
+    const hadFocus = foot?.contains(document.activeElement);
+    if (foot) foot.outerHTML = renderFooter(res.state);
+    if (hadFocus && act) app.querySelector<HTMLElement>(`.foot [data-act=${act}]`)?.focus();
+  }
+}
+
+/** The disk message, with what counts now, because the change itself may not. */
+function renderSaveError(st: PopupStateSnapshot): string {
+  if (!ui.saveError) return '';
+  const until = formatUntilLabel(st.stayDuration, st.lockAt);
+  return `<div class="note tall" role="alert">${icon('alert-triangle')}<p><b>${esc(ui.saveError)}</b>Unlocked until ${esc(until)}.</p></div>`;
 }
 
 function leaveScreen(): void {
   visit++;
   ui.busy = false;
   ui.statusMsg = '';
+  ui.saveError = '';
   if (statusTimer) clearTimeout(statusTimer);
 }
 
 /** For leaving a sign-in screen: the background must not finish what the user backed out of. */
 function leaveSignIn(mode: 'connect' | 'unlock'): void {
-  if (ui.busy) void trySend({ type: 'cancelSignIn', mode, signInId });
+  const cancelled = ui.busy ? trySend({ type: 'cancelSignIn', mode, signInId }) : null;
   leaveScreen();
+  const started = visit;
+  void cancelled?.then((res) => {
+    // It had just finished, and its data could not be removed
+    if (!res || res.ok || started !== visit || !res.state) return;
+    applySnapshot(res.state);
+    render();
+  });
 }
 
 function esc(s: string): string {
@@ -293,8 +317,8 @@ function renderLocked(st: PopupStateSnapshot): string {
       ${
         badMp
           ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
-          : ui.error
-            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+          : ui.error || st.signOutNote
+            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error || st.signOutNote || '')}</p>`
             : st.offline
               ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
               : ''
@@ -304,7 +328,7 @@ function renderLocked(st: PopupStateSnapshot): string {
     <div class="stay"><span>Stay unlocked for</span>${staySelect(ui.unlockStay)}</div>
     <p class="fine" style="margin-top:-10px" id="untl">${esc(stayHintText(ui.unlockStay))}</p>
     <div style="margin-top:auto" class="fine">
-      <button type="button" class="link" data-act="switchAccount">Use another account or server</button>
+      <button type="button" class="link" data-act="switchAccount">${st.signOutNote ? 'Sign out again' : 'Use another account or server'}</button>
     </div>
   </form>`;
 }
@@ -408,6 +432,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
+  ${renderSaveError(st)}
   ${syncBanner}
   ${keyBanner}
   <div class="scroll under" id="list">${body}</div>
@@ -424,6 +449,7 @@ function renderSettings(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
+  ${renderSaveError(st)}
   <div class="scroll">
     <div class="form" style="gap:0;padding-top:30px">
       <div class="opt" style="min-height:56px">
@@ -851,6 +877,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'sync') {
+    ui.saveError = '';
     ui.statusMsg = ''; // "Up to date" may still show from the sync before
     if (ui.state) {
       ui.state = { ...ui.state, syncing: true };
@@ -872,7 +899,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'settings') {
-    settingsOpened++;
+    ui.saveError = '';
     ui.view = 'settings';
     render();
     return;
@@ -902,7 +929,12 @@ app.addEventListener('click', (e) => {
   if (act === 'switchAccount' || act === 'signOut') {
     leaveScreen();
     void send({ type: 'signOut' }).then((res) => {
-      if (res.ok) {
+      if (!res.ok) {
+        // The data could not be removed. The Locked screen says so.
+        ui.error = '';
+        if (res.state) applySnapshot(res.state);
+        render('[data-act=switchAccount]');
+      } else {
         ui.pending2fa = null;
         ui.pendingWeak = null;
         ui.error = '';
@@ -1020,17 +1052,12 @@ app.addEventListener('change', (e) => {
       const hint = document.getElementById('untl');
       if (hint) hint.textContent = stayHintText(nextStay);
     } else if (ui.view === 'settings') {
-      void saveSetting(
-        { type: 'setStayDuration', stayDuration: nextStay },
-        { stayDuration: nextStay, lockAt: computeLockAt(nextStay) },
-      ).then((current) => {
-        if (current) render('#stay');
-      });
+      void saveSetting({ type: 'setStayDuration', stayDuration: nextStay }, '#stay');
     }
   } else if (el.id === 'theme') {
     const nextTheme = el.value as ThemeMode;
     applyTheme(nextTheme);
-    void saveSetting({ type: 'setTheme', theme: nextTheme }, { theme: nextTheme });
+    void saveSetting({ type: 'setTheme', theme: nextTheme }, '#theme');
   }
 });
 

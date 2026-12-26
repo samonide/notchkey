@@ -2661,7 +2661,7 @@ async function runRecoveryScreenSuite(browserName, launchFn, extCopy) {
     await waitForSelector(popup.evalJs, '#sf');
     console.log(`  [ok] ${browserName}: recovery screen -> Try again -> Reset -> confirm -> Setup`);
   } finally {
-    await inst.close().catch(() => {});
+    await inst.stop().catch(() => {});
     fs.rmSync(brokenCopy, { recursive: true, force: true });
   }
 }

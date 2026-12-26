@@ -50,6 +50,8 @@ export type BgRequest =
       twoFactorCode?: string;
       acceptedWeakKdf?: KdfParams;
     }
+  /** The user left the screen while a sign-in was still running. */
+  | { type: 'cancelSignIn'; mode: 'connect' | 'unlock' }
   | { type: 'lock' }
   | { type: 'sync' }
   | { type: 'setStayDuration'; stayDuration: StayDuration }

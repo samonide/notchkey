@@ -52,6 +52,9 @@ let statusTimer: ReturnType<typeof setTimeout> | null = null;
 // Goes up whenever the user leaves a screen. A reply to something started before that is ignored.
 let visit = 0;
 
+// The sign-in this page started last. Another notchkey tab has its own.
+let signInId = '';
+
 function leaveScreen(): void {
   visit++;
   ui.busy = false;
@@ -61,7 +64,7 @@ function leaveScreen(): void {
 
 /** For leaving a sign-in screen: the background must not finish what the user backed out of. */
 function leaveSignIn(mode: 'connect' | 'unlock'): void {
-  if (ui.busy) void trySend({ type: 'cancelSignIn', mode });
+  if (ui.busy) void trySend({ type: 'cancelSignIn', mode, signInId });
   leaveScreen();
 }
 
@@ -482,6 +485,10 @@ async function trySend(req: BgRequest): Promise<BgResponse | null> {
 }
 
 async function send(req: BgRequest): Promise<BgResponse> {
+  if (req.type === 'connect' || req.type === 'unlock') {
+    signInId = crypto.randomUUID();
+    req = { ...req, signInId };
+  }
   const res = await trySend(req);
   if (res) return res;
   // Interrupted: asking again starts the background part, which knows the true state.

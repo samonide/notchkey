@@ -55,7 +55,7 @@ export type BgRequest =
       signInId?: string;
     }
   /** The user left the screen while a sign-in was still running. */
-  | { type: 'cancelSignIn'; mode: 'connect' | 'unlock'; signInId?: string }
+  | { type: 'cancelSignIn'; mode: 'connect' | 'unlock'; signInId: string }
   | { type: 'lock' }
   | { type: 'sync' }
   | { type: 'setStayDuration'; stayDuration: StayDuration }

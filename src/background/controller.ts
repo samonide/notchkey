@@ -60,6 +60,7 @@ const SESSION_ACCESS_TOKEN = 'accessToken';
 const SESSION_LOCK_AT = 'lockAt';
 const SESSION_STAY = 'stayDuration';
 const SESSION_NOTE = 'serverNote';
+const SESSION_SIGN_IN = 'signInId';
 
 function bindingFor(account: Pick<StoredAccount, 'serverUrl' | 'email' | 'deviceId'>): TokenBinding {
   return {
@@ -100,6 +101,8 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
   let syncInFlight = false;
   let lastSyncOffline = false;
   let keyRotationWarning = false;
+  // Sign-ins the user backed out of. Memory is enough: if the background part stops, so do they.
+  const cancelledSignIns = new Set<string | undefined>();
 
   // Single serialized queue for ALL stored-state reads-check-writes (R2).
   // Network requests and KDF hashing ALWAYS run outside this queue so lock/signOut never block.
@@ -529,18 +532,14 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       return readLocalAndRecoverRaw(s.userKey);
     });
     const startEpoch = preState.epoch;
-    const existingAccount = preState.account;
+    // Another tab signed in since this form was opened. Only Switch account removes a saved vault.
+    if (preState.account) {
+      return { ok: true, state: await enqueueWrite(() => buildSnapshotInQueue()) };
+    }
 
     try {
       const kdf = await fetchPrelogin(serverUrl, email, fetchImpl);
-      const isSameExistingAccount = Boolean(
-        existingAccount &&
-          existingAccount.serverUrl === serverUrl &&
-          existingAccount.email === email,
-      );
-      if (isSameExistingAccount && existingAccount) {
-        assertKdfNotWeakened(existingAccount.kdf, kdf);
-      } else if (isWeakKdf(kdf)) {
+      if (isWeakKdf(kdf)) {
         // R6: First setup pauses before deriving or sending anything from the password.
         // Confirmation only covers the exact KDF settings the user reviewed.
         if (!req.acceptedWeakKdf || !kdfParamsEqual(req.acceptedWeakKdf, kdf)) {
@@ -579,7 +578,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       // R2: check epoch and commit atomically inside the write queue.
       const snapshot = await enqueueWrite(async () => {
         const curEpoch = await readEpochRaw();
-        if (curEpoch !== startEpoch) {
+        if (curEpoch !== startEpoch || cancelledSignIns.has(req.signInId)) {
           return buildSnapshotInQueue();
         }
         const { prefs } = await readLocalAndRecoverRaw(null);
@@ -603,6 +602,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           [LOCAL_PREFS]: nextPrefs,
         });
         await ext.storage.session.remove(SESSION_NOTE);
+        await ext.storage.session.set({ [SESSION_SIGN_IN]: req.signInId ?? null });
         await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
         return buildSnapshotInQueue();
       });
@@ -802,6 +802,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         const cur = await readLocalAndRecoverRaw(null);
         if (
           cur.epoch !== startEpoch ||
+          cancelledSignIns.has(req.signInId) ||
           !cur.account ||
           cur.account.deviceId !== account.deviceId
         ) {
@@ -823,7 +824,10 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           [LOCAL_PREFS]: nextPrefs,
         });
         await ext.storage.local.remove(LOCAL_LOCK_REASON);
-        await ext.storage.session.set({ [SESSION_NOTE]: serverNote });
+        await ext.storage.session.set({
+          [SESSION_NOTE]: serverNote,
+          [SESSION_SIGN_IN]: req.signInId ?? null,
+        });
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
         return { aborted: false as const, nextEpoch, updatedAccount };
       });
@@ -923,14 +927,13 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         return {
           ok: true,
           state: await enqueueWrite(async () => {
-            const { userKey } = await readSessionRaw();
-            if (!userKey) {
-              // Still running: a new epoch makes it drop its result when it finishes.
-              await saveLocal({ [LOCAL_EPOCH]: (await readEpochRaw()) + 1 });
-            } else if (req.mode === 'connect') {
-              await signOutInQueue(); // It finished just before, so undo it.
-            } else {
-              await lockWithReasonInQueue({ kind: 'manual', at: Date.now() });
+            // Still running: it drops its result when it finishes.
+            cancelledSignIns.add(req.signInId);
+            // It finished just before, so undo it, unless another sign-in opened the vault since.
+            const session = await ext.storage.session.get(SESSION_SIGN_IN);
+            if (session[SESSION_SIGN_IN] === req.signInId) {
+              if (req.mode === 'connect') await signOutInQueue();
+              else await lockWithReasonInQueue({ kind: 'manual', at: Date.now() });
             }
             return buildSnapshotInQueue();
           }),

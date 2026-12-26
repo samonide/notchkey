@@ -26,6 +26,8 @@ export interface PopupStateSnapshot {
   serverNote?: ServerNote | null;
   /** Unlocked with nothing left to sync with, until the master password is entered again. */
   needsSignIn?: boolean;
+  /** Set while a sign-out could not remove the data from this computer. */
+  signOutNote?: string | null;
   syncing: boolean;
   keyRotationWarning?: boolean;
   theme: ThemeMode | null;

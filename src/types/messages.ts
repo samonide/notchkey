@@ -8,6 +8,11 @@ import type {
 
 export type ScreenState = 'setup' | 'locked' | 'syncing' | 'unlocked';
 
+/** Why an open vault is not in sync. Messages are our own words, never text from the server. */
+export type ServerNote =
+  | { kind: 'offline' }
+  | { kind: 'refused' | 'problem'; message: string };
+
 export interface PopupStateSnapshot {
   screen: ScreenState;
   serverUrl: string | null;
@@ -18,6 +23,9 @@ export interface PopupStateSnapshot {
   lockReason: LockReason | null;
   syncedAt: number | null;
   offline: boolean;
+  serverNote?: ServerNote | null;
+  /** Unlocked with nothing left to sync with, until the master password is entered again. */
+  needsSignIn?: boolean;
   syncing: boolean;
   keyRotationWarning?: boolean;
   theme: ThemeMode | null;
@@ -42,6 +50,8 @@ export type BgRequest =
       twoFactorCode?: string;
       acceptedWeakKdf?: KdfParams;
     }
+  /** The user left the screen while a sign-in was still running. */
+  | { type: 'cancelSignIn'; mode: 'connect' | 'unlock' }
   | { type: 'lock' }
   | { type: 'sync' }
   | { type: 'setStayDuration'; stayDuration: StayDuration }
@@ -60,7 +70,8 @@ export type BgResponse =
         | '2fa_required'
         | '2fa_unsupported'
         | 'session_ended'
-        | 'weak_kdf';
+        | 'weak_kdf'
+        | 'interrupted';
       weakKdf?: KdfParams;
       state?: PopupStateSnapshot;
     };

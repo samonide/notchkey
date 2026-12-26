@@ -1,8 +1,11 @@
 import {
+  AccountDisabledError,
   AuthError,
   fetchPrelogin,
   fetchSync,
   NetworkError,
+  RedirectedError,
+  RefusedError,
   refreshAccessToken,
   requestPasswordToken,
   ServerError,
@@ -32,7 +35,7 @@ import {
 } from '../crypto/vault.js';
 import { computeLockAt, resolveSessionStatus } from '../lock/state.js';
 import type { WebExtApi } from '../platform/ext.js';
-import type { BgRequest, BgResponse, PopupStateSnapshot } from '../types/messages.js';
+import type { BgRequest, BgResponse, PopupStateSnapshot, ServerNote } from '../types/messages.js';
 import type {
   LockReason,
   StayDuration,
@@ -56,6 +59,7 @@ const SESSION_KEY_VER = 'userKeyVersion';
 const SESSION_ACCESS_TOKEN = 'accessToken';
 const SESSION_LOCK_AT = 'lockAt';
 const SESSION_STAY = 'stayDuration';
+const SESSION_NOTE = 'serverNote';
 
 function bindingFor(account: Pick<StoredAccount, 'serverUrl' | 'email' | 'deviceId'>): TokenBinding {
   return {
@@ -65,7 +69,26 @@ function bindingFor(account: Pick<StoredAccount, 'serverUrl' | 'email' | 'device
   };
 }
 
-export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fetch = fetch) {
+function noteFor(err: unknown): ServerNote {
+  if (err instanceof RefusedError) return { kind: 'refused', message: err.message };
+  if (err instanceof ServerError) return { kind: 'problem', message: err.message };
+  if (err instanceof NetworkError) return { kind: 'offline' };
+  // For example, the browser had no room to save the vault
+  return { kind: 'problem', message: 'Something went wrong while syncing. Try again.' };
+}
+
+export function createBackgroundController(ext: WebExtApi, networkFetch: typeof fetch = fetch) {
+  // Browsers stop an idle background part, and waiting for the network counts as idle.
+  // Any extension call restarts that clock. Only new requests and arriving data do this, so a
+  // server that says nothing can't keep the background running.
+  const keepAwake = () => {
+    void ext.runtime.getPlatformInfo?.().catch(() => {});
+  };
+  const fetchImpl: typeof fetch = (input, init) => {
+    keepAwake();
+    return networkFetch(input, init);
+  };
+
   let syncInFlight = false;
   let lastSyncOffline = false;
   let keyRotationWarning = false;
@@ -273,6 +296,13 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
       items = await decryptVaultItems(syncCache.ciphers as RawCipher[], session.userKey);
     }
 
+    // Kept in the session, so it outlives a stopped background part and goes away on lock.
+    const serverNote =
+      resolved.state === 'unlocked'
+        ? (((await ext.storage.session.get(SESSION_NOTE))[SESSION_NOTE] as ServerNote | undefined) ??
+          null)
+        : null;
+
     const screen =
       resolved.state === 'unlocked' && !syncCache ? 'syncing' : resolved.state;
 
@@ -285,7 +315,10 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
       lockAt: resolved.state === 'unlocked' ? session.lockAt : null,
       lockReason: resolved.lockReason,
       syncedAt: syncCache?.syncedAt ?? null,
-      offline: lastSyncOffline,
+      offline: resolved.state === 'unlocked' ? serverNote?.kind === 'offline' : lastSyncOffline,
+      serverNote,
+      needsSignIn:
+        resolved.state === 'unlocked' && !account?.encryptedRefreshToken && !session.accessToken,
       syncing: syncInFlight,
       keyRotationWarning,
       theme: prefs.theme,
@@ -324,7 +357,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
 
       try {
         if (!token) throw new SessionEndedError('No access token');
-        syncData = await fetchSync(account.serverUrl, token, fetchImpl);
+        syncData = await fetchSync(account.serverUrl, token, fetchImpl, keepAwake);
       } catch (err) {
         if (err instanceof SessionEndedError && plainRefreshToken) {
           const refreshed = await refreshAccessToken(
@@ -374,7 +407,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
 
           if (commitAction === 'aborted') return 'aborted';
           token = refreshed.accessToken;
-          syncData = await fetchSync(account.serverUrl, token, fetchImpl);
+          syncData = await fetchSync(account.serverUrl, token, fetchImpl, keepAwake);
         } else {
           throw err;
         }
@@ -417,6 +450,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
         };
         await ext.storage.local.set({ [LOCAL_SYNC_CACHE]: cache });
         lastSyncOffline = false;
+        await ext.storage.session.remove(SESSION_NOTE);
         return true;
       });
 
@@ -439,11 +473,14 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
         });
         return ended ? 'session_ended' : 'aborted';
       }
-      if (err instanceof NetworkError) {
-        lastSyncOffline = true;
-        return 'offline';
-      }
-      lastSyncOffline = true;
+      const note = noteFor(err);
+      lastSyncOffline = note.kind === 'offline';
+      await enqueueWrite(async () => {
+        const { userKey: openKey } = await readSessionRaw();
+        if (openKey && (await readEpochRaw()) === startEpoch) {
+          await ext.storage.session.set({ [SESSION_NOTE]: note });
+        }
+      });
       return 'offline';
     } finally {
       syncInFlight = false;
@@ -548,6 +585,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
           [LOCAL_ACCOUNT]: account,
           [LOCAL_PREFS]: nextPrefs,
         });
+        await ext.storage.session.remove(SESSION_NOTE);
         await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
         return buildSnapshotInQueue();
       });
@@ -569,8 +607,14 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
           errorCode: '2fa_unsupported',
         };
       }
+      if (err instanceof AccountDisabledError) {
+        return { ok: false, error: err.message };
+      }
       if (err instanceof AuthError) {
         return { ok: false, error: err.message, errorCode: 'auth' };
+      }
+      if (err instanceof RedirectedError) {
+        return { ok: false, error: err.message, errorCode: 'invalid_url' };
       }
       if (err instanceof ServerError) {
         return { ok: false, error: err.message };
@@ -622,6 +666,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
       let updatedWrappedUserKey = account.wrappedUserKey;
       let accessToken: string | null = null;
       let freshEncryptedRefreshToken = account.encryptedRefreshToken;
+      let serverNote: ServerNote | null = null;
 
       // D12: if local unwrap failed (password may have been changed elsewhere), OR if
       // session ended / no refresh token, attempt AT MOST ONE server sign-in with fresh KDF.
@@ -684,11 +729,12 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
               errorCode: '2fa_unsupported',
             };
           }
+          if (err instanceof AccountDisabledError) {
+            // Stays shut on purpose, even though the cached vault would open.
+            return { ok: false, error: err.message };
+          }
           if (err instanceof AuthError) {
-            const msg =
-              req.twoFactorCode || /disabled/i.test(err.message)
-                ? err.message
-                : 'That password didn’t open the vault.';
+            const msg = req.twoFactorCode ? err.message : 'That password didn’t open the vault.';
             return {
               ok: false,
               error: msg,
@@ -700,7 +746,8 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
               return { ok: false, error: err.message };
             }
             // Local unwrap succeeded -> still open the cached encrypted vault.
-            lastSyncOffline = true;
+            serverNote = noteFor(err);
+            lastSyncOffline = false;
           } else if (err instanceof Error && /weaker|fewer|kdf/i.test(err.message)) {
             return { ok: false, error: err.message };
           } else if (err instanceof NetworkError) {
@@ -713,6 +760,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
                 errorCode: 'network',
               };
             }
+            serverNote = noteFor(err);
             lastSyncOffline = true;
           } else {
             // R9: server returned a vault key that failed its unwrap check (or another non-network fault).
@@ -758,6 +806,7 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
           [LOCAL_PREFS]: nextPrefs,
         });
         await ext.storage.local.remove(LOCAL_LOCK_REASON);
+        await ext.storage.session.set({ [SESSION_NOTE]: serverNote });
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
         return { aborted: false as const, nextEpoch, updatedAccount };
       });
@@ -852,6 +901,23 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
 
       case 'unlock':
         return handleUnlock(req);
+
+      case 'cancelSignIn':
+        return {
+          ok: true,
+          state: await enqueueWrite(async () => {
+            const { userKey } = await readSessionRaw();
+            if (!userKey) {
+              // Still running: a new epoch makes it drop its result when it finishes.
+              await ext.storage.local.set({ [LOCAL_EPOCH]: (await readEpochRaw()) + 1 });
+            } else if (req.mode === 'connect') {
+              await signOutInQueue(); // It finished just before, so undo it.
+            } else {
+              await lockWithReasonInQueue({ kind: 'manual', at: Date.now() });
+            }
+            return buildSnapshotInQueue();
+          }),
+        };
 
       case 'lock':
         return {

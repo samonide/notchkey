@@ -49,6 +49,22 @@ const ui = {
 
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 
+// Goes up whenever the user leaves a screen. A reply to something started before that is ignored.
+let visit = 0;
+
+function leaveScreen(): void {
+  visit++;
+  ui.busy = false;
+  ui.statusMsg = '';
+  if (statusTimer) clearTimeout(statusTimer);
+}
+
+/** For leaving a sign-in screen: the background must not finish what the user backed out of. */
+function leaveSignIn(mode: 'connect' | 'unlock'): void {
+  if (ui.busy) void trySend({ type: 'cancelSignIn', mode });
+  leaveScreen();
+}
+
 function esc(s: string): string {
   return s
     .replace(/&/g, '&amp;')
@@ -94,7 +110,10 @@ function stayHintText(duration: StayDuration): string {
 
 function formatSyncClock(ts: number | null): string {
   if (!ts) return '';
-  return new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const d = new Date(ts);
+  const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  if (d.toDateString() === new Date().toDateString()) return time;
+  return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}, ${time}`;
 }
 
 function renderFooter(st: PopupStateSnapshot): string {
@@ -111,7 +130,7 @@ function renderFooter(st: PopupStateSnapshot): string {
     ? `<div class="msg ok" role="status">${icon('check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
     : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
 
-  return `<footer class="foot">${left}<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>${ib('settings', 'settings', 'Settings')}</footer>`;
+  return `<footer class="foot">${left}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('settings', 'settings', 'Settings')}</footer>`;
 }
 
 function renderItemTile(item: VaultItemSummary): string {
@@ -220,6 +239,7 @@ function renderTwoFactor(): string {
         <input id="totp" class="mono num" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" ${badTotp ? 'aria-invalid="true" aria-describedby="tpe"' : ''}>
       </div>
       ${badTotp ? `<p class="hint bad" id="tpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
+      ${ui.error && !badTotp ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     </div>
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Checking…' : 'Verify and unlock'}<span class="key">↵</span></button>
     <div style="margin-top:auto" class="fine">
@@ -230,7 +250,7 @@ function renderTwoFactor(): string {
 
 function renderLocked(st: PopupStateSnapshot): string {
   const reasonText = formatLockReason(st.lockReason);
-  const badMp = Boolean(ui.error);
+  const badMp = Boolean(ui.error) && ui.errorField === 'mp';
   return `<section class="plate hue own gate">
     <div class="who">
       ${tile('v', '', { own: true, size: 30, inverted: true })}
@@ -253,9 +273,11 @@ function renderLocked(st: PopupStateSnapshot): string {
       ${
         badMp
           ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
-          : st.offline
-            ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
-            : ''
+          : ui.error
+            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+            : st.offline
+              ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
+              : ''
       }
     </div>
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Unlocking…' : 'Unlock'}<span class="key">↵</span></button>
@@ -265,6 +287,46 @@ function renderLocked(st: PopupStateSnapshot): string {
       <button type="button" class="link" data-act="switchAccount">Use another account or server</button>
     </div>
   </form>`;
+}
+
+function renderServerNote(st: PopupStateSnapshot, vaultText: string): string {
+  const note = st.serverNote;
+  const refused = note?.kind === 'refused';
+  let title = 'The sync didn’t finish';
+  if (refused) title = 'The server refused the sign-in';
+  else if (note?.kind === 'problem') title = note.message;
+  else if (note) title = `Can’t reach ${st.serverHost || ''}`;
+  // The message for an unknown refusal starts with the title
+  const reason = refused ? note.message.replace(`${title}. `, '') : '';
+  // Signing in again needs the master password, so it goes through the lock screen
+  const button = st.needsSignIn
+    ? '<button type="button" class="btn" data-act="lock">Sign in again</button>'
+    : '<button type="button" class="btn" data-act="sync">Try again</button>';
+  return `<div class="note${note?.kind === 'offline' ? '' : ' tall'}" role="status">${icon(note?.kind === 'offline' ? 'cloud-off' : refused ? 'ban' : 'alert-triangle')}<p><b>${esc(title)}</b>${reason ? `${esc(reason)}<br>` : ''}${esc(vaultText)}</p>${button}</div>`;
+}
+
+function renderFirstSyncFailed(st: PopupStateSnapshot): string {
+  const note = st.serverNote;
+  const host = `<b>${esc(st.serverHost || '')}</b>`;
+  let title = 'Download interrupted';
+  let body = `Your vault didn’t finish downloading from ${host}.`;
+  if (note?.kind === 'offline') {
+    title = 'Can’t reach your server';
+    body = `You’re signed in, but ${host} stopped answering before your vault arrived. Check your connection, or your VPN.`;
+  } else if (note) {
+    title = note.kind === 'refused' ? 'The server refused the sign-in' : 'Couldn’t get your vault';
+    body = esc(note.message.replace(`${title}. `, ''));
+  }
+  const button = st.needsSignIn
+    ? '<button type="button" class="btn solid" data-act="lock" aria-describedby="fsd">Sign in again</button>'
+    : `<button type="button" class="btn solid" data-act="sync" aria-describedby="fsd">${icon('refresh', 16)}Try again</button>`;
+  return `<div class="scroll under">
+    <div class="empty" role="group" aria-labelledby="fst">
+      <h2 id="fst">${title}</h2>
+      <p id="fsd">${body}</p>
+      <div class="btns">${button}</div>
+    </div>
+  </div>`;
 }
 
 function renderSyncing(st: PopupStateSnapshot): string {
@@ -281,17 +343,24 @@ function renderSyncing(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
-  <div class="scroll under">
+  ${
+    st.syncing
+      ? `<div class="scroll under">
     <div style="padding:14px 18px 8px;font-weight:600" role="status">Getting your vault from ${esc(st.serverHost || '')}</div>
     <div class="rows" aria-hidden="true">${skeletons}</div>
-  </div>
-  ${renderFooter({ ...st, syncing: true })}`;
+  </div>`
+      : renderFirstSyncFailed(st)
+  }
+  ${renderFooter(st)}`;
 }
 
 function renderUnlocked(st: PopupStateSnapshot): string {
   const count = st.items.length;
-  const offlineBanner = st.offline
-    ? `<div class="note" role="status">${icon('cloud-off')}<p><b>Can’t reach ${esc(st.serverHost || '')}</b>Your logins still work.${st.syncedAt ? ` Last synced ${formatSyncClock(st.syncedAt)}.` : ''}</p><button type="button" class="btn" data-act="sync">Try again</button></div>`
+  const syncBanner = st.serverNote
+    ? renderServerNote(
+        st,
+        `Your logins still work.${st.syncedAt ? ` Last synced ${formatSyncClock(st.syncedAt)}.` : ''}`,
+      )
     : '';
 
   const keyBanner = st.keyRotationWarning
@@ -303,7 +372,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
       ? `<div class="empty">
           <h2>Your vault is empty</h2>
           <p>No items were found on ${esc(st.serverHost || 'your server')} yet.</p>
-          <div class="btns"><button type="button" class="btn quiet" data-act="sync">${icon('refresh', 16)}Sync now</button></div>
+          ${st.needsSignIn ? '' : `<div class="btns"><button type="button" class="btn quiet" data-act="sync">${icon('refresh', 16)}Sync now</button></div>`}
         </div>`
       : `<div class="rows">${st.items
           .map(
@@ -319,7 +388,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
-  ${offlineBanner}
+  ${syncBanner}
   ${keyBanner}
   <div class="scroll under" id="list">${body}</div>
   ${renderFooter(st)}`;
@@ -381,13 +450,14 @@ function render(focusSelector?: string | null): void {
     weak: '[data-act=weakback]',
     '2fa': '#totp',
     locked: '#mp',
-    syncing: '',
+    syncing: '.empty .btn',
     unlocked: '',
     settings: '[data-act=back]',
   };
   const sel = focusSelector || defaultFocus[ui.view];
-  const target = sel ? app.querySelector<HTMLElement>(sel) : app;
-  target?.focus({ preventScroll: true });
+  // Falls back to the page itself while the button is disabled, so focus is never lost
+  const target = (sel && app.querySelector<HTMLElement>(`${sel}:not(:disabled)`)) || app;
+  target.focus({ preventScroll: true });
 }
 
 function flashStatus(msg: string, refocusSelector?: string): void {
@@ -401,8 +471,35 @@ function flashStatus(msg: string, refocusSelector?: string): void {
   }, 1800);
 }
 
+// Null when no answer came, for example because the browser stopped the background part. The message
+// then rejects (seen in Chrome and Firefox), and an empty reply means the same.
+async function trySend(req: BgRequest): Promise<BgResponse | null> {
+  try {
+    return (await ext.runtime.sendMessage<BgResponse | undefined>(req)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function send(req: BgRequest): Promise<BgResponse> {
-  return ext.runtime.sendMessage<BgResponse>(req);
+  const res = await trySend(req);
+  if (res) return res;
+  // Interrupted: asking again starts the background part, which knows the true state.
+  const state = (await trySend({ type: 'getState' }))?.state;
+  const unfinished =
+    req.type === 'sync' ||
+    (req.type === 'connect' && state?.screen === 'setup') ||
+    (req.type === 'unlock' && state?.screen === 'locked');
+  if (state && !unfinished) return { ok: true, state };
+  return {
+    ok: false,
+    error:
+      req.type === 'unlock'
+        ? 'Unlocking was interrupted. Try again.'
+        : 'That was interrupted before it finished. Try again.',
+    errorCode: 'interrupted',
+    state: state ?? (ui.state ? { ...ui.state, syncing: false } : undefined),
+  };
 }
 
 function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
@@ -426,13 +523,19 @@ async function ensureHostPermission(serverUrl: string): Promise<boolean> {
 }
 
 async function triggerInitialSync(): Promise<void> {
+  if (ui.state?.needsSignIn) return; // Nothing to sync with until the password is entered
+  if (ui.state) {
+    ui.state = { ...ui.state, syncing: true };
+    render();
+  }
+  const started = visit;
   const res = await send({ type: 'sync' });
+  if (started !== visit) return;
   if (res.ok) {
     applySnapshot(res.state);
     render();
   } else if (res.state) {
     applySnapshot(res.state);
-    ui.error = res.error;
     render();
   }
 }
@@ -475,6 +578,7 @@ async function handleSetupSubmit(): Promise<void> {
     return;
   }
 
+  const started = visit;
   ui.busy = true;
   render(null);
   const busyMp = document.getElementById('mp') as HTMLInputElement | null;
@@ -487,6 +591,7 @@ async function handleSetupSubmit(): Promise<void> {
     masterPassword,
     stayDuration,
   });
+  if (started !== visit) return;
   ui.busy = false;
 
   if (res.ok) {
@@ -554,6 +659,7 @@ async function handleUnlockSubmit(): Promise<void> {
   ui.unlockStay = stayDuration;
   ui.error = '';
   ui.errorField = '';
+  const started = visit;
   ui.busy = true;
   render(null);
 
@@ -562,6 +668,7 @@ async function handleUnlockSubmit(): Promise<void> {
     masterPassword,
     stayDuration,
   });
+  if (started !== visit) return;
   ui.busy = false;
 
   if (res.ok) {
@@ -597,9 +704,14 @@ async function handleUnlockSubmit(): Promise<void> {
     ui.errorField = '';
   } else {
     ui.error = res.error;
-    ui.errorField = 'mp';
+    ui.errorField = res.errorCode === 'auth' ? 'mp' : '';
   }
   render('#mp');
+  // Keep the password in the field (nowhere else) when it wasn't the problem.
+  if (ui.view === 'locked' && res.errorCode !== 'auth' && res.errorCode !== 'session_ended') {
+    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+    if (nextMp) nextMp.value = masterPassword;
+  }
 }
 
 async function handleTwoFactorSubmit(): Promise<void> {
@@ -614,6 +726,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
     return;
   }
 
+  const started = visit;
   ui.busy = true;
   ui.error = '';
   render(null);
@@ -636,6 +749,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
           twoFactorCode: code,
         });
 
+  if (started !== visit) return;
   ui.busy = false;
 
   if (res.ok) {
@@ -668,7 +782,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
   }
 
   ui.error = res.error;
-  ui.errorField = 'totp';
+  ui.errorField = res.errorCode === 'auth' ? 'totp' : '';
   render('#totp');
 }
 
@@ -700,6 +814,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'lock') {
+    leaveScreen();
     void send({ type: 'lock' }).then((res) => {
       if (res.ok) {
         ui.error = '';
@@ -712,14 +827,17 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'sync') {
+    ui.statusMsg = ''; // "Up to date" may still show from the sync before
     if (ui.state) {
       ui.state = { ...ui.state, syncing: true };
       render('[data-act=sync]');
     }
+    const started = visit;
     void send({ type: 'sync' }).then((res) => {
+      if (started !== visit) return;
       if (res.ok) {
         applySnapshot(res.state, ui.view === 'settings');
-        if (!res.state.offline) flashStatus('Up to date', '[data-act=sync]');
+        if (!res.state.serverNote) flashStatus('Up to date', '[data-act=sync]');
         else render('[data-act=sync]');
       } else if (res.state) {
         applySnapshot(res.state);
@@ -742,12 +860,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'cancel2fa') {
-    const prevMode = ui.pending2fa?.mode;
-    ui.pending2fa = null;
-    ui.error = '';
-    ui.errorField = '';
-    ui.view = prevMode === 'unlock' ? 'locked' : 'setup';
-    render();
+    goBackFromTwoFactor();
     return;
   }
 
@@ -762,6 +875,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'switchAccount' || act === 'signOut') {
+    leaveScreen();
     void send({ type: 'signOut' }).then((res) => {
       if (res.ok) {
         ui.pending2fa = null;
@@ -777,7 +891,18 @@ app.addEventListener('click', (e) => {
   }
 });
 
+function goBackFromTwoFactor(): void {
+  const mode = ui.pending2fa?.mode ?? 'connect';
+  leaveSignIn(mode);
+  ui.pending2fa = null;
+  ui.error = '';
+  ui.errorField = '';
+  ui.view = mode === 'unlock' ? 'locked' : 'setup';
+  render();
+}
+
 function goBackFromWeak(): void {
+  leaveSignIn('connect');
   const savedPw = ui.pendingWeak?.masterPassword ?? '';
   ui.pendingWeak = null;
   ui.error = '';
@@ -791,6 +916,7 @@ function goBackFromWeak(): void {
 async function continueFromWeak(): Promise<void> {
   const pending = ui.pendingWeak;
   if (!pending || ui.busy) return;
+  const started = visit;
   ui.busy = true;
   render(null);
 
@@ -802,6 +928,7 @@ async function continueFromWeak(): Promise<void> {
     stayDuration: pending.stayDuration,
     acceptedWeakKdf: pending.kdf,
   });
+  if (started !== visit) return;
   ui.busy = false;
 
   if (res.ok) {
@@ -902,11 +1029,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       render();
     } else if (ui.view === '2fa') {
       e.preventDefault();
-      const prevMode = ui.pending2fa?.mode;
-      ui.pending2fa = null;
-      ui.error = '';
-      ui.view = prevMode === 'unlock' ? 'locked' : 'setup';
-      render();
+      goBackFromTwoFactor();
     }
   }
 });

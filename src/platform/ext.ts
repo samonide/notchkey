@@ -24,6 +24,7 @@ interface PermissionsApi {
 interface RuntimeApi {
   sendMessage<T = unknown>(message: unknown): Promise<T>;
   getURL(path: string): string;
+  getPlatformInfo?: () => Promise<unknown>;
   onMessage: {
     addListener(
       cb: (

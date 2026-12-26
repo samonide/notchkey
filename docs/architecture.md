@@ -5,12 +5,17 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 ## What works today (Step 1)
 
 - **Connect to a self-hosted Vaultwarden server:** HTTPS is required (plain HTTP is allowed only for `localhost`, `127.0.0.1`, and `[::1]`). Host permission is requested only for the server host you enter during setup. Because WebExtension match patterns cannot specify a port, the granted permission covers every port on that host.
-- **V2 and V1 accounts:** Supports Vaultwarden 1.38+ V2 accounts (`COSE_Encrypt0` with `XAES-256-GCM` and `A256GCM`) and V1 accounts (`EncType 2` AES-256-CBC + HMAC-SHA256).
+- **V2 and V1 accounts:** Supports Vaultwarden 1.38+ V2 accounts (`COSE_Encrypt0` with `XAES-256-GCM` and `A256GCM`) and V1 accounts (`EncType 2` AES-256-CBC + HMAC-SHA256). Sign-in states client version `2026.10.1`, the lowest Vaultwarden 1.38.0 accepts for V2. The signature keys and security state of a V2 account are not read or checked yet.
 - **PBKDF2-SHA256 and Argon2id:** Both key derivation functions are supported (WebCrypto for PBKDF2, `@noble/hashes` for Argon2id).
 - **Two-step verification:** Authenticator app (TOTP, provider `0`) works at sign-in. Other two-step methods return a clear "not supported yet" message.
 - **Staying unlocked across background sleep:** The unwrapped user key lives only in `storage.session` (restricted to trusted extension contexts). Stopping and restarting the Chrome service worker or Firefox event page keeps the vault unlocked until the chosen deadline.
 - **Auto-lock and lock reasons:** Locks on manual Lock, when "Stay unlocked for" (`4 hours`, `12 hours`, `7 days`, or `Until the browser closes`) expires (including after computer sleep), on browser restart, or when the server ends the session. The Locked screen states which reason occurred.
 - **Offline unlock and sync:** Opening the vault with the server unreachable verifies the master password locally against the stored wrapped user key and decrypts the cached vault.
+- **Time limits:** Every server request ends in a clear message if the server goes quiet (see below).
+- **Plain refusals:** "Email or master password is wrong." appears only when the server says exactly that. A disabled account, an SSO-only server, an unverified email address, a client version refusal and any other refusal each get their own message. Text from the server is never shown.
+- **Why a vault is not in sync:** An open cached vault says "Can’t reach" only for network failures and time limits. If the server refused the sign-in or had a fault, the note says that instead. The note stays until a sign-in or sync works, or the vault is locked. When only the master password can bring sync back, the note offers "Sign in again" and the sync button is hidden. A disabled account does not open at all.
+- **Leaving a sign-in:** Replies that arrive after the user went back, locked, signed out or switched account are ignored. Going back also tells the background part, which drops the sign-in, or undoes it if it had just finished.
+- **Interrupted requests:** If the browser stops the background part before it answers, the popup asks for the true state, shows it, and lets the user try again. The master password stays in the input field for that, and nowhere else. It is cleared after a wrong password, on unlock, on lock, on account switch and when the popup closes.
 - **Per-item integrity:** MAC/AEAD integrity is checked before decrypting. A corrupted item shows an error row for that item without breaking the rest of the vault or overwriting server data.
 - **Plain vault list and theme:** Shows decrypted item names and usernames in light or dark mode, usable by keyboard.
 
@@ -27,11 +32,25 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 | Storage area | Stored data | Plaintext vault data? |
 | --- | --- | --- |
-| `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `accessToken`, `lockAt`, `stayDuration` | No (key and access token only; cleared on lock, timeout, or browser restart) |
+| `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `accessToken`, `lockAt`, `stayDuration`, `serverNote` (why the vault is not in sync) | No (key, access token and session details only; cleared on lock, timeout, or browser restart) |
 | `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, `encryptedRefreshToken`), `syncCache` (raw encrypted ciphers + `syncedAt`), `prefs` (`stayDuration`, `theme`), `lockReason`, `stateEpoch` | No (all vault items and the refresh token remain encrypted on disk) |
 | Never stored | Master password, decrypted passwords, decrypted vault items, plaintext refresh token | Never written to disk, logs, or sent to any server (only the PBKDF2 login hash goes to your server) |
 
 Content scripts and web pages cannot access `storage.session` (`TRUSTED_CONTEXTS`). The background worker uses a fail-closed sender check (`src/background/security.ts`) that accepts messages only from this extension's own ID and known extension pages (`popup.html`), whether opened in a popup or a tab, and rejects web pages and content scripts.
+
+## Limits on server requests
+
+| Request | Time | Size | Why |
+| --- | --- | --- | --- |
+| Prelogin, token refresh | 15 s for the whole reply | 1 MiB | Small lookups on the server |
+| Sign-in | 25 s for the whole reply | 1 MiB | Vaultwarden can wait up to 15 s on its mail server before it answers |
+| Sync | 25 s without any data, 4 minutes in total | 64 MiB | A big vault takes time to build. The 25 s start again with every piece that arrives. Chrome ends any single task after 5 minutes, so 4 leaves room for the requests before it |
+
+Waiting without an answer always ends before 30 s, when Chrome stops a background part whose request has no answer yet and Firefox stops an idle one. Firefox also counts waiting for the network as idle, so each new request and each arriving piece of a sync makes a harmless extension call that restarts its clock. A silent server cannot keep the background part running.
+
+No answer in time counts as "server unreachable". A sync that is too big or takes too long in total gets its own message. The cached vault still opens in every case, and a stopped sync never changes it.
+
+Redirects are never followed, not even on the same host. Following one could hand the login hash or a refresh token to another server. The user is asked for the final address instead. Requests skip the browser cache, so a fixed redirect is not remembered.
 
 ## Module layout
 

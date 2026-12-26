@@ -5,6 +5,7 @@ import { deriveMasterKey, stretchMasterKey, hashMasterPassword } from '../src/cr
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { utf8ToBytes } from '../src/crypto/bytes.js';
 import type { WebExtApi } from '../src/platform/ext.js';
+import type { BgResponse } from '../src/types/messages.js';
 import type { KdfParams } from '../src/types/vault.js';
 
 interface HookCtrl {
@@ -902,5 +903,287 @@ describe('R9 & R10: true error classification during unlock (never falsely offli
       assert.match(res500.error, /server had a problem/i);
       assert.equal(/offline|wrong/i.test(res500.error), false);
     }
+  });
+});
+
+describe('The note on an open cached vault gives the true reason', () => {
+  const SSO = 'This server only allows single sign-on (SSO), which notchkey doesn’t support yet.';
+  const refused = (message: string) =>
+    new Response(JSON.stringify({ message, errorModel: { message }, error: '' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  // An account that was synced before, whose session the server then ended
+  async function endedSession() {
+    const fx = await makeFixture();
+    const server = {
+      signIn: null as (() => Response) | null,
+      ended: false,
+      down: false,
+      sync: null as (() => Response) | null,
+    };
+    const ok = makeServerFetch(fx);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (server.down) throw new TypeError('Failed to fetch');
+      const url = String(input);
+      const refresh = String(init?.body ?? '').includes('grant_type=refresh_token');
+      if (server.ended && url.endsWith('/api/sync')) return new Response('{}', { status: 401 });
+      if (server.ended && refresh) return refused('invalid_grant');
+      if (server.signIn && url.endsWith('/connect/token') && !refresh) return server.signIn();
+      if (server.sync && url.endsWith('/api/sync')) return server.sync();
+      return ok(input, init);
+    };
+    const mock = createMockExt();
+    const start = () => createBackgroundController(mock.api, fetchImpl);
+    const ctrl = start();
+    const unlock = { type: 'unlock', masterPassword: fx.pw, stayDuration: '12h' } as const;
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    server.ended = true;
+    await ctrl.handleMessage({ type: 'sync' });
+    server.ended = false;
+    return { server, mock, ctrl, start, unlock };
+  }
+
+  const view = (res: BgResponse) => ({
+    screen: res.state?.screen,
+    items: res.state?.items.length,
+    offline: res.state?.offline,
+    note: res.state?.serverNote ?? null,
+  });
+
+  it('refused sign-in: says so after unlock, Sync now and a background restart, until sign-in works', async () => {
+    const { server, ctrl, start, unlock } = await endedSession();
+    server.signIn = () => refused('SSO sign-in is required');
+    const expected = {
+      screen: 'unlocked',
+      items: 1,
+      offline: false,
+      note: { kind: 'refused', message: SSO },
+    };
+    assert.deepEqual(view(await ctrl.handleMessage(unlock)), expected);
+    assert.deepEqual(view(await ctrl.handleMessage({ type: 'sync' })), expected);
+    const restarted = start();
+    assert.deepEqual(view(await restarted.handleMessage({ type: 'getState' })), expected);
+    await restarted.handleMessage({ type: 'setStayDuration', stayDuration: '4h' });
+    assert.deepEqual(view(await restarted.handleMessage({ type: 'getState' })), expected);
+
+    server.signIn = null;
+    const locked = view(await restarted.handleMessage({ type: 'lock' }));
+    assert.equal(locked.note, null);
+    assert.deepEqual(view(await restarted.handleMessage(unlock)), {
+      ...expected,
+      note: null,
+    });
+  });
+
+  it('server down: says unreachable after unlock, Sync now and a background restart', async () => {
+    const { server, ctrl, start, unlock } = await endedSession();
+    server.down = true;
+    const expected = { screen: 'unlocked', items: 1, offline: true, note: { kind: 'offline' } };
+    assert.deepEqual(view(await ctrl.handleMessage(unlock)), expected);
+    assert.deepEqual(view(await ctrl.handleMessage({ type: 'sync' })), expected);
+    assert.deepEqual(view(await start().handleMessage({ type: 'getState' })), expected);
+  });
+
+  it('a server fault during sync is neither unreachable nor a refusal, and clears after a good sync', async () => {
+    const { server, ctrl, unlock } = await endedSession();
+    assert.equal(view(await ctrl.handleMessage(unlock)).note, null);
+    server.sync = () => new Response('', { status: 503 });
+    const res = view(await ctrl.handleMessage({ type: 'sync' }));
+    assert.equal(res.offline, false);
+    assert.deepEqual(res.note, {
+      kind: 'problem',
+      message: 'The server had a problem. Try again in a moment.',
+    });
+    server.sync = null;
+    assert.equal(view(await ctrl.handleMessage({ type: 'sync' })).note, null);
+  });
+
+  it('a sync that fails after a lock leaves no note behind', async () => {
+    const { server, mock, ctrl, unlock } = await endedSession();
+    await ctrl.handleMessage(unlock);
+    server.sync = () => {
+      throw new TypeError('Failed to fetch');
+    };
+    const pending = ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    await pending;
+    assert.equal(mock.sessionData.size, 0);
+  });
+
+  it('needsSignIn: on while only the master password can bring sync back, off after signing in', async () => {
+    const { server, ctrl, unlock } = await endedSession();
+    server.down = true;
+    const open = await ctrl.handleMessage(unlock);
+    assert.equal(open.state?.screen, 'unlocked');
+    assert.equal(open.state?.needsSignIn, true);
+
+    // The server is back, but there is nothing left to sync with
+    server.down = false;
+    assert.equal((await ctrl.handleMessage({ type: 'sync' })).state?.needsSignIn, true);
+
+    // Signing in again while the server is down once more must still open the cached vault
+    server.down = true;
+    assert.equal((await ctrl.handleMessage({ type: 'lock' })).state?.needsSignIn, false);
+    const still = await ctrl.handleMessage(unlock);
+    assert.equal(still.state?.screen, 'unlocked');
+    assert.equal(still.state?.items.length, 1);
+
+    server.down = false;
+    await ctrl.handleMessage({ type: 'lock' });
+    const back = await ctrl.handleMessage(unlock);
+    assert.equal(back.state?.needsSignIn, false);
+    assert.equal(back.state?.serverNote, null);
+  });
+
+  it('a disabled account still does not open, and says why', async () => {
+    const { server, mock, ctrl, unlock } = await endedSession();
+    server.signIn = () => refused('This user has been disabled');
+    const res = await ctrl.handleMessage(unlock);
+    assert.equal(res.ok, false);
+    assert.equal(!res.ok && res.error, 'This account is disabled. Contact whoever runs your server.');
+    assert.notEqual(!res.ok && res.errorCode, 'auth', 'the password was right, so do not blame it');
+    assert.equal(mock.sessionData.size, 0);
+  });
+});
+
+describe('Backing out of a sign-in that is still running', () => {
+  // Pauses the sign-in at the server, so the test decides what happens first
+  async function paused() {
+    const fx = await makeFixture();
+    const gate = { on: false, reached: () => {}, open: () => {} };
+    const base = makeServerFetch(fx);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (gate.on && String(input).endsWith('/connect/token')) {
+        const wait = new Promise<void>((r) => (gate.open = r));
+        gate.reached();
+        await wait;
+      }
+      return base(input, init);
+    };
+    const ext = createMockExt();
+    const ctrl = createBackgroundController(ext.api, fetchImpl);
+    const connect = {
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    } as const;
+    const unlock = { type: 'unlock', masterPassword: fx.pw, stayDuration: '12h' } as const;
+    const pause = () => {
+      gate.on = true;
+      return new Promise<void>((r) => (gate.reached = r));
+    };
+    const go = () => {
+      gate.on = false;
+      gate.open();
+    };
+    const dropToken = () => {
+      const account = ext.localData.get('account') as Record<string, unknown>;
+      ext.localData.set('account', { ...account, encryptedRefreshToken: null });
+      ext.localData.set('lockReason', { kind: 'session_ended', at: 1 });
+    };
+    return { ext, ctrl, connect, unlock, pause, go, dropToken };
+  }
+  const screen = async (ctrl: ReturnType<typeof createBackgroundController>) =>
+    (await ctrl.handleMessage({ type: 'getState' })).state;
+
+  it('setup: a sign-in that finishes later stores nothing and unlocks nothing', async () => {
+    const { ext, ctrl, connect, pause, go } = await paused();
+    const reached = pause();
+    const pending = ctrl.handleMessage(connect);
+    await reached;
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect' });
+    go();
+    await pending;
+    assert.equal((await screen(ctrl))?.screen, 'setup');
+    assert.equal(ext.localData.has('account'), false);
+    assert.equal(ext.sessionData.size, 0);
+  });
+
+  it('setup: a sign-in that just finished is undone', async () => {
+    const { ext, ctrl, connect } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect' });
+    assert.equal((await screen(ctrl))?.screen, 'setup');
+    assert.equal(ext.localData.has('account'), false);
+    assert.equal(ext.sessionData.size, 0);
+  });
+
+  it('unlock: stays locked with the same reason, and can be unlocked again', async () => {
+    const { ext, ctrl, connect, unlock, pause, go, dropToken } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'lock' });
+    dropToken();
+    const reached = pause();
+    const pending = ctrl.handleMessage(unlock);
+    await reached;
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock' });
+    go();
+    await pending;
+    const state = await screen(ctrl);
+    assert.equal(state?.screen, 'locked');
+    assert.equal(state?.lockReason?.kind, 'session_ended');
+    assert.equal(ext.sessionData.size, 0);
+    assert.equal((await ctrl.handleMessage(unlock)).state?.screen, 'unlocked');
+  });
+
+  it('unlock: one that just finished is locked again, and the account is kept', async () => {
+    const { ext, ctrl, connect, unlock } = await paused();
+    await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'lock' });
+    await ctrl.handleMessage(unlock);
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock' });
+    assert.equal((await screen(ctrl))?.screen, 'locked');
+    assert.equal(ext.sessionData.size, 0);
+    assert.equal(ext.localData.has('account'), true);
+  });
+});
+
+describe('A sync that is stopped leaves the saved vault as it was', () => {
+  it('redirect, too much data, and a vault that cannot be saved each give their own note', async () => {
+    const fx = await makeFixture();
+    let sync: (() => Response) | null = null;
+    const base = makeServerFetch(fx);
+    const hooks: HookCtrl = {};
+    const mock = createMockExt(hooks);
+    const ctrl = createBackgroundController(mock.api, async (input, init) =>
+      sync && String(input).endsWith('/api/sync') ? sync() : base(input, init),
+    );
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    const saved = structuredClone(mock.localData.get('syncCache'));
+
+    const expectNote = async (message: string) => {
+      const { state } = await ctrl.handleMessage({ type: 'sync' });
+      assert.deepEqual(state?.serverNote, { kind: 'problem', message });
+      assert.equal(state?.screen, 'unlocked');
+      assert.equal(state?.items.length, 1);
+      assert.deepEqual(mock.localData.get('syncCache'), saved);
+    };
+    sync = () => new Response(null, { status: 308, headers: { Location: 'https://other.example.test' } });
+    await expectNote('That address redirects somewhere else. Enter your server’s final address.');
+    sync = () => new Response(new Uint8Array(65 * 1024 * 1024));
+    await expectNote('The server sent more data than expected, so notchkey stopped.');
+    sync = null;
+    hooks.onLocalSet = (items) => {
+      if ('syncCache' in items) throw new Error('QuotaExceededError');
+    };
+    await expectNote('Something went wrong while syncing. Try again.');
   });
 });

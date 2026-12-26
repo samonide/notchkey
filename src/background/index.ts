@@ -19,6 +19,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!req || typeof req !== 'object' || typeof req.type !== 'string') {
     return false;
   }
-  void controller.handleMessage(req).then(sendResponse);
+  // Always answer: the popup treats an empty reply as interrupted and checks the real state.
+  void controller.handleMessage(req).then(sendResponse, () => sendResponse(undefined));
   return true;
 });

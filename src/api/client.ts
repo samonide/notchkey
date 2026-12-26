@@ -2,10 +2,30 @@ import { bytesToBase64, utf8ToBytes } from '../crypto/bytes.js';
 import { validateKdfParams } from '../crypto/kdf.js';
 import type { KdfParams } from '../types/vault.js';
 
-const CLIENT_VERSION = '2026.6.0';
+// The lowest version Vaultwarden 1.38.0 accepts for V2 accounts. It refuses their sign-in below this.
+const CLIENT_VERSION = '2026.10.1';
 const DEVICE_TYPE = '2'; // Chrome / browser extension
 const DEVICE_NAME = 'notchkey';
 const SCOPE = 'api offline_access';
+
+interface Limits {
+  /** For the whole reply */
+  totalMs: number;
+  /** Without any data. Starts again with every piece that arrives */
+  silenceMs?: number;
+  maxBytes: number;
+}
+
+const MIB = 1024 * 1024;
+// Waiting without an answer stays under 30 s: Chrome stops a background part whose fetch has no
+// answer by then, and Firefox stops an idle one.
+// Prelogin and token refresh are small lookups on the server.
+const QUICK: Limits = { totalMs: 15_000, maxBytes: MIB };
+// Sign-in can wait on the server's mail (Vaultwarden gives that 15 s).
+const SIGN_IN: Limits = { totalMs: 25_000, maxBytes: MIB };
+// A big vault takes time to build and send. Chrome ends any single task after 5 minutes, and an
+// unlock can spend about a minute on other requests first, so 4 minutes leaves room for the message.
+const SYNC: Limits = { totalMs: 240_000, silenceMs: 25_000, maxBytes: 64 * MIB };
 
 export class NetworkError extends Error {
   override readonly name = 'NetworkError';
@@ -15,9 +35,18 @@ export class AuthError extends Error {
   override readonly name = 'AuthError';
 }
 
+/** The credentials were right, but the server turned this account off. */
+export class AccountDisabledError extends AuthError {}
+
 export class ServerError extends Error {
   override readonly name = 'ServerError';
 }
+
+/** The server points somewhere else. Following it could hand the login hash or a token to another host. */
+export class RedirectedError extends ServerError {}
+
+/** The server answered and refused this sign-in, for a reason other than wrong credentials. */
+export class RefusedError extends ServerError {}
 
 export class SessionEndedError extends Error {
   override readonly name = 'SessionEndedError';
@@ -80,15 +109,86 @@ function parseKdfResponse(data: Record<string, unknown>): KdfParams {
   return validateKdfParams({ kdf, iterations, memory, parallelism });
 }
 
+// Reads the whole reply here, so the time limit also covers a server that stops halfway.
 async function safeFetch(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
+  limit: Limits,
+  onData?: () => void,
 ): Promise<Response> {
+  const abort = new AbortController();
+  let finished = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>> | undefined;
+  let silence: ReturnType<typeof setTimeout> | undefined;
+  let stop: (err: Error) => void = () => {};
+  const stopped = new Promise<never>((_, reject) => {
+    stop = (err) => {
+      reject(err);
+      abort.abort();
+    };
+  });
+  const noAnswer = () =>
+    stop(new NetworkError('No answer in time. Check the address, or your VPN.'));
+  const waitForData = () => {
+    clearTimeout(silence);
+    if (limit.silenceMs) silence = setTimeout(noAnswer, limit.silenceMs);
+  };
+
+  const load = async (): Promise<Response> => {
+    const res = await fetchImpl(url, {
+      ...init,
+      signal: abort.signal,
+      redirect: 'manual',
+      cache: 'no-store', // Chrome would keep a permanent redirect even after the server is fixed
+    });
+    // Browsers hide the status and target of a redirect they were told not to follow
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      throw new RedirectedError(
+        'That address redirects somewhere else. Enter your server’s final address.',
+      );
+    }
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let size = 0;
+    reader = res.body?.getReader();
+    // A piece can still arrive after a limit ended the request, so check before going on
+    while (reader && !finished) {
+      waitForData();
+      onData?.();
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit.maxBytes) {
+        const err = new ServerError('The server sent more data than expected, so notchkey stopped.');
+        stop(err);
+        throw err;
+      }
+      chunks.push(value);
+    }
+    return new Response(chunks.length > 0 ? new Blob(chunks) : null, {
+      status: res.status,
+      headers: res.headers,
+    });
+  };
+
+  waitForData();
+  // With a silence limit, running out of total time means data was still arriving
+  const total = setTimeout(
+    limit.silenceMs
+      ? () => stop(new ServerError('Your vault took too long to download. Try again.'))
+      : noAnswer,
+    limit.totalMs,
+  );
   try {
-    return await fetchImpl(url, init);
-  } catch {
+    return await Promise.race([load(), stopped]);
+  } catch (err) {
+    if (err instanceof NetworkError || err instanceof ServerError) throw err;
     throw new NetworkError('No answer. Check the address, or your VPN.');
+  } finally {
+    finished = true;
+    void reader?.cancel().catch(() => {});
+    clearTimeout(silence);
+    clearTimeout(total);
   }
 }
 
@@ -135,14 +235,14 @@ export async function fetchPrelogin(
     method: 'POST',
     headers,
     body,
-  });
+  }, QUICK);
 
   if (res.status === 404 || res.status === 405) {
     res = await safeFetch(fetchImpl, `${serverUrl}/identity/accounts/prelogin`, {
       method: 'POST',
       headers,
       body,
-    });
+    }, QUICK);
   }
 
   if (!res.ok) {
@@ -191,7 +291,7 @@ export async function requestPasswordToken(
       'Auth-Email': bytesToBase64(utf8ToBytes(normalizedEmail)),
     },
     body: form.toString(),
-  });
+  }, SIGN_IN);
 
   // Check 429 / 5xx before JSON parsing so reverse-proxy rate-limit or error pages
   // report the true server condition instead of looking offline.
@@ -208,8 +308,22 @@ export async function requestPasswordToken(
       throw new TwoFactorRequiredError(providersRaw.map(String));
     }
     const detail = extractServerErrorText(data);
-    if (/disabled|locked|not\s+enabled|account\s+is\s+not/i.test(detail)) {
-      throw new AuthError('This account is disabled. Contact whoever runs your server.');
+    const code = typeof data.error === 'string' ? data.error : '';
+    if (code === 'invalid_client_version' || code === 'version_header_missing') {
+      throw new RefusedError(
+        'This server needs a newer version of notchkey. Update notchkey, then try again.',
+      );
+    }
+    if (/\bsso\b|single sign-on/i.test(detail)) {
+      throw new RefusedError(
+        'This server only allows single sign-on (SSO), which notchkey doesn’t support yet.',
+      );
+    }
+    if (/verify your email|email.*not.*verified/i.test(detail)) {
+      throw new RefusedError('Verify your email address with your server first, then try again.');
+    }
+    if (/\b(user|account) (has been|is) (disabled|locked)/i.test(detail)) {
+      throw new AccountDisabledError('This account is disabled. Contact whoever runs your server.');
     }
     if (
       opts.twoFactorCode &&
@@ -217,12 +331,11 @@ export async function requestPasswordToken(
     ) {
       throw new AuthError('That code did not work. Try the current 6-digit code.');
     }
-    if (res.status === 400 || res.status === 401) {
-      if (detail) {
-        throw new AuthError('Email or master password is wrong.');
-      }
+    if (/(username|email) or (master )?password is (incorrect|invalid|wrong)/i.test(detail)) {
+      throw new AuthError('Email or master password is wrong.');
     }
-    throw new ServerError('Sign-in was refused by the server.');
+    // Never blame the password for a refusal we don't recognise.
+    throw new RefusedError('The server refused the sign-in. Contact whoever runs your server.');
   }
 
   const accessToken = String(data.access_token ?? '');
@@ -268,7 +381,7 @@ export async function refreshAccessToken(
       'Bitwarden-Client-Version': CLIENT_VERSION,
     },
     body: form.toString(),
-  });
+  }, QUICK);
 
   if (!res.ok && res.status !== 400 && res.status !== 401) {
     throwForHttpStatus(res.status);
@@ -297,6 +410,7 @@ export async function fetchSync(
   serverUrl: string,
   accessToken: string,
   fetchImpl: typeof fetch = fetch,
+  onData?: () => void,
 ): Promise<SyncResponse> {
   const res = await safeFetch(fetchImpl, `${serverUrl}/api/sync`, {
     method: 'GET',
@@ -304,7 +418,7 @@ export async function fetchSync(
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/json',
     },
-  });
+  }, SYNC, onData);
 
   if (res.status === 401) {
     throw new SessionEndedError('Access token expired');

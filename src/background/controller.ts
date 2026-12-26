@@ -964,7 +964,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           err instanceof Error
             ? err.message
             : 'Could not unlock the vault due to an unexpected error.',
-        errorCode: 'network',
+        ...(!(err instanceof SaveError) && { errorCode: 'network' }),
       };
     }
   }

@@ -340,11 +340,18 @@ export function createBackgroundController(
   // Must only be called inside enqueueWrite!
   async function lockWithReasonInQueue(reason: LockReason): Promise<void> {
     const kept = await readUnsaved(); // Now in memory, so clearing the session does not lose it
+    const diskReason = await ext.storage.local
+      .get(LOCAL_LOCK_REASON)
+      .then((r) => (r[LOCAL_LOCK_REASON] as LockReason | undefined) ?? null)
+      .catch(() => null);
+    const existing = kept?.lockReason ?? diskReason;
+    // P1-3: never overwrite a known disabled reason with manual, timeout, or session_ended.
+    const nextReason = existing?.kind === 'disabled' ? existing : reason;
     // Clear session key FIRST so if background dies mid-lock, vault is already locked.
     await clearSessionRaw();
     await saveOrRemember({
       epoch: (await readEpochRaw()) + 1,
-      lockReason: reason,
+      lockReason: nextReason,
       signingOut: kept?.signingOut,
     });
   }
@@ -901,8 +908,11 @@ export function createBackgroundController(
               needsServerAuth = true;
               freshEncryptedRefreshToken = null;
             } else if (err instanceof AccountDisabledError) {
-              await enqueueWrite(() => lockWithReasonInQueue({ kind: 'disabled', at: Date.now() }));
-              return { ok: false, error: err.message };
+              const snap = await enqueueWrite(async () => {
+                await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+                return buildSnapshotInQueue();
+              });
+              return { ok: false, error: err.message, state: snap };
             } else if (err instanceof ServerError) {
               serverNote = noteFor(err);
               lastSyncOffline = false;
@@ -987,8 +997,11 @@ export function createBackgroundController(
           }
           if (err instanceof AccountDisabledError) {
             // Stays shut on purpose, even though the cached vault would open.
-            await enqueueWrite(() => lockWithReasonInQueue({ kind: 'disabled', at: Date.now() }));
-            return { ok: false, error: err.message };
+            const snap = await enqueueWrite(async () => {
+              await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+              return buildSnapshotInQueue();
+            });
+            return { ok: false, error: err.message, state: snap };
           }
           if (err instanceof AuthError) {
             const msg = req.twoFactorCode ? err.message : 'That password didn’t open the vault.';
@@ -1075,6 +1088,8 @@ export function createBackgroundController(
         } catch (err) {
           if (!(err instanceof SaveError)) throw err;
           // Full disk must not lock the user out of their saved vault: open from memory with the disk note.
+          // P3-2: still try removing any stale lockReason (such as an old disabled reason) best-effort.
+          await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
           await saveOrRemember({ epoch: nextEpoch });
           serverNote = noteFor(err);
         }
@@ -1157,6 +1172,10 @@ export function createBackgroundController(
               } else if (err instanceof SessionEndedError) {
                 lastSyncOffline = false;
                 await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+                // P2-2: strip dead refresh token best-effort after locking.
+                await saveLocal({
+                  [LOCAL_ACCOUNT]: { ...cur.account, encryptedRefreshToken: null },
+                }).catch(() => {});
                 changed = true;
               } else if (err instanceof ServerError) {
                 lastSyncOffline = false;
@@ -1170,7 +1189,7 @@ export function createBackgroundController(
             });
             if (changed) notifyStateChanged();
           },
-        );
+        ).catch(() => {});
       } else if (accessToken) {
         const syncStatus = await performSync(
           committed.updatedAccount,

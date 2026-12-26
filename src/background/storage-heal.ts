@@ -163,6 +163,7 @@ async function writeText(
 export function createStorageHealer(ext: WebExtApi): StorageHealer {
   const enabled = isChromeOpfsAvailable(ext);
   let damaged = false;
+  let damagedThisSession = false;
   let backupChecked = false;
   let healthChecked = false;
 
@@ -182,6 +183,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
 
   async function markDamaged(): Promise<void> {
     damaged = true;
+    damagedThisSession = true;
     try {
       const root = await navigator.storage.getDirectory();
       await removeOpfsFileChecked(root, OPFS_CLEAN_FILE);
@@ -358,6 +360,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     deviceId: string | null;
   }): Promise<boolean> {
     if (!damaged) return true;
+    // Once Chrome refuses a storage.local write in this session, it keeps refusing until
+    // restart. Skip creating an OPFS backup on a potentially 0-byte disk; heal after restart.
+    if (damagedThisSession) return false;
     let root: FileSystemDirectoryHandle;
     try {
       root = await navigator.storage.getDirectory();

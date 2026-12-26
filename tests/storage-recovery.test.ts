@@ -400,14 +400,15 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       assert.equal(failed.ok, false);
       assert.equal(opfs.files.has('nk-clean'), false, 'nk-clean must be removed after write error');
 
-      // Space freed; next write heals first (clear + restore), THEN writes new theme
+      // Space freed and browser restarted; next write heals first (clear + restore), THEN writes new theme
       mock.hooks.onLocalSet = undefined;
+      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
       const events: string[] = [];
       mock.hooks.onLocalClear = () => { events.push('clear'); };
       mock.hooks.onLocalSet = (items) => {
         if (LOCAL_PREFS in items) events.push(`prefs:${(items[LOCAL_PREFS] as { theme: string | null }).theme}`);
       };
-      const healed = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      const healed = await ctrl2.handleMessage({ type: 'setTheme', theme: 'dark' });
       assert.equal(healed.ok, true);
       assert.equal(events[0], 'clear', 'clear must happen before new state write');
       assert.equal(events[events.length - 1], 'prefs:dark', 'new theme must be written after heal');
@@ -443,7 +444,8 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       mock.hooks.onLocalSet = () => { throw new Error('FILE_ERROR_NO_SPACE'); };
       await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
       mock.hooks.onLocalSet = undefined;
-      const res = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+      const res = await ctrl2.handleMessage({ type: 'setTheme', theme: 'dark' });
       assert.equal(res.ok, false, 'heal must fail if nk-backup.json could not be deleted');
       assert.equal(opfs.files.has('nk-backup.json'), true);
     });
@@ -464,6 +466,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       });
       mock.hooks.onLocalSet = () => { throw new Error('FILE_ERROR_NO_SPACE'); };
       await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
       // Corrupt one value during restore write (same keys and length!)
       mock.hooks.onLocalSet = (items) => {
         if (LOCAL_ACCOUNT in items) {
@@ -477,7 +480,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
           (items[LOCAL_ACCOUNT] as StoredAccount).email = 'tampr@example.test';
         }
       };
-      const res = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      const res = await ctrl2.handleMessage({ type: 'setTheme', theme: 'dark' });
       assert.equal(res.ok, false, 'restore verification must fail on altered value content');
       assert.equal(opfs.files.has('nk-backup.json'), true, 'keep backup when verify fails');
     });
@@ -692,13 +695,13 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       mock.hooks.onLocalSet = () => { throw new Error('FILE_ERROR_NO_SPACE'); };
       await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
       mock.hooks.onLocalSet = undefined;
-
-      const healingWrite = ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+      const healingWrite = ctrl2.handleMessage({ type: 'setTheme', theme: 'dark' });
       try {
         await startedP;
         assert.equal(mock.sessionData.has('userKeyB64'), true);
 
-        const lockPromise = ctrl.handleMessage({ type: 'lock' });
+        const lockPromise = ctrl2.handleMessage({ type: 'lock' });
         await new Promise((r) => setTimeout(r, 20));
         assert.equal(mock.sessionData.has('userKeyB64'), false, 'lock must clear session key before heal finishes');
 

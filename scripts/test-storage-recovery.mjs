@@ -743,6 +743,7 @@ async function main() {
             return await withBrowser(upgDirH, async ({ session, popup }) => {
               await popup.eval(`chrome.runtime.reload()`).catch(() => {});
               await sleep(1000);
+              await restartSession(session);
               const p = await session.openFreshPopup();
               await p.waitForSelector('#uf', 15000);
               const ver = await p.eval(`chrome.runtime.getManifest().version`);
@@ -776,6 +777,7 @@ async function main() {
             return await withBrowser(upgDirD, async ({ session, popup }) => {
               await popup.eval(`chrome.runtime.reload()`).catch(() => {});
               await sleep(1000);
+              await restartSession(session);
               let p = await session.openFreshPopup();
               await p.waitForSelector('#uf', 15000);
               const ver = await p.eval(`chrome.runtime.getManifest().version`);

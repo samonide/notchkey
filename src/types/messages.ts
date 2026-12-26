@@ -62,7 +62,8 @@ export type BgRequest =
   | { type: 'sync' }
   | { type: 'setStayDuration'; stayDuration: StayDuration }
   | { type: 'setTheme'; theme: ThemeMode }
-  | { type: 'signOut' };
+  | { type: 'signOut' }
+  | { type: 'resetLocal' };
 
 export type BgResponse =
   | { ok: true; state: PopupStateSnapshot }

@@ -2628,7 +2628,7 @@ async function runRecoveryScreenSuite(browserName, launchFn, extCopy) {
   fs.cpSync(extCopy, brokenCopy, { recursive: true });
   const popupJsPath = path.join(brokenCopy, 'popup.js');
   const patch =
-    `(() => { const a = globalThis.browser ?? globalThis.chrome; const o = a.runtime.sendMessage.bind(a.runtime); let n = 2; a.runtime.sendMessage = (m) => (m?.type === 'getState' && n-- > 0 ? Promise.resolve(undefined) : o(m)); })();\n`;
+    `(() => { const a = globalThis.browser ?? globalThis.chrome; const o = a.runtime.sendMessage.bind(a.runtime); let n = 4; a.runtime.sendMessage = (m) => (m?.type === 'getState' && n-- > 0 ? Promise.resolve(undefined) : o(m)); })();\n`;
   fs.writeFileSync(popupJsPath, patch + fs.readFileSync(popupJsPath, 'utf8'));
 
   const inst = await launchFn(brokenCopy);

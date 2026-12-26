@@ -12,7 +12,7 @@ import {
 
 const SERVER = 'https://vault.example.test';
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
-const TOO_SLOW = 'The server didn’t answer in time. Check the address, or your VPN.';
+const TOO_SLOW = 'No answer in time. Check the address, or your VPN.';
 
 const signIn = (fetchImpl: typeof fetch, twoFactorCode?: string) =>
   requestPasswordToken(

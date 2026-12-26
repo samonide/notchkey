@@ -1019,11 +1019,38 @@ describe('The note on an open cached vault gives the true reason', () => {
     assert.equal(mock.sessionData.size, 0);
   });
 
-  it('a disabled account still does not open, and says why', async () => {
+  it('needsSignIn: on while only the master password can bring sync back, off after signing in', async () => {
     const { server, ctrl, unlock } = await endedSession();
+    server.down = true;
+    const open = await ctrl.handleMessage(unlock);
+    assert.equal(open.state?.screen, 'unlocked');
+    assert.equal(open.state?.needsSignIn, true);
+
+    // The server is back, but there is nothing left to sync with
+    server.down = false;
+    assert.equal((await ctrl.handleMessage({ type: 'sync' })).state?.needsSignIn, true);
+
+    // Signing in again while the server is down once more must still open the cached vault
+    server.down = true;
+    assert.equal((await ctrl.handleMessage({ type: 'lock' })).state?.needsSignIn, false);
+    const still = await ctrl.handleMessage(unlock);
+    assert.equal(still.state?.screen, 'unlocked');
+    assert.equal(still.state?.items.length, 1);
+
+    server.down = false;
+    await ctrl.handleMessage({ type: 'lock' });
+    const back = await ctrl.handleMessage(unlock);
+    assert.equal(back.state?.needsSignIn, false);
+    assert.equal(back.state?.serverNote, null);
+  });
+
+  it('a disabled account still does not open, and says why', async () => {
+    const { server, mock, ctrl, unlock } = await endedSession();
     server.signIn = () => refused('This user has been disabled');
     const res = await ctrl.handleMessage(unlock);
     assert.equal(res.ok, false);
     assert.equal(!res.ok && res.error, 'This account is disabled. Contact whoever runs your server.');
+    assert.notEqual(!res.ok && res.errorCode, 'auth', 'the password was right, so do not blame it');
+    assert.equal(mock.sessionData.size, 0);
   });
 });

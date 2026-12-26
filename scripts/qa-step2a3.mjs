@@ -1326,19 +1326,36 @@ async function run() {
         password: 'QaS5b-Master-Password-2026!',
         items: basicItems('S5b'),
       });
+      const s5cAcct = await createOneAccount(app, {
+        email: `qa.s5c.${tag}@example.test`,
+        password: 'QaS5c-Master-Password-2026!',
+        items: basicItems('S5c'),
+      });
+      const s5dAcct = await createOneAccount(app, {
+        email: `qa.s5d.${tag}@example.test`,
+        password: 'QaS5d-Master-Password-2026!',
+        items: basicItems('S5d'),
+      });
+      const s5eAcct = await createOneAccount(app, {
+        email: `qa.s5e.${tag}@example.test`,
+        password: 'QaS5e-Master-Password-2026!',
+        items: basicItems('S5e'),
+      });
+      const s5fAcct = await createOneAccount(app, {
+        email: `qa.s5f.${tag}@example.test`,
+        password: 'QaS5f-Master-Password-2026!',
+        items: basicItems('S5f'),
+      });
 
       const verifyDisabledStaysShutAndReenable = async (session, popup, acct, label) => {
         // Offline stays shut (key never set; honest offline message or disabled message)
         proxy.setConfig({ offline: true });
         await popup.fill('#mp', acct.password);
         await popup.click('#uf button[type=submit]');
-        const sawErr = await waitUntil(async () => {
-          const t = await bodyText(popup);
-          return t.includes(DISABLED_TEXT) || t.includes('Can’t check that password while offline');
-        }, 15000, 150);
+        const sawErr = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
         const offText = await bodyText(popup);
         const offSt = (await getState(popup))?.state;
-        expect(sawErr && offSt?.screen === 'locked', `${label}: did not stay shut offline; body="${offText.slice(0, 200)}"`);
+        expect(sawErr && offSt?.screen === 'locked', `${label}: expected disabled message offline; body="${offText.slice(0, 200)}"`);
         expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, `${label}: key leaked offline`);
         process.stdout.write(`[INFO] ${label} offlineMsg="${offText.slice(0, 200)}"\n`);
 
@@ -1405,6 +1422,155 @@ async function run() {
           return `Held open ${res.uiListMs}ms -> locked ("${firstReason}") -> disabled stayed shut offline & restart -> re-enable opened`;
         }, { useSmallDisk: false });
       }, 180000);
+
+      // (a) Two popups open, first locks as disabled, click Lock in second, server unreachable -> stays shut; also after timeout & restart
+      await check('s5c-disabled-survives-lock-timeout-restart', 'Two popups: disabled survives manual Lock in 2nd tab, offline retry, timeout, and restart', async () => {
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, s5cAcct, '4h');
+          const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
+          await tabB.waitForSelector('#list', 10000);
+          await adminUser(VW_URL, s5cAcct.email, 'disable');
+
+          // First popup locks via sync seeing disabled
+          await tabA.click('.foot [data-act=sync]');
+          const aLocked = await waitUntil(async () => (await getState(tabA))?.state?.screen === 'locked', 15000, 150);
+          expect(aLocked, 'Tab A did not lock on disabled account');
+          const st1 = (await getState(tabA))?.state;
+          expect(st1?.lockReason?.kind === 'disabled', `Expected disabled lockReason after sync, got ${JSON.stringify(st1?.lockReason)}`);
+
+          // Click Lock in second tab (before it refreshes UI)
+          const bHasLock = await tabB.eval(`Boolean(document.querySelector('.foot [data-act=lock]'))`);
+          if (bHasLock) await tabB.click('.foot [data-act=lock]');
+          const stAfterLock = (await getState(tabA))?.state;
+          expect(stAfterLock?.lockReason?.kind === 'disabled', `Manual Lock in 2nd tab overwrote disabled reason! got ${JSON.stringify(stAfterLock?.lockReason)}`);
+
+          // Server unreachable: vault must stay shut
+          proxy.setConfig({ offline: true });
+          const pA = await session.openFreshPopup();
+          await pA.waitForSelector('#uf', 10000);
+          await pA.fill('#mp', s5cAcct.password);
+          await pA.click('#uf button[type=submit]');
+          await sleep(800);
+          const offSt = (await getState(pA))?.state;
+          expect(offSt?.screen === 'locked' && offSt?.lockReason?.kind === 'disabled', `Offline retry opened or lost disabled reason! ${JSON.stringify(offSt?.lockReason)}`);
+          expect(!(await getSession(pA, ['userKeyB64'])).userKeyB64, 'Session key set while disabled offline');
+
+          // Timeout lock attempt must not overwrite disabled reason
+          await pA.eval(`(async () => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            await api.storage.session.set({ lockAt: Date.now() - 1000 });
+            await api.alarms.create('notchkey-autolock', { when: Date.now() + 50 });
+          })()`);
+          await sleep(600);
+          const afterTimeout = (await getState(pA))?.state;
+          expect(afterTimeout?.lockReason?.kind === 'disabled', `Timeout overwrote disabled reason! got ${JSON.stringify(afterTimeout?.lockReason)}`);
+
+          // Restart stays shut as disabled
+          await session.restart();
+          const rp = await session.openFreshPopup();
+          await rp.waitForSelector('#uf', 15000);
+          const restartSt = (await getState(rp))?.state;
+          expect(restartSt?.lockReason?.kind === 'disabled', `Restart lost disabled reason! got ${JSON.stringify(restartSt?.lockReason)}`);
+          return `Disabled survived 2nd-tab Lock (bHadLock=${bHasLock}), offline retry, timeout, and restart`;
+        }, { useSmallDisk: false });
+      }, 180000);
+
+      // (b1) Normal disk: disabled -> re-enable -> opens -> manual Lock -> manual reason -> opens offline
+      await check('s5d-disabled-reenable-manual-offline', 'Normal disk: disabled then re-enabled opens, manual Lock shows manual reason, opens offline again', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, proxy.url, s5dAcct, '4h');
+          await lockViaUi(popup);
+          await adminUser(VW_URL, s5dAcct.email, 'disable');
+          await popup.fill('#mp', s5dAcct.password);
+          await popup.click('#uf button[type=submit]');
+          const sawDis = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
+          expect(sawDis, 'Did not hit disabled state first');
+
+          await adminUser(VW_URL, s5dAcct.email, 'enable');
+          await popup.fill('#mp', s5dAcct.password);
+          await popup.click('#uf button[type=submit]');
+          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 20000, 150);
+          expect(opened, 'Re-enabled account did not open');
+
+          await lockViaUi(popup);
+          const stLocked = (await getState(popup))?.state;
+          const reason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          expect(stLocked?.lockReason?.kind === 'manual', `Expected manual reason after re-enable + Lock, got ${JSON.stringify(stLocked?.lockReason)} ("${reason}")`);
+
+          proxy.setConfig({ offline: true });
+          await popup.fill('#mp', s5dAcct.password);
+          await popup.click('#uf button[type=submit]');
+          const offOpen = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
+          expect(offOpen, `Re-enabled working account did not open offline! body="${(await bodyText(popup)).slice(0, 200)}"`);
+          return `Manual reason ("${reason}") restored and opened offline cleanly`;
+        }, { useSmallDisk: false });
+      }, 180000);
+
+      // (b2) Full disk: disabled -> re-enable -> opens on full disk -> manual Lock -> free space -> restart
+      await check('s5e-disabled-reenable-full-disk', 'Full disk: disabled then re-enabled opens, manual Lock must not bring disabled back (nor after free + restart)', async () => {
+        return await withFreshBrowser(async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, s5eAcct, '4h');
+          await lockViaUi(popup);
+          await adminUser(VW_URL, s5eAcct.email, 'disable');
+          await popup.fill('#mp', s5eAcct.password);
+          await popup.click('#uf button[type=submit]');
+          const sawDis = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
+          expect(sawDis, 'Did not hit disabled state first');
+
+          // Re-enable, fill disk, unlock working account from full disk
+          await adminUser(VW_URL, s5eAcct.email, 'enable');
+          await fillUntilBrowserRefuses(popup);
+          topUpSmallDisk();
+          await popup.fill('#mp', s5eAcct.password);
+          await popup.click('#uf button[type=submit]');
+          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 20000, 150);
+          expect(opened, `Re-enabled account did not open on full disk; body="${(await bodyText(popup)).slice(0, 220)}"`);
+
+          await lockViaUi(popup);
+          const fullReason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          const fullSt = (await getState(popup))?.state;
+          process.stdout.write(`[INFO] s5e afterFullDiskManualLock: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"\n`);
+
+          // Free space and restart; check whether disabled comes back for a working account
+          freeSmallDisk();
+          await session.restart();
+          const rp = await session.openFreshPopup();
+          await rp.waitForSelector('#uf', 15000);
+          const restartReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          const restartSt = (await getState(rp))?.state;
+          process.stdout.write(`[INFO] s5e afterFreeRestart: kind=${restartSt?.lockReason?.kind} reason="${restartReason}"\n`);
+
+          expect(fullSt?.lockReason?.kind === 'manual', `BUG: disabled came back after full-disk manual Lock! kind=${fullSt?.lockReason?.kind} reason="${fullReason}" (afterFreeRestart kind=${restartSt?.lockReason?.kind})`);
+          expect(restartSt?.lockReason?.kind !== 'disabled', `BUG: disabled persisted after free space + restart! kind=${restartSt?.lockReason?.kind} reason="${restartReason}"`);
+          return `Full-disk manual lock=${fullSt?.lockReason?.kind}; after free+restart=${restartSt?.lockReason?.kind}`;
+        });
+      }, 180000);
+
+      // (d) Refusal like "Password login is disabled for this account" must NOT be treated as disabled account
+      await check('s5f-non-account-disabled-refusal', 'Refusal "Password login is disabled for this account" is NOT treated as disabled account', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, proxy.url, s5fAcct, '4h');
+          await lockViaUi(popup);
+          await adminUser(VW_URL, s5fAcct.email, 'deauth');
+          proxy.setConfig({
+            tokenRefusal: {
+              status: 400,
+              body: {
+                error: 'invalid_grant',
+                error_description: 'Password login is disabled for this account.',
+              },
+            },
+          });
+          await popup.fill('#mp', s5fAcct.password);
+          await popup.click('#uf button[type=submit]');
+          await sleep(1200);
+          const st = (await getState(popup))?.state;
+          const text = await bodyText(popup);
+          expect(st?.lockReason?.kind !== 'disabled', `Misclassified password-login refusal as disabled account! reason=${JSON.stringify(st?.lockReason)}`);
+          expect(!text.includes(DISABLED_TEXT), `Showed disabled-account text for password-login refusal! text="${text.slice(0, 220)}"`);
+          return `Not treated as disabled account (kind=${st?.lockReason?.kind || 'none'})`;
+        }, { useSmallDisk: false });
+      });
     }
 
     // -----------------------------------------------------------------------
@@ -1508,6 +1674,55 @@ async function run() {
           const locked = await waitUntil(async () => await popup.eval(`Boolean(document.querySelector('#uf'))`), 12000, 150);
           expect(locked, 'Late ended answer did not lock from Settings');
           return 'Locked cleanly out of Settings on late ended answer';
+        }, { useSmallDisk: false });
+      });
+
+      // (c) Late good answer while scrolled & footer button has keyboard focus -> BOTH scrollTop and focus kept
+      const s7dItems = Array.from({ length: 24 }, (_, i) => ({
+        name: `ScrollItem ${String(i + 1).padStart(2, '0')}`,
+        username: `s7d.${i + 1}@example.test`,
+        password: `Pw-S7d-${i + 1}!`,
+        uri: `https://s7d-${i + 1}.example.test`,
+      }));
+      const s7dAcct = await createOneAccount(app, {
+        email: `qa.s7d.${tag}@example.test`,
+        password: 'QaS7d-Master-Password-2026!',
+        items: s7dItems,
+      });
+      await check('s7d-late-good-scroll-and-focus', 'Late good answer while list scrolled & footer button focused keeps both scrollTop and focus', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await connectViaUi(popup, proxy.url, s7dAcct, '4h');
+          await lockViaUi(popup);
+          // Add 25th item on server so late refresh truly re-renders #list
+          await postCipher(app, s7dAcct.accessToken, s7dAcct.userKey, {
+            name: 'ScrollItem 25 Late',
+            username: 's7d.25@example.test',
+            password: 'Pw-S7d-25!',
+            uri: 'https://s7d-25.example.test',
+          }, false);
+          proxy.setConfig({ delayRefreshMs: 5000 });
+          const res = await unlockAndMeasure(popup, s7dAcct.password, { expectRows: 24, waitMs: 15000 });
+          expect(res.ok, 'Vault did not open during held refresh');
+
+          const setupState = await popup.eval(`(() => {
+            const sc = document.querySelector('#list');
+            sc.scrollTop = 260;
+            const btn = document.querySelector('.foot [data-act=sync]');
+            btn.focus();
+            return { scrollTop: sc.scrollTop, act: document.activeElement?.dataset?.act || '' };
+          })()`);
+          expect(setupState.scrollTop >= 150, `List did not scroll: scrollTop=${setupState.scrollTop}`);
+          expect(setupState.act === 'sync', `Focus did not land on sync button: ${setupState.act}`);
+
+          const updated = await waitUntil(async () => (await popup.eval(`document.querySelectorAll('#list .row').length`)) === 25, 12000, 150);
+          expect(updated, 'Late good answer did not update list to 25 items');
+          const after = await popup.eval(`(() => {
+            const sc = document.querySelector('#list');
+            return { scrollTop: sc ? sc.scrollTop : -1, act: document.activeElement?.dataset?.act || '' };
+          })()`);
+          expect(Math.abs(after.scrollTop - setupState.scrollTop) <= 10, `Scroll position lost on late refresh! before=${setupState.scrollTop} after=${after.scrollTop}`);
+          expect(after.act === 'sync', `Keyboard focus lost on late refresh! before=sync after=${after.act}`);
+          return `List updated 24->25 rows; kept scrollTop (${setupState.scrollTop} -> ${after.scrollTop}) and focus on [data-act=sync]`;
         }, { useSmallDisk: false });
       });
     }

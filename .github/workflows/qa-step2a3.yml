@@ -61,7 +61,7 @@ jobs:
         env:
           VAULTWARDEN_URL: http://127.0.0.1:18080
           SMALL_DISK: /mnt/small
-          QA_LABEL: a8047a8
+          QA_LABEL: f409a56
         run: |
           node scripts/qa-step2a3.mjs \
             --browser ${{ matrix.browser }} \
@@ -72,7 +72,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-2a3-a8047a8-${{ matrix.browser }}-${{ matrix.group }}
+          name: qa-2a3-f409a56-${{ matrix.browser }}-${{ matrix.group }}
           path: qa-evidence/
           retention-days: 7
           if-no-files-found: warn
@@ -131,7 +131,7 @@ jobs:
         env:
           VAULTWARDEN_URL: http://127.0.0.1:18080
           SMALL_DISK: /mnt/small
-          QA_LABEL: a8047a8
+          QA_LABEL: f409a56
         run: |
           node scripts/qa-step2a2-rest.mjs \
             --browser ${{ matrix.browser }} \
@@ -142,7 +142,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-2a3-reg2a2-a8047a8-${{ matrix.browser }}-${{ matrix.group }}
+          name: qa-2a3-reg2a2-f409a56-${{ matrix.browser }}-${{ matrix.group }}
           path: qa-evidence/
           retention-days: 7
           if-no-files-found: warn
@@ -209,7 +209,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-2a3-full-a8047a8-${{ matrix.browser }}-${{ matrix.group }}
+          name: qa-2a3-full-f409a56-${{ matrix.browser }}-${{ matrix.group }}
           path: qa-evidence/
           retention-days: 7
           if-no-files-found: warn
@@ -271,7 +271,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-2a3-slow-a8047a8-${{ matrix.browser }}
+          name: qa-2a3-slow-f409a56-${{ matrix.browser }}
           path: qa-evidence/
           retention-days: 7
           if-no-files-found: warn

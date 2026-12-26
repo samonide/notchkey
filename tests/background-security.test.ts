@@ -1590,3 +1590,213 @@ describe('Two tabs, one open vault', () => {
     }
   });
 });
+
+describe('Dead saved session on unlock', () => {
+  async function lockedWithDeadRefresh(
+    passwordReply: (url: string, body: string) => Response | Promise<Response>,
+    opts?: { refreshReply?: () => Response | Promise<Response> },
+  ) {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    let live = true;
+    const base = makeServerFetch(fx);
+    const seen: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (live) return base(input, init);
+      seen.push(`${url}|${body.includes('refresh_token') ? 'refresh' : body.includes('grant_type=password') ? 'password' : 'other'}`);
+      if (url.includes('/connect/token') && body.includes('refresh_token')) {
+        return opts?.refreshReply
+          ? opts.refreshReply()
+          : new Response(JSON.stringify({ error: 'invalid_grant' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+      }
+      if (url.includes('/connect/token') && body.includes('grant_type=password')) {
+        return passwordReply(url, body);
+      }
+      return base(input, init);
+    };
+    const ctrl = createBackgroundController(mock.api, fetchImpl);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    live = false;
+    return { fx, mock, ctrl, seen, base };
+  }
+
+  it('opens and syncs on the first password entry when the refresh token is dead', async () => {
+    let sawOpenDuringPasswordAuth = false;
+    const { fx, mock, ctrl, seen, base } = await lockedWithDeadRefresh(async (url, body) => {
+      if (mock.sessionData.has('userKeyB64')) sawOpenDuringPasswordAuth = true;
+      return base(url, { method: 'POST', body });
+    });
+
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      signInId: 'u-1',
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'unlocked');
+    assert.equal(sawOpenDuringPasswordAuth, false, 'must not open vault before password sign-in answers');
+    assert.equal(seen.filter((s) => s.endsWith('|password')).length, 1);
+  });
+
+  it('asks for two-step code on the first try when the refresh token is dead', async () => {
+    const { fx, mock, ctrl } = await lockedWithDeadRefresh(
+      () =>
+        new Response(
+          JSON.stringify({
+            error: 'invalid_grant',
+            TwoFactorProviders: ['0'],
+            TwoFactorProviders2: { '0': null },
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      signInId: 'u-2fa',
+    });
+
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.errorCode, '2fa_required');
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+  });
+
+  it('keeps the vault shut with the disabled message on the first try', async () => {
+    const { fx, mock, ctrl } = await lockedWithDeadRefresh(
+      () =>
+        new Response(
+          JSON.stringify({
+            error: 'invalid_grant',
+            error_description: 'This user has been disabled.',
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      signInId: 'u-disabled',
+    });
+
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.match(res.error, /disabled/i);
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+  });
+
+  it('opens the saved vault with a refused note on non-disabled server refusals', async () => {
+    const { fx, ctrl } = await lockedWithDeadRefresh(
+      () =>
+        new Response(
+          JSON.stringify({
+            error: 'invalid_grant',
+            error_description: 'SSO login is required.',
+          }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      signInId: 'u-sso',
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'unlocked');
+    assert.equal(res.state?.serverNote?.kind, 'refused');
+    assert.doesNotMatch(res.state?.serverNote?.message ?? '', /Can’t reach/i);
+  });
+
+  it('opens offline without a password sign-in when refresh cannot reach the server', async () => {
+    const { fx, ctrl, seen } = await lockedWithDeadRefresh(
+      () => {
+        throw new Error('should not call password sign-in');
+      },
+      {
+        refreshReply: () => {
+          throw new TypeError('Failed to fetch');
+        },
+      },
+    );
+
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      signInId: 'u-offline',
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'unlocked');
+    assert.equal(res.state?.offline, true);
+    assert.equal(seen.filter((s) => s.endsWith('|password')).length, 0);
+  });
+
+  it('cancels a dead-token unlock cleanly if the user backs out mid-flight', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const { fx, mock, ctrl, base } = await lockedWithDeadRefresh(async (url, body) => {
+      await gate;
+      return base(url, { method: 'POST', body });
+    });
+
+    const pending = ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      signInId: 'u-cancel',
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'u-cancel' });
+    release();
+    await pending;
+
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.screen, 'locked');
+  });
+
+  it('does not claim the browser restarted after an unfinished sign-out', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    const full = () => {
+      throw new Error('QuotaExceededError: storage quota exceeded');
+    };
+    mock.hooks.onLocalSet = mock.hooks.onLocalRemove = mock.hooks.onLocalClear = full;
+    const out = await ctrl.handleMessage({ type: 'signOut' });
+    assert.equal(out.ok, false);
+    assert.equal(out.state?.screen, 'locked');
+    assert.equal(out.state?.lockReason, null);
+    assert.ok(out.state?.signOutNote);
+  });
+});

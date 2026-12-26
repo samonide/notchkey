@@ -417,7 +417,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       // What is in force now. It can be shorter than what could be saved.
       stayDuration: resolved.state === 'unlocked' ? stayDuration : prefs.stayDuration,
       lockAt: resolved.state === 'unlocked' ? session.lockAt : null,
-      lockReason: resolved.lockReason,
+      lockReason: account && signingOut ? null : resolved.lockReason,
       syncedAt: syncCache?.syncedAt ?? null,
       offline: resolved.state === 'unlocked' ? serverNote?.kind === 'offline' : lastSyncOffline,
       serverNote,
@@ -782,10 +782,60 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
 
       // D12: if local unwrap failed (password may have been changed elsewhere), OR if
       // session ended / no refresh token, attempt AT MOST ONE server sign-in with fresh KDF.
-      const needsServerAuth =
+      let needsServerAuth =
         !localMatched || lockReason?.kind === 'session_ended' || !account.encryptedRefreshToken;
 
-      if (needsServerAuth) {
+      // If we have a saved refresh token, check it BEFORE opening the vault. If it is dead,
+      // fall through to a single password sign-in in the same attempt so the user is not asked twice.
+      if (!needsServerAuth && userKey && account.encryptedRefreshToken) {
+        let plainRefreshToken: string | null = null;
+        try {
+          plainRefreshToken = await decryptRefreshToken(
+            account.encryptedRefreshToken,
+            userKey,
+            bindingFor(account),
+          );
+        } catch {
+          plainRefreshToken = null;
+        }
+        if (!plainRefreshToken) {
+          needsServerAuth = true;
+          freshEncryptedRefreshToken = null;
+        } else {
+          try {
+            const refreshed = await refreshAccessToken(
+              { serverUrl: account.serverUrl, refreshToken: plainRefreshToken },
+              fetchImpl,
+            );
+            accessToken = refreshed.accessToken;
+            if (refreshed.refreshToken) {
+              freshEncryptedRefreshToken = await encryptRefreshToken(
+                refreshed.refreshToken,
+                userKey,
+                bindingFor(account),
+              );
+            }
+            lastSyncOffline = false;
+          } catch (err) {
+            if (err instanceof SessionEndedError) {
+              needsServerAuth = true;
+              freshEncryptedRefreshToken = null;
+            } else if (err instanceof AccountDisabledError) {
+              return { ok: false, error: err.message };
+            } else if (err instanceof ServerError) {
+              serverNote = noteFor(err);
+              lastSyncOffline = false;
+            } else if (err instanceof NetworkError) {
+              serverNote = noteFor(err);
+              lastSyncOffline = true;
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+
+      if (needsServerAuth && !isCancelled(req.signInId)) {
         try {
           const incomingKdf = await fetchPrelogin(account.serverUrl, account.email, fetchImpl);
           assertKdfNotWeakened(account.kdf, incomingKdf);
@@ -903,6 +953,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           cur.epoch !== startEpoch ||
           isCancelled(req.signInId) ||
           !cur.account ||
+          cur.signingOut ||
           cur.account.deviceId !== account.deviceId
         ) {
           return { aborted: true as const, snapshot: await buildSnapshotInQueue() };
@@ -937,7 +988,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         return { ok: true, state: committed.snapshot };
       }
 
-      if (accessToken || committed.updatedAccount.encryptedRefreshToken) {
+      if (accessToken) {
         const syncStatus = await performSync(
           committed.updatedAccount,
           userKey,

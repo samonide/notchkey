@@ -12,6 +12,12 @@ export const ARGON2_MAX_MEMORY_MIB = 1024;
 export const ARGON2_MIN_PARALLELISM = 1;
 export const ARGON2_MAX_PARALLELISM = 16;
 
+// Recommended floors for first-time setup (weaker settings pause for confirmation).
+export const PBKDF2_RECOMMENDED_ITERATIONS = 600_000;
+export const ARGON2_RECOMMENDED_ITERATIONS = 3;
+export const ARGON2_RECOMMENDED_MEMORY_MIB = 64;
+export const ARGON2_RECOMMENDED_PARALLELISM = 4;
+
 function requireSafeInt(val: unknown, label: string): number {
   if (typeof val !== 'number' || !Number.isInteger(val)) {
     throw new Error(`Missing or invalid KDF parameter: ${label}`);
@@ -76,6 +82,31 @@ export function assertKdfNotWeakened(saved: KdfParams, incoming: KdfParams): voi
       'Server requested weaker Argon2id settings than saved for this account. Sign-in stopped.',
     );
   }
+}
+
+export function isWeakKdf(params: KdfParams): boolean {
+  if (params.kdf === 0) {
+    return params.iterations < PBKDF2_RECOMMENDED_ITERATIONS;
+  }
+  return (
+    params.iterations < ARGON2_RECOMMENDED_ITERATIONS ||
+    params.memory < ARGON2_RECOMMENDED_MEMORY_MIB
+  );
+}
+
+export function kdfParamsEqual(a: KdfParams, b: KdfParams): boolean {
+  if (a.kdf !== b.kdf) return false;
+  if (a.kdf === 0 && b.kdf === 0) {
+    return a.iterations === b.iterations;
+  }
+  if (a.kdf === 1 && b.kdf === 1) {
+    return (
+      a.iterations === b.iterations &&
+      a.memory === b.memory &&
+      a.parallelism === b.parallelism
+    );
+  }
+  return false;
 }
 
 function normalizeSalt(email: string): Uint8Array {

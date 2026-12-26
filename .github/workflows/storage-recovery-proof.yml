@@ -1,13 +1,6 @@
 name: storage recovery proof
 
 on:
-  push:
-    branches: [fix/chrome-storage-recovery]
-    paths:
-      - .github/workflows/storage-recovery-proof.yml
-      - scripts/test-storage-recovery.mjs
-      - scripts/qa/**
-      - src/**
   pull_request:
     paths:
       - .github/workflows/storage-recovery-proof.yml

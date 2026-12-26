@@ -740,19 +740,20 @@ async function main() {
               await connectViaUi(popup, proxy.url, aUpg);
             }, sharedProfile);
             overwriteExtInPlace(upgDirH, distDir);
-            return await withBrowser(upgDirH, async ({ popup }) => {
-              await popup.waitForSelector('#uf', 15000);
-              const ver = await popup.eval(`chrome.runtime.getManifest().version`);
-              const st = await getState(popup);
-              const keys = await popup.eval(`chrome.storage.local.get(null).then(o => Object.keys(o).sort())`);
-              const files = await listOpfs(popup);
-              const swLen = await popup.eval(`fetch(chrome.runtime.getURL('background.js')).then(r => r.text()).then(t => t.length)`);
-              const hasHealStr = await popup.eval(`fetch(chrome.runtime.getURL('background.js')).then(r => r.text()).then(t => t.includes('nk-clean'))`);
+            return await withBrowser(upgDirH, async ({ session, popup }) => {
+              await popup.eval(`chrome.runtime.reload()`).catch(() => {});
+              await sleep(1000);
+              const p = await session.openFreshPopup();
+              await p.waitForSelector('#uf', 15000);
+              const ver = await p.eval(`chrome.runtime.getManifest().version`);
+              const st = await getState(p);
+              const keys = await p.eval(`chrome.storage.local.get(null).then(o => Object.keys(o).sort())`);
+              const files = await listOpfs(p);
               proxy.setConfig({ offline: true });
-              await submitUnlock(popup, aUpg.password);
-              const ok = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
-              expect(ok && files.includes('nk-clean'), `healthy upgrade failed: ok=${ok} ver=${ver} swLen=${swLen} hasHeal=${hasHealStr} keys=${keys} files=${files} err=${st?.error}`);
-              return { openedOffline: ok, ver, swLen, hasHealStr, opfsFiles: files };
+              await submitUnlock(p, aUpg.password);
+              const ok = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+              expect(ok && files.includes('nk-clean'), `healthy upgrade failed: ok=${ok} ver=${ver} keys=${keys} files=${files} err=${st?.error}`);
+              return { openedOffline: ok, ver, opfsFiles: files };
             }, sharedProfile);
           });
         } finally {
@@ -773,14 +774,17 @@ async function main() {
             overwriteExtInPlace(upgDirD, distDir);
             // Upgrade to HEAD: R1 writes storageGen+1 to both local (lost) and OPFS (kept); R2 detects & heals!
             return await withBrowser(upgDirD, async ({ session, popup }) => {
-              await popup.waitForSelector('#uf', 15000);
-              const ver = await popup.eval(`chrome.runtime.getManifest().version`);
-              const r1Files = await listOpfs(popup);
-              const r1 = await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
-              const r1Keys = await popup.eval(`chrome.storage.local.get(null).then(o => ({ keys: Object.keys(o).sort(), gen: o.storageGen, theme: o.prefs?.theme }))`);
-              const r1Opfs = await listOpfs(popup);
-              await restartSession(session);
+              await popup.eval(`chrome.runtime.reload()`).catch(() => {});
+              await sleep(1000);
               let p = await session.openFreshPopup();
+              await p.waitForSelector('#uf', 15000);
+              const ver = await p.eval(`chrome.runtime.getManifest().version`);
+              const r1Files = await listOpfs(p);
+              const r1 = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+              const r1Keys = await p.eval(`chrome.storage.local.get(null).then(o => ({ keys: Object.keys(o).sort(), gen: o.storageGen, theme: o.prefs?.theme }))`);
+              const r1Opfs = await listOpfs(p);
+              await restartSession(session);
+              p = await session.openFreshPopup();
               await p.waitForSelector('#uf', 15000);
               const r2Opfs = await listOpfs(p);
               const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);

@@ -1,0 +1,84 @@
+name: qa storage recovery proto
+
+on:
+  push:
+    branches: [spike/chrome-storage-recovery]
+    paths:
+      - .github/workflows/qa-notchkey-recovery-probe.yml
+      - scripts/qa-notchkey-recovery-probe.mjs
+      - src/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-notchkey-recovery-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proto:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install & build
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+      - name: Start throwaway Vaultwarden 1.38.0
+        run: |
+          docker run -d --name vw-qa \
+            -p 18080:80 \
+            -v vw-qa-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-qa || true
+          exit 1
+      - name: Mount small 300 MB tmpfs at /mnt/small
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run notchkey recovery prototype probe (${{ matrix.mode }})
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+          SMALL_DISK: /mnt/small
+        run: |
+          node scripts/qa-notchkey-recovery-probe.mjs \
+            --mode ${{ matrix.mode }} \
+            --report qa-evidence/proto-${{ matrix.mode }}.json
+      - name: Upload probe report (JSON summary only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-notchkey-recovery-${{ matrix.mode }}
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden
+        if: always()
+        run: |
+          docker rm -fv vw-qa || true
+          docker volume rm -f vw-qa-data || true

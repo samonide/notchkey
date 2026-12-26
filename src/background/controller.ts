@@ -40,8 +40,10 @@ import {
   LOCAL_LOCK_REASON,
   LOCAL_PREFS,
   LOCAL_SIGNING_OUT,
+  LOCAL_STORAGE_GEN,
   LOCAL_SYNC_CACHE,
 } from '../platform/storage-keys.js';
+import { createStorageHealer } from './storage-heal.js';
 import type { WebExtApi } from '../platform/ext.js';
 import type { BgRequest, BgResponse, PopupStateSnapshot, ServerNote } from '../types/messages.js';
 import type {
@@ -107,6 +109,9 @@ export function createBackgroundController(
   opts?: { fastCheckMs?: number },
 ) {
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
+  const healer = createStorageHealer(ext);
+  let storageGen = 0;
+  let healTask: Promise<void> | null = null;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = () => {
     void ext.runtime.sendMessage?.({ type: 'stateChanged' }).catch?.(() => {});
@@ -166,11 +171,47 @@ export function createBackgroundController(
   // A write that fails changes nothing, so what was saved before stays.
   // Never call this before locking or signing out: those must work without a disk.
   async function saveLocal(items: Record<string, unknown>): Promise<void> {
+    if (healer.enabled && healer.isDamaged()) {
+      const healed = await healer.healNow(() => highestEpoch);
+      if (!healed) throw new SaveError();
+    }
+    const nextGen = healer.enabled ? ++storageGen : 0;
     try {
-      await ext.storage.local.set(items);
+      await ext.storage.local.set(
+        healer.enabled ? { ...items, [LOCAL_STORAGE_GEN]: nextGen } : items,
+      );
+      if (healer.enabled) await healer.recordGen(nextGen);
     } catch {
+      if (healer.enabled) await healer.markDamaged();
       throw new SaveError();
     }
+  }
+
+  function scheduleFlushAfterHeal(): void {
+    if (!healer.enabled || healTask) return;
+    healTask = (async () => {
+      try {
+        const healed = await healer.healNow(() => highestEpoch);
+        if (!healed) return;
+        await enqueueWrite(async () => {
+          const kept = await readUnsaved();
+          if (!kept) return;
+          const nextGen = ++storageGen;
+          await ext.storage.local.set({
+            [LOCAL_EPOCH]: kept.epoch,
+            [LOCAL_STORAGE_GEN]: nextGen,
+            ...(kept.lockReason && { [LOCAL_LOCK_REASON]: kept.lockReason }),
+            ...(kept.signingOut && { [LOCAL_SIGNING_OUT]: true }),
+          });
+          await forgetUnsaved();
+          await healer.recordGen(nextGen);
+        });
+      } catch {
+        // Leave unsaved in session; next read/action retries.
+      } finally {
+        healTask = null;
+      }
+    })();
   }
 
   // Kept in memory and in the session, so it also outlives a stopped background part.
@@ -187,13 +228,23 @@ export function createBackgroundController(
   // Only after the session was cleared. Never throws: locking must not depend on the disk.
   async function saveOrRemember(next: Unsaved): Promise<void> {
     unsaved = null;
+    if (healer.enabled && healer.isDamaged()) {
+      unsaved = next;
+      await ext.storage.session.set({ [SESSION_UNSAVED]: next }).catch(() => {});
+      scheduleFlushAfterHeal();
+      return;
+    }
+    const nextGen = healer.enabled ? ++storageGen : 0;
     try {
       await ext.storage.local.set({
         [LOCAL_EPOCH]: next.epoch,
+        ...(healer.enabled && { [LOCAL_STORAGE_GEN]: nextGen }),
         ...(next.lockReason && { [LOCAL_LOCK_REASON]: next.lockReason }),
         ...(next.signingOut && { [LOCAL_SIGNING_OUT]: true }),
       });
+      if (healer.enabled) await healer.recordGen(nextGen);
     } catch {
+      if (healer.enabled) await healer.markDamaged();
       unsaved = next;
       await ext.storage.session.set({ [SESSION_UNSAVED]: next }).catch(() => {});
     }
@@ -281,6 +332,9 @@ export function createBackgroundController(
     epoch: number;
     signingOut: boolean;
   }> {
+    if (healer.enabled) {
+      await healer.restorePendingBackup();
+    }
     const raw = await ext.storage.local.get([
       LOCAL_ACCOUNT,
       LOCAL_SYNC_CACHE,
@@ -288,23 +342,39 @@ export function createBackgroundController(
       LOCAL_LOCK_REASON,
       LOCAL_EPOCH,
       LOCAL_SIGNING_OUT,
+      ...(healer.enabled ? [LOCAL_STORAGE_GEN] : []),
     ]);
+    if (healer.enabled) {
+      const savedGen = typeof raw[LOCAL_STORAGE_GEN] === 'number' ? raw[LOCAL_STORAGE_GEN] : 0;
+      storageGen = Math.max(storageGen, savedGen);
+      await healer.checkNeedsHeal(storageGen);
+    }
 
     const kept = await readUnsaved();
     if (kept) {
-      try {
-        await ext.storage.local.set({
-          [LOCAL_EPOCH]: kept.epoch,
-          ...(kept.lockReason && { [LOCAL_LOCK_REASON]: kept.lockReason }),
-          ...(kept.signingOut && { [LOCAL_SIGNING_OUT]: true }),
-        });
-        await forgetUnsaved();
-      } catch {
-        // Disk still full; keep the unsaved record in session memory.
+      if (healer.enabled && healer.isDamaged()) {
+        scheduleFlushAfterHeal();
+      } else {
+        const nextGen = healer.enabled ? ++storageGen : 0;
+        try {
+          await ext.storage.local.set({
+            [LOCAL_EPOCH]: kept.epoch,
+            ...(healer.enabled && { [LOCAL_STORAGE_GEN]: nextGen }),
+            ...(kept.lockReason && { [LOCAL_LOCK_REASON]: kept.lockReason }),
+            ...(kept.signingOut && { [LOCAL_SIGNING_OUT]: true }),
+          });
+          if (healer.enabled) await healer.recordGen(nextGen);
+          await forgetUnsaved();
+        } catch {
+          if (healer.enabled) await healer.markDamaged();
+          // Disk still full; keep the unsaved record in session memory.
+        }
       }
     }
     if (sessionUserKey && raw[LOCAL_LOCK_REASON]) {
-      await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
+      await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
+        if (healer.enabled) await healer.markDamaged();
+      });
     }
     const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
     const epoch = Math.max(saved, kept?.epoch ?? 0, highestEpoch);
@@ -353,8 +423,8 @@ export function createBackgroundController(
   }
 
   // Must only be called inside enqueueWrite!
-  async function lockWithReasonInQueue(reason: LockReason): Promise<void> {
-    const wasOpen = Boolean((await readSessionRaw()).userKey);
+  async function lockWithReasonInQueue(reason: LockReason, wasOpenOverride?: boolean): Promise<void> {
+    const wasOpen = wasOpenOverride ?? Boolean((await readSessionRaw()).userKey);
     const kept = await readUnsaved(); // Now in memory, so clearing the session does not lose it
     let nextReason = reason;
     if (!wasOpen) {
@@ -375,23 +445,33 @@ export function createBackgroundController(
     });
   }
 
-  // True once the data is really gone. Tested on a full disk: Chrome refuses to delete single
-  // entries but can wipe everything, and Firefox reports success while the data is still there.
+  // Always clear storage.local so a post-ENOSPC LevelDB log is healed, then write back only
+  // prefs, epoch, and signingOut (if clearing failed).
   async function eraseAccount(epoch: number, prefs: StoredPrefs): Promise<boolean> {
     const isGone = async () => {
       const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
       return Object.keys(left).length === 0;
     };
-    await ext.storage.local
-      .remove([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE, LOCAL_LOCK_REASON, LOCAL_SIGNING_OUT])
-      .catch(() => {});
+    await healer.clearBackup();
+    await ext.storage.local.clear().catch(() => {});
     if (!(await isGone())) {
-      await ext.storage.local.clear().catch(() => {});
-      if (!(await isGone())) return false;
-      await saveLocal({ [LOCAL_PREFS]: prefs }).catch(() => {});
+      if (healer.enabled) await healer.markDamaged();
+      return false;
     }
     await clearSessionRaw();
-    await saveOrRemember({ epoch });
+    const nextGen = healer.enabled ? ++storageGen : 0;
+    try {
+      await ext.storage.local.set({
+        [LOCAL_PREFS]: prefs,
+        [LOCAL_EPOCH]: epoch,
+        ...(healer.enabled && { [LOCAL_STORAGE_GEN]: nextGen }),
+      });
+      if (healer.enabled) await healer.markClean(nextGen);
+    } catch {
+      if (healer.enabled) await healer.markDamaged();
+      unsaved = { epoch };
+      await ext.storage.session.set({ [SESSION_UNSAVED]: { epoch } }).catch(() => {});
+    }
     return true;
   }
 
@@ -434,6 +514,7 @@ export function createBackgroundController(
     lastSyncOffline = false;
     keyRotationWarning = false;
 
+    await healer.clearBackup();
     let gone = false;
     try {
       await ext.storage.local.clear();
@@ -443,7 +524,19 @@ export function createBackgroundController(
       gone = false;
     }
 
-    await saveOrRemember({ epoch: nextEpoch, ...(!gone && { signingOut: true }) });
+    if (gone && healer.enabled) {
+      const nextGen = ++storageGen;
+      try {
+        await ext.storage.local.set({ [LOCAL_EPOCH]: nextEpoch, [LOCAL_STORAGE_GEN]: nextGen });
+        await healer.markClean(nextGen);
+      } catch {
+        await healer.markDamaged();
+        unsaved = { epoch: nextEpoch };
+        await ext.storage.session.set({ [SESSION_UNSAVED]: { epoch: nextEpoch } }).catch(() => {});
+      }
+    } else {
+      await saveOrRemember({ epoch: nextEpoch, ...(!gone && { signingOut: true }) });
+    }
     if (!gone) {
       return { ok: false, error: 'Could not clear saved data on this computer.' };
     }
@@ -1320,14 +1413,19 @@ export function createBackgroundController(
           return { ok: true, state: await buildSnapshotInQueue() };
         });
 
-      case 'lock':
+      case 'lock': {
+        // Capture session state and clear key immediately without waiting behind any running heal.
+        const wasOpen = Boolean((await readSessionRaw()).userKey);
+        await readUnsaved();
+        await clearSessionRaw();
         return {
           ok: true,
           state: await enqueueWrite(async () => {
-            await lockWithReasonInQueue({ kind: 'manual', at: Date.now() });
+            await lockWithReasonInQueue({ kind: 'manual', at: Date.now() }, wasOpen);
             return buildSnapshotInQueue();
           }),
         };
+      }
 
       case 'sync':
         return handleSync();

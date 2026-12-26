@@ -90,6 +90,31 @@ async function fillUntilRefused(page) {
 }
 
 // --- Chrome/Firefox stop helpers ---
+
+function makeNotchkeyExtCopy(srcDir) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `nk-probe-ext-${MODE}-`));
+  fs.cpSync(srcDir, tmp, { recursive: true });
+  const mPath = path.join(tmp, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  m.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+  if (IS_FIREFOX) {
+    const bgPath = path.join(tmp, 'background.js');
+    fs.appendFileSync(
+      bgPath,
+      "\n;(async()=>{try{const u=browser.runtime.getURL('popup.html');const ts=await browser.tabs.query({});if(!ts.some(t=>t.url===u))await browser.tabs.create({url:u});}catch{}})();\n",
+    );
+  }
+  return tmp;
+}
+function withTimeout(name, ms, fn) {
+  let timer;
+  return Promise.race([
+    fn().finally(() => clearTimeout(timer)),
+    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`Timeout (${ms}ms) in ${name}`)), ms); }),
+  ]);
+}
+
 async function stopChromeClean(session, waitAfterMs = 0) {
   const proc = session.proc;
   const cdp = session.cdp;
@@ -98,7 +123,7 @@ async function stopChromeClean(session, waitAfterMs = 0) {
   let method = 'Browser.close';
   try {
     if (cdp) {
-      await cdp.send('Browser.close').catch(() => {});
+      await Promise.race([cdp.send('Browser.close').catch(() => {}), sleep(3000)]);
       cdp.close();
     }
   } catch {}
@@ -190,7 +215,7 @@ function makePlainExt() {
     background: { service_worker: 'background.js' },
     action: { default_popup: 'popup.html' },
   }));
-  fs.writeFileSync(path.join(dir, 'background.js'), '// plain probe\n');
+  fs.writeFileSync(path.join(dir, 'background.js'), 'chrome.runtime.onInstalled.addListener(() => {});\n');
   fs.writeFileSync(path.join(dir, 'popup.html'), '<!doctype html><html><body>plain</body></html>\n');
   return dir;
 }
@@ -301,7 +326,7 @@ async function connectViaUi(page, serverUrl, acct) {
   await page.fill('#mp', acct.password);
   await page.click('#sf button[type=submit]');
   const ok = await waitUntil(async () => (await getState(page))?.state?.screen === 'unlocked', 45000, 200);
-  expect(ok, `connectViaUi failed for ${acct.email}`);
+  expect(ok, `connectViaUi failed for ${acct.email}; body="${(await bodyText(page).catch(() => '')).slice(0, 180)}"`);
   await page.waitForSelector('#list', 15000);
 }
 async function lockViaUi(page) {
@@ -345,9 +370,10 @@ async function withBrowser(extDir, fn) {
 async function runPlainExtMode() {
   const results = [];
   const extDir = makePlainExt();
-  const record = async (name, fn) => {
+  const record = async (name, fn, ms = 180000) => {
+    log(`START ${name}`);
     try {
-      const detail = await fn();
+      const detail = await withTimeout(name, ms, fn);
       results.push({ name, status: 'OK', detail });
       log(`${name}: ${JSON.stringify(detail)}`);
     } catch (e) {
@@ -398,23 +424,24 @@ async function main() {
   if (MODE === 'chrome-plain-ext') {
     const r = await runPlainExtMode();
     if (REPORT_PATH) { fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true }); fs.writeFileSync(REPORT_PATH, JSON.stringify({ mode: MODE, results: r }, null, 2)); }
-    return;
+    process.exit(0);
   }
 
   await waitForServer(VW_URL, 60000);
   const proxy = new FaultProxy({ listenPort: PROXY_PORT, targetBase: VW_URL });
   await proxy.start();
   const app = await buildCryptoBundle();
-  const extDir = path.join(ROOT, 'dist', IS_FIREFOX ? 'firefox' : 'chrome');
+  const extDir = makeNotchkeyExtCopy(path.join(ROOT, 'dist', IS_FIREFOX ? 'firefox' : 'chrome'));
   const tag = `${MODE}.${Date.now().toString(36)}`;
   const mkAcct = (n) => createOneAccount(app, {
     email: `qa.probe.${n}.${tag}@example.test`,
     password: `QaProbe-${n}-Pw-2026!`,
     items: [{ name: `ProbeItem ${n} One`, username: `u.${n}@example.test`, password: `Ip-${n}!`, uri: `https://p-${n}.example.test` }],
   });
-  const record = async (name, fn) => {
+  const record = async (name, fn, ms = 180000) => {
+    log(`START ${name}`);
     try {
-      const detail = await fn();
+      const detail = await withTimeout(name, ms, fn);
       results.push({ name, status: 'OK', detail });
       log(`${name}: ${JSON.stringify(detail)}`);
     } catch (e) {
@@ -445,7 +472,7 @@ async function main() {
           const survived = (await getLocalRaw(p, ['qaProbe_after'])).qaProbe_after === 'ok';
           const db = inspectChromeLevelDb(profileDir, session.extId);
           return { mode: sm, used, imm, survived, files: db.files, logTail: db.logLines.slice(-8) };
-        }));
+        }), sm === 'clean-60s' ? 240000 : 120000);
       }
     }
 
@@ -654,12 +681,14 @@ async function main() {
     }
   } finally {
     await proxy.stop().catch(() => {});
+    try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
   }
 
   if (REPORT_PATH) {
     fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
     fs.writeFileSync(REPORT_PATH, JSON.stringify({ mode: MODE, label: LABEL, results }, null, 2));
   }
+  process.exit(0);
 }
 
 main().catch((err) => {

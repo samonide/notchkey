@@ -577,6 +577,36 @@ async function main() {
         await restartSession(session);
         let p = await session.openFreshPopup();
         await p.waitForSelector('#uf', 15000);
+        // Measure raw 12 MB OPFS step timings on this runner (to validate OPFS timeout budgets).
+        const opfsBench = await p.eval(`(async () => {
+          const payload = 'B'.repeat(12 * 1024 * 1024);
+          const t0 = performance.now();
+          const r = await navigator.storage.getDirectory();
+          const tDir = Math.round(performance.now() - t0);
+          const fh = await r.getFileHandle('nk-bench.tmp', { create: true });
+          const tOpen = Math.round(performance.now() - t0) - tDir;
+          const tW0 = performance.now();
+          const w = await fh.createWritable();
+          const tCreateW = Math.round(performance.now() - tW0);
+          const tWr0 = performance.now();
+          await w.write(payload);
+          const tWrite = Math.round(performance.now() - tWr0);
+          const tC0 = performance.now();
+          await w.close();
+          const tClose = Math.round(performance.now() - tC0);
+          const tM0 = performance.now();
+          if (typeof fh.move === 'function') await fh.move('nk-bench.json');
+          const tMove = Math.round(performance.now() - tM0);
+          const tR0 = performance.now();
+          const rf = await (await r.getFileHandle('nk-bench.json')).getFile();
+          const len = (await rf.text()).length;
+          const tRead = Math.round(performance.now() - tR0);
+          const tD0 = performance.now();
+          await r.removeEntry('nk-bench.json');
+          const tRemove = Math.round(performance.now() - tD0);
+          return { len, getDirMs: tDir, openHandleMs: tOpen, createWritableMs: tCreateW, writeMs: tWrite, closeMs: tClose, moveMs: tMove, readMs: tRead, removeMs: tRemove };
+        })()`);
+        log(`12MB OPFS bench: ${JSON.stringify(opfsBench)}`);
         // Disk nearly full -> backup fails before clear -> 12 MB vault untouched!
         leaveFreeBytes(3 * 1024 * 1024);
         const refused = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
@@ -597,8 +627,66 @@ async function main() {
           cycles.push({ i, survived: got[k] === `ok${i}`, padLen: got.syncCache?._qaPad?.length ?? 0 });
         }
         expect(cycles.every((c) => c.survived && c.padLen === 12000000), `12mb cycles failed: ${JSON.stringify(cycles)}`);
-        return { refusedWhenFull: true, healMs, cycles };
+        return { refusedWhenFull: true, healMs, opfsBench, cycles };
       }), 240000);
+
+      // 3b. Damaged, restart at 0 bytes free and at 16 KB free: unlock, lock, signOut, resetLocal all answer quickly; then free space, restart, healed.
+      for (const freeBytes of [0, 16 * 1024]) {
+        const label = freeBytes === 0 ? '0b' : '16kb';
+        const aResp = await mkAcct(`resp${label}`);
+        await record(`chrome-damaged-restart-${label}-responsive-and-heals`, () => withBrowser(extDir, async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, aResp);
+          await triggerDamagedChrome(popup);
+          await restartSession(session);
+          // Hold disk at freeBytes before opening popup / calling operations.
+          leaveFreeBytes(freeBytes);
+          const p = await session.openFreshPopup();
+          const timed = async (expr) => {
+            const t0 = Date.now();
+            const res = await Promise.race([
+              p.eval(expr),
+              sleep(8000).then(() => ({ __timeout: true })),
+            ]);
+            return { ms: Date.now() - t0, res };
+          };
+          const st = await timed(`chrome.runtime.sendMessage({ type: 'getState' })`);
+          const un = await timed(`chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(aResp.password)}, stayDuration: '4h' })`);
+          const lk = await timed(`chrome.runtime.sendMessage({ type: 'lock' })`);
+          const so = await timed(`chrome.runtime.sendMessage({ type: 'signOut' })`);
+          const rs = await timed(`chrome.runtime.sendMessage({ type: 'resetLocal' })`);
+          freeSmallDisk();
+          for (const [name, out] of [['getState', st], ['unlock', un], ['lock', lk], ['signOut', so], ['resetLocal', rs]]) {
+            expect(!out.res?.__timeout && out.ms < 6000, `${label} ${name} hung or too slow: ${out.ms}ms`);
+          }
+          // Verify storage was cleared by signOut/resetLocal even while disk was full or OPFS timed out.
+          const leftAfter = await getLocalRaw(p, ['account', 'syncCache']);
+          expect(!leftAfter.account && !leftAfter.syncCache, `${label} account stayed after signOut/resetLocal`);
+          // Also prove healing works once space is freed and Chrome restarts (connect fresh, damage, restart, write, restart).
+          await restartSession(session);
+          let p2 = await session.openFreshPopup();
+          await p2.waitForSelector('#sf', 15000);
+          await connectViaUi(p2, proxy.url, aResp);
+          await triggerDamagedChrome(p2);
+          await restartSession(session);
+          p2 = await session.openFreshPopup();
+          await p2.waitForSelector('#uf', 15000);
+          const wr = await p2.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+          expect(wr?.ok === true, `${label} heal write failed after freeing space`);
+          await restartSession(session);
+          const p3 = await session.openFreshPopup();
+          const st3 = (await getState(p3))?.state;
+          expect(st3?.theme === 'dark', `${label} healed write did not survive restart: ${st3?.theme}`);
+          return {
+            freeBytes,
+            getStateMs: st.ms,
+            unlockMs: un.ms,
+            lockMs: lk.ms,
+            signOutMs: so.ms,
+            resetLocalMs: rs.ms,
+            healedTheme: st3?.theme,
+          };
+        }), 240000);
+      }
 
       // 4. Truncated backup & restore refused for space -> recovery screen, NEVER setup!
       await record('chrome-broken-backup-and-space-refused-recovery', () => withBrowser(extDir, async ({ session, popup }) => {
@@ -638,8 +726,10 @@ async function main() {
           await connectViaUi(popup, proxy.url, aDel);
           await popup.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); })(${JSON.stringify(await popup.eval(makeEnvExpr()))})`);
           const so = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
+          const left = await getLocalRaw(popup, ['account', 'syncCache', 'signingOut']);
           expect(so?.ok === false && Boolean(so?.state?.signOutNote), `signOut should fail when backup delete fails: ${JSON.stringify(so?.ok)}`);
-          return { signOutOk: so.ok, hasSignOutNote: Boolean(so.state.signOutNote) };
+          expect(!left.account && !left.syncCache && left.signingOut === true, `expected storage cleared and signingOut kept: ${JSON.stringify(Object.keys(left))}`);
+          return { signOutOk: so.ok, hasSignOutNote: Boolean(so.state.signOutNote), storageCleared: !left.account && !left.syncCache };
         }));
       } finally {
         try { fs.rmSync(faultExtDel, { recursive: true, force: true }); } catch {}

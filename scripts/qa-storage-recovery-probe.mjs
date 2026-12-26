@@ -178,7 +178,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 `);
-  fs.writeFileSync(path.join(dir, 'popup.html'), '<!doctype html><html><body><div id="app">ready</div></body></html>\n');
+  fs.writeFileSync(path.join(dir, 'popup.html'), '<!doctype html><html><body><div id="app">storage recovery probe page ready</div></body></html>\n');
   return dir;
 }
 
@@ -613,7 +613,7 @@ async function main() {
   }
   const failed = results.filter((r) => r.status !== 'OK').length;
   log(`DONE total=${results.length} err=${failed}`);
-  process.exit(0);
+  process.exit(failed > 0 ? 1 : 0);
 }
 
 main().catch((err) => {

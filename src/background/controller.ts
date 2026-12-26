@@ -824,9 +824,12 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           [LOCAL_PREFS]: nextPrefs,
         });
         await ext.storage.local.remove(LOCAL_LOCK_REASON);
+        // If another tab has the vault open already, it stays that tab's sign-in.
+        const open = await readSessionRaw();
+        const alreadyOpen = open.userKey && (open.lockAt === null || open.lockAt > Date.now());
         await ext.storage.session.set({
           [SESSION_NOTE]: serverNote,
-          [SESSION_SIGN_IN]: req.signInId ?? null,
+          ...(!alreadyOpen && { [SESSION_SIGN_IN]: req.signInId ?? null }),
         });
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
         return { aborted: false as const, nextEpoch, updatedAccount };

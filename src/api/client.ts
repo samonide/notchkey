@@ -30,6 +30,9 @@ export class ServerError extends Error {
   override readonly name = 'ServerError';
 }
 
+/** The server answered and refused this sign-in, for a reason other than wrong credentials. */
+export class RefusedError extends ServerError {}
+
 export class SessionEndedError extends Error {
   override readonly name = 'SessionEndedError';
 }
@@ -259,17 +262,17 @@ export async function requestPasswordToken(
     const detail = extractServerErrorText(data);
     const code = typeof data.error === 'string' ? data.error : '';
     if (code === 'invalid_client_version' || code === 'version_header_missing') {
-      throw new ServerError(
+      throw new RefusedError(
         'This server needs a newer version of notchkey. Update notchkey, then try again.',
       );
     }
     if (/\bsso\b|single sign-on/i.test(detail)) {
-      throw new ServerError(
+      throw new RefusedError(
         'This server only allows single sign-on (SSO), which notchkey doesn’t support yet.',
       );
     }
     if (/verify your email|email.*not.*verified/i.test(detail)) {
-      throw new ServerError('Verify your email address with your server first, then try again.');
+      throw new RefusedError('Verify your email address with your server first, then try again.');
     }
     if (/\b(user|account) (has been|is) (disabled|locked)/i.test(detail)) {
       throw new AuthError('This account is disabled. Contact whoever runs your server.');
@@ -284,7 +287,7 @@ export async function requestPasswordToken(
       throw new AuthError('Email or master password is wrong.');
     }
     // Never blame the password for a refusal we don't recognise.
-    throw new ServerError('The server refused the sign-in. Contact whoever runs your server.');
+    throw new RefusedError('The server refused the sign-in. Contact whoever runs your server.');
   }
 
   const accessToken = String(data.access_token ?? '');

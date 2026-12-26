@@ -267,6 +267,22 @@ function renderLocked(st: PopupStateSnapshot): string {
   </form>`;
 }
 
+function renderServerNote(st: PopupStateSnapshot, vaultText: string): string {
+  const note = st.serverNote;
+  const refused = note?.kind === 'refused';
+  let title = 'The sync didn’t finish';
+  if (refused) title = 'The server refused the sign-in';
+  else if (note?.kind === 'problem') title = note.message;
+  else if (note) title = `Can’t reach ${st.serverHost || ''}`;
+  // The message for an unknown refusal starts with the title
+  const reason = refused ? `${note.message.replace(`${title}. `, '')} ` : '';
+  // Another try after a refusal needs the master password, so it goes through the lock screen
+  const button = refused
+    ? '<button type="button" class="btn" data-act="lock">Sign in again</button>'
+    : '<button type="button" class="btn" data-act="sync">Try again</button>';
+  return `<div class="note" role="status">${icon(note?.kind === 'offline' ? 'cloud-off' : 'alert-triangle')}<p><b>${esc(title)}</b>${esc(reason + vaultText)}</p>${button}</div>`;
+}
+
 function renderSyncing(st: PopupStateSnapshot): string {
   const widths = [62, 48, 80, 55, 70, 44, 66];
   const skeletons = widths
@@ -287,7 +303,7 @@ function renderSyncing(st: PopupStateSnapshot): string {
     <div style="padding:14px 18px 8px;font-weight:600" role="status">Getting your vault from ${esc(st.serverHost || '')}</div>
     <div class="rows" aria-hidden="true">${skeletons}</div>
   </div>`
-      : `<div class="note" role="status">${icon('cloud-off')}<p><b>Can’t reach ${esc(st.serverHost || '')}</b>Your vault hasn’t been downloaded yet.</p><button type="button" class="btn" data-act="sync">Try again</button></div>
+      : `${renderServerNote(st, 'Your vault hasn’t been downloaded yet.')}
   <div class="scroll"></div>`
   }
   ${renderFooter(st)}`;
@@ -295,8 +311,11 @@ function renderSyncing(st: PopupStateSnapshot): string {
 
 function renderUnlocked(st: PopupStateSnapshot): string {
   const count = st.items.length;
-  const offlineBanner = st.offline
-    ? `<div class="note" role="status">${icon('cloud-off')}<p><b>Can’t reach ${esc(st.serverHost || '')}</b>Your logins still work.${st.syncedAt ? ` Last synced ${formatSyncClock(st.syncedAt)}.` : ''}</p><button type="button" class="btn" data-act="sync">Try again</button></div>`
+  const syncBanner = st.serverNote
+    ? renderServerNote(
+        st,
+        `Your logins still work.${st.syncedAt ? ` Last synced ${formatSyncClock(st.syncedAt)}.` : ''}`,
+      )
     : '';
 
   const keyBanner = st.keyRotationWarning
@@ -324,7 +343,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
-  ${offlineBanner}
+  ${syncBanner}
   ${keyBanner}
   <div class="scroll under" id="list">${body}</div>
   ${renderFooter(st)}`;
@@ -752,7 +771,7 @@ app.addEventListener('click', (e) => {
     void send({ type: 'sync' }).then((res) => {
       if (res.ok) {
         applySnapshot(res.state, ui.view === 'settings');
-        if (!res.state.offline) flashStatus('Up to date', '[data-act=sync]');
+        if (!res.state.serverNote) flashStatus('Up to date', '[data-act=sync]');
         else render('[data-act=sync]');
       } else if (res.state) {
         applySnapshot(res.state);

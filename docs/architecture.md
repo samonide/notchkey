@@ -13,6 +13,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 - **Offline unlock and sync:** Opening the vault with the server unreachable verifies the master password locally against the stored wrapped user key and decrypts the cached vault.
 - **Time limits:** Every server request ends in a clear message if the server goes quiet (see below).
 - **Plain refusals:** "Email or master password is wrong." appears only when the server says exactly that. A disabled account, an SSO-only server, an unverified email address, a client version refusal and any other refusal each get their own message. Text from the server is never shown.
+- **Why a vault is not in sync:** An open cached vault says "Can’t reach" only for network failures and time limits. If the server refused the sign-in or had a fault, the note says that instead. The note stays until a sign-in or sync works, or the vault is locked.
 - **Interrupted requests:** If the browser stops the background part before it answers, the popup asks for the true state, shows it, and lets the user try again.
 - **Per-item integrity:** MAC/AEAD integrity is checked before decrypting. A corrupted item shows an error row for that item without breaking the rest of the vault or overwriting server data.
 - **Plain vault list and theme:** Shows decrypted item names and usernames in light or dark mode, usable by keyboard.
@@ -30,7 +31,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 | Storage area | Stored data | Plaintext vault data? |
 | --- | --- | --- |
-| `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `accessToken`, `lockAt`, `stayDuration` | No (key and access token only; cleared on lock, timeout, or browser restart) |
+| `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `accessToken`, `lockAt`, `stayDuration`, `serverNote` (why the vault is not in sync) | No (key, access token and session details only; cleared on lock, timeout, or browser restart) |
 | `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, `encryptedRefreshToken`), `syncCache` (raw encrypted ciphers + `syncedAt`), `prefs` (`stayDuration`, `theme`), `lockReason`, `stateEpoch` | No (all vault items and the refresh token remain encrypted on disk) |
 | Never stored | Master password, decrypted passwords, decrypted vault items, plaintext refresh token | Never written to disk, logs, or sent to any server (only the PBKDF2 login hash goes to your server) |
 

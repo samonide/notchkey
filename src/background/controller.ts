@@ -282,7 +282,8 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
 
     const kept = await readUnsaved();
     const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
-    const epoch = Math.max(saved, kept?.epoch ?? 0);
+    const epoch = Math.max(saved, kept?.epoch ?? 0, highestEpoch);
+    highestEpoch = epoch;
     const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',

@@ -15,6 +15,10 @@ export class AuthError extends Error {
   override readonly name = 'AuthError';
 }
 
+export class ServerError extends Error {
+  override readonly name = 'ServerError';
+}
+
 export class SessionEndedError extends Error {
   override readonly name = 'SessionEndedError';
 }
@@ -88,6 +92,36 @@ async function safeFetch(
   }
 }
 
+function extractServerErrorText(data: Record<string, unknown>): string {
+  const errModel =
+    data.errorModel && typeof data.errorModel === 'object'
+      ? (data.errorModel as Record<string, unknown>)
+      : null;
+  const candidates = [
+    errModel?.message,
+    errModel?.Message,
+    data.message,
+    data.Message,
+    data.error_description,
+    data.error,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return '';
+}
+
+function throwForHttpStatus(status: number): void {
+  if (status === 429) {
+    throw new ServerError('Too many tries. Wait a moment and try again.');
+  }
+  if (status >= 500) {
+    throw new ServerError('The server had a problem. Try again in a moment.');
+  }
+}
+
 export async function fetchPrelogin(
   serverUrl: string,
   email: string,
@@ -112,7 +146,8 @@ export async function fetchPrelogin(
   }
 
   if (!res.ok) {
-    throw new NetworkError(`Server returned ${res.status}`);
+    throwForHttpStatus(res.status);
+    throw new ServerError(`Server returned ${res.status}.`);
   }
 
   const data = await parseJsonOrNetworkError(res);
@@ -158,6 +193,12 @@ export async function requestPasswordToken(
     body: form.toString(),
   });
 
+  // Check 429 / 5xx before JSON parsing so reverse-proxy rate-limit or error pages
+  // report the true server condition instead of looking offline.
+  if (!res.ok) {
+    throwForHttpStatus(res.status);
+  }
+
   // Always parse JSON strictly; captive portal / proxy HTML pages become NetworkError, never AuthError.
   const data = await parseJsonOrNetworkError(res);
 
@@ -166,15 +207,22 @@ export async function requestPasswordToken(
     if (Array.isArray(providersRaw) && providersRaw.length > 0) {
       throw new TwoFactorRequiredError(providersRaw.map(String));
     }
-    const errCode = typeof data.error === 'string' ? data.error : '';
-    const errDesc = typeof data.error_description === 'string' ? data.error_description : '';
-    if (/two.?factor|invalid.*token|verification/i.test(errDesc) && opts.twoFactorCode) {
+    const detail = extractServerErrorText(data);
+    if (/disabled|locked|not\s+enabled|account\s+is\s+not/i.test(detail)) {
+      throw new AuthError('This account is disabled. Contact whoever runs your server.');
+    }
+    if (
+      opts.twoFactorCode &&
+      /totp|two.?factor|invalid.*(token|code)|verification/i.test(detail)
+    ) {
       throw new AuthError('That code did not work. Try the current 6-digit code.');
     }
-    if ((res.status === 400 || res.status === 401) && (errCode || errDesc)) {
-      throw new AuthError('Email or master password is wrong.');
+    if (res.status === 400 || res.status === 401) {
+      if (detail) {
+        throw new AuthError('Email or master password is wrong.');
+      }
     }
-    throw new NetworkError(`Sign-in failed (${res.status})`);
+    throw new ServerError('Sign-in was refused by the server.');
   }
 
   const accessToken = String(data.access_token ?? '');
@@ -222,13 +270,17 @@ export async function refreshAccessToken(
     body: form.toString(),
   });
 
+  if (!res.ok && res.status !== 400 && res.status !== 401) {
+    throwForHttpStatus(res.status);
+  }
+
   const data = await parseJsonOrNetworkError(res);
 
   if (res.status === 400 || res.status === 401) {
     throw new SessionEndedError('Server rejected refresh token');
   }
   if (!res.ok) {
-    throw new NetworkError(`Refresh failed (${res.status})`);
+    throw new ServerError(`Refresh failed (${res.status}).`);
   }
 
   const accessToken = String(data.access_token ?? '');
@@ -258,7 +310,8 @@ export async function fetchSync(
     throw new SessionEndedError('Access token expired');
   }
   if (!res.ok) {
-    throw new NetworkError(`Sync failed (${res.status})`);
+    throwForHttpStatus(res.status);
+    throw new ServerError(`Sync failed (${res.status}).`);
   }
 
   return (await parseJsonOrNetworkError(res)) as unknown as SyncResponse;

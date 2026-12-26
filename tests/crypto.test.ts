@@ -7,6 +7,8 @@ import {
   pbkdf2Sha256Raw,
   validateKdfParams,
   assertKdfNotWeakened,
+  isWeakKdf,
+  kdfParamsEqual,
   stretchMasterKey,
   hashMasterPassword,
 } from '../src/crypto/kdf.js';
@@ -185,6 +187,53 @@ describe('KDF known-answer vectors & bounds (H1, M4, R1, R4)', () => {
         { kdf: 0, iterations: 600000 },
         { kdf: 1, iterations: 3, memory: 64, parallelism: 4 },
       ),
+    );
+  });
+
+  it('R6: flags PBKDF2 below 600,000 and Argon2id weaker than 3 passes or 64 MiB', () => {
+    // PBKDF2: below 600,000 is weak; 600,000+ is recommended
+    assert.equal(isWeakKdf({ kdf: 0, iterations: 5000 }), true);
+    assert.equal(isWeakKdf({ kdf: 0, iterations: 599999 }), true);
+    assert.equal(isWeakKdf({ kdf: 0, iterations: 600000 }), false);
+    assert.equal(isWeakKdf({ kdf: 0, iterations: 1000000 }), false);
+
+    // Argon2id: passes < 3 or memory < 64 is weak; 3 passes / 64 MiB+ is recommended
+    assert.equal(isWeakKdf({ kdf: 1, iterations: 2, memory: 64, parallelism: 4 }), true);
+    assert.equal(isWeakKdf({ kdf: 1, iterations: 3, memory: 63, parallelism: 4 }), true);
+    assert.equal(isWeakKdf({ kdf: 1, iterations: 2, memory: 16, parallelism: 1 }), true);
+    assert.equal(isWeakKdf({ kdf: 1, iterations: 3, memory: 64, parallelism: 4 }), false);
+    assert.equal(isWeakKdf({ kdf: 1, iterations: 3, memory: 64, parallelism: 1 }), false);
+    assert.equal(isWeakKdf({ kdf: 1, iterations: 4, memory: 128, parallelism: 4 }), false);
+
+    // Exact KDF equality
+    assert.equal(
+      kdfParamsEqual({ kdf: 0, iterations: 100000 }, { kdf: 0, iterations: 100000 }),
+      true,
+    );
+    assert.equal(
+      kdfParamsEqual({ kdf: 0, iterations: 100000 }, { kdf: 0, iterations: 200000 }),
+      false,
+    );
+    assert.equal(
+      kdfParamsEqual(
+        { kdf: 1, iterations: 2, memory: 32, parallelism: 4 },
+        { kdf: 1, iterations: 2, memory: 32, parallelism: 4 },
+      ),
+      true,
+    );
+    assert.equal(
+      kdfParamsEqual(
+        { kdf: 1, iterations: 2, memory: 32, parallelism: 4 },
+        { kdf: 1, iterations: 2, memory: 32, parallelism: 2 },
+      ),
+      false,
+    );
+    assert.equal(
+      kdfParamsEqual(
+        { kdf: 0, iterations: 100000 },
+        { kdf: 1, iterations: 2, memory: 32, parallelism: 4 },
+      ),
+      false,
     );
   });
 

@@ -66,3 +66,7 @@ Redirects are never followed, not even on the same host. Following one could han
 - `src/background/`: MV3 service worker / event page (`index.ts`)
 - `src/popup/`: Step 1 popup UI using `design/css/` tokens and components verbatim (`index.ts`, `keycut.ts`, `icons.ts`)
 - `scripts/`: Build (`build.mjs`), unit tests (`test-unit.mjs`), and browser tests (`test-browsers.mjs`)
+
+## Recovery Notes
+- **Dead refresh token on unlock**: Before opening the vault in session memory, `handleUnlock` checks the saved refresh token with the server. If the server rejects it, `handleUnlock` performs at most one password sign-in in the same attempt (without opening the vault prematurely) so a dead session never prompts twice and a disabled account never opens.
+- **Unreadable local storage**: If the popup's initial `getState` fails, it renders a recovery screen ("notchkey can’t read its saved data") with a Try again button and, if it keeps failing, a two-step local-only reset (or browser reinstall guidance if clearing storage also fails).

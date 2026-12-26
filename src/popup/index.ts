@@ -13,7 +13,15 @@ import { plateEdge, tile } from './keycut.js';
 
 const app = document.getElementById('app')!;
 
-type View = 'setup' | 'weak' | '2fa' | 'locked' | 'syncing' | 'unlocked' | 'settings';
+type View =
+  | 'setup'
+  | 'weak'
+  | '2fa'
+  | 'locked'
+  | 'syncing'
+  | 'unlocked'
+  | 'settings'
+  | 'unreadable';
 
 // Pending credentials live ONLY in popup memory while awaiting a 2FA code or weak-KDF confirmation, never in storage.
 interface PendingTwoFactor {
@@ -46,6 +54,9 @@ const ui = {
   unlockStay: '12h' as StayDuration,
   pending2fa: null as PendingTwoFactor | null,
   pendingWeak: null as PendingWeakKdf | null,
+  readFailedCount: 0,
+  resetArmed: false,
+  resetFailed: false,
 };
 
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -475,18 +486,55 @@ function renderSettings(st: PopupStateSnapshot): string {
   ${renderFooter(st)}`;
 }
 
+function renderUnreadable(): string {
+  let extra = '';
+  if (ui.readFailedCount >= 2) {
+    if (ui.resetFailed) {
+      extra = `<p class="fine" role="alert" style="margin-top:16px">notchkey couldn’t clear its data on this computer. Remove and add the extension in your browser to start fresh. Your vault on the server isn’t touched.</p>`;
+    } else if (ui.resetArmed) {
+      extra = `<p class="fine" role="alert" style="margin-top:16px">This removes notchkey’s saved data on this computer only. Your vault on the server isn’t touched.</p>
+      <div class="btns" style="margin-top:10px">
+        <button type="button" class="btn" data-act="confirmReset" ${ui.busy ? 'disabled' : ''}>Remove data on this computer</button>
+        <button type="button" class="link" data-act="cancelReset" ${ui.busy ? 'disabled' : ''}>Cancel</button>
+      </div>`;
+    } else {
+      extra = `<p class="fine" style="margin-top:16px">Still not working? You can clear notchkey’s data on this computer only. Your vault on the server isn’t touched.</p>
+      <div class="btns" style="margin-top:8px">
+        <button type="button" class="link" data-act="armReset" ${ui.busy ? 'disabled' : ''}>Reset notchkey on this computer</button>
+      </div>`;
+    }
+  }
+  return `<section class="plate hue own">
+    <div class="top" style="min-height:40px">
+      <span style="font-size:17px;font-weight:700">notchkey</span>
+    </div>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <div class="scroll under">
+    <div class="empty" role="alert" aria-labelledby="urt">
+      <h2 id="urt">notchkey can’t read its saved data</h2>
+      <p id="urd">Free up some disk space, then restart your browser.</p>
+      <div class="btns">
+        <button type="button" class="btn solid" data-act="retryInit" aria-describedby="urd" ${ui.busy ? 'disabled' : ''}>${icon('refresh', 16)}${ui.busy ? 'Checking…' : 'Try again'}</button>
+      </div>
+      ${extra}
+    </div>
+  </div>`;
+}
+
 function render(focusSelector?: string | null): void {
   const st = ui.state;
-  if (!st) return;
+  if (!st && ui.view !== 'unreadable') return;
 
   let html = '';
-  if (ui.view === 'setup') html = renderSetup();
+  if (ui.view === 'unreadable') html = renderUnreadable();
+  else if (ui.view === 'setup') html = renderSetup();
   else if (ui.view === 'weak') html = renderWeakProtection();
   else if (ui.view === '2fa') html = renderTwoFactor();
-  else if (ui.view === 'locked') html = renderLocked(st);
-  else if (ui.view === 'syncing') html = renderSyncing(st);
-  else if (ui.view === 'settings') html = renderSettings(st);
-  else html = renderUnlocked(st);
+  else if (ui.view === 'locked') html = renderLocked(st!);
+  else if (ui.view === 'syncing') html = renderSyncing(st!);
+  else if (ui.view === 'settings') html = renderSettings(st!);
+  else html = renderUnlocked(st!);
 
   app.innerHTML = html;
 
@@ -499,6 +547,7 @@ function render(focusSelector?: string | null): void {
     syncing: '.empty .btn',
     unlocked: '',
     settings: '[data-act=back]',
+    unreadable: '[data-act=retryInit]',
   };
   const sel = focusSelector || defaultFocus[ui.view];
   // Falls back to the page itself while the button is disabled, so focus is never lost
@@ -849,6 +898,28 @@ app.addEventListener('click', (e) => {
   if (!btn) return;
   const act = btn.dataset.act;
 
+  if (act === 'retryInit') {
+    void loadInitialState();
+    return;
+  }
+
+  if (act === 'armReset') {
+    ui.resetArmed = true;
+    render('[data-act=confirmReset]');
+    return;
+  }
+
+  if (act === 'cancelReset') {
+    ui.resetArmed = false;
+    render('[data-act=armReset]');
+    return;
+  }
+
+  if (act === 'confirmReset') {
+    void handleLocalReset();
+    return;
+  }
+
   if (act === 'reveal') {
     const mpEl = document.getElementById('mp') as HTMLInputElement | null;
     const srvEl = document.getElementById('srv') as HTMLInputElement | null;
@@ -1084,16 +1155,47 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 });
 
-async function init(): Promise<void> {
-  applyTheme(null);
+async function handleLocalReset(): Promise<void> {
+  ui.busy = true;
+  render(null);
+  try {
+    await ext.storage.session.clear().catch(() => {});
+    await ext.storage.local.clear();
+    ui.resetArmed = false;
+    ui.resetFailed = false;
+    await loadInitialState();
+  } catch {
+    ui.busy = false;
+    ui.resetArmed = false;
+    ui.resetFailed = true;
+    render('[data-act=retryInit]');
+  }
+}
+
+async function loadInitialState(): Promise<void> {
+  ui.busy = true;
+  if (ui.view === 'unreadable') render(null);
   const res = await send({ type: 'getState' });
+  ui.busy = false;
   if (res.ok) {
+    ui.readFailedCount = 0;
+    ui.resetArmed = false;
+    ui.resetFailed = false;
     applySnapshot(res.state);
     render();
     if (res.state.screen === 'syncing') {
       void triggerInitialSync();
     }
+  } else {
+    ui.readFailedCount++;
+    ui.view = 'unreadable';
+    render();
   }
+}
+
+async function init(): Promise<void> {
+  applyTheme(null);
+  await loadInitialState();
 }
 
 void init();

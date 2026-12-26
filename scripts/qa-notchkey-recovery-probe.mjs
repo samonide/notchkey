@@ -213,7 +213,7 @@ async function fetchJson(url, opts = {}) {
   return { ok: res.ok, status: res.status, text, json };
 }
 async function createOneAccount(app, { email, password, items }) {
-  const kdf = KDF.pbkdf2_600k;
+  const kdf = KDF.pbkdf2;
   const masterKey = await app.deriveMasterKey(password, email, kdf);
   const stretched = await app.stretchMasterKey(masterKey);
   const masterPasswordHash = await app.hashMasterPassword(masterKey, password);

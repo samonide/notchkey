@@ -771,12 +771,16 @@ class BiDi {
   }
 }
 
-async function launchFirefox(extDir, profileDir, { idleMs = 1000 } = {}) {
+// Short enough to test stopping, long enough for the key calculation of a sign-in on a slow machine:
+// Firefox counts that as idle, and with 1 s it could stop the background in the middle of it.
+const FIREFOX_IDLE_MS = 3000;
+
+async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = {}) {
   const EXT_ID = 'notchkey@notchkey.example';
   const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 
   // Pre-seed user.js so extension UUID is deterministic across restarts
-  // and MV3 event page suspends after idleMs (1s by default) so we can verify stop/wake.
+  // and MV3 event page suspends after idleMs so we can verify stop/wake.
   const userJs = path.join(profileDir, 'user.js');
   if (!fs.existsSync(userJs)) {
     fs.writeFileSync(
@@ -891,8 +895,8 @@ async function launchFirefox(extDir, profileDir, { idleMs = 1000 } = {}) {
   }
 
   async function stopServiceWorker() {
-    // Wait past extensions.background.idle.timeout (1000ms) so the MV3 event page suspends.
-    await sleep(1600);
+    // Wait past extensions.background.idle.timeout so the MV3 event page suspends.
+    await sleep(FIREFOX_IDLE_MS + 600);
     return true;
   }
 
@@ -1402,8 +1406,8 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
     }
   };
 
-  // Firefox stops an idle background after 1 s here. In Chrome the test stops it.
-  await withBrowser({ idleMs: 1000 }, async () => {
+  // Firefox stops an idle background after a few seconds here. In Chrome the test stops it.
+  await withBrowser({}, async () => {
     await check('background stops while checking a password: popup recovers, still locked', async () => {
       await connectAndLock();
       mock.state.hang = '/prelogin';

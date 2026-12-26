@@ -101,7 +101,7 @@ async function startMockServer() {
   {
     const email = 'v2user@example.test';
     const password = 'Correct-V2-Password!';
-    const kdf = { kdf: 0, iterations: 5000 };
+    const kdf = { kdf: 0, iterations: 600000 };
     const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
     const stretched = await cryptoHelper.stretchMasterKey(mk);
     const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
@@ -206,7 +206,7 @@ async function startMockServer() {
   {
     const email = 'v1argon@example.test';
     const password = 'Argon-V1-Password!';
-    const kdf = { kdf: 1, iterations: 2, memory: 16, parallelism: 2 };
+    const kdf = { kdf: 1, iterations: 3, memory: 64, parallelism: 4 };
     const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
     const stretched = await cryptoHelper.stretchMasterKey(mk);
     const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
@@ -251,7 +251,7 @@ async function startMockServer() {
   {
     const email = 'email2fa@example.test';
     const password = 'Email2FA-Password!';
-    const kdf = { kdf: 0, iterations: 5000 };
+    const kdf = { kdf: 0, iterations: 600000 };
     const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
     const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
     accounts.set(email, {
@@ -266,11 +266,56 @@ async function startMockServer() {
     });
   }
 
+  // Account D: Older weak PBKDF2 account (100,000 iterations) for R6 browser test
+  {
+    const email = 'oldweak@example.test';
+    const password = 'OldWeak-Password!';
+    const kdf = { kdf: 0, iterations: 100000 };
+    const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
+    const stretched = await cryptoHelper.stretchMasterKey(mk);
+    const loginHash = await cryptoHelper.hashMasterPassword(mk, password);
+    const v1UserKey = new Uint8Array(64).fill(0x71);
+    const wrappedUserKey = await cryptoHelper.encryptV1(v1UserKey, stretched);
+    const ciphers = [
+      {
+        id: 'weak-item-1',
+        type: 1,
+        name: await cryptoHelper.encryptV1(cryptoHelper.utf8ToBytes('Legacy Bank'), v1UserKey),
+        login: {
+          username: await cryptoHelper.encryptV1(
+            cryptoHelper.utf8ToBytes('legacy@bank.example'),
+            v1UserKey,
+          ),
+          uris: [
+            {
+              uri: await cryptoHelper.encryptV1(
+                cryptoHelper.utf8ToBytes('https://bank.example'),
+                v1UserKey,
+              ),
+            },
+          ],
+        },
+        deletedDate: null,
+      },
+    ];
+    accounts.set(email, {
+      email,
+      password,
+      kdf,
+      loginHash,
+      wrappedUserKey,
+      ciphers,
+      twoFactorProviders: [],
+      v2: false,
+    });
+  }
+
   const state = {
     offline: false,
     revokeSession: false,
     syncDelayMs: 0,
     tokens: new Map(),
+    tokenCalls: 0,
   };
 
   const server = http.createServer(async (req, res) => {
@@ -291,7 +336,7 @@ async function startMockServer() {
     if (req.url === '/identity/accounts/prelogin/password' && req.method === 'POST') {
       const { email } = JSON.parse(bodyText);
       const acct = accounts.get(String(email).toLowerCase());
-      const kdf = acct?.kdf ?? { kdf: 0, iterations: 5000 };
+      const kdf = acct?.kdf ?? { kdf: 0, iterations: 600000 };
       return json(200, {
         kdf: kdf.kdf,
         kdfIterations: kdf.iterations,
@@ -301,6 +346,7 @@ async function startMockServer() {
     }
 
     if (req.url === '/identity/connect/token' && req.method === 'POST') {
+      state.tokenCalls++;
       if (!req.headers['bitwarden-client-version']) {
         return json(400, { error: 'version_header_missing' });
       }
@@ -795,6 +841,59 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     const keptMp = await popup.evalJs('document.getElementById("mp").value');
     assert(keptMp === 'Correct-V2-Password!', 'D4: setup URL error cleared master password field');
     console.log(`  [ok] ${browserName}: plain HTTP non-localhost rejected (D4 password kept)`);
+
+    // 1b. R6: Weak older PBKDF2 account stops before sending password hash, ignores held Enter,
+    // preserves fields on Go back, and connects on Continue anyway.
+    mock.state.tokenCalls = 0;
+    await popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'oldweak@example.test';
+      document.getElementById('mp').value = 'OldWeak-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#wt');
+    assert(mock.state.tokenCalls === 0, 'R6: must not call /connect/token before confirmation');
+    const weakFocus = await popup.evalJs('document.activeElement?.dataset?.act || ""');
+    assert(weakFocus === 'weakback', `R6: expected focus on Go back, got: ${weakFocus}`);
+    await setThemeAndShot(popup, '01b-weak-protection');
+
+    // Held Enter must not activate Go back
+    await popup.evalJs(`
+      const btn = document.querySelector('[data-act=weakback]');
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
+    `);
+    await sleep(80);
+    const stillWeak = await popup.evalJs('Boolean(document.getElementById("wt"))');
+    assert(stillWeak, 'R6: held Enter must not leave the weak protection screen');
+
+    // Go back preserves server, email, and master password
+    await popup.evalJs('document.querySelector("[data-act=weakback]").click()');
+    await waitForSelector(popup.evalJs, '#sf');
+    const backFields = await popup.evalJs(`JSON.stringify({
+      srv: document.getElementById('srv').value,
+      em: document.getElementById('em').value,
+      mp: document.getElementById('mp').value,
+    })`);
+    const parsedBack = JSON.parse(backFields);
+    assert(parsedBack.srv === mock.url, `R6: Go back lost serverUrl: ${backFields}`);
+    assert(parsedBack.em === 'oldweak@example.test', `R6: Go back lost email: ${backFields}`);
+    assert(parsedBack.mp === 'OldWeak-Password!', `R6: Go back lost password: ${backFields}`);
+
+    // Submit again -> Continue anyway -> connects and decrypts
+    await popup.evalJs('document.getElementById("sf").requestSubmit()');
+    await waitForSelector(popup.evalJs, '#wt');
+    await popup.evalJs('document.querySelector("[data-act=weakgo]").click()');
+    await waitForSelector(popup.evalJs, '[data-item-id="weak-item-1"]');
+    assert(mock.state.tokenCalls === 1, `R6: expected 1 token call after Continue anyway, got ${mock.state.tokenCalls}`);
+    const weakList = await popup.evalJs('document.getElementById("list").textContent');
+    assert(weakList.includes('Legacy Bank'), `R6: missing decrypted weak-account item: ${weakList}`);
+
+    // Sign out to proceed with the remaining setup tests
+    await popup.evalJs('document.querySelector("[data-act=settings]").click()');
+    await waitForSelector(popup.evalJs, '[data-act=signOut]');
+    await popup.evalJs('document.querySelector("[data-act=signOut]").click()');
+    await waitForSelector(popup.evalJs, '#sf');
+    console.log(`  [ok] ${browserName}: R6 weak protection screen (no token sent, held Enter ignored, Go back keeps fields, Continue anyway works)`);
 
     // 2. Unsupported 2FA method returns clear "not supported yet" message
     await popup.evalJs(`

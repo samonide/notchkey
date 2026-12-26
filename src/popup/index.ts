@@ -7,21 +7,30 @@ import {
 } from '../lock/state.js';
 import { ext } from '../platform/ext.js';
 import type { BgRequest, BgResponse, PopupStateSnapshot } from '../types/messages.js';
-import type { StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
+import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import { icon, type IconName } from './icons.js';
 import { plateEdge, tile } from './keycut.js';
 
 const app = document.getElementById('app')!;
 
-type View = 'setup' | '2fa' | 'locked' | 'syncing' | 'unlocked' | 'settings';
+type View = 'setup' | 'weak' | '2fa' | 'locked' | 'syncing' | 'unlocked' | 'settings';
 
-// Pending credentials live ONLY in popup memory while awaiting a 2FA code, never in storage.
+// Pending credentials live ONLY in popup memory while awaiting a 2FA code or weak-KDF confirmation, never in storage.
 interface PendingTwoFactor {
   mode: 'connect' | 'unlock';
   serverUrl: string;
   email: string;
   masterPassword: string;
   stayDuration: StayDuration;
+  acceptedWeakKdf?: KdfParams;
+}
+
+interface PendingWeakKdf {
+  serverUrl: string;
+  email: string;
+  masterPassword: string;
+  stayDuration: StayDuration;
+  kdf: KdfParams;
 }
 
 const ui = {
@@ -35,6 +44,7 @@ const ui = {
   setupDraft: { serverUrl: '', email: '', stayDuration: '12h' as StayDuration },
   unlockStay: '12h' as StayDuration,
   pending2fa: null as PendingTwoFactor | null,
+  pendingWeak: null as PendingWeakKdf | null,
 };
 
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -45,6 +55,12 @@ function esc(s: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function hostEnd(h: string): string {
+  const p = h.split('.');
+  const t = p.splice(-2).join('.');
+  return `<span class="he"><span class="trunc">${esc(p.join('.'))}</span><span>${p.length ? '.' : ''}${esc(t)}</span></span>`;
 }
 
 function applyTheme(theme: ThemeMode | null): void {
@@ -147,6 +163,31 @@ function renderSetup(): string {
     ${otherErr ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Connecting…' : 'Connect and unlock'}</button>
   </form>`;
+}
+
+function renderWeakProtection(): string {
+  let host = ui.pendingWeak?.serverUrl || '';
+  try {
+    host = new URL(host).host;
+  } catch {
+    host = host.replace(/^https?:\/\//, '').replace(/\/.*/, '');
+  }
+  return `<section class="plate hue own gate" style="padding-bottom:12px">
+    <h1 id="wt" style="margin:4px 0 6px;font-size:28px">Weaker password protection</h1>
+    <p class="soft">Stopped before signing in. No password was sent.</p>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <div class="gform weak" role="group" aria-labelledby="wt">
+    <p id="wd"><b class="he" title="${esc(host)}">${hostEnd(host)}</b>This server protects your master password less than is recommended today. That makes it easier to guess if someone gets into the server.</p>
+    <div class="opts">
+      <div class="case"><b>Older account</b>The usual reason. Continue, then strengthen it in your server’s web vault: Settings, Security, Keys.</div>
+      <div class="case"><b>New account, or not your server</b>Go back, check the address, and ask whoever runs it.</div>
+    </div>
+    <div class="acts2">
+      <button type="button" class="btn solid wide" data-act="weakback" aria-describedby="wd" ${ui.busy ? 'disabled' : ''}>Go back<span class="key">↵</span></button>
+      <button type="button" class="btn quiet wide" data-act="weakgo" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Connecting…' : 'Continue anyway'}</button>
+    </div>
+  </div>`;
 }
 
 function renderTwoFactor(): string {
@@ -325,6 +366,7 @@ function render(focusSelector?: string | null): void {
 
   let html = '';
   if (ui.view === 'setup') html = renderSetup();
+  else if (ui.view === 'weak') html = renderWeakProtection();
   else if (ui.view === '2fa') html = renderTwoFactor();
   else if (ui.view === 'locked') html = renderLocked(st);
   else if (ui.view === 'syncing') html = renderSyncing(st);
@@ -336,6 +378,7 @@ function render(focusSelector?: string | null): void {
   if (focusSelector === null) return;
   const defaultFocus: Record<View, string> = {
     setup: '#srv',
+    weak: '[data-act=weakback]',
     '2fa': '#totp',
     locked: '#mp',
     syncing: '',
@@ -448,12 +491,28 @@ async function handleSetupSubmit(): Promise<void> {
 
   if (res.ok) {
     ui.pending2fa = null;
+    ui.pendingWeak = null;
     ui.reveal = false;
     applySnapshot(res.state);
     render();
     if (res.state.screen === 'syncing') {
       void triggerInitialSync();
     }
+    return;
+  }
+
+  if (res.errorCode === 'weak_kdf' && res.weakKdf) {
+    ui.pendingWeak = {
+      serverUrl: normalizedUrl,
+      email,
+      masterPassword,
+      stayDuration,
+      kdf: res.weakKdf,
+    };
+    ui.view = 'weak';
+    ui.error = '';
+    ui.errorField = '';
+    render('[data-act=weakback]');
     return;
   }
 
@@ -568,6 +627,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
           masterPassword: pending.masterPassword,
           stayDuration: pending.stayDuration,
           twoFactorCode: code,
+          acceptedWeakKdf: pending.acceptedWeakKdf,
         })
       : await send({
           type: 'unlock',
@@ -673,10 +733,21 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'weakback') {
+    goBackFromWeak();
+    return;
+  }
+
+  if (act === 'weakgo') {
+    void continueFromWeak();
+    return;
+  }
+
   if (act === 'switchAccount' || act === 'signOut') {
     void send({ type: 'signOut' }).then((res) => {
       if (res.ok) {
         ui.pending2fa = null;
+        ui.pendingWeak = null;
         ui.error = '';
         ui.errorField = '';
         ui.reveal = false;
@@ -687,6 +758,86 @@ app.addEventListener('click', (e) => {
     });
   }
 });
+
+function goBackFromWeak(): void {
+  const savedPw = ui.pendingWeak?.masterPassword ?? '';
+  ui.pendingWeak = null;
+  ui.error = '';
+  ui.errorField = '';
+  ui.view = 'setup';
+  render('#srv');
+  const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+  if (nextMp) nextMp.value = savedPw;
+}
+
+async function continueFromWeak(): Promise<void> {
+  const pending = ui.pendingWeak;
+  if (!pending || ui.busy) return;
+  ui.busy = true;
+  render(null);
+
+  const res = await send({
+    type: 'connect',
+    serverUrl: pending.serverUrl,
+    email: pending.email,
+    masterPassword: pending.masterPassword,
+    stayDuration: pending.stayDuration,
+    acceptedWeakKdf: pending.kdf,
+  });
+  ui.busy = false;
+
+  if (res.ok) {
+    ui.pendingWeak = null;
+    ui.pending2fa = null;
+    ui.reveal = false;
+    applySnapshot(res.state);
+    render();
+    if (res.state.screen === 'syncing') {
+      void triggerInitialSync();
+    }
+    return;
+  }
+
+  if (res.errorCode === 'weak_kdf' && res.weakKdf) {
+    ui.pendingWeak = { ...pending, kdf: res.weakKdf };
+    ui.view = 'weak';
+    render('[data-act=weakback]');
+    return;
+  }
+
+  if (res.errorCode === '2fa_required') {
+    ui.pending2fa = {
+      mode: 'connect',
+      serverUrl: pending.serverUrl,
+      email: pending.email,
+      masterPassword: pending.masterPassword,
+      stayDuration: pending.stayDuration,
+      acceptedWeakKdf: pending.kdf,
+    };
+    ui.pendingWeak = null;
+    ui.view = '2fa';
+    ui.error = '';
+    ui.errorField = '';
+    render('#totp');
+    return;
+  }
+
+  const savedPw = pending.masterPassword;
+  ui.pendingWeak = null;
+  ui.view = 'setup';
+  ui.error = res.error;
+  ui.errorField =
+    res.errorCode === 'invalid_url' || res.errorCode === 'network'
+      ? 'srv'
+      : res.errorCode === 'auth'
+        ? 'mp'
+        : '';
+  render(ui.errorField === 'srv' ? '#srv' : '#mp');
+  if (res.errorCode !== 'auth') {
+    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+    if (nextMp) nextMp.value = savedPw;
+  }
+}
 
 app.addEventListener('change', (e) => {
   const el = e.target as HTMLSelectElement;
@@ -716,7 +867,17 @@ app.addEventListener('change', (e) => {
 });
 
 window.addEventListener('keydown', (e: KeyboardEvent) => {
+  // A held Enter from the form before must not press "Go back" on arrival.
+  if (e.key === 'Enter' && e.repeat && ui.view === 'weak') {
+    e.preventDefault();
+    return;
+  }
   if (e.key === 'Escape') {
+    if (ui.view === 'weak') {
+      e.preventDefault();
+      goBackFromWeak();
+      return;
+    }
     if (ui.view === 'settings') {
       e.preventDefault();
       ui.view = ui.state?.screen || 'unlocked';

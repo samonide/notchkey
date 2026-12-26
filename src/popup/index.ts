@@ -1219,7 +1219,7 @@ async function loadInitialState(): Promise<void> {
 async function init(): Promise<void> {
   applyTheme(null);
   ext.runtime.onMessage?.addListener((msg, sender) => {
-    // P3-1: only accept stateChanged from our own extension background, never from a tab.
+    // Only accept stateChanged from our own extension background, never from a tab.
     if (sender.id !== ext.runtime.id || sender.tab) return;
     if ((msg as { type?: string } | null)?.type !== 'stateChanged' || ui.busy) return;
     void trySend({ type: 'getState' }).then((res) => {

@@ -1966,6 +1966,7 @@ async function main() {
         const elapsed = Date.now() - t0;
         expect(elapsed >= 13500 && elapsed <= 18000, 'refresh timeout outside 15s limit: ' + elapsed + 'ms');
         await waitList(1, 5000);
+        await page.waitForSelector('.note', 10000);
         const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',spinning:!!document.querySelector('.foot .spin'),busy:!!document.querySelector('#uf button[type=submit]:disabled'),syncBtn:!!document.querySelector('.foot [data-act=sync]'),btnDisabled:document.querySelector('.foot [data-act=sync]')?.disabled===true})");
         expect(/Can’t reach/.test(dom.note), 'refresh timeout did not show offline note: ' + dom.note.slice(0, 160));
         expect(!dom.spinning && !dom.busy, 'spinner/busy state remained after refresh timeout');
@@ -1989,6 +1990,7 @@ async function main() {
         await waitBgState((s) => s.screen === 'unlocked' && s.serverNote && s.serverNote.kind === 'offline' && !s.syncing, 30000);
         const elapsed = Date.now() - t0;
         expect(elapsed >= 23000 && elapsed <= 30000, 'sync timeout outside 25s limit: ' + elapsed + 'ms');
+        await page.waitForSelector('.note', 10000);
         const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',spinning:!!document.querySelector('.foot .spin'),btnText:document.querySelector('.note button')?.textContent||'',btnAct:document.querySelector('.note button')?.dataset?.act||'',btnDisabled:document.querySelector('.note button')?.disabled===true})");
         expect(/Can’t reach/.test(dom.note), 'sync timeout did not show offline note: ' + dom.note.slice(0, 160));
         expect(!dom.spinning, 'footer spinner remained after sync timeout');
@@ -3233,6 +3235,8 @@ async function main() {
         await page.click('.foot [data-act=sync]');
         await waitBgState((s) => s.screen === 'unlocked' && s.serverNote && s.serverNote.kind === 'problem' && !s.syncing, 25000);
         const elapsed = Date.now() - t0;
+        await page.waitForSelector('.note', 10000);
+        await waitUntil(async () => (await page.eval('document.querySelector(".note")?.textContent || ""')).length > 0, 5000, 100);
         const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',rows:document.querySelectorAll('.row').length,spin:!!document.querySelector('.foot .spin')})");
         expect(dom.note.includes('The server sent more data than expected, so notchkey stopped.'), 'oversize sync note wrong: ' + dom.note.slice(0, 220));
         expect(!/Can’t reach/.test(dom.note), 'oversize sync wrongly called offline');
@@ -3302,6 +3306,8 @@ async function main() {
         try {
           await page.click('.foot [data-act=sync]');
           await waitBgState((s) => s.screen === 'unlocked' && s.serverNote && s.serverNote.kind === 'problem' && !s.syncing, 25000);
+          await page.waitForSelector('.note', 10000);
+          await waitUntil(async () => (await page.eval('document.querySelector(".note")?.textContent || ""')).length > 0, 5000, 100);
           const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',rows:document.querySelectorAll('.row').length,spin:!!document.querySelector('.foot .spin')})");
           expect(dom.note.includes('Something went wrong while syncing. Try again.'), 'big-vault storage-full note wrong: ' + dom.note.slice(0, 220));
           expect(!/Can’t reach/.test(dom.note), 'big-vault storage-full wrongly called offline');

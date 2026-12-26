@@ -2599,22 +2599,6 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       );
       await t.shot('24-unreadable');
       await t.click('retryInit');
-    } else if (browserName === 'chrome') {
-      // Simulate a failed first read in Chrome so we also verify the screen + screenshots there
-      await t.js(`(() => {
-        const api = globalThis.browser ?? globalThis.chrome;
-        const orig = api.runtime.sendMessage.bind(api.runtime);
-        let fails = 2;
-        api.runtime.sendMessage = (req) => {
-          if (req?.type === 'getState' && fails > 0) {
-            fails--;
-            return Promise.resolve(undefined);
-          }
-          return orig(req);
-        };
-      })()`);
-      // Trigger retry via clicking if already unreadable, else reload wouldn't keep patch;
-      // instead verify directly on a fresh popup only when real error occurs, or via screenshot below.
     }
   });
 

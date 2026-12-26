@@ -1158,14 +1158,34 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
 async function handleLocalReset(): Promise<void> {
   ui.busy = true;
   render(null);
-  try {
-    await ext.storage.session.clear().catch(() => {});
-    await ext.storage.local.clear();
+  const res = await trySend({ type: 'resetLocal' });
+  if (res === null) {
+    // Background did not answer at all: clear directly and bump epoch so a later wakeup cannot restore data.
+    try {
+      await ext.storage.session.clear().catch(() => {});
+      await ext.storage.local.clear();
+      const left = await ext.storage.local.get(['account', 'syncCache']);
+      if (Object.keys(left).length > 0) throw new Error('Data still present');
+      await ext.storage.local.set({ epoch: Date.now() }).catch(() => {});
+      ui.resetArmed = false;
+      ui.resetFailed = false;
+      await loadInitialState();
+    } catch {
+      ui.busy = false;
+      ui.resetArmed = false;
+      ui.resetFailed = true;
+      render('[data-act=retryInit]');
+    }
+    return;
+  }
+  ui.busy = false;
+  if (res.ok) {
+    ui.readFailedCount = 0;
     ui.resetArmed = false;
     ui.resetFailed = false;
-    await loadInitialState();
-  } catch {
-    ui.busy = false;
+    applySnapshot(res.state);
+    render();
+  } else {
     ui.resetArmed = false;
     ui.resetFailed = true;
     render('[data-act=retryInit]');

@@ -107,6 +107,10 @@ export function createBackgroundController(
   opts?: { fastCheckMs?: number },
 ) {
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
+  // Bare signal (no vault data) so an open popup can re-read state after a late background change.
+  const notifyStateChanged = () => {
+    void ext.runtime.sendMessage?.({ type: 'stateChanged' }).catch?.(() => {});
+  };
   // Browsers stop an idle background part, and waiting for the network counts as idle.
   // Any extension call restarts that clock. Only new requests and arriving data do this, so a
   // server that says nothing can't keep the background running.
@@ -1098,11 +1102,6 @@ export function createBackgroundController(
               if (!cur.account || cur.signingOut || cur.account.deviceId !== account.deviceId) {
                 return null;
               }
-              const nextAccount: StoredAccount = {
-                ...cur.account,
-                encryptedRefreshToken: nextEncRefresh,
-              };
-              await saveLocal({ [LOCAL_ACCOUNT]: nextAccount }).catch(() => {});
               const resolved = resolveSessionStatus({
                 hasAccount: true,
                 hasSessionKey: Boolean(curSession.userKey),
@@ -1111,18 +1110,30 @@ export function createBackgroundController(
                 storedLockReason: cur.lockReason,
               });
               if (cur.epoch !== openedEpoch || resolved.state !== 'unlocked') return null;
+              const nextAccount: StoredAccount = {
+                ...cur.account,
+                encryptedRefreshToken: nextEncRefresh,
+              };
+              let noteAfter: ServerNote | null = null;
+              try {
+                await saveLocal({ [LOCAL_ACCOUNT]: nextAccount });
+              } catch (err) {
+                if (err instanceof SaveError) noteAfter = noteFor(err);
+              }
               await ext.storage.session.set({
                 [SESSION_ACCESS_TOKEN]: refreshed.accessToken,
-                [SESSION_NOTE]: null,
+                [SESSION_NOTE]: noteAfter,
               });
               lastSyncOffline = false;
               return nextAccount;
             });
             if (nextAction) {
               await performSync(nextAction, openedKey, refreshed.accessToken, openedEpoch);
+              notifyStateChanged();
             }
           },
           async (err) => {
+            let changed = false;
             await enqueueWrite(async () => {
               const curSession = await readSessionRaw();
               const cur = await readLocalAndRecoverRaw(curSession.userKey);
@@ -1139,12 +1150,16 @@ export function createBackgroundController(
               if (cur.epoch !== openedEpoch || resolved.state !== 'unlocked') return;
               if (err instanceof AccountDisabledError) {
                 await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+                changed = true;
               } else if (err instanceof SessionEndedError) {
                 await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+                changed = true;
               } else if (err instanceof ServerError || err instanceof NetworkError) {
                 await ext.storage.session.set({ [SESSION_NOTE]: noteFor(err) });
+                changed = true;
               }
             });
+            if (changed) notifyStateChanged();
           },
         );
       } else if (accessToken) {
@@ -1329,6 +1344,7 @@ export function createBackgroundController(
       });
       if (resolved.expiredNow && resolved.lockReason) {
         await lockWithReasonInQueue(resolved.lockReason);
+        notifyStateChanged();
       }
     });
   }

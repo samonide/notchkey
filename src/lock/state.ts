@@ -88,7 +88,7 @@ export function formatLockReason(reason: LockReason | null): string {
     case 'session_ended':
       return 'Your server ended the session. Enter your master password to sign in again.';
     case 'disabled':
-      return 'This account is disabled. Contact your server administrator.';
+      return 'This account is disabled. Contact whoever runs your server.';
   }
 }
 

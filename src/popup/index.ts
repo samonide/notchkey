@@ -1218,6 +1218,20 @@ async function loadInitialState(): Promise<void> {
 
 async function init(): Promise<void> {
   applyTheme(null);
+  ext.runtime.onMessage?.addListener((msg) => {
+    if ((msg as { type?: string } | null)?.type !== 'stateChanged' || ui.busy) return;
+    void trySend({ type: 'getState' }).then((res) => {
+      if (!res?.ok || ui.busy) return;
+      const prevScreen = ui.state?.screen;
+      if (res.state.screen !== prevScreen) {
+        applySnapshot(res.state);
+        render();
+      } else if (ui.view === 'unlocked') {
+        applySnapshot(res.state);
+        render(null);
+      }
+    });
+  });
   await loadInitialState();
 }
 

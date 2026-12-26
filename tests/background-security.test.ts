@@ -1370,7 +1370,10 @@ describe('A full disk never keeps a vault open', () => {
       const { server, ctrl, fill, locked, unlock } = await open();
       fill();
       server[kind] = true;
-      await locked(await ctrl.handleMessage({ type: 'sync' }), 'session_ended');
+      await locked(
+        await ctrl.handleMessage({ type: 'sync' }),
+        kind === 'disabled' ? 'disabled' : 'session_ended',
+      );
       const again = await ctrl.handleMessage(unlock);
       if (kind === 'disabled') {
         assert.equal(again.ok, false);

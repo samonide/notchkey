@@ -610,7 +610,8 @@ export function createBackgroundController(
 
       return saved ? 'ok' : 'aborted';
     } catch (err) {
-      if (err instanceof SessionEndedError) {
+      if (err instanceof SessionEndedError || err instanceof AccountDisabledError) {
+        const reasonKind = err instanceof AccountDisabledError ? 'disabled' : 'session_ended';
         const ended = await enqueueWrite(async () => {
           const curSession = await readSessionRaw();
           const cur = await readLocalAndRecoverRaw(curSession.userKey);
@@ -621,7 +622,7 @@ export function createBackgroundController(
             ...cur.account,
             encryptedRefreshToken: null,
           };
-          await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+          await lockWithReasonInQueue({ kind: reasonKind, at: Date.now() });
           // The server refuses this token already, so keeping it costs nothing.
           await saveLocal({ [LOCAL_ACCOUNT]: stripped }).catch(() => {});
           return true;

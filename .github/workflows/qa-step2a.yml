@@ -1,0 +1,157 @@
+name: qa step2a
+
+on:
+  push:
+    branches: [spike/qa-step2a]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Build both extensions
+        run: npm run build
+      - name: Verify build artifacts
+        run: |
+          test -f dist/chrome/manifest.json
+          test -f dist/chrome/background.js
+          test -f dist/chrome/popup.js
+          test -f dist/firefox/manifest.json
+          test -f dist/firefox/background.js
+          test -f dist/firefox/popup.js
+
+  qa-chrome:
+    runs-on: ubuntu-24.04
+    needs: check
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build extensions
+        run: npm run build
+      - name: Add long server hostname for layout checks
+        run: echo "127.0.0.1 long-server-name-for-qa-layout-check.example.test" | sudo tee -a /etc/hosts
+      - name: Start throwaway Vaultwarden 1.38.0 on custom port 18080
+        run: |
+          docker run -d --name vw-qa \
+            -p 18080:80 \
+            -v vw-qa-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+          -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          echo "Vaultwarden failed to become ready"
+          docker ps -a || true
+          docker logs vw-qa || true
+          exit 1
+      - name: Run independent Chrome QA against real Vaultwarden
+        env:
+          QA_CONTAINER_NAME: vw-qa
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+        run: node scripts/qa-step2a.mjs --browser chrome --screenshots qa-evidence/screenshots/chrome --report qa-evidence/report-chrome.json
+      - name: Upload Chrome QA evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-step2a-chrome
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden container
+        if: always()
+        run: |
+          docker rm -fv vw-qa || true
+          docker volume rm -f vw-qa-data || true
+
+  qa-firefox:
+    runs-on: ubuntu-24.04
+    needs: check
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build extensions
+        run: npm run build
+      - name: Add long server hostname for layout checks
+        run: echo "127.0.0.1 long-server-name-for-qa-layout-check.example.test" | sudo tee -a /etc/hosts
+      - name: Start throwaway Vaultwarden 1.38.0 on custom port 18080
+        run: |
+          docker run -d --name vw-qa \
+            -p 18080:80 \
+            -v vw-qa-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          echo "Vaultwarden failed to become ready"
+          docker ps -a || true
+          docker logs vw-qa || true
+          exit 1
+      - name: Run independent Firefox QA against real Vaultwarden
+        env:
+          QA_CONTAINER_NAME: vw-qa
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+        run: node scripts/qa-step2a.mjs --browser firefox --screenshots qa-evidence/screenshots/firefox --report qa-evidence/report-firefox.json
+      - name: Upload Firefox QA evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-step2a-firefox
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden container
+        if: always()
+        run: |
+          docker rm -fv vw-qa || true
+          docker volume rm -f vw-qa-data || true

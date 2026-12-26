@@ -5,7 +5,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 ## What works today (Step 1)
 
 - **Connect to a self-hosted Vaultwarden server:** HTTPS is required (plain HTTP is allowed only for `localhost`, `127.0.0.1`, and `[::1]`). Host permission is requested only for the server host you enter during setup. Because WebExtension match patterns cannot specify a port, the granted permission covers every port on that host.
-- **V2 and V1 accounts:** Supports Vaultwarden 1.38+ V2 accounts (`COSE_Encrypt0` with `XAES-256-GCM` and `A256GCM`) and V1 accounts (`EncType 2` AES-256-CBC + HMAC-SHA256).
+- **V2 and V1 accounts:** Supports Vaultwarden 1.38+ V2 accounts (`COSE_Encrypt0` with `XAES-256-GCM` and `A256GCM`) and V1 accounts (`EncType 2` AES-256-CBC + HMAC-SHA256). Sign-in states client version `2026.10.1`, the lowest Vaultwarden 1.38.0 accepts for V2. The signature keys and security state of a V2 account are not read or checked yet.
 - **PBKDF2-SHA256 and Argon2id:** Both key derivation functions are supported (WebCrypto for PBKDF2, `@noble/hashes` for Argon2id).
 - **Two-step verification:** Authenticator app (TOTP, provider `0`) works at sign-in. Other two-step methods return a clear "not supported yet" message.
 - **Staying unlocked across background sleep:** The unwrapped user key lives only in `storage.session` (restricted to trusted extension contexts). Stopping and restarting the Chrome service worker or Firefox event page keeps the vault unlocked until the chosen deadline.

@@ -2,7 +2,8 @@ import { bytesToBase64, utf8ToBytes } from '../crypto/bytes.js';
 import { validateKdfParams } from '../crypto/kdf.js';
 import type { KdfParams } from '../types/vault.js';
 
-const CLIENT_VERSION = '2026.6.0';
+// The lowest version Vaultwarden 1.38.0 accepts for V2 accounts. It refuses their sign-in below this.
+const CLIENT_VERSION = '2026.10.1';
 const DEVICE_TYPE = '2'; // Chrome / browser extension
 const DEVICE_NAME = 'notchkey';
 const SCOPE = 'api offline_access';

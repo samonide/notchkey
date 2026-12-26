@@ -28,45 +28,62 @@ function pngChunk(type, data) {
 
 function makeIconPng(size) {
   const raw = Buffer.alloc((size * 4 + 1) * size);
-  const s = size / 32;
+  const rim = Math.max(1, size / 32); // light rim, in output pixels
+  const k = 32 / (size - 2 * rim); // output pixels -> key units
+  const inKey = (x, y) => {
+    if (x < 0 || x > 32 || y < 0 || y > 32) return false;
+    if (x < 8 && y < 8 && (x - 8) ** 2 + (y - 8) ** 2 > 64) return false;
+    if (x < 8 && y > 24 && (x - 8) ** 2 + (y - 24) ** 2 > 64) return false;
+    if (x > 26 && y < 6 && (x - 26) ** 2 + (y - 6) ** 2 > 36) return false;
+    if (x > 26 && y > 26 && (x - 26) ** 2 + (y - 26) ** 2 > 36) return false;
+    for (const [cy, d] of [
+      [8, 5.25],
+      [16, 1.75],
+      [24, 3.5],
+    ]) {
+      const dy = Math.abs(y - cy);
+      if (x > 32 - d * Math.min(1, Math.max(0, 1 - (dy - 0.8) / (d * 0.55)))) return false;
+    }
+    return true;
+  };
+  const N = 8;
   for (let y = 0; y < size; y++) {
-    const rowOff = y * (size * 4 + 1);
-    raw[rowOff] = 0;
-    const ny = (y + 0.5) / s;
     for (let x = 0; x < size; x++) {
-      const nx = (x + 0.5) / s;
-      // Rounded key silhouette with right-side notches (Ink: #1E1D19) and circular key hole
-      const inBounds = nx >= 1 && nx <= 31 && ny >= 1 && ny <= 31;
-      let inside = inBounds;
-      if (inside) {
-        // Rounded left corners (r=7) and right corners (r=5)
-        if (nx < 8 && ny < 8 && (nx - 8) ** 2 + (ny - 8) ** 2 > 49) inside = false;
-        if (nx < 8 && ny > 24 && (nx - 8) ** 2 + (ny - 24) ** 2 > 49) inside = false;
-        if (nx > 26 && ny < 6 && (nx - 26) ** 2 + (ny - 6) ** 2 > 25) inside = false;
-        if (nx > 26 && ny > 26 && (nx - 26) ** 2 + (ny - 26) ** 2 > 25) inside = false;
-        // Three right-side key notches matching design/js/keycut.js own=[3,1,2]
-        const notches = [
-          [8, 5.25],
-          [16, 1.75],
-          [24, 3.5],
-        ];
-        for (const [cy, depth] of notches) {
-          const dy = Math.abs(ny - cy);
-          const half = depth * 0.55 + 0.8;
-          if (dy < half) {
-            const cutX = 32 - depth * Math.max(0, 1 - Math.max(0, dy - 0.8) / (depth * 0.55));
-            if (nx > cutX) inside = false;
+      let ink = 0;
+      let light = 0;
+      for (let a = 0; a < N; a++) {
+        for (let b = 0; b < N; b++) {
+          const u = (x + (a + 0.5) / N - rim) * k;
+          const v = (y + (b + 0.5) / N - rim) * k;
+          if (inKey(u, v)) {
+            if ((u - 12.5) ** 2 + (v - 16) ** 2 < 25) light++;
+            else ink++;
+          } else {
+            for (let t = 0; t < 16; t++) {
+              if (
+                inKey(
+                  u + Math.cos((t * Math.PI) / 8) * rim * k,
+                  v + Math.sin((t * Math.PI) / 8) * rim * k,
+                )
+              ) {
+                light++;
+                break;
+              }
+            }
           }
         }
-        // Key hole circle at (12.5, 16), r=4.6
-        if ((nx - 12.5) ** 2 + (ny - 16) ** 2 < 21.16) inside = false;
       }
-      const p = rowOff + 1 + x * 4;
-      if (inside) {
-        raw[p] = 0x1e;
-        raw[p + 1] = 0x1d;
-        raw[p + 2] = 0x19;
-        raw[p + 3] = 0xff;
+      const n = ink + light;
+      const p = y * (size * 4 + 1) + 1 + x * 4;
+      if (n) {
+        [
+          [0x1e, 0xec],
+          [0x1d, 0xeb],
+          [0x19, 0xe7],
+        ].forEach(([d, l], c) => {
+          raw[p + c] = Math.round((d * ink + l * light) / n);
+        });
+        raw[p + 3] = Math.round((255 * n) / (N * N));
       }
     }
   }

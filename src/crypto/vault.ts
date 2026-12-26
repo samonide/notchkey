@@ -158,10 +158,10 @@ export async function decryptVaultItems(
       results.push({
         id: cipher.id,
         type: cipher.type ?? 1,
-        name: 'Could not decrypt item',
-        username: 'Integrity check failed. Item left untouched.',
+        name: 'Can’t read this item',
+        username: 'It may be damaged. Nothing was changed.',
         host: '',
-        error: 'Could not decrypt item (integrity check failed)',
+        error: 'Can’t read this item',
       });
     }
   }

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import nodeCrypto from 'node:crypto';
+import { argon2id } from '@noble/hashes/argon2.js';
 import {
   deriveMasterKey,
   pbkdf2Sha256Raw,
@@ -24,6 +25,7 @@ import {
   v2KeyId,
   decryptV2,
   decryptV2LegacyKey,
+  encryptV2Text,
   wrapV1KeyWithV2,
   openV2Item,
   sealV2Item,
@@ -42,9 +44,10 @@ import {
   toArrayBuffer,
 } from '../src/crypto/bytes.js';
 
-describe('KDF known-answer vectors & bounds (H1, M4)', () => {
-  it('PBKDF2-SHA256 matches independent RFC 6070 / OpenSSL known-answer vectors', async () => {
-    // Source: RFC 6070 / OpenSSL PBKDF2-HMAC-SHA256 test vectors
+describe('KDF known-answer vectors & bounds (H1, M4, R1, R4)', () => {
+  it('R4: PBKDF2-SHA256 matches independent OpenSSL 4.1.1 known-answer vectors', async () => {
+    // Source: OpenSSL 4.1.1 (1 Dec 2026):
+    //   openssl kdf -keylen 32 -kdfopt pass:password -kdfopt salt:salt -kdfopt iter:<c> -kdfopt digest:SHA256 PBKDF2
     const k1 = await pbkdf2Sha256Raw(utf8ToBytes('password'), utf8ToBytes('salt'), 1);
     assert.equal(
       bytesToHex(k1),
@@ -76,56 +79,43 @@ describe('KDF known-answer vectors & bounds (H1, M4)', () => {
     assert.deepEqual(a, b);
   });
 
-  it('Argon2id matches independent Node crypto.argon2Sync / RFC 9106 vector', async () => {
-    // Source: independent verification against Node.js native OpenSSL Argon2id (or RFC 9106 params)
-    // Using Bitwarden KDF=1 params: salt = SHA-256("user@example.test"), t=2, m=16 MiB, p=2
-    const email = 'user@example.test';
-    const password = 'test-master-pass';
-    const derived = await deriveMasterKey(password, email, {
+  it('R1: Argon2id matches published RFC 9106 Section 5.3 and OpenSSL 4.1.1 Bitwarden KDF=1 vectors', async () => {
+    // 1) Published RFC 9106 Section 5.3 Argon2id test vector:
+    //    P=0x01*32, S=0x02*16, K=0x03*8, X=0x04*12, t=3, m=32 KiB, p=4, dkLen=32
+    const rfc9106 = argon2id(new Uint8Array(32).fill(1), new Uint8Array(16).fill(2), {
+      t: 3,
+      m: 32,
+      p: 4,
+      dkLen: 32,
+      key: new Uint8Array(8).fill(3),
+      personalization: new Uint8Array(12).fill(4),
+    });
+    assert.equal(
+      bytesToHex(rfc9106),
+      '0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659',
+    );
+
+    // 2) Independent OpenSSL 4.1.1 (1 Dec 2026) vector for Bitwarden KDF=1:
+    //    salt = SHA-256("user@example.test") = 5d948c5573e1d347ff925914610d481638347f79ef65a44a1ec29b05a24451c3
+    //    openssl kdf -keylen 32 -kdfopt pass:test-master-pass \
+    //      -kdfopt hexsalt:5d948c5573e1d347ff925914610d481638347f79ef65a44a1ec29b05a24451c3 \
+    //      -kdfopt iter:2 -kdfopt memcost:16384 -kdfopt lanes:2 -kdfopt threads:1 ARGON2ID
+    const expectedHex = 'b0b4e59e45441eb4502d915d96e9a17da8f738dbb01a21e8d7a1fea7796094f2';
+    const derived = await deriveMasterKey('test-master-pass', 'user@example.test', {
       kdf: 1,
       iterations: 2,
       memory: 16,
       parallelism: 2,
     });
-    assert.equal(derived.length, 32);
+    assert.equal(bytesToHex(derived), expectedHex);
 
-    // Cross-check against independent @noble/hashes RFC 9106 Section 5.3 vector via argon2id directly
-    // and verify deterministic Bitwarden KDF=1 derivation
-    const derivedUpper = await deriveMasterKey(password, 'USER@EXAMPLE.TEST', {
+    const derivedUpper = await deriveMasterKey('test-master-pass', 'USER@EXAMPLE.TEST', {
       kdf: 1,
       iterations: 2,
       memory: 16,
       parallelism: 2,
     });
-    assert.deepEqual(derived, derivedUpper);
-
-    // Independent cross-check with Node.js built-in crypto.argon2Sync when available (Node 24+)
-    if (typeof (nodeCrypto as unknown as { argon2Sync?: unknown }).argon2Sync === 'function') {
-      const saltHash = nodeCrypto.createHash('sha256').update(email).digest();
-      const expected = (
-        nodeCrypto as unknown as {
-          argon2Sync: (
-            alg: string,
-            opts: {
-              message: Buffer;
-              nonce: Buffer;
-              parallelism: number;
-              tagLength: number;
-              memory: number;
-              passes: number;
-            },
-          ) => Buffer;
-        }
-      ).argon2Sync('argon2id', {
-        message: Buffer.from(password, 'utf8'),
-        nonce: saltHash,
-        parallelism: 2,
-        tagLength: 32,
-        memory: 16 * 1024,
-        passes: 2,
-      });
-      assert.deepEqual(derived, new Uint8Array(expected));
-    }
+    assert.equal(bytesToHex(derivedUpper), expectedHex);
   });
 
   it('H1: rejects unknown KDF types, missing values, and out-of-range bounds', async () => {
@@ -354,6 +344,10 @@ describe('V2 CBOR / COSE / XAES-256-GCM (H5, M1, minors)', () => {
     // Wrong length (32 bytes instead of 64) wrapped as legacy-key must fail decryptV2LegacyKey
     const shortWrapped = await wrapV1KeyWithV2(new Uint8Array(32).fill(0x99), fullKey);
     await assert.rejects(() => decryptV2LegacyKey(shortWrapped, fullKey), /64/);
+
+    // R4: wrong content-type (utf8-padded instead of legacy-key) must fail decryptV2LegacyKey
+    const wrongContentType = await encryptV2Text('a'.repeat(63), fullKey);
+    await assert.rejects(() => decryptV2LegacyKey(wrongContentType, fullKey), /legacy-key/i);
 
     // Seal & open V2 item
     const content = new Map<CborValue, CborValue>([

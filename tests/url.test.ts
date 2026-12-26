@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeServerUrl, serverOriginPattern } from '../src/api/url.js';
-import { parseJsonOrNetworkError } from '../src/api/client.js';
+import { fetchPrelogin, parseJsonOrNetworkError } from '../src/api/client.js';
 import { isAllowedSender } from '../src/background/security.js';
 
 describe('Server URL validation & permission patterns (H2)', () => {
@@ -24,7 +24,10 @@ describe('Server URL validation & permission patterns (H2)', () => {
   });
 
   it('H2: strips ports from WebExtension match patterns and preserves IPv6 loopback', () => {
-    assert.equal(serverOriginPattern('https://vault.example.test:8443/sub'), 'https://vault.example.test/*');
+    assert.equal(
+      serverOriginPattern('https://vault.example.test:8443/sub'),
+      'https://vault.example.test/*',
+    );
     assert.equal(serverOriginPattern('http://127.0.0.1:18080'), 'http://127.0.0.1/*');
     assert.equal(serverOriginPattern('http://[::1]:8080'), 'http://[::1]/*');
   });
@@ -42,29 +45,61 @@ describe('H4: fail-closed message sender validation', () => {
   const ownOrigin = 'chrome-extension://ext-id-123/';
 
   it('accepts only known extension pages from our own extension ID', () => {
-    assert.equal(isAllowedSender({ id: ownId, url: `${ownOrigin}popup.html` }, ownId, ownOrigin), true);
     assert.equal(
-      isAllowedSender({ id: ownId, url: `${ownOrigin}popup.html?theme=dark`, tab: { id: 1 } }, ownId, ownOrigin),
+      isAllowedSender({ id: ownId, url: `${ownOrigin}popup.html` }, ownId, ownOrigin),
+      true,
+    );
+    assert.equal(
+      isAllowedSender(
+        { id: ownId, url: `${ownOrigin}popup.html?theme=dark`, tab: { id: 1 } },
+        ownId,
+        ownOrigin,
+      ),
       true,
     );
   });
 
   it('rejects missing id, wrong id, missing url, web pages, and unknown extension paths', () => {
     assert.equal(isAllowedSender({ url: `${ownOrigin}popup.html` }, ownId, ownOrigin), false);
-    assert.equal(isAllowedSender({ id: 'other-ext', url: `${ownOrigin}popup.html` }, ownId, ownOrigin), false);
+    assert.equal(
+      isAllowedSender({ id: 'other-ext', url: `${ownOrigin}popup.html` }, ownId, ownOrigin),
+      false,
+    );
     assert.equal(isAllowedSender({ id: ownId }, ownId, ownOrigin), false);
-    assert.equal(isAllowedSender({ id: ownId, url: 'https://evil.example/popup.html' }, ownId, ownOrigin), false);
-    assert.equal(isAllowedSender({ id: ownId, url: `${ownOrigin}unknown.html` }, ownId, ownOrigin), false);
-    assert.equal(isAllowedSender({ id: ownId, url: `${ownOrigin}popup.html` }, undefined, ownOrigin), false);
+    assert.equal(
+      isAllowedSender({ id: ownId, url: 'https://evil.example/popup.html' }, ownId, ownOrigin),
+      false,
+    );
+    assert.equal(
+      isAllowedSender({ id: ownId, url: `${ownOrigin}unknown.html` }, ownId, ownOrigin),
+      false,
+    );
+    assert.equal(
+      isAllowedSender({ id: ownId, url: `${ownOrigin}popup.html` }, undefined, ownOrigin),
+      false,
+    );
   });
 });
 
-describe('M3: captive portal / HTML response treated as NetworkError, not AuthError', () => {
+describe('M3 & D3: captive portal / HTML and raw fetch error handling', () => {
   it('throws NetworkError when response is HTML instead of JSON', async () => {
     const htmlRes = new Response('<html><body>Captive Portal Login</body></html>', {
       status: 401,
       headers: { 'Content-Type': 'text/html' },
     });
     await assert.rejects(() => parseJsonOrNetworkError(htmlRes), /NetworkError|Unexpected response/i);
+  });
+
+  it('D3: safeFetch turns raw browser fetch errors into plain user message', async () => {
+    const failingFetch: typeof fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    await assert.rejects(
+      () => fetchPrelogin('https://vault.example.test', 'alice@example.test', failingFetch),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message === 'No answer. Check the address, or your VPN.' &&
+        !err.message.includes('Failed to fetch'),
+    );
   });
 });

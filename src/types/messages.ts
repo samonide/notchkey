@@ -8,6 +8,11 @@ import type {
 
 export type ScreenState = 'setup' | 'locked' | 'syncing' | 'unlocked';
 
+/** Why an open vault is not in sync. Messages are our own words, never text from the server. */
+export type ServerNote =
+  | { kind: 'offline' }
+  | { kind: 'refused' | 'problem'; message: string };
+
 export interface PopupStateSnapshot {
   screen: ScreenState;
   serverUrl: string | null;
@@ -18,6 +23,7 @@ export interface PopupStateSnapshot {
   lockReason: LockReason | null;
   syncedAt: number | null;
   offline: boolean;
+  serverNote?: ServerNote | null;
   syncing: boolean;
   keyRotationWarning?: boolean;
   theme: ThemeMode | null;

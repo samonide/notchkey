@@ -5,6 +5,7 @@ import { deriveMasterKey, stretchMasterKey, hashMasterPassword } from '../src/cr
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { utf8ToBytes } from '../src/crypto/bytes.js';
 import type { WebExtApi } from '../src/platform/ext.js';
+import type { BgResponse } from '../src/types/messages.js';
 import type { KdfParams } from '../src/types/vault.js';
 
 interface HookCtrl {
@@ -902,5 +903,127 @@ describe('R9 & R10: true error classification during unlock (never falsely offli
       assert.match(res500.error, /server had a problem/i);
       assert.equal(/offline|wrong/i.test(res500.error), false);
     }
+  });
+});
+
+describe('The note on an open cached vault gives the true reason', () => {
+  const SSO = 'This server only allows single sign-on (SSO), which notchkey doesn’t support yet.';
+  const refused = (message: string) =>
+    new Response(JSON.stringify({ message, errorModel: { message }, error: '' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  // An account that was synced before, whose session the server then ended
+  async function endedSession() {
+    const fx = await makeFixture();
+    const server = {
+      signIn: null as (() => Response) | null,
+      ended: false,
+      down: false,
+      sync: null as (() => Response) | null,
+    };
+    const ok = makeServerFetch(fx);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (server.down) throw new TypeError('Failed to fetch');
+      const url = String(input);
+      const refresh = String(init?.body ?? '').includes('grant_type=refresh_token');
+      if (server.ended && url.endsWith('/api/sync')) return new Response('{}', { status: 401 });
+      if (server.ended && refresh) return refused('invalid_grant');
+      if (server.signIn && url.endsWith('/connect/token') && !refresh) return server.signIn();
+      if (server.sync && url.endsWith('/api/sync')) return server.sync();
+      return ok(input, init);
+    };
+    const mock = createMockExt();
+    const start = () => createBackgroundController(mock.api, fetchImpl);
+    const ctrl = start();
+    const unlock = { type: 'unlock', masterPassword: fx.pw, stayDuration: '12h' } as const;
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    server.ended = true;
+    await ctrl.handleMessage({ type: 'sync' });
+    server.ended = false;
+    return { server, mock, ctrl, start, unlock };
+  }
+
+  const view = (res: BgResponse) => ({
+    screen: res.state?.screen,
+    items: res.state?.items.length,
+    offline: res.state?.offline,
+    note: res.state?.serverNote ?? null,
+  });
+
+  it('refused sign-in: says so after unlock, Sync now and a background restart, until sign-in works', async () => {
+    const { server, ctrl, start, unlock } = await endedSession();
+    server.signIn = () => refused('SSO sign-in is required');
+    const expected = {
+      screen: 'unlocked',
+      items: 1,
+      offline: false,
+      note: { kind: 'refused', message: SSO },
+    };
+    assert.deepEqual(view(await ctrl.handleMessage(unlock)), expected);
+    assert.deepEqual(view(await ctrl.handleMessage({ type: 'sync' })), expected);
+    const restarted = start();
+    assert.deepEqual(view(await restarted.handleMessage({ type: 'getState' })), expected);
+    await restarted.handleMessage({ type: 'setStayDuration', stayDuration: '4h' });
+    assert.deepEqual(view(await restarted.handleMessage({ type: 'getState' })), expected);
+
+    server.signIn = null;
+    const locked = view(await restarted.handleMessage({ type: 'lock' }));
+    assert.equal(locked.note, null);
+    assert.deepEqual(view(await restarted.handleMessage(unlock)), {
+      ...expected,
+      note: null,
+    });
+  });
+
+  it('server down: says unreachable after unlock, Sync now and a background restart', async () => {
+    const { server, ctrl, start, unlock } = await endedSession();
+    server.down = true;
+    const expected = { screen: 'unlocked', items: 1, offline: true, note: { kind: 'offline' } };
+    assert.deepEqual(view(await ctrl.handleMessage(unlock)), expected);
+    assert.deepEqual(view(await ctrl.handleMessage({ type: 'sync' })), expected);
+    assert.deepEqual(view(await start().handleMessage({ type: 'getState' })), expected);
+  });
+
+  it('a server fault during sync is neither unreachable nor a refusal, and clears after a good sync', async () => {
+    const { server, ctrl, unlock } = await endedSession();
+    assert.equal(view(await ctrl.handleMessage(unlock)).note, null);
+    server.sync = () => new Response('', { status: 503 });
+    const res = view(await ctrl.handleMessage({ type: 'sync' }));
+    assert.equal(res.offline, false);
+    assert.deepEqual(res.note, {
+      kind: 'problem',
+      message: 'The server had a problem. Try again in a moment.',
+    });
+    server.sync = null;
+    assert.equal(view(await ctrl.handleMessage({ type: 'sync' })).note, null);
+  });
+
+  it('a sync that fails after a lock leaves no note behind', async () => {
+    const { server, mock, ctrl, unlock } = await endedSession();
+    await ctrl.handleMessage(unlock);
+    server.sync = () => {
+      throw new TypeError('Failed to fetch');
+    };
+    const pending = ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    await pending;
+    assert.equal(mock.sessionData.size, 0);
+  });
+
+  it('a disabled account still does not open, and says why', async () => {
+    const { server, ctrl, unlock } = await endedSession();
+    server.signIn = () => refused('This user has been disabled');
+    const res = await ctrl.handleMessage(unlock);
+    assert.equal(res.ok, false);
+    assert.equal(!res.ok && res.error, 'This account is disabled. Contact whoever runs your server.');
   });
 });

@@ -285,7 +285,9 @@ const suffix = Date.now();
     `Missing TOTP setup key (keys: ${Object.keys(authJson).join(',')})`,
   );
 
-  const setupCode = generateTotp(totpSecret);
+  // Use the T-30s step for setup (accepted by Vaultwarden's +/-1 drift window) so the
+  // current T step can be used immediately for login without hitting TOTP replay protection.
+  const setupCode = generateTotp(totpSecret, Date.now() - 30_000);
   const enableBody = {
     masterPasswordHash: loginHash,
     key: totpSecret,

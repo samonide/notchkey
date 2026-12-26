@@ -2116,7 +2116,7 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await click('lock');
       await waitForSelector(popup.evalJs, '#uf');
       mock.state.delayTokenMs = 3800;
-      mock.state.ended = true;
+      mock.state.revokeSession = true;
       try {
         await submitUnlock(password);
         await waitForSelector(popup.evalJs, item, 8000);
@@ -2135,7 +2135,7 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
         }
       } finally {
         mock.state.delayTokenMs = 0;
-        mock.state.ended = false;
+        mock.state.revokeSession = false;
       }
     });
   });

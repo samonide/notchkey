@@ -1,0 +1,22 @@
+{
+  "name": "notchkey",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser extension for self-hosted Vaultwarden",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "test": "node scripts/test-unit.mjs",
+    "build": "node scripts/build.mjs",
+    "test:browsers": "node scripts/test-browsers.mjs"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "esbuild": "0.28.2",
+    "typescript": "7.1.2"
+  }
+}

@@ -2413,4 +2413,81 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     const acctAfter = mock.localData.get('account') as { encryptedRefreshToken: string | null };
     assert.equal(acctAfter.encryptedRefreshToken, null, 'late session_ended must strip encryptedRefreshToken');
   });
+
+  it('re-enabled account unlocked on full disk replaces stale disabled on lock, timeout, and restart after freeing space', async () => {
+    for (const mode of ['manual', 'timeout', 'stopped-bg'] as const) {
+      const fx = await makeFixture();
+      const mock = createMockExt();
+      let disabled = false;
+      let offline = false;
+      const base = makeServerFetch(fx);
+      const fetchImpl: typeof fetch = async (input, init) => {
+        if (offline) throw new TypeError('Failed to fetch');
+        const url = typeof input === 'string' ? input : input.toString();
+        if (disabled && url.includes('/connect/token')) {
+          return new Response(
+            JSON.stringify({ message: 'This user has been disabled' }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return base(input, init);
+      };
+      let ctrl = createBackgroundController(mock.api, fetchImpl);
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: 'https://vault.example.test',
+        email: fx.email,
+        masterPassword: fx.pw,
+        stayDuration: '4h',
+      });
+      await ctrl.handleMessage({ type: 'sync' });
+      await ctrl.handleMessage({ type: 'lock' });
+
+      // Account disabled -> refused, reason 'disabled' written to disk
+      disabled = true;
+      const ref = await ctrl.handleMessage({ type: 'unlock', masterPassword: fx.pw, stayDuration: '4h' });
+      assert.equal(ref.ok, false);
+      assert.equal((mock.localData.get('lockReason') as { kind: string })?.kind, 'disabled');
+
+      // Re-enabled while disk is full -> unlock works from memory, delete of LOCAL_LOCK_REASON fails
+      disabled = false;
+      const full = () => {
+        throw new Error('QuotaExceededError: storage quota exceeded');
+      };
+      mock.hooks.onLocalSet = mock.hooks.onLocalRemove = mock.hooks.onLocalClear = full;
+      const opened = await ctrl.handleMessage({ type: 'unlock', masterPassword: fx.pw, stayDuration: '4h' });
+      assert.equal(opened.ok, true);
+      assert.equal(opened.state?.screen, 'unlocked');
+
+      if (mode === 'stopped-bg') {
+        ctrl = createBackgroundController(mock.api, fetchImpl);
+      }
+
+      if (mode === 'timeout') {
+        mock.sessionData.set('lockAt', Date.now() - 1000);
+        const timed = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(timed.state?.screen, 'locked');
+        assert.equal(timed.state?.lockReason?.kind, 'timeout', 'timeout must replace stale disabled');
+      } else {
+        const locked = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(locked.state?.screen, 'locked');
+        assert.equal(locked.state?.lockReason?.kind, 'manual', `${mode}: manual lock must replace stale disabled`);
+      }
+
+      // Free space, open popup (flushes unsaved to disk), restart browser, unlock offline
+      mock.hooks.onLocalSet = mock.hooks.onLocalRemove = mock.hooks.onLocalClear = undefined;
+      await ctrl.handleMessage({ type: 'getState' });
+      mock.sessionData.clear();
+      ctrl = createBackgroundController(mock.api, fetchImpl);
+      const afterRestart = await ctrl.handleMessage({ type: 'getState' });
+      assert.equal(
+        afterRestart.state?.lockReason?.kind,
+        mode === 'timeout' ? 'timeout' : 'manual',
+        `${mode}: flushed reason must survive restart`,
+      );
+      offline = true;
+      const offUnlock = await ctrl.handleMessage({ type: 'unlock', masterPassword: fx.pw, stayDuration: '4h' });
+      assert.equal(offUnlock.ok, true, `${mode}: must open offline after restart`);
+    }
+  });
 });

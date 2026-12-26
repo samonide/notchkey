@@ -947,10 +947,13 @@ async function main() {
         await shot('locked-manual-offline-light');
         await page.fill('#mp', 'Wrong-Master-Offline!');
         await page.click('#uf button[type=submit]');
-        await page.waitForSelector('#mpe', 15000);
-        const err = await page.eval('document.getElementById("mpe").textContent');
+        await page.waitForSelector('#uf [role=alert]', 15000);
+        const err = await page.eval('document.querySelector("#uf [role=alert]")?.textContent || ""');
         expect(/offline/i.test(err), 'wrong-password offline message should explain offline check: ' + err);
         expect(/changed it elsewhere|connection|didn’t open/i.test(err), 'wrong-password offline message unclear: ' + err);
+        const offlineUi = await page.eval('({bad:!!document.querySelector("#uf .box.bad"),invalid:document.getElementById("mp")?.getAttribute("aria-invalid")==="true",mp:document.getElementById("mp")?.value||""})');
+        expect(!offlineUi.bad && !offlineUi.invalid, 'offline check must be a plain hint, not a red wrong-password field');
+        expect(offlineUi.mp === 'Wrong-Master-Offline!', 'offline check should keep the typed password in the field');
         const s2 = await storageSummary();
         assertLockedStorage(s2, 'wrong offline password');
         await page.fill('#mp', daily.password);
@@ -1467,10 +1470,13 @@ async function main() {
       try {
         await page.fill('#mp', newPassword);
         await page.click('#uf button[type=submit]');
-        await page.waitForSelector('#mpe', 15000);
-        offlineErr = await page.eval('document.getElementById("mpe").textContent');
+        await page.waitForSelector('#uf [role=alert]', 15000);
+        offlineErr = await page.eval('document.querySelector("#uf [role=alert]")?.textContent || ""');
         expect(/offline/i.test(offlineErr), 'offline changed-password error does not mention offline: ' + offlineErr);
         expect(/changed it elsewhere|connection/i.test(offlineErr), 'offline changed-password error does not explain why: ' + offlineErr);
+        const changedUi = await page.eval('({bad:!!document.querySelector("#uf .box.bad"),invalid:document.getElementById("mp")?.getAttribute("aria-invalid")==="true",mp:document.getElementById("mp")?.value||""})');
+        expect(!changedUi.bad && !changedUi.invalid, 'offline changed-password check must be a plain hint, not a red wrong-password field');
+        expect(changedUi.mp === newPassword, 'offline changed-password check should keep the typed password in the field');
         expect(await page.eval('Boolean(document.querySelector("#uf"))'), 'offline changed-password attempt did not stay locked');
         const sLocked = await storageSummary();
         assertLockedStorage(sLocked, 'offline password changed attempt');

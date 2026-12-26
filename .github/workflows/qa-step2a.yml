@@ -63,7 +63,7 @@ jobs:
             -e SIGNUPS_ALLOWED=true \
             -e SIGNUPS_VERIFY=false \
             -e SHOW_PASSWORD_HINT=false \
-          -e DISABLE_ADMIN_TOKEN=true \
+            -e DISABLE_ADMIN_TOKEN=true \
             -e LOGIN_RATELIMIT_MAX_BURST=1000 \
             -e LOGIN_RATELIMIT_SECONDS=1 \
             -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \

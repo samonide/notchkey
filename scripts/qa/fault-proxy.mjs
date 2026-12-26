@@ -36,6 +36,7 @@ export class FaultProxy {
       failSync401: false,
       failSync500: false,
       failToken401: false,
+      failRefresh401: false,
       twoFactorProviderForEmail: null,
       twoFactorProviders: ['1'],
       hangPrelogin: false,
@@ -231,6 +232,10 @@ export class FaultProxy {
     const params = tokenParams;
 
     if (this.config.failToken401 && isToken) {
+      json(401, { error: 'invalid_grant' });
+      return;
+    }
+    if (this.config.failRefresh401 && isToken && tokenGrant === 'refresh_token') {
       json(401, { error: 'invalid_grant' });
       return;
     }

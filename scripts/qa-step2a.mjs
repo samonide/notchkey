@@ -2288,6 +2288,7 @@ async function main() {
     await check('s2a-refusal-disabled-unlock-stays-shut', 'Disabled account on saved vault: stays shut at unlock, after reload/dark theme and after browser restart', async () => {
       await ensureServerUp();
       await ensureSetup();
+      await adminUser(VW_URL, refuseDisabled.email, 'enable');
       await ensureTheme('light');
       await freshPopup();
       await waitSetup();
@@ -2494,7 +2495,7 @@ async function main() {
       await freshPopup();
       await waitSetup();
       proxy.reset();
-      proxy.setConfig({ failSync401: true, failToken401: true });
+      proxy.setConfig({ failSync401: true, failRefresh401: true });
       try {
         await page.fill('#srv', proxy.url);
         await page.fill('#em', firstSyncAcct.email);
@@ -2544,7 +2545,7 @@ async function main() {
       await freshPopup();
       await waitSetup();
       proxy.reset();
-      proxy.setConfig({ failSync401: true, failToken401: true });
+      proxy.setConfig({ failSync401: true, failRefresh401: true });
       try {
         await page.fill('#srv', proxy.url);
         await page.fill('#em', firstSyncAcct.email);
@@ -2587,11 +2588,16 @@ async function main() {
       const longUrl = 'http://long-server-name-for-qa-layout-check.example.test:18081';
       const readLayout = async () => await page.eval("(function(){var app=document.getElementById('app');var p=document.getElementById('fsd');var b=document.querySelector('.empty button');var r=b?b.getBoundingClientRect():null;return {heading:document.getElementById('fst')?.textContent||'',body:p?p.textContent:'',btn:b?b.textContent:'',act:b?b.dataset.act:'',focus:document.activeElement?document.activeElement.dataset.act:'',appScroll:app.scrollWidth,appClient:app.clientWidth,pScroll:p?p.scrollWidth:0,pClient:p?p.clientWidth:0,btnLeft:r?r.left:999,btnRight:r?r.right:999,sk:document.querySelectorAll('.sk').length};})()");
       try {
-        await page.fill('#srv', longUrl);
+        // The address validator allows plain HTTP only for localhost, so save the long hostname
+        // in the account after connecting; the extension then fetches it for real (hosts entry).
+        await page.fill('#srv', proxy.url);
         await page.fill('#em', v2argon.email);
         await page.fill('#mp', v2argon.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('.empty', 30000);
+        await page.eval('(async()=>{const api=globalThis.browser??globalThis.chrome;const l=await api.storage.local.get("account");l.account.serverUrl=' + JSON.stringify(longUrl) + ';await api.storage.local.set({account:l.account});return true;})()');
+        await freshPopup();
+        await page.waitForSelector('.empty', 15000);
         const light = await readLayout();
         expect(light.heading === 'Can’t reach your server', 'long host first-sync heading wrong: ' + light.heading);
         expect(light.body.includes('long-server-name-for-qa-layout-check.example.test'), 'long host missing from first-sync body: ' + light.body);
@@ -2824,7 +2830,7 @@ async function main() {
         await page.waitForSelector('#tf', 20000);
         proxy.setConfig({ delayTokenMs: 3000 });
         const mark = proxy.mark();
-        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.fill('#totp', '000000');
         await page.click('#tf button[type=submit]');
         await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
         await page.click('[data-act=cancel2fa]');
@@ -2876,7 +2882,7 @@ async function main() {
         await page.waitForSelector('#tf', 10000);
         proxy.setConfig({ delayTokenMs: 3000 });
         const mark = proxy.mark();
-        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.fill('#totp', '000000');
         await page.click('#tf button[type=submit]');
         await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
         await page.press('Escape');
@@ -2937,6 +2943,9 @@ async function main() {
         await freshPopup();
         await waitSetup();
         proxy.reset();
+        await page.fill('#srv', proxy.url);
+        await page.fill('#em', weakAcct.email);
+        await page.fill('#mp', weakAcct.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('#wt', 20000);
         await page.click('[data-act=weakgo]');

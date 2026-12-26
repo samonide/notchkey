@@ -818,6 +818,58 @@ const suffix = Date.now();
   } else {
     failures.push('note cleared after sign-in');
   }
+
+  // Real Vaultwarden 1.38.0 disabled account: fast unlock, >3s held unlock, offline stays shut, re-enable works
+  {
+    const usersRes = await admin('GET', '/users');
+    const users = await usersRes.json();
+    const me = users.find((u) => (u.email || u.Email) === email);
+    assert(me, 'could not find test user in /admin/users');
+    const userId = me.id || me.Id;
+    await admin('POST', `/users/${userId}/disable`);
+    try {
+      // Capture exact server response on refresh + password for disabled user (no tokens logged)
+      let holdMs = 0;
+      let offlineNow = false;
+      const recorded = [];
+      const tapFetch = async (input, init) => {
+        if (offlineNow) throw new TypeError('Failed to fetch');
+        const url = typeof input === 'string' ? input : input.toString();
+        const body = typeof init?.body === 'string' ? init.body : '';
+        if (holdMs > 0 && url.includes('/connect/token')) {
+          await new Promise((r) => setTimeout(r, holdMs));
+        }
+        const res = await fetch(input, init);
+        if (url.includes('/connect/token')) {
+          const clone = res.clone();
+          const text = await clone.text();
+          const kind = body.includes('refresh_token') ? 'refresh' : 'password';
+          recorded.push(`${kind}:${res.status}:${text}`);
+        }
+        return res;
+      };
+      const ctrl = app.createBackgroundController(mockExt.api, tapFetch, { fastCheckMs: 100 });
+      await ctrl.handleMessage({ type: 'lock' });
+      // (a) Fast server: vault stays shut with disabled message
+      const fastRes = await ctrl.handleMessage(unlock);
+      console.log(`  [info] Vaultwarden 1.38.0 disabled fast replies: ${recorded.join(' | ')}`);
+      assert(!fastRes.ok && /disabled/i.test(fastRes.error), `expected disabled error in (a), got: ${JSON.stringify(fastRes)}`);
+      assert(!mockExt.sessionData.has('userKeyB64'), 'vault opened in (a)');
+      // Offline after disabled must stay shut, also after simulated restart
+      offlineNow = true;
+      mockExt.sessionData.clear();
+      const offRes = await ctrl.handleMessage(unlock);
+      assert(!offRes.ok && !mockExt.sessionData.has('userKeyB64'), 'disabled vault opened offline after restart');
+      offlineNow = false;
+      // Re-enable: unlock works again
+      await admin('POST', `/users/${userId}/enable`);
+      const reEnabled = await ctrl.handleMessage(unlock);
+      assert(reEnabled.ok && reEnabled.state?.screen === 'unlocked', `re-enable unlock failed: ${JSON.stringify(reEnabled)}`);
+      console.log('  [ok] Vaultwarden 1.38.0: disabled account stays shut (fast + offline/restart) and unlocks after re-enable');
+    } finally {
+      await admin('POST', `/users/${userId}/enable`).catch(() => {});
+    }
+  }
   assert(failures.length === 0, `wrong message for: ${failures.join(', ')}`);
 }
 

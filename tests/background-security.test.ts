@@ -2252,7 +2252,8 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
           return new Response(
             JSON.stringify({
               error: 'invalid_grant',
-              error_description: 'This user has been disabled.',
+              errorModel: { message: 'This user has been disabled.' },
+              message: 'This user has been disabled.',
             }),
             { status: 400, headers: { 'content-type': 'application/json' } },
           );

@@ -2104,6 +2104,25 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       assert(silentMs < 8000, `silent server unlock took too long: ${silentMs} ms`);
       const msg = await text('.note');
       assert(/Can’t reach/.test(msg), `expected offline note, got: ${msg}`);
+
+      // Open popup must follow the late answer without reopening:
+      // release the hung refresh with an ended session -> popup switches to Locked with 0 items
+      mock.state.hang = null;
+      mock.state.sessionEnded = true;
+      mock.releaseHung();
+      await waitForSelector(popup.evalJs, '#uf', 6000);
+      assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0, 'items left on screen after late lock');
+      const lockReason = await text('#lock-reason');
+      assert(/ended the session/i.test(lockReason), `expected ended-session reason, got: ${lockReason}`);
+      if (browserName === 'chrome') {
+        for (const theme of ['light', 'dark']) {
+          await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+          await sleep(60);
+          await popup.screenshot(`26-late-lock-${theme}`);
+        }
+        await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
+      }
+      mock.state.sessionEnded = false;
     });
   });
 

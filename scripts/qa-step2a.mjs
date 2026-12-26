@@ -1964,7 +1964,7 @@ async function main() {
         await page.click('#uf button[type=submit]');
         await waitBgState((s) => s.screen === 'unlocked' && s.serverNote && s.serverNote.kind === 'offline', 20000);
         const elapsed = Date.now() - t0;
-        expect(elapsed >= 13500 && elapsed <= 18000, 'refresh timeout outside 15s limit: ' + elapsed + 'ms');
+        expect(elapsed >= 2500 && elapsed <= 4500, 'refresh timeout outside 3s fast-open limit: ' + elapsed + 'ms');
         await waitList(1, 5000);
         await page.waitForSelector('.note', 10000);
         const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',spinning:!!document.querySelector('.foot .spin'),busy:!!document.querySelector('#uf button[type=submit]:disabled'),syncBtn:!!document.querySelector('.foot [data-act=sync]'),btnDisabled:document.querySelector('.foot [data-act=sync]')?.disabled===true})");

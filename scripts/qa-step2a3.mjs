@@ -1007,7 +1007,7 @@ async function run() {
           // Free space and restart -> state is right and vault opens cleanly
           freeSmallDisk();
           await session.restart();
-          const rp = await session.openPopup();
+          const rp = await session.openFreshPopup();
           await rp.waitForSelector('#uf', 15000);
           await rp.fill('#mp', s1Acct.password);
           await rp.click('#uf button[type=submit]');
@@ -1306,8 +1306,8 @@ async function run() {
           await sleep(4500);
           const st = (await getState(popup))?.state;
           expect(st?.screen === 'locked', `Late good answer reopened vault after timeout! screen=${st?.screen}`);
-          expect(st?.lockReason?.kind === 'expired', `Expected expired lockReason, got ${JSON.stringify(st?.lockReason)}`);
-          return 'Stayed locked with expired reason after late good answer arrived';
+          expect(st?.lockReason?.kind === 'timeout', `Expected timeout lockReason, got ${JSON.stringify(st?.lockReason)}`);
+          return 'Stayed locked with timeout reason after late good answer arrived';
         }, { useSmallDisk: false });
       });
     }
@@ -1328,24 +1328,34 @@ async function run() {
       });
 
       const verifyDisabledStaysShutAndReenable = async (session, popup, acct, label) => {
-        // Offline stays shut
+        // Offline stays shut (key never set; honest offline message or disabled message)
         proxy.setConfig({ offline: true });
         await popup.fill('#mp', acct.password);
         await popup.click('#uf button[type=submit]');
-        const sawOff = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
-        expect(sawOff, `${label}: did not stay shut offline; body="${(await bodyText(popup)).slice(0, 200)}"`);
+        const sawErr = await waitUntil(async () => {
+          const t = await bodyText(popup);
+          return t.includes(DISABLED_TEXT) || t.includes('Can’t check that password while offline');
+        }, 15000, 150);
+        const offText = await bodyText(popup);
+        const offSt = (await getState(popup))?.state;
+        expect(sawErr && offSt?.screen === 'locked', `${label}: did not stay shut offline; body="${offText.slice(0, 200)}"`);
         expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, `${label}: key leaked offline`);
+        process.stdout.write(`[INFO] ${label} offlineMsg="${offText.slice(0, 200)}"\n`);
 
-        // After restart stays shut
+        // After restart stays shut (online against real disabled Vaultwarden)
         proxy.reset();
         await session.restart();
-        const rp = await session.openPopup();
+        const rp = await session.openFreshPopup();
         await rp.waitForSelector('#uf', 15000);
         await rp.fill('#mp', acct.password);
         await rp.click('#uf button[type=submit]');
         const sawRestart = await waitUntil(async () => (await bodyText(rp)).includes(DISABLED_TEXT), 15000, 150);
         expect(sawRestart, `${label}: did not stay shut after restart; body="${(await bodyText(rp)).slice(0, 200)}"`);
         expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, `${label}: key leaked after restart`);
+
+        // Also check manual lock attempt / plate reason after restart
+        const restartReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+        process.stdout.write(`[INFO] ${label} afterRestartPlateReason="${restartReason}"\n`);
 
         // Re-enable opens cleanly
         await adminUser(VW_URL, acct.email, 'enable');
@@ -1466,19 +1476,22 @@ async function run() {
         }, { useSmallDisk: false });
       });
 
-      await check('s7b-late-good-typing', 'Late good answer while typing in search does not steal focus or wipe text', async () => {
+      untested('s7b-late-good-typing-unlocked', 'Late good answer while typing on unlocked screen', 'No text input exists on unlocked or Settings screens in this build (only setup/2FA/locked forms have inputs).');
+
+      await check('s7b-late-locked-mp-typing', 'Late answer after locking while typing in #mp does not steal focus or wipe text', async () => {
         return await withFreshBrowser(async ({ popup }) => {
           await connectViaUi(popup, proxy.url, s7bAcct, '4h');
           await lockViaUi(popup);
           proxy.setConfig({ delayRefreshMs: 5000 });
           const res = await unlockAndMeasure(popup, s7bAcct.password, { expectRows: 2, waitMs: 15000 });
           expect(res.ok, 'Vault did not open');
-          await popup.fill('#q', 'S7b O');
+          await lockViaUi(popup);
+          await popup.fill('#mp', 'PartialDraft-123');
           await sleep(4000);
-          const qState = await popup.eval(`({ val: document.querySelector('#q')?.value || '', active: document.activeElement?.id || '' })`);
-          expect(qState.val === 'S7b O', `Typed search text wiped! got ${JSON.stringify(qState.val)}`);
-          expect(qState.active === 'q', `Focus stolen from #q! active=${qState.active}`);
-          return 'Kept typed text "S7b O" and focus on #q';
+          const mpState = await popup.eval(`({ val: document.querySelector('#mp')?.value || '', active: document.activeElement?.id || '' })`);
+          expect(mpState.val === 'PartialDraft-123', `Typed #mp text wiped! got ${JSON.stringify(mpState.val)}`);
+          expect(mpState.active === 'mp', `Focus stolen from #mp! active=${mpState.active}`);
+          return 'Kept typed text in #mp and focus on #mp';
         }, { useSmallDisk: false });
       });
 

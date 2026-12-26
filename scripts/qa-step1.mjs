@@ -899,7 +899,7 @@ async function main() {
         await page.click('#uf button[type=submit]');
         await waitList(3, 25000);
         await page.waitForSelector('.note', 10000);
-        const desc = await verifyRowsAgainstServer(daily, 'daily-offline');
+        const desc = compareRows(await rowsEval(), daily) + ' (offline; server unreachable)';
         const s3 = await storageSummary();
         assertNoPlaintext(s3, 'offline unlock');
         expect(s3.sessionHasUserKey, 'session key missing after offline unlock');
@@ -1130,7 +1130,7 @@ async function main() {
       const rtlItem = bulk.items.find((i) => i.kind === 'rtl');
       const ids = [longItem.id, emojiItem.id, rtlItem.id, brokenId];
       const layout = await page.eval(
-        '(function(){var ids=' + JSON.stringify(ids) + ';var out={scrollWidth:document.documentElement.scrollWidth,innerWidth:window.innerWidth,rows:[]};for(var i=0;i<ids.length;i++){var el=document.querySelector(".row[data-item-id=\""+ids[i]+"\"]");if(!el){out.rows.push({id:ids[i],missing:true});continue;}var nm=el.querySelector(".nm");var us=el.querySelector(".us");var cs=getComputedStyle(nm);var r=el.getBoundingClientRect();out.rows.push({id:ids[i],name:nm.textContent,username:us.textContent,right:Math.round(r.right),width:Math.round(r.width),clientWidth:nm.clientWidth,scrollWidth:nm.scrollWidth,overflow:cs.overflow,textOverflow:cs.textOverflow});}return out;})()',
+        `(function(){var ids=${JSON.stringify(ids)};var out={scrollWidth:document.documentElement.scrollWidth,innerWidth:window.innerWidth,rows:[]};for(var i=0;i<ids.length;i++){var el=document.querySelector('.row[data-item-id="'+ids[i]+'"]');if(!el){out.rows.push({id:ids[i],missing:true});continue;}var nm=el.querySelector('.nm');var us=el.querySelector('.us');var cs=getComputedStyle(nm);var r=el.getBoundingClientRect();out.rows.push({id:ids[i],name:nm.textContent,username:us.textContent,right:Math.round(r.right),width:Math.round(r.width),clientWidth:nm.clientWidth,scrollWidth:nm.scrollWidth,overflow:cs.overflow,textOverflow:cs.textOverflow});}return out;})()`,
       );
       expect(layout.scrollWidth <= layout.innerWidth + 1, 'horizontal overflow: scrollWidth=' + layout.scrollWidth + ' innerWidth=' + layout.innerWidth);
       expect(layout.rows.length === 4 && layout.rows.every((r) => !r.missing), 'one of the special rows is missing');
@@ -1271,6 +1271,7 @@ async function main() {
       proxy.reset();
       proxy.setConfig({ delayTokenMs: 1500 });
       try {
+        const mark = proxy.mark();
         await page.fill('#mp', proxyAcct.password);
         await page.click('#uf button[type=submit]');
         await sleep(200);
@@ -1278,7 +1279,8 @@ async function main() {
         expect(busy, 'unlock did not enter busy state');
         await page.click('[data-act=switchAccount]');
         await waitSetup();
-        await sleep(1900);
+        await waitUntil(async () => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 8000, 100);
+        await sleep(350);
         const s = await storageSummary();
         assertSignedOutStorage(s, 'signOut during unlock');
         await freshPopup();
@@ -1302,12 +1304,14 @@ async function main() {
       try {
         const before = await storageSummary();
         expect(!before.encryptedRefreshTokenPresent, 'precondition: refresh token should be stripped');
+        const mark = proxy.mark();
         await page.fill('#mp', proxyAcct.password);
         await page.click('#uf button[type=submit]');
         await sleep(200);
         const lockedNow = await page.eval("(async()=>{const api=globalThis.browser??globalThis.chrome;const r=await api.runtime.sendMessage({type:'lock'});return !!r&&r.ok===true;})()");
         expect(lockedNow, 'runtime lock request failed');
-        await sleep(1900);
+        await waitUntil(async () => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 8000, 100);
+        await waitUntil(async () => /You locked the vault/i.test(await page.eval('document.getElementById("lock-reason")?.textContent || ""')), 6000, 120);
         await waitLocked();
         const reason = await page.eval('document.getElementById("lock-reason").textContent');
         expect(/You locked the vault/i.test(reason), 'expected manual lock reason after race, got: ' + reason);
@@ -1656,6 +1660,7 @@ async function main() {
       await waitList(2, 10000);
       a = await page.active();
       expect(a.act === 'sync', 'sync should refocus sync button, got ' + JSON.stringify(a));
+      await waitUntil(async () => await page.eval('Boolean(document.querySelector(".foot [data-act=lock]"))'), 4000, 100);
       await page.press('Tab');
       a = await page.active();
       expect(/settings/i.test(a.label || ''), 'dark expected settings focus, got ' + JSON.stringify(a));

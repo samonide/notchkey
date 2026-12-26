@@ -1659,6 +1659,7 @@ describe('Dead saved session on unlock', () => {
         new Response(
           JSON.stringify({
             error: 'invalid_grant',
+            TwoFactorProviders: ['0'],
             TwoFactorProviders2: { '0': null },
           }),
           { status: 400, headers: { 'content-type': 'application/json' } },

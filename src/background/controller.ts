@@ -69,11 +69,19 @@ function bindingFor(account: Pick<StoredAccount, 'serverUrl' | 'email' | 'device
   };
 }
 
+/** The browser refused to write to disk. Its own text is technical, so it is not shown. */
+class SaveError extends Error {
+  constructor() {
+    super('notchkey couldn’t save to this computer. Free up some disk space, then try again.');
+  }
+}
+
 function noteFor(err: unknown): ServerNote {
   if (err instanceof RefusedError) return { kind: 'refused', message: err.message };
-  if (err instanceof ServerError) return { kind: 'problem', message: err.message };
+  if (err instanceof ServerError || err instanceof SaveError) {
+    return { kind: 'problem', message: err.message };
+  }
   if (err instanceof NetworkError) return { kind: 'offline' };
-  // For example, the browser had no room to save the vault
   return { kind: 'problem', message: 'Something went wrong while syncing. Try again.' };
 }
 
@@ -110,6 +118,15 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       await ext.storage.session.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' });
     } catch {
       // Firefox restricts storage.session to trusted contexts by default.
+    }
+  }
+
+  // A write that fails changes nothing, so what was saved before stays.
+  async function saveLocal(items: Record<string, unknown>): Promise<void> {
+    try {
+      await ext.storage.local.set(items);
+    } catch {
+      throw new SaveError();
     }
   }
 
@@ -233,7 +250,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         deviceId: account.deviceId,
         encryptedRefreshToken,
       };
-      await ext.storage.local.set({ [LOCAL_ACCOUNT]: cleaned });
+      await saveLocal({ [LOCAL_ACCOUNT]: cleaned });
       account = cleaned;
     }
 
@@ -386,7 +403,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
               ...cur.account,
               encryptedRefreshToken: nextEncRefresh,
             };
-            await ext.storage.local.set({ [LOCAL_ACCOUNT]: nextAccount });
+            await saveLocal({ [LOCAL_ACCOUNT]: nextAccount });
 
             const resolved = resolveSessionStatus({
               hasAccount: true,
@@ -448,7 +465,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           syncedAt: Date.now(),
           ciphers: Array.isArray(syncData.ciphers) ? syncData.ciphers : [],
         };
-        await ext.storage.local.set({ [LOCAL_SYNC_CACHE]: cache });
+        await saveLocal({ [LOCAL_SYNC_CACHE]: cache });
         lastSyncOffline = false;
         await ext.storage.session.remove(SESSION_NOTE);
         return true;
@@ -467,7 +484,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
             ...cur.account,
             encryptedRefreshToken: null,
           };
-          await ext.storage.local.set({ [LOCAL_ACCOUNT]: stripped });
+          await saveLocal({ [LOCAL_ACCOUNT]: stripped });
           await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
           return true;
         });
@@ -580,7 +597,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         keyRotationWarning = false;
         lastSyncOffline = false;
         await ext.storage.local.remove([LOCAL_SYNC_CACHE, LOCAL_LOCK_REASON, LOCAL_SIGNING_OUT]);
-        await ext.storage.local.set({
+        await saveLocal({
           [LOCAL_EPOCH]: curEpoch + 1,
           [LOCAL_ACCOUNT]: account,
           [LOCAL_PREFS]: nextPrefs,
@@ -800,7 +817,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         const nextPrefs: StoredPrefs = { ...cur.prefs, stayDuration: req.stayDuration };
         const lockAt = computeLockAt(req.stayDuration);
 
-        await ext.storage.local.set({
+        await saveLocal({
           [LOCAL_EPOCH]: nextEpoch,
           [LOCAL_ACCOUNT]: updatedAccount,
           [LOCAL_PREFS]: nextPrefs,
@@ -909,7 +926,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
             const { userKey } = await readSessionRaw();
             if (!userKey) {
               // Still running: a new epoch makes it drop its result when it finishes.
-              await ext.storage.local.set({ [LOCAL_EPOCH]: (await readEpochRaw()) + 1 });
+              await saveLocal({ [LOCAL_EPOCH]: (await readEpochRaw()) + 1 });
             } else if (req.mode === 'connect') {
               await signOutInQueue(); // It finished just before, so undo it.
             } else {
@@ -949,7 +966,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
               return buildSnapshotInQueue();
             }
             const nextPrefs: StoredPrefs = { ...loc.prefs, stayDuration: req.stayDuration };
-            await ext.storage.local.set({ [LOCAL_PREFS]: nextPrefs });
+            await saveLocal({ [LOCAL_PREFS]: nextPrefs });
             if (resolved.state === 'unlocked' && session.userKey) {
               const nextLockAt = computeLockAt(req.stayDuration);
               await writeSessionRaw(
@@ -970,7 +987,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
             const s = await readSessionRaw();
             const loc = await readLocalAndRecoverRaw(s.userKey);
             const nextPrefs: StoredPrefs = { ...loc.prefs, theme: req.theme };
-            await ext.storage.local.set({ [LOCAL_PREFS]: nextPrefs });
+            await saveLocal({ [LOCAL_PREFS]: nextPrefs });
             return buildSnapshotInQueue();
           }),
         };

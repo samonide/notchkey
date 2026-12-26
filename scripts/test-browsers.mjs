@@ -2288,7 +2288,7 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
 }
 
 // Everything that must stay safe when the browser cannot write at all, each in a fresh browser
-// on a disk that is really full. Browsers can shrink their own files, so it is filled again before each step.
+// on a disk that is really full. It is filled again before each step.
 async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
   const smallDisk = process.env.SMALL_DISK;
   if (!smallDisk) return console.log(`  [info] ${browserName}: full disk not tested, SMALL_DISK is not set`);
@@ -2300,12 +2300,28 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
   const STILL_HERE = 'Signing out didn’t finish. Your encrypted vault is still on this computer. Free up some disk space, then sign out again.';
   const say = (text) => console.log(`  [info] ${browserName}: ${text}`);
   let fillers = 0;
-  const fill = () => fillDisk(path.join(smallDisk, `filler-${fillers++}`));
+  // Browsers keep a little spare room in their own files, so use that up too, until the browser
+  // itself refuses a small write twice in a row.
+  const fillFor = async (js) => {
+    for (let i = 0, refused = 0; i < 400; i++) {
+      fillDisk(path.join(smallDisk, `filler-${fillers++}`));
+      const ok = await js(`(globalThis.browser ?? globalThis.chrome).storage.local
+        .set({ ['pad' + ${fillers}]: 'x'.repeat(700) }).then(() => true, () => false)`);
+      refused = ok ? 0 : refused + 1;
+      if (refused === 2) return;
+    }
+    throw new Error('the browser never ran out of room');
+  };
   const free = () => {
     for (const f of fs.readdirSync(smallDisk)) if (f.startsWith('filler-')) fs.rmSync(path.join(smallDisk, f));
   };
 
-  const check = async (name, fn) => {
+  // Firefox tidies its files now and then, which can let one more write through. Nothing was
+  // refused then, so there is nothing to check, and the whole step is done again.
+  class HadRoom extends Error {}
+
+  const check = async (name, fn, tries = 5) => {
+    let again = false;
     const dir = fs.mkdtempSync(path.join(smallDisk, `${browserName}-`));
     const t = { inst: null, popup: null };
     const start = async () => {
@@ -2315,6 +2331,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     const js = (code) => t.popup.evalJs(code);
     Object.assign(t, {
       js,
+      fill: () => fillFor(js),
       text: (sel) => js(`(document.querySelector(${JSON.stringify(sel)})?.textContent || '').replace(/\\s+/g, ' ').trim()`),
       click: (act) => js(`document.querySelector('[data-act=${act}]').click()`),
       see: (sel) => waitForSelector(js, sel, 15000),
@@ -2333,7 +2350,18 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
         await t.connect(stay);
         await t.see(item);
         await sleep(300);
-        fill();
+        await t.fill();
+      },
+      // Waits for the message, or finds out that the change was saved after all
+      refused: async (sel, saved) => {
+        for (const end = Date.now() + 15000; Date.now() < end; await sleep(60)) {
+          if (await js(`Boolean(document.querySelector('${sel}'))`)) return;
+          if (await js(`(async () => { const l = (globalThis.browser ?? globalThis.chrome).storage.local; return Boolean(${saved}); })()`)) {
+            await sleep(300);
+            if (!(await js(`Boolean(document.querySelector('${sel}'))`))) throw new HadRoom();
+          }
+        }
+        throw new Error(`no message: ${await t.text('#app')}`);
       },
       reopen: async () => {
         await t.popup.close();
@@ -2355,7 +2383,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
         assert(reason.test(await t.text('#lock-reason')), `reason: ${await t.text('#lock-reason')}`);
         const { key, token } = await t.memory();
         assert(!key && !token, 'the key or token is still in memory');
-        fill();
+        await t.fill();
         await t.reopen();
         await t.see('#uf');
         assert(reason.test(await t.text('#lock-reason')), `reason after reopening: ${await t.text('#lock-reason')}`);
@@ -2374,8 +2402,10 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       await fn(t);
       console.log(`  [ok] ${browserName}: ${name}`);
     } catch (err) {
-      failures.push(name);
-      console.log(`  [FAIL] ${browserName}: ${name}: ${err.message}`);
+      again = err instanceof HadRoom && tries > 1;
+      if (again) say(`one write still fitted, doing "${name}" again`);
+      else failures.push(name);
+      if (!again) console.log(`  [FAIL] ${browserName}: ${name}: ${err.message || 'the disk never stayed full'}`);
     } finally {
       mock.state.revokeSession = false;
       mock.state.disabled = false;
@@ -2383,6 +2413,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       free();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+    if (again) await check(name, fn, tries - 1);
   };
 
   await check('full disk: Lock', async (t) => {
@@ -2402,7 +2433,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       mock.state[flag] = true;
       await t.click('sync');
       await t.locked(/^Your server ended the session/);
-      fill();
+      await t.fill();
       await t.unlock();
       await sleep(2500);
       assert(!(await t.memory()).key, 'the vault opened again');
@@ -2437,9 +2468,9 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
   });
 
   await check('full disk: sign-in says why and keeps nothing', async (t) => {
-    fill();
+    await t.fill();
     await t.connect('12h');
-    await t.see('form [role=alert]');
+    await t.refused('form [role=alert]', `document.querySelector('${item}')`);
     assert((await t.text('form [role=alert]')) === NO_ROOM, `alert: ${await t.text('form [role=alert]')}`);
     assert((await t.disk()) === '' && !(await t.memory()).key, 'something was kept');
     await t.shot('20-disk-full-sign-in');
@@ -2449,9 +2480,9 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     await t.open();
     await t.click('lock');
     await t.see('#uf');
-    fill();
+    await t.fill();
     await t.unlock();
-    await t.see('form [role=alert]');
+    await t.refused('form [role=alert]', `document.querySelector('${item}')`);
     assert((await t.text('form [role=alert]')) === NO_ROOM, `alert: ${await t.text('form [role=alert]')}`);
     await t.shot('21-disk-full-unlock');
     free();
@@ -2478,7 +2509,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     await t.click('settings');
     await t.see('#theme');
     await t.choose('stay', '4h');
-    await t.see('.note');
+    await t.refused('.note', `(await l.get('prefs')).prefs?.stayDuration === '4h'`);
     assert((await t.text('.note b')) === NO_ROOM, `note: ${await t.text('.note')}`);
     assert((await t.memory()).lockAt <= Date.now() + 4 * HOUR, '4 hours is not in force');
     assert((await t.js(`document.getElementById('stay').value`)) === '4h', 'Settings shows another time');
@@ -2486,10 +2517,10 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
 
     // Longer, and leaving Settings before the answer
     const inForce = (await t.memory()).lockAt;
-    fill();
+    await t.fill();
     await t.choose('stay', '7d');
     await t.click('back');
-    await t.see('.note');
+    await t.refused('.note', `(await l.get('prefs')).prefs?.stayDuration === '7d'`);
     assert((await t.memory()).lockAt === inForce && inForce < before, 'a time that was not saved is in force');
     const clock = await t.js(`new Date(${inForce}).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })`);
     assert((await t.text('.foot [data-act=lock]')).endsWith(clock), `Home says ${await t.text('.foot [data-act=lock]')}, not ${clock}`);
@@ -2498,9 +2529,9 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
 
     await t.click('settings');
     await t.see('#theme');
-    fill();
+    await t.fill();
     await t.choose('theme', 'dark');
-    await t.see('.note');
+    await t.refused('.note', `(await l.get('prefs')).prefs?.theme === 'dark'`);
     assert((await t.js('document.documentElement.dataset.theme')) === 'light', 'the unsaved look stayed');
     assert((await t.js(`document.getElementById('theme').value`)) === 'light', 'Settings shows the unsaved look');
   });

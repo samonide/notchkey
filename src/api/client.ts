@@ -390,6 +390,14 @@ export async function refreshAccessToken(
   const data = await parseJsonOrNetworkError(res);
 
   if (res.status === 400 || res.status === 401) {
+    const modelMsg = (data.ErrorModel as { Message?: unknown } | undefined)?.Message;
+    const desc =
+      (typeof data.error_description === 'string' && data.error_description) ||
+      (typeof modelMsg === 'string' && modelMsg) ||
+      '';
+    if (/\b(user|account)\b.*\bdisabled\b|\bdisabled\b.*\b(user|account)\b/i.test(desc)) {
+      throw new AccountDisabledError();
+    }
     throw new SessionEndedError('Server rejected refresh token');
   }
   if (!res.ok) {

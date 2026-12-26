@@ -8,7 +8,8 @@ export type LockReason =
   | { kind: 'manual'; at: number }
   | { kind: 'timeout'; at: number; duration: Exclude<StayDuration, 'browser'> }
   | { kind: 'restart'; at: number }
-  | { kind: 'session_ended'; at: number };
+  | { kind: 'session_ended'; at: number }
+  | { kind: 'disabled'; at: number };
 
 export type ThemeMode = 'light' | 'dark';
 

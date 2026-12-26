@@ -1496,13 +1496,17 @@ describe('A full disk never keeps a vault open', () => {
     assert.equal(res.state?.theme, null);
   });
 
-  it('unlock and sign-in: say why, and do not call it a network problem', async () => {
+  it('unlock opens from memory with disk note, while sign-in refuses cleanly', async () => {
     const { fx, ctrl, unlock, fill, free, mock } = await open();
     await ctrl.handleMessage({ type: 'lock' });
     fill();
     const opened = await ctrl.handleMessage(unlock);
-    assert.equal(!opened.ok && opened.error, NO_ROOM);
-    assert.equal(!opened.ok && opened.errorCode, undefined);
+    assert.equal(opened.ok, true);
+    assert.equal(opened.state?.screen, 'unlocked');
+    assert.equal(opened.state?.serverNote?.kind, 'problem');
+    if (opened.state?.serverNote?.kind === 'problem') {
+      assert.equal(opened.state.serverNote.message, NO_ROOM);
+    }
     free();
     await ctrl.handleMessage({ type: 'signOut' });
     fill();

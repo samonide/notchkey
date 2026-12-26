@@ -101,7 +101,12 @@ function noteFor(err: unknown): ServerNote {
   return { kind: 'problem', message: 'Something went wrong while syncing. Try again.' };
 }
 
-export function createBackgroundController(ext: WebExtApi, networkFetch: typeof fetch = fetch) {
+export function createBackgroundController(
+  ext: WebExtApi,
+  networkFetch: typeof fetch = fetch,
+  opts?: { fastCheckMs?: number },
+) {
+  const fastCheckMs = opts?.fastCheckMs ?? 3000;
   // Browsers stop an idle background part, and waiting for the network counts as idle.
   // Any extension call restarts that clock. Only new requests and arriving data do this, so a
   // server that says nothing can't keep the background running.
@@ -820,13 +825,21 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       let freshEncryptedRefreshToken = account.encryptedRefreshToken;
       let serverNote: ServerNote | null = null;
 
-      // D12: if local unwrap failed (password may have been changed elsewhere), OR if
-      // session ended / no refresh token, attempt AT MOST ONE server sign-in with fresh KDF.
-      let needsServerAuth =
-        !localMatched || lockReason?.kind === 'session_ended' || !account.encryptedRefreshToken;
+      const knownDisabled = lockReason?.kind === 'disabled';
 
-      // If we have a saved refresh token, check it BEFORE opening the vault. If it is dead,
-      // fall through to a single password sign-in in the same attempt so the user is not asked twice.
+      // D12: if local unwrap failed (password may have been changed elsewhere), OR if
+      // session ended / disabled / no refresh token, attempt AT MOST ONE server sign-in with fresh KDF.
+      let needsServerAuth =
+        !localMatched ||
+        knownDisabled ||
+        lockReason?.kind === 'session_ended' ||
+        !account.encryptedRefreshToken;
+
+      type RefreshResult = Awaited<ReturnType<typeof refreshAccessToken>>;
+      let deferredRefresh: Promise<RefreshResult> | null = null;
+
+      // If we have a saved refresh token, check it BEFORE opening the vault, waiting at most
+      // fastCheckMs (3 s) so a silent server does not hold up the saved vault.
       if (!needsServerAuth && userKey && account.encryptedRefreshToken) {
         let plainRefreshToken: string | null = null;
         try {
@@ -842,25 +855,47 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           needsServerAuth = true;
           freshEncryptedRefreshToken = null;
         } else {
-          try {
-            const refreshed = await refreshAccessToken(
-              { serverUrl: account.serverUrl, refreshToken: plainRefreshToken },
-              fetchImpl,
-            );
-            accessToken = refreshed.accessToken;
-            if (refreshed.refreshToken) {
+          const refreshP = refreshAccessToken(
+            { serverUrl: account.serverUrl, refreshToken: plainRefreshToken },
+            fetchImpl,
+          );
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const raced = await Promise.race<
+            | { done: true; ok: true; value: RefreshResult }
+            | { done: true; ok: false; error: unknown }
+            | { done: false }
+          >([
+            refreshP.then(
+              (value) => ({ done: true as const, ok: true as const, value }),
+              (error) => ({ done: true as const, ok: false as const, error }),
+            ),
+            new Promise<{ done: false }>((resolve) => {
+              timer = setTimeout(() => resolve({ done: false }), fastCheckMs);
+            }),
+          ]);
+          if (timer) clearTimeout(timer);
+
+          if (!raced.done) {
+            deferredRefresh = refreshP;
+            serverNote = { kind: 'offline' };
+            lastSyncOffline = true;
+          } else if (raced.ok) {
+            accessToken = raced.value.accessToken;
+            if (raced.value.refreshToken) {
               freshEncryptedRefreshToken = await encryptRefreshToken(
-                refreshed.refreshToken,
+                raced.value.refreshToken,
                 userKey,
                 bindingFor(account),
               );
             }
             lastSyncOffline = false;
-          } catch (err) {
+          } else {
+            const err = raced.error;
             if (err instanceof SessionEndedError) {
               needsServerAuth = true;
               freshEncryptedRefreshToken = null;
             } else if (err instanceof AccountDisabledError) {
+              await enqueueWrite(() => lockWithReasonInQueue({ kind: 'disabled', at: Date.now() }));
               return { ok: false, error: err.message };
             } else if (err instanceof ServerError) {
               serverNote = noteFor(err);
@@ -946,6 +981,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           }
           if (err instanceof AccountDisabledError) {
             // Stays shut on purpose, even though the cached vault would open.
+            await enqueueWrite(() => lockWithReasonInQueue({ kind: 'disabled', at: Date.now() }));
             return { ok: false, error: err.message };
           }
           if (err instanceof AuthError) {
@@ -957,7 +993,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
             };
           }
           if (err instanceof ServerError) {
-            if (!localMatched) {
+            if (!localMatched || knownDisabled) {
               return { ok: false, error: err.message };
             }
             // Local unwrap succeeded -> still open the cached encrypted vault.
@@ -967,7 +1003,7 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
             return { ok: false, error: err.message };
           } else if (err instanceof NetworkError) {
             // Only a genuine network failure (no answer / unreachable) may say offline.
-            if (!localMatched) {
+            if (!localMatched || knownDisabled) {
               return {
                 ok: false,
                 error:
@@ -1021,14 +1057,21 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         const nextPrefs: StoredPrefs = { ...cur.prefs, stayDuration: req.stayDuration };
         const lockAt = computeLockAt(req.stayDuration);
 
-        await saveLocal({
-          [LOCAL_EPOCH]: nextEpoch,
-          [LOCAL_ACCOUNT]: updatedAccount,
-          [LOCAL_PREFS]: nextPrefs,
-        });
-        // A reason left behind does no harm: it only shows while locked, and locking replaces it.
-        await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
-        await forgetUnsaved();
+        try {
+          await saveLocal({
+            [LOCAL_EPOCH]: nextEpoch,
+            [LOCAL_ACCOUNT]: updatedAccount,
+            [LOCAL_PREFS]: nextPrefs,
+          });
+          // A reason left behind does no harm: it only shows while locked, and locking replaces it.
+          await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
+          await forgetUnsaved();
+        } catch (err) {
+          if (!(err instanceof SaveError)) throw err;
+          // Full disk must not lock the user out of their saved vault: open from memory with the disk note.
+          await saveOrRemember({ epoch: nextEpoch });
+          serverNote = noteFor(err);
+        }
         await ext.storage.session.set({
           [SESSION_NOTE]: serverNote,
           [SESSION_SIGN_IN]: req.signInId ?? null,
@@ -1041,7 +1084,70 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         return { ok: true, state: committed.snapshot };
       }
 
-      if (accessToken) {
+      if (deferredRefresh) {
+        const openedEpoch = committed.nextEpoch;
+        const openedKey = userKey!;
+        void deferredRefresh.then(
+          async (refreshed) => {
+            const nextEncRefresh = refreshed.refreshToken
+              ? await encryptRefreshToken(refreshed.refreshToken, openedKey, bindingFor(account))
+              : committed.updatedAccount.encryptedRefreshToken;
+            const nextAction = await enqueueWrite(async () => {
+              const curSession = await readSessionRaw();
+              const cur = await readLocalAndRecoverRaw(curSession.userKey);
+              if (!cur.account || cur.signingOut || cur.account.deviceId !== account.deviceId) {
+                return null;
+              }
+              const nextAccount: StoredAccount = {
+                ...cur.account,
+                encryptedRefreshToken: nextEncRefresh,
+              };
+              await saveLocal({ [LOCAL_ACCOUNT]: nextAccount }).catch(() => {});
+              const resolved = resolveSessionStatus({
+                hasAccount: true,
+                hasSessionKey: Boolean(curSession.userKey),
+                lockAt: curSession.lockAt,
+                stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
+                storedLockReason: cur.lockReason,
+              });
+              if (cur.epoch !== openedEpoch || resolved.state !== 'unlocked') return null;
+              await ext.storage.session.set({
+                [SESSION_ACCESS_TOKEN]: refreshed.accessToken,
+                [SESSION_NOTE]: null,
+              });
+              lastSyncOffline = false;
+              return nextAccount;
+            });
+            if (nextAction) {
+              await performSync(nextAction, openedKey, refreshed.accessToken, openedEpoch);
+            }
+          },
+          async (err) => {
+            await enqueueWrite(async () => {
+              const curSession = await readSessionRaw();
+              const cur = await readLocalAndRecoverRaw(curSession.userKey);
+              if (!cur.account || cur.signingOut || cur.account.deviceId !== account.deviceId) {
+                return;
+              }
+              const resolved = resolveSessionStatus({
+                hasAccount: true,
+                hasSessionKey: Boolean(curSession.userKey),
+                lockAt: curSession.lockAt,
+                stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
+                storedLockReason: cur.lockReason,
+              });
+              if (cur.epoch !== openedEpoch || resolved.state !== 'unlocked') return;
+              if (err instanceof AccountDisabledError) {
+                await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+              } else if (err instanceof SessionEndedError) {
+                await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+              } else if (err instanceof ServerError || err instanceof NetworkError) {
+                await ext.storage.session.set({ [SESSION_NOTE]: noteFor(err) });
+              }
+            });
+          },
+        );
+      } else if (accessToken) {
         const syncStatus = await performSync(
           committed.updatedAccount,
           userKey,

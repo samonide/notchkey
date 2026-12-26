@@ -87,6 +87,8 @@ export function formatLockReason(reason: LockReason | null): string {
       return 'Locked because the browser restarted.';
     case 'session_ended':
       return 'Your server ended the session. Enter your master password to sign in again.';
+    case 'disabled':
+      return 'This account is disabled. Contact your server administrator.';
   }
 }
 

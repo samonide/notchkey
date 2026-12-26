@@ -22,5 +22,34 @@ jobs:
         run: npm ci
       - name: Type check
         run: npm run typecheck
-      - name: Unit tests (crypto known-answer vectors)
+      - name: Unit tests
         run: npm test
+
+  vaultwarden-e2e:
+    runs-on: ubuntu-24.04
+    needs: check
+    services:
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports:
+          - 8080:80
+        env:
+          DOMAIN: http://127.0.0.1:8080
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          SHOW_PASSWORD_HINT: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Vaultwarden 1.38.0 protocol tests (V2, V1, PBKDF2, Argon2id, TOTP 2FA)
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:8080
+        run: node scripts/test-vaultwarden.mjs

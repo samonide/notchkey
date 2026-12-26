@@ -1,0 +1,160 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { normalizeServerUrl, serverOriginPattern } from '../src/api/url.js';
+import {
+  AuthError,
+  fetchPrelogin,
+  NetworkError,
+  parseJsonOrNetworkError,
+  requestPasswordToken,
+  ServerError,
+} from '../src/api/client.js';
+
+describe('Server URL validation & permission patterns', () => {
+  it('accepts HTTPS URLs and strips trailing slash', () => {
+    assert.equal(normalizeServerUrl('https://vault.example.test/'), 'https://vault.example.test');
+    assert.equal(
+      normalizeServerUrl('https://vault.example.test:8443/sub/'),
+      'https://vault.example.test:8443/sub',
+    );
+  });
+
+  it('defaults bare hostnames to HTTPS', () => {
+    assert.equal(normalizeServerUrl('vault.example.test'), 'https://vault.example.test');
+  });
+
+  it('allows plain HTTP only for localhost and loopback addresses', () => {
+    assert.equal(normalizeServerUrl('http://localhost:8080/'), 'http://localhost:8080');
+    assert.equal(normalizeServerUrl('http://127.0.0.1:18080'), 'http://127.0.0.1:18080');
+    assert.equal(normalizeServerUrl('http://[::1]:8080'), 'http://[::1]:8080');
+  });
+
+  it('strips ports from WebExtension match patterns and preserves IPv6 loopback', () => {
+    assert.equal(serverOriginPattern('https://vault.example.test:8443/sub'), 'https://vault.example.test/*');
+    assert.equal(serverOriginPattern('http://127.0.0.1:18080'), 'http://127.0.0.1/*');
+    assert.equal(serverOriginPattern('http://[::1]:8080'), 'http://[::1]/*');
+  });
+
+  it('rejects plain HTTP for non-localhost hosts and non-HTTP schemes', () => {
+    assert.throws(() => normalizeServerUrl('http://vault.example.test'), /HTTPS/i);
+    assert.throws(() => normalizeServerUrl('http://192.168.1.10:8080'), /HTTPS/i);
+    assert.throws(() => normalizeServerUrl(''), /address/i);
+    assert.throws(() => normalizeServerUrl('javascript:alert(1)'), /HTTPS|address/i);
+  });
+});
+
+describe('Non-JSON server response handling', () => {
+  it('throws NetworkError when response is HTML instead of JSON', async () => {
+    const htmlRes = new Response('<html><body>Captive Portal Login</body></html>', {
+      status: 401,
+      headers: { 'Content-Type': 'text/html' },
+    });
+    await assert.rejects(() => parseJsonOrNetworkError(htmlRes), /NetworkError|Unexpected response/i);
+  });
+
+  it('D3: safeFetch turns raw browser fetch errors into plain user message', async () => {
+    const failingFetch: typeof fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    await assert.rejects(
+      () => fetchPrelogin('https://vault.example.test', 'alice@example.test', failingFetch),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message === 'No answer. Check the address, or your VPN.' &&
+        !err.message.includes('Failed to fetch'),
+    );
+  });
+
+  it('R10: classifies Vaultwarden 1.38.0 errorModel/message replies, 429, disabled account, and 5xx without leaking raw text', async () => {
+    const baseOpts = {
+      serverUrl: 'https://vault.example.test',
+      email: 'alice@example.test',
+      passwordHash: 'hash',
+      deviceId: 'dev-1',
+    };
+
+    // Exact Vaultwarden 1.38.0 wrong password (error and error_description are empty strings)
+    const wrongPwFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          message: 'Username or password is incorrect. Try again',
+          validationErrors: { '': ['Username or password is incorrect. Try again'] },
+          errorModel: { message: 'Username or password is incorrect. Try again', object: 'error' },
+          error: '',
+          error_description: '',
+          object: 'error',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    await assert.rejects(
+      () => requestPasswordToken(baseOpts, wrongPwFetch),
+      (err: unknown) =>
+        err instanceof AuthError && err.message === 'Email or master password is wrong.',
+    );
+
+    // Exact Vaultwarden 1.38.0 wrong TOTP (includes server time and IP that must NOT be shown)
+    const wrongTotpFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          message: 'Invalid TOTP code! Server time: 2026-12-26 12:41:24 UTC IP: 172.18.0.1',
+          errorModel: {
+            message: 'Invalid TOTP code! Server time: 2026-12-26 12:41:24 UTC IP: 172.18.0.1',
+            object: 'error',
+          },
+          error: '',
+          error_description: '',
+          object: 'error',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    await assert.rejects(
+      () => requestPasswordToken({ ...baseOpts, twoFactorCode: '000000' }, wrongTotpFetch),
+      (err: unknown) =>
+        err instanceof AuthError &&
+        err.message === 'That code did not work. Try the current 6-digit code.' &&
+        !err.message.includes('172.18.0.1') &&
+        !err.message.includes('UTC'),
+    );
+
+    // Disabled account
+    const disabledFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          message: 'This user has been disabled',
+          errorModel: { message: 'This user has been disabled', object: 'error' },
+          error: '',
+          error_description: '',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    await assert.rejects(
+      () => requestPasswordToken(baseOpts, disabledFetch),
+      (err: unknown) => err instanceof AuthError && /disabled/i.test(err.message),
+    );
+
+    // 429 rate limit (even plain-text proxy reply) -> ServerError, never NetworkError/AuthError
+    const rateLimitFetch: typeof fetch = async () =>
+      new Response('Too Many Requests', { status: 429, headers: { 'Content-Type': 'text/plain' } });
+    await assert.rejects(
+      () => requestPasswordToken(baseOpts, rateLimitFetch),
+      (err: unknown) =>
+        err instanceof ServerError &&
+        !(err instanceof NetworkError) &&
+        /too many tries/i.test(err.message),
+    );
+
+    // 502 server fault -> ServerError, never NetworkError/AuthError
+    const serverFaultFetch: typeof fetch = async () =>
+      new Response('<html>502 Bad Gateway</html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    await assert.rejects(
+      () => requestPasswordToken(baseOpts, serverFaultFetch),
+      (err: unknown) =>
+        err instanceof ServerError &&
+        !(err instanceof NetworkError) &&
+        /server had a problem/i.test(err.message),
+    );
+  });
+});

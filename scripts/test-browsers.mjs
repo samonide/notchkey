@@ -2300,19 +2300,27 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
   const STILL_HERE = 'Signing out didn’t finish. Your encrypted vault is still on this computer. Free up some disk space, then sign out again.';
   const say = (text) => console.log(`  [info] ${browserName}: ${text}`);
   let fillers = 0;
+  let keepFull = null;
+  const topUp = () => {
+    if (fs.statfsSync(smallDisk).bfree > 0) fillDisk(path.join(smallDisk, `filler-${fillers++}`));
+  };
   // Browsers keep a little spare room in their own files, so use that up too, until the browser
-  // itself refuses a small write twice in a row.
+  // itself refuses a small write twice in a row. Firefox gives some back when it tidies its files,
+  // so from then on the disk is topped up all the time.
   const fillFor = async (js) => {
+    keepFull ??= setInterval(topUp, 10);
     for (let i = 0, refused = 0; i < 400; i++) {
-      fillDisk(path.join(smallDisk, `filler-${fillers++}`));
+      topUp();
       const ok = await js(`(globalThis.browser ?? globalThis.chrome).storage.local
-        .set({ ['pad' + ${fillers}]: 'x'.repeat(700) }).then(() => true, () => false)`);
+        .set({ ['pad' + Date.now()]: 'x'.repeat(700) }).then(() => true, () => false)`);
       refused = ok ? 0 : refused + 1;
       if (refused === 2) return;
     }
     throw new Error('the browser never ran out of room');
   };
   const free = () => {
+    clearInterval(keepFull);
+    keepFull = null;
     for (const f of fs.readdirSync(smallDisk)) if (f.startsWith('filler-')) fs.rmSync(path.join(smallDisk, f));
   };
 
@@ -2465,6 +2473,29 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     await t.restart();
     await t.see('#sf');
     assert((await t.disk()) === '', 'data came back after a restart');
+  });
+
+  // Chrome manages to wipe everything on a full disk, so here it is told that it could not
+  await check('sign-out that could not finish: the Locked screen says so', async (t) => {
+    await t.connect('12h');
+    await t.see(item);
+    await t.click('settings');
+    await t.see('#theme');
+    await t.js(`{
+      const { runtime } = globalThis.browser ?? globalThis.chrome;
+      const original = runtime.sendMessage.bind(runtime);
+      runtime.sendMessage = async (msg) => {
+        if (msg.type !== 'signOut') return original(msg);
+        const { state } = await original({ type: 'lock' });
+        const note = ${JSON.stringify(STILL_HERE)};
+        return { ok: false, error: note, state: { ...state, signOutNote: note } };
+      };
+    }`);
+    await t.click('signOut');
+    await t.see('#uf');
+    assert((await t.text('form [role=alert]')) === STILL_HERE, `alert: ${await t.text('form [role=alert]')}`);
+    assert((await t.text('[data-act=switchAccount]')) === 'Sign out again', 'no way to sign out again');
+    await t.shot('24-sign-out-unfinished');
   });
 
   await check('full disk: sign-in says why and keeps nothing', async (t) => {

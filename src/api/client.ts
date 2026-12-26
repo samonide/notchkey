@@ -83,8 +83,8 @@ async function safeFetch(
 ): Promise<Response> {
   try {
     return await fetchImpl(url, init);
-  } catch (err) {
-    throw new NetworkError(err instanceof Error ? err.message : 'Server unreachable');
+  } catch {
+    throw new NetworkError('No answer. Check the address, or your VPN.');
   }
 }
 

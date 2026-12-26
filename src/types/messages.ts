@@ -1,4 +1,5 @@
 import type {
+  KdfParams,
   LockReason,
   StayDuration,
   ThemeMode,
@@ -32,12 +33,14 @@ export type BgRequest =
       masterPassword: string;
       stayDuration: StayDuration;
       twoFactorCode?: string;
+      acceptedWeakKdf?: KdfParams;
     }
   | {
       type: 'unlock';
       masterPassword: string;
       stayDuration: StayDuration;
       twoFactorCode?: string;
+      acceptedWeakKdf?: KdfParams;
     }
   | { type: 'lock' }
   | { type: 'sync' }
@@ -56,6 +59,8 @@ export type BgResponse =
         | 'auth'
         | '2fa_required'
         | '2fa_unsupported'
-        | 'session_ended';
+        | 'session_ended'
+        | 'weak_kdf';
+      weakKdf?: KdfParams;
       state?: PopupStateSnapshot;
     };

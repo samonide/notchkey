@@ -408,6 +408,12 @@ export async function decryptV2LegacyKey(bytes: Uint8Array, key: Uint8Array): Pr
   return plain;
 }
 
+export async function encryptV2Text(text: string, key: Uint8Array): Promise<Uint8Array> {
+  const b = utf8ToBytes(text);
+  const padded = padBytes(b, 32 * (1 + Math.floor(b.length / 32)));
+  return sealCose(padded, key, CT_TEXT);
+}
+
 export async function wrapV1KeyWithV2(v1Key: Uint8Array, v2Key: Uint8Array): Promise<Uint8Array> {
   return sealCose(v1Key, v2Key, CT_V1_KEY);
 }

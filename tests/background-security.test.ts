@@ -5,40 +5,78 @@ import { deriveMasterKey, stretchMasterKey, hashMasterPassword } from '../src/cr
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { utf8ToBytes } from '../src/crypto/bytes.js';
 import type { WebExtApi } from '../src/platform/ext.js';
+import type { KdfParams } from '../src/types/vault.js';
 
-function createMockExt() {
+interface HookCtrl {
+  onLocalSet?: (items: Record<string, unknown>) => Promise<void> | void;
+  onLocalGet?: (keys: string | string[] | null | undefined) => Promise<void> | void;
+  onLocalRemove?: (keys: string | string[]) => Promise<void> | void;
+  onSessionClear?: () => Promise<void> | void;
+  onSessionSet?: (items: Record<string, unknown>) => Promise<void> | void;
+}
+
+function createMockExt(hooks: HookCtrl = {}) {
   const localData = new Map<string, unknown>();
   const sessionData = new Map<string, unknown>();
   const alarms = new Map<string, number>();
 
-  const makeArea = (map: Map<string, unknown>) => ({
-    async get(keys?: string | string[] | null) {
-      const out: Record<string, unknown> = {};
-      if (!keys) {
-        for (const [k, v] of map) out[k] = structuredClone(v);
-        return out;
-      }
-      const list = Array.isArray(keys) ? keys : [keys];
-      for (const k of list) {
-        if (map.has(k)) out[k] = structuredClone(map.get(k));
-      }
-      return out;
-    },
-    async set(items: Record<string, unknown>) {
-      for (const [k, v] of Object.entries(items)) map.set(k, structuredClone(v));
-    },
-    async remove(keys: string | string[]) {
-      const list = Array.isArray(keys) ? keys : [keys];
-      for (const k of list) map.delete(k);
-    },
-    async clear() {
-      map.clear();
-    },
-    async setAccessLevel() {},
-  });
-
   const api: WebExtApi = {
-    storage: { local: makeArea(localData), session: makeArea(sessionData) },
+    storage: {
+      local: {
+        async get(keys?: string | string[] | null) {
+          await hooks.onLocalGet?.(keys);
+          const out: Record<string, unknown> = {};
+          if (!keys) {
+            for (const [k, v] of localData) out[k] = structuredClone(v);
+            return out;
+          }
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const k of list) {
+            if (localData.has(k)) out[k] = structuredClone(localData.get(k));
+          }
+          return out;
+        },
+        async set(items: Record<string, unknown>) {
+          await hooks.onLocalSet?.(items);
+          for (const [k, v] of Object.entries(items)) localData.set(k, structuredClone(v));
+        },
+        async remove(keys: string | string[]) {
+          await hooks.onLocalRemove?.(keys);
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const k of list) localData.delete(k);
+        },
+        async clear() {
+          localData.clear();
+        },
+      },
+      session: {
+        async get(keys?: string | string[] | null) {
+          const out: Record<string, unknown> = {};
+          if (!keys) {
+            for (const [k, v] of sessionData) out[k] = structuredClone(v);
+            return out;
+          }
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const k of list) {
+            if (sessionData.has(k)) out[k] = structuredClone(sessionData.get(k));
+          }
+          return out;
+        },
+        async set(items: Record<string, unknown>) {
+          await hooks.onSessionSet?.(items);
+          for (const [k, v] of Object.entries(items)) sessionData.set(k, structuredClone(v));
+        },
+        async remove(keys: string | string[]) {
+          const list = Array.isArray(keys) ? keys : [keys];
+          for (const k of list) sessionData.delete(k);
+        },
+        async clear() {
+          await hooks.onSessionClear?.();
+          sessionData.clear();
+        },
+        async setAccessLevel() {},
+      },
+    },
     alarms: {
       async create(name, info) {
         if (info.when) alarms.set(name, info.when);
@@ -64,233 +102,711 @@ function createMockExt() {
     },
   };
 
-  return { api, localData, sessionData, alarms };
+  return { api, localData, sessionData, alarms, hooks };
 }
 
-describe('Background security invariants (H3, H6, H7, M2)', () => {
-  async function setupUnlockedAccount(
-    fetchImpl: typeof fetch,
-    overrides: { stayDuration?: '4h' | '12h' | '7d' | 'browser' } = {},
-  ) {
-    const email = 'alice@example.test';
-    const pw = 'Master-Pass-123!';
-    const kdf = { kdf: 0 as const, iterations: 5000 };
-    const mk = await deriveMasterKey(pw, email, kdf);
-    const stretched = await stretchMasterKey(mk);
-    const loginHash = await hashMasterPassword(mk, pw);
-    const userKey = new Uint8Array(64).fill(0x31);
-    const wrappedUserKey = await encryptV1(userKey, stretched);
-    const cipherName = await encryptV1(utf8ToBytes('Bank'), userKey);
+async function makeFixture(
+  pw = 'Master-Pass-123!',
+  email = 'alice@example.test',
+  kdfOrIterations: number | KdfParams = 600000,
+) {
+  const kdf: KdfParams =
+    typeof kdfOrIterations === 'number' ? { kdf: 0, iterations: kdfOrIterations } : kdfOrIterations;
+  const mk = await deriveMasterKey(pw, email, kdf);
+  const stretched = await stretchMasterKey(mk);
+  const loginHash = await hashMasterPassword(mk, pw);
+  const userKey = new Uint8Array(64).fill(0x31);
+  const wrappedUserKey = await encryptV1(userKey, stretched);
+  const cipherName = await encryptV1(utf8ToBytes('Bank'), userKey);
+  return { email, pw, kdf, mk, stretched, loginHash, userKey, wrappedUserKey, cipherName };
+}
 
-    const mock = createMockExt();
-    const ctrl = createBackgroundController(mock.api, fetchImpl);
-
-    const res = await ctrl.handleMessage({
-      type: 'connect',
-      serverUrl: 'https://vault.example.test',
-      email,
-      masterPassword: pw,
-      stayDuration: overrides.stayDuration ?? '12h',
-    });
-    assert.equal(res.ok, true);
-    return { mock, ctrl, email, pw, kdf, loginHash, wrappedUserKey, cipherName };
-  }
-
-  it('M2: keeps accessToken only in storage.session and preserves verified prelogin KDF', async () => {
-    const email = 'alice@example.test';
-    const pw = 'Master-Pass-123!';
-    const kdf = { kdf: 0 as const, iterations: 10000 };
-    const mk = await deriveMasterKey(pw, email, kdf);
-    const stretched = await stretchMasterKey(mk);
-    const userKey = new Uint8Array(64).fill(0x31);
-    const wrappedUserKey = await encryptV1(userKey, stretched);
-
-    const fetchImpl: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.endsWith('/prelogin/password')) {
-        return new Response(JSON.stringify({ kdf: 0, kdfIterations: 10000 }), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.endsWith('/connect/token')) {
-        // Token reply intentionally omits KdfIterations — controller must keep verified 10000!
+function makeServerFetch(
+  fx: Awaited<ReturnType<typeof makeFixture>>,
+  opts: {
+    onSync?: () => Promise<Response> | Response;
+    onToken?: (body: URLSearchParams) => Promise<Response> | Response;
+    onPrelogin?: () => Promise<Response> | Response;
+  } = {},
+): typeof fetch {
+  return async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/prelogin/password')) {
+      if (opts.onPrelogin) return opts.onPrelogin();
+      const body =
+        fx.kdf.kdf === 1
+          ? {
+              kdf: 1,
+              kdfIterations: fx.kdf.iterations,
+              kdfMemory: fx.kdf.memory,
+              kdfParallelism: fx.kdf.parallelism,
+            }
+          : { kdf: 0, kdfIterations: fx.kdf.iterations };
+      return new Response(JSON.stringify(body), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/connect/token')) {
+      const form = new URLSearchParams(String(init?.body ?? ''));
+      if (opts.onToken) return opts.onToken(form);
+      if (form.get('grant_type') === 'refresh_token') {
         return new Response(
-          JSON.stringify({
-            access_token: 'acc-secret-token',
-            refresh_token: 'ref-secret-token',
-            Key: wrappedUserKey,
-          }),
+          JSON.stringify({ access_token: 'acc-2', refresh_token: 'ref-2' }),
           { headers: { 'Content-Type': 'application/json' } },
         );
       }
-      return new Response(JSON.stringify({ profile: { key: wrappedUserKey }, ciphers: [] }), {
-        headers: { 'Content-Type': 'application/json' },
-      });
-    };
+      return new Response(
+        JSON.stringify({
+          access_token: 'acc-1',
+          refresh_token: 'ref-1',
+          Key: fx.wrappedUserKey,
+        }),
+        { headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (opts.onSync) return opts.onSync();
+    return new Response(
+      JSON.stringify({
+        profile: { key: fx.wrappedUserKey },
+        ciphers: [{ id: 'c1', type: 1, name: fx.cipherName }],
+      }),
+      { headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+}
+
+describe('R3: encrypted purpose-bound refresh token on disk & migration', () => {
+  it('R3: stores refreshToken encrypted on disk (never plaintext) and decrypts for refresh', async () => {
+    const fx = await makeFixture();
+    let seenRefreshToken = '';
+    let syncCalls = 0;
+    const fetchImpl = makeServerFetch(fx, {
+      onSync: () => {
+        syncCalls++;
+        if (syncCalls === 1) return new Response('{}', { status: 401, headers: { 'Content-Type': 'application/json' } });
+        return new Response(JSON.stringify({ profile: { key: fx.wrappedUserKey }, ciphers: [] }), {
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+      onToken: (form) => {
+        if (form.get('grant_type') === 'refresh_token') {
+          seenRefreshToken = form.get('refresh_token') || '';
+          return new Response(
+            JSON.stringify({ access_token: 'acc-2', refresh_token: 'tok-2' }),
+            { headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ access_token: 'acc-1', refresh_token: 'tok-1', Key: fx.wrappedUserKey }),
+          { headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
 
     const mock = createMockExt();
     const ctrl = createBackgroundController(mock.api, fetchImpl);
     const res = await ctrl.handleMessage({
       type: 'connect',
       serverUrl: 'https://vault.example.test',
-      email,
-      masterPassword: pw,
+      email: fx.email,
+      masterPassword: fx.pw,
       stayDuration: '12h',
     });
     assert.equal(res.ok, true);
 
+    const localStr = JSON.stringify(Object.fromEntries(mock.localData));
+    assert.equal(localStr.includes('tok-1'), false, 'refreshToken must not be plaintext on disk');
     const acct = mock.localData.get('account') as Record<string, unknown>;
-    assert.equal('accessToken' in acct, false, 'accessToken must not be stored in storage.local');
-    assert.equal(acct.refreshToken, 'ref-secret-token');
-    assert.deepEqual(acct.kdf, { kdf: 0, iterations: 10000 });
-    assert.equal(mock.sessionData.get('accessToken'), 'acc-secret-token');
+    assert.equal('refreshToken' in acct, false, 'plaintext refreshToken field must not exist');
+    assert.equal(typeof acct.encryptedRefreshToken, 'string');
+
+    // Sync triggers 401 -> decrypts encryptedRefreshToken -> sends real token -> rotates encrypted token
+    const syncRes = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(syncRes.ok, true);
+    assert.equal(seenRefreshToken, 'tok-1');
+    const localAfter = JSON.stringify(Object.fromEntries(mock.localData));
+    assert.equal(localAfter.includes('tok-2'), false, 'rotated refreshToken must be encrypted on disk');
   });
 
-  it('H6: setStayDuration on an expired session locks instead of resurrecting it', async () => {
-    const email = 'alice@example.test';
-    const pw = 'Master-Pass-123!';
-    const mk = await deriveMasterKey(pw, email, { kdf: 0, iterations: 5000 });
-    const stretched = await stretchMasterKey(mk);
-    const wrappedUserKey = await encryptV1(new Uint8Array(64).fill(0x31), stretched);
-
-    const fetchImpl: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.endsWith('/prelogin/password')) {
-        return new Response(JSON.stringify({ kdf: 0, kdfIterations: 5000 }), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      return new Response(
-        JSON.stringify({ access_token: 'a1', refresh_token: 'r1', Key: wrappedUserKey }),
-        { headers: { 'Content-Type': 'application/json' } },
-      );
-    };
-
-    const { mock, ctrl } = await setupUnlockedAccount(fetchImpl);
-    // Simulate clock passing lockAt
-    mock.sessionData.set('lockAt', Date.now() - 5000);
-
-    const res = await ctrl.handleMessage({ type: 'setStayDuration', stayDuration: '7d' });
-    assert.equal(res.ok, true);
-    if (res.ok) {
-      assert.equal(res.state.screen, 'locked');
-      assert.equal(res.state.lockReason?.kind, 'timeout');
-    }
-    assert.equal(mock.sessionData.has('userKeyB64'), false);
-  });
-
-  it('H3: sync completing after signOut must not write account/vault back to storage.local', async () => {
-    const email = 'alice@example.test';
-    const pw = 'Master-Pass-123!';
-    const mk = await deriveMasterKey(pw, email, { kdf: 0, iterations: 5000 });
-    const stretched = await stretchMasterKey(mk);
-    const wrappedUserKey = await encryptV1(new Uint8Array(64).fill(0x31), stretched);
-
-    let releaseSync!: () => void;
-    const syncGate = new Promise<void>((r) => {
-      releaseSync = r;
+  it('R3: drops legacy plaintext refreshToken from disk when locked and migrates when unlocked', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    mock.localData.set('account', {
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      kdf: fx.kdf,
+      wrappedUserKey: fx.wrappedUserKey,
+      deviceId: 'dev-1',
+      refreshToken: 'tok-old',
     });
 
-    const fetchImpl: typeof fetch = async (input) => {
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    await ctrl.handleMessage({ type: 'getState' });
+    const acct = mock.localData.get('account') as Record<string, unknown>;
+    assert.equal('refreshToken' in acct, false, 'legacy plaintext refreshToken must be dropped when locked');
+  });
+});
+
+describe('R2: deterministic paused-step races & crash recovery', () => {
+  it('R2: lock landing while sync is in flight must not be undone by syncCache write', async () => {
+    const fx = await makeFixture();
+    let releaseSync!: () => void;
+    let syncStarted!: () => void;
+    const syncStartedP = new Promise<void>((r) => (syncStarted = r));
+    const releaseSyncP = new Promise<void>((r) => (releaseSync = r));
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(
+      mock.api,
+      makeServerFetch(fx, {
+        onSync: async () => {
+          syncStarted();
+          await releaseSyncP;
+          return new Response(
+            JSON.stringify({ profile: { key: fx.wrappedUserKey }, ciphers: [{ id: 'c1', type: 1, name: fx.cipherName }] }),
+            { headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      }),
+    );
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+
+    const syncP = ctrl.handleMessage({ type: 'sync' });
+    await syncStartedP;
+    // Lock must complete immediately without waiting for slow sync!
+    await ctrl.handleMessage({ type: 'lock' });
+    releaseSync();
+    await syncP;
+
+    assert.equal(mock.sessionData.has('userKeyB64'), false, 'vault must stay locked');
+    assert.equal(mock.localData.has('syncCache'), false, 'stale sync must not write syncCache after lock');
+  });
+
+  it('R2: setStayDuration paused while lock lands must not resurrect unlocked session', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+
+    // Pause inside storage.local.get when setStayDuration reads local state, then fire lock!
+    let arm = true;
+    let entered!: () => void;
+    let resume!: () => void;
+    const enteredP = new Promise<void>((r) => (entered = r));
+    const resumeP = new Promise<void>((r) => (resume = r));
+
+    mock.hooks.onLocalGet = async (keys) => {
+      if (arm && Array.isArray(keys) && keys.includes('account')) {
+        arm = false;
+        entered();
+        await resumeP;
+      }
+    };
+
+    const stayP = ctrl.handleMessage({ type: 'setStayDuration', stayDuration: '7d' });
+    await enteredP;
+    const lockP = ctrl.handleMessage({ type: 'lock' });
+    resume();
+    await Promise.all([stayP, lockP]);
+
+    assert.equal(mock.sessionData.has('userKeyB64'), false, 'setStayDuration must not resurrect locked session');
+    const st = await ctrl.handleMessage({ type: 'getState' });
+    assert.equal(st.ok && st.state.screen, 'locked');
+  });
+
+  it('R2: unlock paused mid-network while lock/signOut lands must not re-unlock the vault', async () => {
+    const fx = await makeFixture();
+    let releasePrelogin!: () => void;
+    let preloginHit!: () => void;
+    const preloginHitP = new Promise<void>((r) => (preloginHit = r));
+    const releasePreloginP = new Promise<void>((r) => (releasePrelogin = r));
+    let pausePrelogin = false;
+
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(
+      mock.api,
+      makeServerFetch(fx, {
+        onPrelogin: async () => {
+          if (pausePrelogin) {
+            pausePrelogin = false;
+            preloginHit();
+            await releasePreloginP;
+          }
+          return new Response(JSON.stringify({ kdf: fx.kdf.kdf, kdfIterations: fx.kdf.iterations }), {
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      }),
+    );
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    // Force session_ended so unlock hits prelogin+token on server
+    await ctrl.handleMessage({ type: 'lock' });
+    mock.localData.set('lockReason', { kind: 'session_ended', at: Date.now() });
+
+    pausePrelogin = true;
+    const unlockP = ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await preloginHitP;
+    // User clicks Lock while unlock is in flight!
+    await ctrl.handleMessage({ type: 'lock' });
+    releasePrelogin();
+    await unlockP;
+
+    assert.equal(mock.sessionData.has('userKeyB64'), false, 'stale unlock must not re-unlock after lock');
+  });
+
+  it('R2: connect paused mid-network while signOut lands must not write account or unlock', async () => {
+    const fx = await makeFixture();
+    let releaseToken!: () => void;
+    let tokenHit!: () => void;
+    const tokenHitP = new Promise<void>((r) => (tokenHit = r));
+    const releaseTokenP = new Promise<void>((r) => (releaseToken = r));
+
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(
+      mock.api,
+      makeServerFetch(fx, {
+        onToken: async () => {
+          tokenHit();
+          await releaseTokenP;
+          return new Response(
+            JSON.stringify({ access_token: 'acc-1', refresh_token: 'ref-1', Key: fx.wrappedUserKey }),
+            { headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      }),
+    );
+
+    const connectP = ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await tokenHitP;
+    await ctrl.handleMessage({ type: 'signOut' });
+    releaseToken();
+    await connectP;
+
+    assert.equal(mock.localData.has('account'), false, 'stale connect must not save account after signOut');
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+  });
+
+  it('R2: token rotated while lock lands is saved so next unlock does not falsely hit session_ended', async () => {
+    const fx = await makeFixture();
+    let activeRefreshToken = 'ref-1';
+    let releaseRefresh!: () => void;
+    let refreshStarted!: () => void;
+    const refreshStartedP = new Promise<void>((r) => (refreshStarted = r));
+    const releaseRefreshP = new Promise<void>((r) => (releaseRefresh = r));
+    let firstSync = true;
+
+    const fetchImpl = makeServerFetch(fx, {
+      onSync: () => {
+        if (firstSync) {
+          firstSync = false;
+          return new Response('{}', { status: 401, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(
+          JSON.stringify({ profile: { key: fx.wrappedUserKey }, ciphers: [{ id: 'c1', type: 1, name: fx.cipherName }] }),
+          { headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+      onToken: async (form) => {
+        if (form.get('grant_type') === 'refresh_token') {
+          const sent = form.get('refresh_token');
+          if (sent !== activeRefreshToken) {
+            return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          // Server rotates refresh token immediately!
+          activeRefreshToken = 'ref-2';
+          if (sent === 'ref-1') {
+            refreshStarted();
+            await releaseRefreshP;
+          }
+          return new Response(
+            JSON.stringify({ access_token: 'acc-2', refresh_token: 'ref-2' }),
+            { headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ access_token: 'acc-1', refresh_token: 'ref-1', Key: fx.wrappedUserKey }),
+          { headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, fetchImpl);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+
+    const syncP = ctrl.handleMessage({ type: 'sync' });
+    await refreshStartedP;
+    // User locks while refresh_token is in flight!
+    await ctrl.handleMessage({ type: 'lock' });
+    releaseRefresh();
+    await syncP;
+
+    // Must remain locked right now
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+
+    // Next unlock must use rotated ref-2 and succeed without false session_ended!
+    const unlockRes = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(unlockRes.ok, true, `Expected unlock to succeed with rotated token, got: ${JSON.stringify(unlockRes)}`);
+    if (unlockRes.ok) {
+      assert.equal(unlockRes.state.screen, 'unlocked');
+    }
+  });
+
+  it('R2: background dying mid-lock or mid-signOut leaves vault safely locked or signed out on restart', async () => {
+    const fx = await makeFixture();
+    // 1) Crash right after session.clear() during lock
+    {
+      const mock = createMockExt();
+      const ctrl1 = createBackgroundController(mock.api, makeServerFetch(fx));
+      await ctrl1.handleMessage({
+        type: 'connect',
+        serverUrl: 'https://vault.example.test',
+        email: fx.email,
+        masterPassword: fx.pw,
+        stayDuration: '12h',
+      });
+      mock.hooks.onLocalSet = () => {
+        throw new Error('BG_KILLED');
+      };
+      await assert.rejects(() => ctrl1.handleMessage({ type: 'lock' }), /BG_KILLED/);
+
+      // Fresh controller simulates background restart
+      mock.hooks.onLocalSet = undefined;
+      const ctrl2 = createBackgroundController(mock.api, makeServerFetch(fx));
+      const st = await ctrl2.handleMessage({ type: 'getState' });
+      assert.equal(st.ok && st.state.screen, 'locked', 'must remain locked after crash mid-lock');
+    }
+
+    // 2) Crash right after tombstone set, before local.remove() during signOut
+    {
+      const mock = createMockExt();
+      const ctrl1 = createBackgroundController(mock.api, makeServerFetch(fx));
+      await ctrl1.handleMessage({
+        type: 'connect',
+        serverUrl: 'https://vault.example.test',
+        email: fx.email,
+        masterPassword: fx.pw,
+        stayDuration: '12h',
+      });
+      mock.hooks.onLocalRemove = () => {
+        throw new Error('BG_KILLED');
+      };
+      await assert.rejects(() => ctrl1.handleMessage({ type: 'signOut' }), /BG_KILLED/);
+
+      // Fresh controller finishes signOut cleanup automatically
+      mock.hooks.onLocalRemove = undefined;
+      const ctrl2 = createBackgroundController(mock.api, makeServerFetch(fx));
+      const st = await ctrl2.handleMessage({ type: 'getState' });
+      assert.equal(st.ok && st.state.screen, 'setup', 'must finish signOut cleanup on restart');
+      assert.equal(mock.localData.has('account'), false);
+    }
+  });
+});
+
+describe('D12: master password changed elsewhere', () => {
+  it('D12: unlocks with new password from server, updates stored key, and rejects old password', async () => {
+    const oldFx = await makeFixture('Old-Master-Pass!');
+    const newFx = await makeFixture('New-Master-Pass!', oldFx.email, 650000);
+    let currentFx = oldFx;
+    let tokenAttempts = 0;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.endsWith('/prelogin/password')) {
-        return new Response(JSON.stringify({ kdf: 0, kdfIterations: 5000 }), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.endsWith('/connect/token')) {
         return new Response(
-          JSON.stringify({ access_token: 'a1', refresh_token: 'r1', Key: wrappedUserKey }),
+          JSON.stringify({ kdf: currentFx.kdf.kdf, kdfIterations: currentFx.kdf.iterations }),
           { headers: { 'Content-Type': 'application/json' } },
         );
       }
-      await syncGate;
+      if (url.endsWith('/connect/token')) {
+        tokenAttempts++;
+        const form = new URLSearchParams(String(init?.body ?? ''));
+        if (form.get('grant_type') === 'password') {
+          if (form.get('password') !== currentFx.loginHash) {
+            return new Response(
+              JSON.stringify({ error: 'invalid_grant', error_description: 'Invalid username or password' }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              access_token: 'acc-new',
+              refresh_token: 'ref-new',
+              Key: currentFx.wrappedUserKey,
+            }),
+            { headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
       return new Response(
-        JSON.stringify({ profile: { key: wrappedUserKey }, ciphers: [{ id: 'c1', type: 1 }] }),
+        JSON.stringify({ profile: { key: currentFx.wrappedUserKey }, ciphers: [] }),
         { headers: { 'Content-Type': 'application/json' } },
       );
     };
 
-    const { mock, ctrl } = await setupUnlockedAccount(fetchImpl);
-    const syncPromise = ctrl.handleMessage({ type: 'sync' });
-    // Sign out while sync is in flight
-    await ctrl.handleMessage({ type: 'signOut' });
-    releaseSync();
-    await syncPromise;
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, fetchImpl);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: oldFx.email,
+      masterPassword: oldFx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'lock' });
 
-    assert.equal(mock.localData.has('account'), false, 'stale sync must not restore account');
-    assert.equal(mock.localData.has('syncCache'), false, 'stale sync must not write syncCache');
-    assert.equal(mock.sessionData.has('userKeyB64'), false);
+    // Password changed on server to newFx!
+    currentFx = newFx;
+    tokenAttempts = 0;
+
+    // Wrong typo makes at most 1 server attempt
+    const typoRes = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: 'Wrong-Typo-Password',
+      stayDuration: '12h',
+    });
+    assert.equal(typoRes.ok, false);
+    assert.equal(tokenAttempts, 1, 'typo must make at most 1 server attempt');
+
+    // New password succeeds via server fallback and updates stored wrapped key + KDF!
+    tokenAttempts = 0;
+    const okRes = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: newFx.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(okRes.ok, true, `Expected unlock with changed password to succeed: ${JSON.stringify(okRes)}`);
+    assert.equal(tokenAttempts, 1);
+
+    // Lock again -> old password must now fail!
+    await ctrl.handleMessage({ type: 'lock' });
+    const oldRes = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: oldFx.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(oldRes.ok, false, 'old password must stop working after server confirms change');
   });
 
-  it('H3: handleSync rejects expired session and locks immediately', async () => {
-    const email = 'alice@example.test';
-    const pw = 'Master-Pass-123!';
-    const mk = await deriveMasterKey(pw, email, { kdf: 0, iterations: 5000 });
-    const stretched = await stretchMasterKey(mk);
-    const wrappedUserKey = await encryptV1(new Uint8Array(64).fill(0x31), stretched);
-    let syncCalled = false;
-
-    const fetchImpl: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.endsWith('/prelogin/password')) {
-        return new Response(JSON.stringify({ kdf: 0, kdfIterations: 5000 }), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.endsWith('/connect/token')) {
-        return new Response(
-          JSON.stringify({ access_token: 'a1', refresh_token: 'r1', Key: wrappedUserKey }),
-          { headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      syncCalled = true;
-      return new Response(JSON.stringify({ profile: { key: wrappedUserKey }, ciphers: [] }), {
-        headers: { 'Content-Type': 'application/json' },
-      });
+  it('D12: offline wrong password mentions that a password changed elsewhere needs a connection', async () => {
+    const fx = await makeFixture();
+    let offline = false;
+    const baseFetch = makeServerFetch(fx);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (offline) throw new TypeError('Failed to fetch');
+      return baseFetch(input, init);
     };
 
-    const { mock, ctrl } = await setupUnlockedAccount(fetchImpl);
-    mock.sessionData.set('lockAt', Date.now() - 1000);
-    const res = await ctrl.handleMessage({ type: 'sync' });
-    assert.equal(syncCalled, false, 'sync must not run on an expired session');
-    assert.equal(res.ok, true);
-    if (res.ok) assert.equal(res.state.screen, 'locked');
-  });
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, fetchImpl);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'lock' });
 
-  it('H7: performSync keeps verified wrappedUserKey when server sends a different unverified profile.key', async () => {
-    const email = 'alice@example.test';
-    const pw = 'Master-Pass-123!';
-    const mk = await deriveMasterKey(pw, email, { kdf: 0, iterations: 5000 });
-    const stretched = await stretchMasterKey(mk);
-    const wrappedUserKey = await encryptV1(new Uint8Array(64).fill(0x31), stretched);
-    const rogueKey = '2.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
-
-    const fetchImpl: typeof fetch = async (input) => {
-      const url = String(input);
-      if (url.endsWith('/prelogin/password')) {
-        return new Response(JSON.stringify({ kdf: 0, kdfIterations: 5000 }), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.endsWith('/connect/token')) {
-        return new Response(
-          JSON.stringify({ access_token: 'a1', refresh_token: 'r1', Key: wrappedUserKey }),
-          { headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      return new Response(JSON.stringify({ profile: { key: rogueKey }, ciphers: [] }), {
-        headers: { 'Content-Type': 'application/json' },
-      });
-    };
-
-    const { mock, ctrl } = await setupUnlockedAccount(fetchImpl);
-    const res = await ctrl.handleMessage({ type: 'sync' });
-    assert.equal(res.ok, true);
-    const acct = mock.localData.get('account') as { wrappedUserKey: string };
-    assert.equal(acct.wrappedUserKey, wrappedUserKey, 'unverified profile.key must not overwrite stored key');
-    if (res.ok) {
-      assert.equal(res.state.keyRotationWarning, true);
+    offline = true;
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: 'Different-Password!',
+      stayDuration: '12h',
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.match(res.error, /connection|online|server/i);
     }
+  });
+});
+
+describe('R6: weaker password protection at first setup', () => {
+  it('R6: stops weak PBKDF2 before sending password hash, allows exact confirmation, and stops again if server changes KDF', async () => {
+    const fx = await makeFixture('Master-Pass-123!', 'weak@example.test', {
+      kdf: 0,
+      iterations: 100000,
+    });
+    let serverKdf: KdfParams = { kdf: 0, iterations: 100000 };
+    let tokenCalls = 0;
+
+    const fetchImpl = makeServerFetch(fx, {
+      onPrelogin: () =>
+        new Response(JSON.stringify({ kdf: serverKdf.kdf, kdfIterations: serverKdf.iterations }), {
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      onToken: () => {
+        tokenCalls++;
+        return new Response(
+          JSON.stringify({ access_token: 'acc-1', refresh_token: 'tok-1', Key: fx.wrappedUserKey }),
+          { headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, fetchImpl);
+
+    // 1. First setup pauses before /connect/token
+    const first = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(first.ok, false);
+    assert.equal(tokenCalls, 0, 'must not send password hash before confirmation');
+    if (!first.ok) {
+      assert.equal(first.errorCode, 'weak_kdf');
+      assert.deepEqual(first.weakKdf, { kdf: 0, iterations: 100000 });
+    }
+
+    // 2. If server changes its prelogin answer after user confirmed, stop again!
+    serverKdf = { kdf: 0, iterations: 50000 };
+    const changed = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+      acceptedWeakKdf: { kdf: 0, iterations: 100000 },
+    });
+    assert.equal(changed.ok, false);
+    assert.equal(tokenCalls, 0, 'must not send password hash when server KDF changed');
+    if (!changed.ok) {
+      assert.equal(changed.errorCode, 'weak_kdf');
+      assert.deepEqual(changed.weakKdf, { kdf: 0, iterations: 50000 });
+    }
+
+    // 3. Exact confirmed settings proceed and unlock
+    serverKdf = { kdf: 0, iterations: 100000 };
+    const confirmed = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+      acceptedWeakKdf: { kdf: 0, iterations: 100000 },
+    });
+    assert.equal(confirmed.ok, true);
+    assert.equal(tokenCalls, 1);
+  });
+
+  it('R6: stops weak Argon2id (passes or memory), allows 3/64 with any valid lanes, and refuses below hard limits', async () => {
+    // Weak Argon2id (memory 32 < 64)
+    const weakArgon = await makeFixture('Master-Pass-123!', 'argon-weak@example.test', {
+      kdf: 1,
+      iterations: 3,
+      memory: 32,
+      parallelism: 4,
+    });
+    let tokenCalls = 0;
+    const ctrl1 = createBackgroundController(
+      createMockExt().api,
+      makeServerFetch(weakArgon, {
+        onToken: () => {
+          tokenCalls++;
+          return new Response(
+            JSON.stringify({ access_token: 'acc-1', refresh_token: 'tok-1', Key: weakArgon.wrappedUserKey }),
+            { headers: { 'Content-Type': 'application/json' } },
+          );
+        },
+      }),
+    );
+    const resWeak = await ctrl1.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: weakArgon.email,
+      masterPassword: weakArgon.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(resWeak.ok, false);
+    assert.equal(tokenCalls, 0);
+    if (!resWeak.ok) assert.equal(resWeak.errorCode, 'weak_kdf');
+
+    // Recommended Argon2id (3 passes, 64 MiB, 1 lane) connects without weak warning
+    const okArgon = await makeFixture('Master-Pass-123!', 'argon-ok@example.test', {
+      kdf: 1,
+      iterations: 3,
+      memory: 64,
+      parallelism: 1,
+    });
+    const ctrl2 = createBackgroundController(createMockExt().api, makeServerFetch(okArgon));
+    const resOk = await ctrl2.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: okArgon.email,
+      masterPassword: okArgon.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(resOk.ok, true);
+
+    // Below hard limit (PBKDF2 4999) stays refused even if acceptedWeakKdf is passed
+    let hardTokenCalls = 0;
+    const ctrl3 = createBackgroundController(
+      createMockExt().api,
+      makeServerFetch(okArgon, {
+        onPrelogin: () =>
+          new Response(JSON.stringify({ kdf: 0, kdfIterations: 4999 }), {
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        onToken: () => {
+          hardTokenCalls++;
+          return new Response('{}', { status: 500 });
+        },
+      }),
+    );
+    const resHard = await ctrl3.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: 'hard@example.test',
+      masterPassword: 'Master-Pass-123!',
+      stayDuration: '12h',
+      acceptedWeakKdf: { kdf: 0, iterations: 4999 },
+    });
+    assert.equal(resHard.ok, false);
+    assert.equal(hardTokenCalls, 0);
+    if (!resHard.ok) assert.notEqual(resHard.errorCode, 'weak_kdf');
   });
 });

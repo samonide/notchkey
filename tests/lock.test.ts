@@ -128,9 +128,12 @@ describe('Lock & session state machine', () => {
     assert.equal(new Set([msgManual, msgTimeout, msgRestart, msgEnded]).size, 4);
   });
 
-  it('formats "Unlocked until" label for browser vs timed durations', () => {
+  it('formats "Unlocked until" label for browser vs timed durations (D11: 6+ days shows date)', () => {
     assert.equal(formatUntilLabel('browser', null), 'the browser closes');
-    const label = formatUntilLabel('4h', T0 + 4 * 3600 * 1000, T0);
-    assert.ok(label.length >= 4);
+    const label4h = formatUntilLabel('4h', T0 + 4 * 3600 * 1000, T0);
+    assert.ok(label4h.length >= 4);
+    // D11: 7 days ahead from 2026-12-26 09:00 UTC is 2 January 2027 — must include day & month name, not weekday
+    const label7d = formatUntilLabel('7d', T0 + 7 * 24 * 3600 * 1000, T0);
+    assert.match(label7d, /\b2 January\b/i);
   });
 });

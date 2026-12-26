@@ -6,6 +6,7 @@ import {
   STAY_LABELS,
 } from '../lock/state.js';
 import { ext } from '../platform/ext.js';
+import { clearLocalFallback } from './reset-fallback.js';
 import type { BgRequest, BgResponse, PopupStateSnapshot } from '../types/messages.js';
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import { icon, type IconName } from './icons.js';
@@ -13,7 +14,15 @@ import { plateEdge, tile } from './keycut.js';
 
 const app = document.getElementById('app')!;
 
-type View = 'setup' | 'weak' | '2fa' | 'locked' | 'syncing' | 'unlocked' | 'settings';
+type View =
+  | 'setup'
+  | 'weak'
+  | '2fa'
+  | 'locked'
+  | 'syncing'
+  | 'unlocked'
+  | 'settings'
+  | 'unreadable';
 
 // Pending credentials live ONLY in popup memory while awaiting a 2FA code or weak-KDF confirmation, never in storage.
 interface PendingTwoFactor {
@@ -41,10 +50,14 @@ const ui = {
   error: '',
   errorField: '' as '' | 'srv' | 'mp' | 'totp',
   statusMsg: '',
+  saveError: '',
   setupDraft: { serverUrl: '', email: '', stayDuration: '12h' as StayDuration },
   unlockStay: '12h' as StayDuration,
   pending2fa: null as PendingTwoFactor | null,
   pendingWeak: null as PendingWeakKdf | null,
+  readFailedCount: 0,
+  resetArmed: false,
+  resetFailed: false,
 };
 
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -52,17 +65,60 @@ let statusTimer: ReturnType<typeof setTimeout> | null = null;
 // Goes up whenever the user leaves a screen. A reply to something started before that is ignored.
 let visit = 0;
 
+// The sign-in this page started last. Another notchkey tab has its own.
+let signInId = '';
+
+/** Saves a setting. Always ends showing what is really in force, also after leaving Settings. */
+async function saveSetting(
+  req: Extract<BgRequest, { type: 'setStayDuration' | 'setTheme' }>,
+  focus: string,
+): Promise<void> {
+  ui.saveError = '';
+  const started = visit;
+  const res = await send(req);
+  if (started !== visit || !res.state) return; // Locked or signed out since
+  applySnapshot(res.state, true);
+  ui.saveError = res.ok ? '' : res.error;
+  if (ui.view === 'settings') {
+    render(focus);
+  } else if (ui.saveError) {
+    render();
+  } else {
+    // Only the lock time can have changed. Leave the list and its scroll position alone.
+    const foot = app.querySelector('.foot');
+    const act = (document.activeElement as HTMLElement | null)?.dataset?.act;
+    const hadFocus = foot?.contains(document.activeElement);
+    if (foot) foot.outerHTML = renderFooter(res.state);
+    if (hadFocus && act) app.querySelector<HTMLElement>(`.foot [data-act=${act}]`)?.focus();
+  }
+}
+
+/** The disk message, with what counts now, because the change itself may not. */
+function renderSaveError(st: PopupStateSnapshot): string {
+  if (!ui.saveError) return '';
+  const until = formatUntilLabel(st.stayDuration, st.lockAt);
+  return `<div class="note tall" role="alert">${icon('alert-triangle')}<p><b>${esc(ui.saveError)}</b>Unlocked until ${esc(until)}.</p></div>`;
+}
+
 function leaveScreen(): void {
   visit++;
   ui.busy = false;
   ui.statusMsg = '';
+  ui.saveError = '';
   if (statusTimer) clearTimeout(statusTimer);
 }
 
 /** For leaving a sign-in screen: the background must not finish what the user backed out of. */
 function leaveSignIn(mode: 'connect' | 'unlock'): void {
-  if (ui.busy) void trySend({ type: 'cancelSignIn', mode });
+  const cancelled = ui.busy ? trySend({ type: 'cancelSignIn', mode, signInId }) : null;
   leaveScreen();
+  const started = visit;
+  void cancelled?.then((res) => {
+    // It had just finished, and its data could not be removed
+    if (!res || res.ok || started !== visit || !res.state) return;
+    applySnapshot(res.state);
+    render();
+  });
 }
 
 function esc(s: string): string {
@@ -273,8 +329,8 @@ function renderLocked(st: PopupStateSnapshot): string {
       ${
         badMp
           ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
-          : ui.error
-            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+          : ui.error || st.signOutNote
+            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error || st.signOutNote || '')}</p>`
             : st.offline
               ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
               : ''
@@ -284,7 +340,7 @@ function renderLocked(st: PopupStateSnapshot): string {
     <div class="stay"><span>Stay unlocked for</span>${staySelect(ui.unlockStay)}</div>
     <p class="fine" style="margin-top:-10px" id="untl">${esc(stayHintText(ui.unlockStay))}</p>
     <div style="margin-top:auto" class="fine">
-      <button type="button" class="link" data-act="switchAccount">Use another account or server</button>
+      <button type="button" class="link" data-act="switchAccount">${st.signOutNote ? 'Sign out again' : 'Use another account or server'}</button>
     </div>
   </form>`;
 }
@@ -388,6 +444,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
+  ${renderSaveError(st)}
   ${syncBanner}
   ${keyBanner}
   <div class="scroll under" id="list">${body}</div>
@@ -404,6 +461,7 @@ function renderSettings(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
+  ${renderSaveError(st)}
   <div class="scroll">
     <div class="form" style="gap:0;padding-top:30px">
       <div class="opt" style="min-height:56px">
@@ -429,18 +487,55 @@ function renderSettings(st: PopupStateSnapshot): string {
   ${renderFooter(st)}`;
 }
 
+function renderUnreadable(): string {
+  let extra = '';
+  if (ui.readFailedCount >= 2) {
+    if (ui.resetFailed) {
+      extra = `<p class="fine" role="alert" style="margin-top:16px">notchkey couldn’t clear its data on this computer. Remove and add the extension in your browser to start fresh. Your vault on the server isn’t touched.</p>`;
+    } else if (ui.resetArmed) {
+      extra = `<p class="fine" role="alert" style="margin-top:16px">This removes notchkey’s saved data on this computer only. Your vault on the server isn’t touched.</p>
+      <div class="btns" style="margin-top:10px">
+        <button type="button" class="btn" data-act="confirmReset" ${ui.busy ? 'disabled' : ''}>Remove data on this computer</button>
+        <button type="button" class="link" data-act="cancelReset" ${ui.busy ? 'disabled' : ''}>Cancel</button>
+      </div>`;
+    } else {
+      extra = `<p class="fine" style="margin-top:16px">Still not working? You can clear notchkey’s data on this computer only. Your vault on the server isn’t touched.</p>
+      <div class="btns" style="margin-top:8px">
+        <button type="button" class="link" data-act="armReset" ${ui.busy ? 'disabled' : ''}>Reset notchkey on this computer</button>
+      </div>`;
+    }
+  }
+  return `<section class="plate hue own">
+    <div class="top" style="min-height:40px">
+      <span style="font-size:17px;font-weight:700">notchkey</span>
+    </div>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <div class="scroll under">
+    <div class="empty" role="alert" aria-labelledby="urt">
+      <h2 id="urt">notchkey can’t read its saved data</h2>
+      <p id="urd">Free up some disk space, then restart your browser.</p>
+      <div class="btns">
+        <button type="button" class="btn solid" data-act="retryInit" aria-describedby="urd" ${ui.busy ? 'disabled' : ''}>${icon('refresh', 16)}${ui.busy ? 'Checking…' : 'Try again'}</button>
+      </div>
+      ${extra}
+    </div>
+  </div>`;
+}
+
 function render(focusSelector?: string | null): void {
   const st = ui.state;
-  if (!st) return;
+  if (!st && ui.view !== 'unreadable') return;
 
   let html = '';
-  if (ui.view === 'setup') html = renderSetup();
+  if (ui.view === 'unreadable') html = renderUnreadable();
+  else if (ui.view === 'setup') html = renderSetup();
   else if (ui.view === 'weak') html = renderWeakProtection();
   else if (ui.view === '2fa') html = renderTwoFactor();
-  else if (ui.view === 'locked') html = renderLocked(st);
-  else if (ui.view === 'syncing') html = renderSyncing(st);
-  else if (ui.view === 'settings') html = renderSettings(st);
-  else html = renderUnlocked(st);
+  else if (ui.view === 'locked') html = renderLocked(st!);
+  else if (ui.view === 'syncing') html = renderSyncing(st!);
+  else if (ui.view === 'settings') html = renderSettings(st!);
+  else html = renderUnlocked(st!);
 
   app.innerHTML = html;
 
@@ -453,6 +548,7 @@ function render(focusSelector?: string | null): void {
     syncing: '.empty .btn',
     unlocked: '',
     settings: '[data-act=back]',
+    unreadable: '[data-act=retryInit]',
   };
   const sel = focusSelector || defaultFocus[ui.view];
   // Falls back to the page itself while the button is disabled, so focus is never lost
@@ -482,6 +578,10 @@ async function trySend(req: BgRequest): Promise<BgResponse | null> {
 }
 
 async function send(req: BgRequest): Promise<BgResponse> {
+  if (req.type === 'connect' || req.type === 'unlock') {
+    signInId = crypto.randomUUID();
+    req = { ...req, signInId };
+  }
   const res = await trySend(req);
   if (res) return res;
   // Interrupted: asking again starts the background part, which knows the true state.
@@ -799,6 +899,28 @@ app.addEventListener('click', (e) => {
   if (!btn) return;
   const act = btn.dataset.act;
 
+  if (act === 'retryInit') {
+    void loadInitialState();
+    return;
+  }
+
+  if (act === 'armReset') {
+    ui.resetArmed = true;
+    render('[data-act=confirmReset]');
+    return;
+  }
+
+  if (act === 'cancelReset') {
+    ui.resetArmed = false;
+    render('[data-act=armReset]');
+    return;
+  }
+
+  if (act === 'confirmReset') {
+    void handleLocalReset();
+    return;
+  }
+
   if (act === 'reveal') {
     const mpEl = document.getElementById('mp') as HTMLInputElement | null;
     const srvEl = document.getElementById('srv') as HTMLInputElement | null;
@@ -827,6 +949,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'sync') {
+    ui.saveError = '';
     ui.statusMsg = ''; // "Up to date" may still show from the sync before
     if (ui.state) {
       ui.state = { ...ui.state, syncing: true };
@@ -848,6 +971,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'settings') {
+    ui.saveError = '';
     ui.view = 'settings';
     render();
     return;
@@ -877,7 +1001,12 @@ app.addEventListener('click', (e) => {
   if (act === 'switchAccount' || act === 'signOut') {
     leaveScreen();
     void send({ type: 'signOut' }).then((res) => {
-      if (res.ok) {
+      if (!res.ok) {
+        // The data could not be removed. The Locked screen says so.
+        ui.error = '';
+        if (res.state) applySnapshot(res.state);
+        render('[data-act=switchAccount]');
+      } else {
         ui.pending2fa = null;
         ui.pendingWeak = null;
         ui.error = '';
@@ -995,19 +1124,12 @@ app.addEventListener('change', (e) => {
       const hint = document.getElementById('untl');
       if (hint) hint.textContent = stayHintText(nextStay);
     } else if (ui.view === 'settings') {
-      void send({ type: 'setStayDuration', stayDuration: nextStay }).then((res) => {
-        if (res.ok) {
-          applySnapshot(res.state, true);
-          render('#stay');
-        }
-      });
+      void saveSetting({ type: 'setStayDuration', stayDuration: nextStay }, '#stay');
     }
   } else if (el.id === 'theme') {
     const nextTheme = el.value as ThemeMode;
     applyTheme(nextTheme);
-    void send({ type: 'setTheme', theme: nextTheme }).then((res) => {
-      if (res.ok) applySnapshot(res.state, true);
-    });
+    void saveSetting({ type: 'setTheme', theme: nextTheme }, '#theme');
   }
 });
 
@@ -1034,16 +1156,63 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 });
 
-async function init(): Promise<void> {
-  applyTheme(null);
-  const res = await send({ type: 'getState' });
+async function handleLocalReset(): Promise<void> {
+  ui.busy = true;
+  render(null);
+  const res = await trySend({ type: 'resetLocal' });
+  if (res === null) {
+    // Background did not answer at all: clear directly and bump stateEpoch so a later wakeup cannot restore data.
+    try {
+      await clearLocalFallback(ext);
+      ui.resetArmed = false;
+      ui.resetFailed = false;
+      await loadInitialState();
+    } catch {
+      ui.busy = false;
+      ui.resetArmed = false;
+      ui.resetFailed = true;
+      render('[data-act=retryInit]');
+    }
+    return;
+  }
+  ui.busy = false;
   if (res.ok) {
+    ui.readFailedCount = 0;
+    ui.resetArmed = false;
+    ui.resetFailed = false;
+    applySnapshot(res.state);
+    render();
+  } else {
+    ui.resetArmed = false;
+    ui.resetFailed = true;
+    render('[data-act=retryInit]');
+  }
+}
+
+async function loadInitialState(): Promise<void> {
+  ui.busy = true;
+  if (ui.view === 'unreadable') render(null);
+  const res = await send({ type: 'getState' });
+  ui.busy = false;
+  if (res.ok) {
+    ui.readFailedCount = 0;
+    ui.resetArmed = false;
+    ui.resetFailed = false;
     applySnapshot(res.state);
     render();
     if (res.state.screen === 'syncing') {
       void triggerInitialSync();
     }
+  } else {
+    ui.readFailedCount++;
+    ui.view = 'unreadable';
+    render();
   }
+}
+
+async function init(): Promise<void> {
+  applyTheme(null);
+  await loadInitialState();
 }
 
 void init();

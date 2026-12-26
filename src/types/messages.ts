@@ -26,6 +26,8 @@ export interface PopupStateSnapshot {
   serverNote?: ServerNote | null;
   /** Unlocked with nothing left to sync with, until the master password is entered again. */
   needsSignIn?: boolean;
+  /** Set while a sign-out could not remove the data from this computer. */
+  signOutNote?: string | null;
   syncing: boolean;
   keyRotationWarning?: boolean;
   theme: ThemeMode | null;
@@ -42,6 +44,8 @@ export type BgRequest =
       stayDuration: StayDuration;
       twoFactorCode?: string;
       acceptedWeakKdf?: KdfParams;
+      /** Names this one attempt, so that only it can be cancelled. */
+      signInId?: string;
     }
   | {
       type: 'unlock';
@@ -49,14 +53,17 @@ export type BgRequest =
       stayDuration: StayDuration;
       twoFactorCode?: string;
       acceptedWeakKdf?: KdfParams;
+      /** Names this one attempt, so that only it can be cancelled. */
+      signInId?: string;
     }
   /** The user left the screen while a sign-in was still running. */
-  | { type: 'cancelSignIn'; mode: 'connect' | 'unlock' }
+  | { type: 'cancelSignIn'; mode: 'connect' | 'unlock'; signInId: string }
   | { type: 'lock' }
   | { type: 'sync' }
   | { type: 'setStayDuration'; stayDuration: StayDuration }
   | { type: 'setTheme'; theme: ThemeMode }
-  | { type: 'signOut' };
+  | { type: 'signOut' }
+  | { type: 'resetLocal' };
 
 export type BgResponse =
   | { ok: true; state: PopupStateSnapshot }

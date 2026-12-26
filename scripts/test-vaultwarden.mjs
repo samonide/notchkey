@@ -621,7 +621,9 @@ const suffix = Date.now();
     console.log('  [ok] Vaultwarden 1.38.0: D12/R10 unlock typo while online returns plain wrong-password message');
 
     // R10: wrong password at setup returns plain setup message (never "Sign-in failed (400)")
-    const badSetup = await ctrl.handleMessage({
+    // On a fresh install: setup never signs in over an account that is already there
+    const fresh = app.createBackgroundController(makeFakeExt().fakeExt);
+    const badSetup = await fresh.handleMessage({
       type: 'connect',
       serverUrl: VW_URL,
       email,

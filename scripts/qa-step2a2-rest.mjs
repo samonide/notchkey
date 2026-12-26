@@ -272,6 +272,30 @@ function makeTestExtCopy() {
   );
   fs.writeFileSync(path.join(tmp, 'qa-probe.js'), 'window.__qaProbeReady = true;\n');
 
+  // Test-only wrapper page for reset-safety in Firefox (BiDi forbids preload scripts on moz-extension://).
+  // Loads the exact unmodified popup.js while returning two simulated getState read failures.
+  fs.writeFileSync(
+    path.join(tmp, 'qa-fail-init.js'),
+    `(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  if (!api || !api.runtime) return;
+  const orig = api.runtime.sendMessage.bind(api.runtime);
+  let fails = 2;
+  api.runtime.sendMessage = function (msg) {
+    if (msg && msg.type === 'getState' && fails > 0) {
+      fails--;
+      return Promise.resolve({ ok: false, error: 'Simulated read failure' });
+    }
+    return orig(msg);
+  };
+})();\n`,
+  );
+  const popupHtml = fs.readFileSync(path.join(tmp, 'popup.html'), 'utf8');
+  fs.writeFileSync(
+    path.join(tmp, 'qa-unreadable.html'),
+    popupHtml.replace('<script type="module"', '<script src="qa-fail-init.js"></script><script type="module"'),
+  );
+
   if (BROWSER === 'firefox') {
     const bgPath = path.join(tmp, 'background.js');
     const extra =
@@ -425,9 +449,10 @@ function wrapFirefoxContext(session, contextId, tabId = null) {
 }
 
 async function openExtraExtensionPage(session, ownerPage, relPath) {
+  const isPopupLike = relPath === 'popup.html' || relPath === 'qa-unreadable.html';
   if (BROWSER === 'chrome') {
     const p = await openExtraChromePage(session, relPath);
-    if (relPath === 'popup.html') {
+    if (isPopupLike) {
       await p.waitForSelector('#app');
       await p.wait('(document.getElementById("app")?.innerHTML||"").length > 20');
     } else {
@@ -456,7 +481,7 @@ async function openExtraExtensionPage(session, ownerPage, relPath) {
     });
   } catch {}
   const page = wrapFirefoxContext(session, found.context, tabId);
-  if (relPath === 'popup.html') {
+  if (isPopupLike) {
     await page.waitForSelector('#app');
     await page.wait('(document.getElementById("app")?.innerHTML||"").length > 20');
   } else {
@@ -2528,61 +2553,12 @@ async function run() {
           await p.waitForSelector('[data-act=retryInit]', 10000);
           return p;
         }
-        // Firefox: open a unique qa-probe.html tab first, attach a scoped preload script
-        // to that browsing context, navigate it to popup.html, then remove the preload script.
-        const nonce = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-        const slotPath = `qa-probe.html?slot=${nonce}`;
-        const existing = await session.bidi.send('browsingContext.getTree', {});
-        const known = new Set((existing.contexts || []).map((c) => c.context));
-        const tabId = await ownerPage.eval(
-          `browser.tabs.create({ url: browser.runtime.getURL(${JSON.stringify(slotPath)}), active: true }).then(t => t.id)`,
-        );
-        let found = null;
-        for (let i = 0; i < 80 && !found; i++) {
-          const { contexts } = await session.bidi.send('browsingContext.getTree', {});
-          found = (contexts || []).find(
-            (c) => !known.has(c.context) && c.url && c.url.includes(slotPath),
-          );
-          if (!found) await sleep(100);
-        }
-        expect(Boolean(found), `Firefox slot tab not found: ${slotPath}`);
-        try {
-          await session.bidi.send('browsingContext.setViewport', {
-            context: found.context,
-            viewport: { width: 400, height: 600 },
-          });
-        } catch {}
-        let scriptId = null;
-        try {
-          const added = await session.bidi.send('script.addPreloadScript', {
-            functionDeclaration: preloadFn,
-            contexts: [found.context],
-          });
-          scriptId = added?.script || null;
-          await ownerPage.eval(
-            `browser.tabs.update(${tabId}, { url: browser.runtime.getURL('popup.html') })`,
-          );
-          const p = wrapFirefoxContext(session, found.context, tabId);
-          const ok = await waitUntil(
-            async () => await p.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`).catch(() => false),
-            10000,
-            150,
-          );
-          if (!ok) {
-            const diag = await p.eval(`({
-              href: location.href,
-              preload: window.__qaPreloadDiag || null,
-              sendCount: window.__qaSendCount || 0,
-              body: (document.body?.innerText || '').slice(0, 220),
-            })`).catch((e) => ({ err: String(e) }));
-            throw new Error(`Firefox unreadable tab missing retryInit; diag=${JSON.stringify(diag)}`);
-          }
-          return p;
-        } finally {
-          if (scriptId) {
-            await session.bidi.send('script.removePreloadScript', { script: scriptId }).catch(() => {});
-          }
-        }
+        // Firefox BiDi forbids preload scripts on privileged moz-extension:// contexts.
+        // Open qa-unreadable.html (test-only wrapper in extCopy that loads the unmodified popup.js
+        // after injecting two simulated getState read failures).
+        const p = await openExtraExtensionPage(session, ownerPage, 'qa-unreadable.html');
+        await p.waitForSelector('[data-act=retryInit]', 10000);
+        return p;
       };
 
       // D1: Reset while a sync is running -> old data must NOT come back, new sign-in works, server vault untouched
@@ -2612,9 +2588,9 @@ async function run() {
 
             // Wait until delayed sync finishes and settles
             await sleep(6000);
-            const loc = await getLocal(tabB, ['account', 'syncCache', 'epoch']);
+            const loc = await getLocal(tabB, ['account', 'syncCache', 'stateEpoch']);
             const sess = await getSession(tabB, ['userKeyB64']);
-            process.stdout.write(`[INFO] d1 afterDelayedSync: localKeys=${JSON.stringify(Object.keys(loc))} epoch=${loc.epoch} hasKey=${Boolean(sess.userKeyB64)}\n`);
+            process.stdout.write(`[INFO] d1 afterDelayedSync: localKeys=${JSON.stringify(Object.keys(loc))} stateEpoch=${loc.stateEpoch} hasKey=${Boolean(sess.userKeyB64)}\n`);
             expect(!loc.account && !loc.syncCache, `Old data came back after sync finished! keys=${JSON.stringify(Object.keys(loc))}`);
             expect(!sess.userKeyB64, 'Session key came back after Reset during sync!');
 
@@ -2692,15 +2668,15 @@ async function run() {
             // Reset in Tab B while Tab A's sign-in is still in flight
             await tabB.click('[data-act=confirmReset]');
             await tabB.waitForSelector('#sf', 10000);
-            const postResetLoc = await getLocal(tabB, ['account', 'syncCache', 'epoch']);
+            const postResetLoc = await getLocal(tabB, ['account', 'syncCache', 'stateEpoch']);
             const postResetSess = await getSession(tabB, ['userKeyB64']);
-            process.stdout.write(`[INFO] d3 rightAfterReset: localKeys=${JSON.stringify(Object.keys(postResetLoc))} epoch=${postResetLoc.epoch} hasKey=${Boolean(postResetSess.userKeyB64)}\n`);
+            process.stdout.write(`[INFO] d3 rightAfterReset: localKeys=${JSON.stringify(Object.keys(postResetLoc))} stateEpoch=${postResetLoc.stateEpoch} hasKey=${Boolean(postResetSess.userKeyB64)}\n`);
 
             // Wait for the delayed sign-in reply to arrive and settle
             await sleep(6500);
-            const loc = await getLocal(tabB, ['account', 'syncCache', 'epoch']);
+            const loc = await getLocal(tabB, ['account', 'syncCache', 'stateEpoch']);
             const sess = await getSession(tabB, ['userKeyB64']);
-            process.stdout.write(`[INFO] d3 afterDelayedSignIn: localKeys=${JSON.stringify(Object.keys(loc))} accountEmail=${loc.account?.email || 'none'} epoch=${loc.epoch} hasKey=${Boolean(sess.userKeyB64)}\n`);
+            process.stdout.write(`[INFO] d3 afterDelayedSignIn: localKeys=${JSON.stringify(Object.keys(loc))} accountEmail=${loc.account?.email || 'none'} stateEpoch=${loc.stateEpoch} hasKey=${Boolean(sess.userKeyB64)}\n`);
             expect(!loc.account && !loc.syncCache, `In-flight sign-in brought account back after Reset! email=${loc.account?.email} keys=${JSON.stringify(Object.keys(loc))}`);
             expect(!sess.userKeyB64, 'In-flight sign-in brought userKeyB64 back after Reset!');
 

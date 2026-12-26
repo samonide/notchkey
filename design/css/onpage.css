@@ -1,0 +1,48 @@
+/* On-page parts: solid surfaces with their own hairline and shadow, so they hold on any site. */
+.pop{position:absolute;z-index:99;background:var(--bg);border-radius:var(--r-lg);box-shadow:0 0 0 1px var(--edge),var(--shadow);overflow:hidden}
+.pop .plate{padding:8px 8px 5px}
+.acct{display:flex!important;align-items:center;width:100%;min-height:46px;border-radius:var(--r-md);padding:5px 12px!important;gap:10px;transition:background var(--fast)}
+.acct .tx{flex:1;min-width:0}.acct .nm{font-weight:600;font-size:15px;line-height:19px;display:block}.acct .us{display:block;font-size:var(--t-sm);line-height:17px;opacity:.86}
+.acct .go{display:flex;align-items:center;gap:7px;font-weight:600;visibility:hidden}
+.acct.on{background:var(--plate-ink);color:var(--on-plate-ink)}.acct.on .go{visibility:visible}
+.acct+.acct{margin-top:2px}
+.pf{display:flex;align-items:center;gap:4px;padding:22px 8px 7px;font-size:var(--t-sm);color:var(--ink-2)}
+.pf .btn{height:30px;font-size:var(--t-sm)}.pf .sp{flex:1}
+.pop .say{padding:5px 6px 9px;font-weight:600;font-size:15px}.pop .say span{display:block;font-weight:400;font-size:var(--t-sm);margin-top:1px}
+.sug{font:600 17px/23px var(--mono);overflow-wrap:anywhere;padding:3px 6px 10px}
+.pair{display:flex;gap:6px}.pair .solid{flex:1}
+.inbtn{position:absolute;z-index:98;width:30px;height:30px;display:grid!important;place-items:center;border-radius:8px}
+.inbtn .tile{width:22px;height:22px}
+/* The badge follows the field it sits in, not the extension's theme: Ink on Ink would vanish. */
+.inbtn.onlight .tile.own{--tile:var(--own-on-light);--tile-ink:#fff}.inbtn.ondark .tile.own{--tile:var(--own-on-dark);--tile-ink:#1E1D19}
+.inbtn:focus-visible{outline-color:currentColor}
+.prompt{position:fixed;right:18px;top:14px;width:360px}
+.prompt .plate{padding:12px 10px 8px 16px}
+.prompt .hd{display:flex;align-items:flex-start;gap:8px}.prompt h2{font-size:19px;line-height:1.2;font-weight:700;letter-spacing:-.015em;padding-top:4px}
+.prompt .hd>div{flex:1;min-width:0}.prompt .hd p{margin-top:2px;padding-bottom:4px}
+.prompt .bd{padding:28px 16px 14px;display:grid;gap:12px}
+.prompt .acts{display:flex;gap:8px;margin-top:4px}.prompt .acts .solid{flex:1}
+.chg{display:grid;grid-template-columns:auto 1fr auto;column-gap:14px;row-gap:3px;align-items:center;min-height:40px}
+.chg .k{color:var(--ink-2);font-size:var(--t-sm)}.chg .mono{font-size:15px;overflow-wrap:anywhere}.chg .old{color:var(--ink-2)}
+.chg .ib{grid-row:1/3;grid-column:3}
+.prompt p.t{color:var(--ink-2)}
+.done .plate{animation:none}
+@keyframes cut{from{clip-path:inset(0 100% -20px 0)}to{clip-path:inset(0 0 -20px 0)}}
+.done .plate{animation:cut var(--cut) var(--ease)}
+.filled{outline:2px solid var(--brand-line,oklch(.62 .13 92));outline-offset:-2px}
+/* Panels that are nothing but a plate take the key's own outline. */
+.pop.shape{background:none;box-shadow:none;overflow:visible;filter:drop-shadow(0 0 .8px rgb(150 150 145/.95)) drop-shadow(0 8px 14px rgb(0 0 0/.3))}
+.pop.shape .plate{border-radius:var(--r-lg) var(--r-lg) 0 0}
+.pop.shape.done .plate{padding-bottom:6px}
+
+/* Search vault, New login, wrong-site warning */
+.pop .say.lk{display:flex;gap:9px;align-items:flex-start}
+.pop .plate.plain{padding:8px}
+.pop .rows{padding:6px;max-height:252px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent}
+.pop .bd{padding:28px 14px 14px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.pop .bd p{color:var(--ink-2)}
+.pop .bd .acts{display:flex;gap:8px;flex-wrap:wrap}.pop .bd .acts .solid{flex:1}
+.ck1{display:flex;align-items:center;gap:10px;justify-content:space-between}
+.pop{max-width:calc(100vw - 16px)}
+.prompt{max-height:calc(100vh - 28px);overflow:hidden auto}
+.prompt.shape{max-height:none;overflow:visible}

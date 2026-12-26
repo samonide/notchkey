@@ -1,0 +1,37 @@
+<!doctype html><html lang="en" data-theme="light"><head><meta charset="utf-8"><title>Vault extension, design round 2</title><meta name="viewport" content="width=device-width">
+<link rel="stylesheet" href="css/tokens.css"><link rel="stylesheet" href="css/components.css">
+<style>
+html,body{margin:0;height:100%}body{display:grid;grid-template-columns:248px 1fr;background:var(--sunk);height:100vh;overflow:hidden}
+nav{background:var(--bg);overflow:auto;padding:16px 10px 24px;border-right:1px solid var(--line)}
+nav .me{display:flex;gap:10px;align-items:center;padding:2px 8px 10px;font-weight:700;font-size:var(--t-lg)}
+nav h2{font-size:var(--t-sm);font-weight:600;color:var(--ink-2);padding:16px 8px 5px}
+nav a{display:block;padding:5px 8px;border-radius:var(--r-sm);color:inherit;text-decoration:none}nav a:hover{background:var(--hover)}nav a[aria-current]{background:var(--sel);font-weight:600}
+main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.hd{display:flex;align-items:center;gap:14px;padding:12px 22px;min-height:62px}.hd h1{font-size:19px;letter-spacing:-.015em}.hd p{color:var(--ink-2);font-size:var(--t-sm)}.hd>div:first-child{flex:1}
+.ck{display:flex;align-items:center;gap:8px;white-space:nowrap}
+#st{flex:1;min-height:0;overflow:auto;display:flex;gap:32px;justify-content:safe center;align-items:safe center;padding:0 22px 22px}
+iframe{border:0;flex:none;background:var(--bg)}iframe.p{width:400px;height:600px;box-shadow:0 0 0 1px var(--edge),var(--shadow)}
+iframe.w{flex:1;height:100%;min-width:900px;box-shadow:0 0 0 1px var(--edge)}
+#more{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}
+@media (max-width:900px),(max-height:480px){body{display:block;height:auto;overflow:auto}nav{max-height:200px;border:0;border-bottom:1px solid var(--line)}main{display:block}.hd{flex-wrap:wrap}#st{flex-wrap:wrap;overflow:visible}iframe.w{height:600px;min-width:100%}}
+</style></head><body class="v">
+<nav id="nav" aria-label="Surfaces"></nav>
+<main><div class="hd"><div><h1 id="t"></h1><p id="d"></p></div><label class="ck" id="c1">Dark website <input type="checkbox" class="sw" id="sd"></label><label class="ck" id="c2">Dark extension <input type="checkbox" class="sw" id="xd"></label><a id="solo" class="btn quiet" style="background:var(--sel);color:inherit;text-decoration:none" target="_blank">Open alone</a></div><div id="st"></div></main>
+<script src="js/icons.js"></script><script src="js/keycut.js"></script>
+<script>
+const G='github.com%2Fmira%40holt.example';
+const L={'Popup':[['popup','Home','Two logins for this site. Type to search, arrows to move, Enter to fill.','screen=home'],['search','Search','Results as you type. Esc clears.','q=lab'],['all','All logins, A to Z','','tab=all'],['detail','Login detail','Username, password, live 2FA code.','screen=detail&id='+G],['fav','Favourites','Star anything to keep it here.','tab=fav'],['card','Card detail','','screen=detail&id=c1'],['note','Note detail','','screen=detail&id=n1'],['add','Add a login','Type a website and watch its key get cut.','screen=edit'],['addc','Add a card','','screen=edit&kind=card'],['addn','Add a note','','screen=edit&kind=note'],['edit','Edit a login','','screen=edit&id='+G],['gen','Password generator','','screen=gen'],['words','Generator, words','','screen=gen&kind=words'],['settings','Settings','','screen=settings'],['never','Never save on','Filled by “Never here” on the save prompt.','screen=never']],
+'On a page':[['one','One match','Press Enter to fill, then sign in.','@case=one'],['several','Several matches','Arrow keys and Enter work from the login box.','@case=several'],['none','No match','Use the password, create the account, then save it.','@case=none'],['vs','Search vault','Arrow keys, Enter to choose, Esc to close.','@case=one&mode=search'],['vo','Login from another site','Shown before a login is filled where it does not belong.','@case=one&mode=other'],['vn','New login','Enter saves and fills.','@case=one&mode=new'],['plocked','Locked','','@case=locked'],['save','Save prompt','No timer. It stays until you choose.','@case=save'],['pnever','Never here','','@case=never'],['update','Update prompt','','@case=update'],['psaved','Saved','Closes by itself after a moment.','@case=saved&hold'],['poff','Saved, server unreachable','','@case=offline']],
+'Unlock and setup':[['unlock','Unlock','Any password works. Type “wrong” to see the error.','screen=unlock'],['wrong','Wrong password','','screen=unlock&err=1'],['setup','First setup','Any address with a dot connects.','screen=setup'],['found','Server found','','screen=setup&srv=ok'],['noserver','Server not found','','screen=setup&srv=bad']],
+'Import, in its own tab':[['im','Choose a file','The mockup never reads a real file.','!step=choose'],['imp','File has a password','','!step=locked'],['imr','Review','','!step=review'],['imw','Adding','','!step=working&hold'],['imd','Finished','','!step=done'],['imb','File not recognised','','!step=bad']],
+'States':[['nofav','No favourites','','state=nofav&tab=fav'],['nonever','Never list, empty','','screen=never&state=nonever'],['nomatch','No login for this site','The key is still blank.','state=nomatch'],['empty','Empty vault','','state=empty'],['sync','First sync','','state=syncing'],['offline','Server unreachable','','state=offline'],['long','Long names','','state=long'],['longd','Long names, detail','','state=long&screen=detail&reveal'],['many','1,247 logins','','state=many&tab=all'],['nores','Search finds nothing','','q=zzz']]};
+const $=i=>document.getElementById(i);
+const nav=()=>$('nav').innerHTML='<div class="me">'+tile('','',{own:1,size:28})+'Vault</div>'+Object.entries(L).map(([h,a])=>`<h2>${h}</h2>`+a.map(x=>`<a href="#${x[0]}">${x[1]}</a>`).join('')).join('')+'<div id="more"><a href="colours.html">Colour study</a></div>';nav();
+function show(){const id=location.hash.slice(1)||'popup';
+ const x=Object.values(L).flat().find(x=>x[0]==id)||L.Popup[0],pg=x[3][0]=='@',im=x[3][0]=='!';
+ document.querySelectorAll('nav a[href^="#"]').forEach(a=>a.hash=='#'+x[0]?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+ $('t').textContent=x[1];$('d').textContent=x[2];$('c1').style.display=pg?'':'none';$('c2').style.display=pg||im?'':'none';
+ let u=pg?`page.html?${x[3].slice(1)}&site=${$('sd').checked?'dark':'light'}&theme=${$('xd').checked?'dark':'light'}`:im?`import.html?${x[3].slice(1)}&theme=${$('xd').checked?'dark':'light'}`:`popup.html?${x[3]}`;
+ $('solo').href=u;$('st').innerHTML=pg||im?`<iframe class="w" title="${x[1]}" src="${u}"></iframe>`:['light','dark'].map(t=>`<iframe class="p" title="${x[1]}, ${t}" src="${u}&theme=${t}${t=='dark'?'&nofocus':''}"></iframe>`).join('')}
+addEventListener('hashchange',show);$('sd').onchange=$('xd').onchange=show;show();
+</script></body></html>

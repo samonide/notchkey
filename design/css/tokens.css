@@ -1,0 +1,47 @@
+/* Tokens. Everything visual resolves to these; carry this file to Android as-is. */
+@font-face{font-family:"Vault Sans";src:url(../fonts/next.woff2) format("woff2");font-weight:200 800;font-display:block}
+@font-face{font-family:"Vault Mono";src:url(../fonts/mono.woff2) format("woff2");font-weight:200 800;font-display:block}
+
+:root{
+  --sans:"Vault Sans",sans-serif; --mono:"Vault Mono",monospace;
+  --t-xs:12px; --t-sm:13px; --t-md:14px; --t-lg:17px; --t-xl:25px;
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px;
+  --r-sm:6px; --r-md:9px; --r-lg:14px;
+  --fast:110ms; --cut:260ms; --ease:cubic-bezier(.2,.9,.25,1);
+}
+[data-theme=light]{
+  color-scheme:light;
+  --bg:#fff; --sunk:oklch(.963 .003 100); --hover:oklch(.95 .004 100); --sel:oklch(.925 .006 100);
+  --line:oklch(.905 .004 100); --line-strong:oklch(.63 .008 100);
+  --ink:oklch(.215 .008 100); --ink-2:oklch(.46 .01 100); --ink-3:oklch(.53 .01 100);
+  --solid:oklch(.215 .008 100); --on-solid:#fff;
+  --bad:oklch(.5 .17 27); --bad-bg:oklch(.955 .022 27); --warn-bg:oklch(.95 .045 88); --good:oklch(.47 .11 150);
+  --digit:oklch(.5 .17 255); --symbol:oklch(.52 .17 28);
+  --shadow:0 1px 2px rgb(0 0 0/.10),0 10px 30px -6px rgb(0 0 0/.28);
+  --edge:oklch(.82 .004 100);
+}
+[data-theme=dark]{
+  color-scheme:dark;
+  --bg:oklch(.205 .004 100); --sunk:oklch(.245 .005 100); --hover:oklch(.262 .005 100); --sel:oklch(.305 .006 100);
+  --line:oklch(.295 .005 100); --line-strong:oklch(.56 .008 100);
+  --ink:oklch(.955 .004 100); --ink-2:oklch(.77 .008 100); --ink-3:oklch(.695 .008 100);
+  --solid:oklch(.955 .004 100); --on-solid:oklch(.2 .005 100);
+  --bad:oklch(.77 .13 25); --bad-bg:oklch(.3 .06 27); --warn-bg:oklch(.335 .05 88); --good:oklch(.79 .13 150);
+  --digit:oklch(.79 .11 250); --symbol:oklch(.79 .12 45);
+  --shadow:0 1px 2px rgb(0 0 0/.4),0 14px 36px -6px rgb(0 0 0/.65);
+  --edge:oklch(.42 .006 100);
+}
+/* A site sets --h --c --l (its hue, chroma, lightness; see keycut.js). The app's own key is Ink.
+   "blank" is a key that has not been cut yet. */
+.blank{--h:100;--c:.006;--l:.885}
+.hue{--tile:oklch(var(--l) var(--c) var(--h)); --tile-ink:oklch(.225 .045 var(--h));
+  --plate:var(--tile); --plate-ink:var(--tile-ink); --plate-ink-2:oklch(.295 .055 var(--h)); --on-plate-ink:oklch(.97 .02 var(--h))}
+[data-theme=dark] .hue:not(.own){--plate:oklch(.385 calc(var(--c)*.62) var(--h)); --plate-ink:oklch(.97 .015 var(--h)); --plate-ink-2:oklch(.885 .035 var(--h)); --on-plate-ink:oklch(.24 .05 var(--h))}
+/* Ink: near-black by day, near-white by night. --own-on-* is the app mark for a light or dark surface behind it. */
+:root{--own-on-light:#1E1D19;--own-on-dark:#ECEBE7}
+.hue.own{--h:100;--plate:#1E1D19;--plate-ink:#fff;--plate-ink-2:#D6D4CD;--on-plate-ink:#1E1D19;--tile:#1E1D19;--tile-ink:#fff}
+[data-theme=dark] .hue.own{--plate:#ECEBE7;--plate-ink:#1E1D19;--plate-ink-2:#45433C;--on-plate-ink:#fff;--tile:#ECEBE7;--tile-ink:#1E1D19}
+[data-theme=light] .hue.blank{--plate-ink:oklch(.215 .008 100);--plate-ink-2:oklch(.36 .01 100);--on-plate-ink:#fff}
+[data-theme=dark] .hue.blank{--plate:oklch(.33 .006 100);--plate-ink:oklch(.97 .004 100);--plate-ink-2:oklch(.87 .008 100);--on-plate-ink:oklch(.215 .008 100)}
+[data-theme=dark] .tile.blank{--l:.68}
+@media (prefers-reduced-motion:reduce){:root{--fast:0ms;--cut:0ms}}

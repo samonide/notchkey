@@ -1,0 +1,24 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Main colour, 8 options</title>
+<link rel="stylesheet" href="css/tokens.css"><link rel="stylesheet" href="css/components.css"><link rel="stylesheet" href="css/onpage.css">
+<style>
+body{margin:0;background:var(--sunk)}#a{width:1720px;padding:28px 30px 30px}
+.g{display:grid;grid-template-columns:repeat(4,1fr);gap:26px 20px}
+.c h2{font-size:27px;font-weight:700;letter-spacing:-.02em;display:flex;align-items:baseline;gap:10px;margin:0 0 9px}.c h2 small{margin-left:auto;font:500 18px var(--mono);letter-spacing:0;color:var(--ink-2)}
+.fr{height:436px;overflow:hidden;border-radius:12px;box-shadow:0 0 0 1px var(--edge)}iframe{border:0;width:400px;height:600px;display:block}
+.m{display:grid;grid-template-columns:270px repeat(2,1fr);gap:10px 22px;align-items:center}
+.m h2{font-size:27px;font-weight:700;letter-spacing:-.02em}
+.m .hdr{font-size:20px;font-weight:600;color:var(--ink-2)}
+.tb{height:112px;border-radius:12px;display:flex;align-items:center;gap:26px;padding:0 24px}
+.tb.l{background:#EDEEF0;color:#474A50}.tb.d{background:#35363A;color:#C9CBD0}
+.tb .bar{display:flex;gap:14px;align-items:center}
+.inp{margin-left:auto;width:250px;height:46px;border-radius:6px;display:flex;align-items:center;justify-content:space-between;padding:0 11px 0 13px;font:16px "Liberation Sans",Arial,sans-serif}
+.l .inp{background:#fff;border:1px solid #9AA3AB;color:#30343A}.d .inp{background:#121826;border:1px solid #3A465E;color:#DCE3EF}
+.top0{display:flex;align-items:center;gap:9px;padding:18px 30px 0}.top0 a.s{width:34px;height:34px;border-radius:8px;display:grid;place-items:center;font-weight:700;text-decoration:none}.top0 a[aria-current]{box-shadow:0 0 0 2px var(--sunk),0 0 0 4px var(--ink)}.top0 .btn{color:inherit;text-decoration:none}
+.big{display:flex;gap:26px;flex-wrap:wrap}.big iframe{border-radius:12px;box-shadow:0 0 0 1px var(--edge)}
+</style></head><body class="v"><div class="top0" id="top"></div><div id="a"></div>
+<script src="js/icons.js"></script><script src="js/keycut.js"></script><script src="js/brand.js"></script><script>
+const q=new URLSearchParams(location.search),t=q.get('theme')||'light';document.documentElement.dataset.theme=t;delete document.documentElement.dataset.brand;const own=s=>tile('','',{own:1,size:s});
+const one=+q.get('one')||0;if(q.has('bare'))document.getElementById('top').remove();else document.getElementById('top').innerHTML='<a class="btn quiet" style="background:var(--sel)" href="colours.html?theme='+t+'">All 8</a>'+BRANDS.map(b=>`<a class="s" ${b.n==one?'aria-current="page"':''} href="?one=${b.n}&theme=${t}" title="${b.name}" style="background:${b.light};color:${b.n==1?'#1E1D19':'#fff'}">${b.n}</a>`).join('')+`<b style="margin-left:8px">${one?BRANDS[one-1].name:'Ink, number 8, was picked'}</b><span style="flex:1"></span><a class="btn bare" href="?${one?'one='+one+'&':''}theme=${t=='dark'?'light':'dark'}">${t=='dark'?'Light':'Dark'}</a><a class="btn bare" href="index.html">Back to the mockup</a>`;
+a.innerHTML=one?`<div class="big">${['screen=unlock','screen=gen','state=empty','screen=settings'].map(v=>`<iframe title="${v}" src="popup.html?${v}&nofocus&theme=${t}&brand=${one}"></iframe>`).join('')}</div>`:q.get('view')=='marks'?`<div class="m"><span></span><span class="hdr">Light toolbar: 16, 24, 48, 80 px, and the login field badge</span><span class="hdr">Dark toolbar</span>${BRANDS.map(b=>`<h2>${b.n} ${b.name}</h2>`+['light','dark'].map(k=>`<div class="tb ${k[0]}" data-theme="${k}" data-brand="${b.n}"><span class="bar">${icon('arrow-left',20)}${own(16)}${icon('star',20)}</span>${own(24)}${own(48)}${own(80)}<span class="inp"><span>Email</span>${own(22)}</span></div>`).join('')).join('')}</div>`
+:`<div class="g">${BRANDS.map(b=>`<div class="c"><h2>${b.n} ${b.name}<small>${b[t]}</small></h2><div class="fr"><iframe title="${b.name}" src="popup.html?screen=unlock&nofocus&theme=${t}&brand=${b.n}"></iframe></div></div>`).join('')}</div>`;
+</script></body></html>

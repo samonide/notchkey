@@ -1,0 +1,105 @@
+/* Core components, shared by the popup and the on-page parts. */
+.v,.v *{box-sizing:border-box}
+.v{font:400 var(--t-md)/1.35 var(--sans);color:var(--ink);-webkit-font-smoothing:antialiased;text-align:left;letter-spacing:0}
+.v button,.v input,.v textarea,.v select{font:inherit;color:inherit;letter-spacing:inherit;margin:0}
+.v button{background:none;border:0;padding:0;cursor:pointer;text-align:left}
+.v p,.v h1,.v h2{margin:0}
+.v ::selection{background:var(--ink);color:var(--bg)}
+.v input{caret-color:currentColor}
+.v .i{flex:none;display:block}
+.v .cutsvg{display:block}
+.v :focus{outline:none}
+.v :focus-visible{outline:2px solid var(--focus,var(--ink));outline-offset:2px}
+.trunc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.mono,.v input.mono{font-family:var(--mono);font-variant-ligatures:none}
+.num,.v input.num{font-variant-numeric:tabular-nums}
+
+/* Key tile: letter on a key blank, lower edge cut from the domain */
+.tile{flex:none;display:block}
+.tile path{fill:var(--tile)}
+.tile text{fill:var(--tile-ink);font:700 17px var(--sans);text-anchor:middle}
+.tile circle{fill:var(--tile-ink)}
+
+/* Plate: the coloured head. Its lower edge is the same key, full width */
+.plate{position:relative;background:var(--plate);color:var(--plate-ink);--focus:var(--plate-ink);z-index:2}
+.plate .cutsvg{position:absolute;left:0;top:calc(100% - 1px);color:var(--plate);pointer-events:none}
+.plate .soft{color:var(--plate-ink-2)}
+
+/* Buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:38px;padding:0 14px!important;border-radius:var(--r-md);font-weight:600!important;white-space:nowrap;transition:background var(--fast),transform var(--fast)}
+.btn:active{transform:scale(.985)}
+.btn.solid{background:var(--solid);color:var(--on-solid)}
+.btn.solid:hover{background:color-mix(in oklch,var(--solid) 86%,var(--bg))}
+.btn.quiet{background:var(--sunk)}
+.btn.quiet:hover{background:var(--sel)}
+.btn.bare{color:var(--ink-2);padding:0 10px!important}.btn.bare:hover{background:var(--hover);color:var(--ink)}
+.btn.danger{color:var(--bad)}.btn.danger:hover{background:var(--bad-bg)}
+.btn[disabled]{opacity:.45;cursor:default}
+.btn.wide{width:100%}
+.plate .btn.solid{background:var(--plate-ink);color:var(--on-plate-ink)}
+.plate .btn.solid:hover{background:color-mix(in oklch,var(--plate-ink) 88%,var(--plate))}
+.plate .btn.tint{background:color-mix(in oklch,var(--plate-ink) 11%,transparent)}
+.plate .btn.tint:hover{background:color-mix(in oklch,var(--plate-ink) 19%,transparent)}
+.ib{display:grid!important;place-items:center;width:32px;height:32px;border-radius:var(--r-md);color:var(--ink-2)!important;flex:none;transition:background var(--fast)}
+.ib:hover{background:var(--hover);color:var(--ink)!important}
+.plate .ib{color:var(--plate-ink)!important}
+.plate .ib:hover{background:color-mix(in oklch,var(--plate-ink) 13%,transparent)}
+.ib.ok{color:var(--good)!important}
+.key{font:600 11px/18px var(--sans);min-width:18px;height:18px;padding:0 5px;border-radius:5px;text-align:center;background:color-mix(in oklch,currentColor 16%,transparent);display:inline-block}
+
+/* Fields */
+.fld{display:block}
+.fld>span,.lab{display:block;font-size:var(--t-sm);font-weight:600;margin-bottom:5px}
+.box{display:flex;align-items:center;gap:2px;height:40px;border-radius:var(--r-md);background:var(--bg);box-shadow:inset 0 0 0 1px var(--line-strong);padding:0 4px 0 12px}
+.box:focus-within{box-shadow:inset 0 0 0 2px var(--ink)}
+.box input{flex:1;min-width:0;height:100%;border:0;background:none;padding:0;outline:none!important}
+.box input::placeholder,.search input::placeholder{color:var(--ink-3);opacity:1}
+.box.bad{box-shadow:inset 0 0 0 2px var(--bad)}
+.hint{font-size:var(--t-sm);color:var(--ink-2);margin-top:5px!important;display:flex;gap:6px;align-items:center}
+.hint.bad{color:var(--bad)}.hint.good{color:var(--good)}
+.sel{position:relative;display:inline-flex;align-items:center}
+.sel select{text-align-last:right;appearance:none;background:none;border:0;padding:4px 22px 4px 6px;border-radius:var(--r-sm);font-weight:600;cursor:pointer}
+.sel select:hover{background:color-mix(in oklch,currentColor 9%,transparent)}
+.sel option{background:var(--bg);color:var(--ink)}
+.sel .i{position:absolute;right:4px;pointer-events:none}
+.sw{appearance:none;width:36px;height:22px;border-radius:11px;background:var(--line-strong);position:relative;cursor:pointer;flex:none;transition:background var(--fast)}
+.sw::after{content:"";position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform var(--fast)}
+.sw:checked{background:var(--ink)}.sw:checked::after{transform:translateX(14px);background:var(--bg)}
+.pw .d{color:var(--digit)}.pw .s{color:var(--symbol)}
+.dots{letter-spacing:.14em}
+[data-theme=light] .plate{--digit:oklch(.44 .17 258);--symbol:oklch(.45 .16 28)}
+
+/* App mark placed on its own plate: inverted */
+.plate.own{--inv:var(--plate-ink);--inv-dot:var(--plate)}
+
+/* Search, list rows, options, notices: shared by popup, on-page parts and import */
+.search{flex:1;display:flex;align-items:center;gap:9px;height:40px;padding:0 6px 0 11px;border-radius:var(--r-md);background:color-mix(in oklch,var(--plate-ink) 10%,transparent)}
+.search:focus-within{background:color-mix(in oklch,var(--plate-ink) 14%,transparent)}
+.search input{flex:1;min-width:0;height:100%;border:0;background:none;padding:0;outline:none!important;font-size:15px}
+.search input::placeholder{color:var(--plate-ink-2)}
+.plain{--plate:var(--sunk);--plate-ink:var(--ink);--plate-ink-2:var(--ink-2)}
+.plate.plain{padding-bottom:12px}
+
+.rows{padding:0 8px 8px}
+.row{position:relative;display:flex;align-items:center;height:48px;border-radius:var(--r-md);content-visibility:auto;contain-intrinsic-size:384px 48px}
+.row>.open{flex:1;min-width:0;display:flex!important;align-items:center;gap:11px;height:100%;padding:0 8px!important;border-radius:inherit}
+.row .tx{min-width:0;flex:1}
+.row .nm{font-weight:600;line-height:18px}
+.row .us{font-size:var(--t-sm);color:var(--ink-2);line-height:17px}
+.row .acts{display:none;gap:0;padding-right:6px}
+.row:hover{background:var(--hover)}
+.row.cur{background:var(--sel)}
+.row:hover .acts,.row.cur .acts,.row:focus-within .acts{display:flex}
+.row .ib:hover{background:color-mix(in oklch,var(--ink) 9%,transparent)}
+.row mark{background:none;color:inherit;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px}
+.opt{display:flex;align-items:center;min-height:40px;gap:12px}
+.opt .g{flex:1}.opt small{display:block;font-size:var(--t-sm);color:var(--ink-2)}
+.opt+.opt{border-top:1px solid var(--line)}
+.fine{font-size:var(--t-sm);color:var(--ink-2)}
+.link{font-weight:600!important;text-decoration:underline;text-underline-offset:3px;border-radius:3px}
+.note{display:flex;gap:10px;align-items:center;margin:22px 10px -12px;padding:9px 6px 9px 12px;border-radius:var(--r-md);background:var(--warn-bg);font-size:var(--t-sm);line-height:1.35}
+.note p{flex:1}.note b{display:block}
+.note .btn{height:30px;font-size:var(--t-sm)}.note .btn:hover{background:color-mix(in oklch,var(--ink) 9%,transparent)}
+.tile .gl{fill:none;stroke:var(--tile-ink);stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}
+.tile .gl *{fill:none}
+.tocut{fill:none;stroke:var(--plate-ink);stroke-width:1.2;stroke-dasharray:2.5 2.5;opacity:.6}

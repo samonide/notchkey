@@ -47,8 +47,11 @@ export class FaultProxy {
       tokenRefusal: null,
       redirectOnPrefix: null,
       redirectStatus: 307,
+      redirectLocation: null,
       oversizePrefix: null,
       oversizeBytes: 0,
+      bigSyncBytes: 0,
+      bigSyncItemBytes: 10000,
       dripSyncTotalMs: 0,
       dripSyncIntervalMs: 2000,
     };
@@ -121,10 +124,33 @@ export class FaultProxy {
       rec.status = this.config.redirectStatus;
       rec.intercepted = true;
       res.writeHead(this.config.redirectStatus, {
-        Location: this.url + '/__redirect_target',
+        Location: this.config.redirectLocation || this.url + '/__redirect_target',
         'Content-Type': 'application/json',
       });
       res.end(JSON.stringify({ redirect: true }));
+      return;
+    }
+
+    if (this.config.bigSyncBytes > 0 && path === '/api/sync' && method === 'GET') {
+      rec.status = 200;
+      rec.intercepted = true;
+      rec.oversized = true;
+      const itemSize = Math.max(64, this.config.bigSyncItemBytes || 10000);
+      const count = Math.ceil(this.config.bigSyncBytes / (itemSize + 80));
+      const pad = 'A'.repeat(itemSize);
+      const parts = [];
+      for (let i = 0; i < count; i++) {
+        parts.push(JSON.stringify({
+          id: 'qa-big-' + i,
+          type: 1,
+          name: 'x',
+          key: 'invalid-key',
+          data: pad,
+        }));
+      }
+      const payload = '{"ciphers":[' + parts.join(',') + ']}';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(payload);
       return;
     }
 
@@ -145,14 +171,16 @@ export class FaultProxy {
       const limit = this.config.oversizeBytes;
       const pump = () => {
         while (sent + chunk.length < limit - suffix.length) {
+          if (res.destroyed) return;
           sent += chunk.length;
           if (!res.write(chunk)) {
             res.once('drain', pump);
             return;
           }
         }
-        res.end(suffix);
+        if (!res.destroyed) res.end(suffix);
       };
+      res.on('error', () => {});
       pump();
       return;
     }

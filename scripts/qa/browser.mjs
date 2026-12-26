@@ -540,7 +540,7 @@ class FirefoxSession {
           'user_pref("extensions.webextensions.uuids", ' +
             JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID })) +
             ');',
-          'user_pref("extensions.background.idle.timeout", 1000);',
+          'user_pref("extensions.background.idle.timeout", 3000);',
           'user_pref("extensions.eventPages.enabled", true);',
           'user_pref("xpinstall.signatures.required", false);',
         ].join('\n') + '\n',
@@ -821,7 +821,8 @@ class FirefoxSession {
   }
 
   async stopServiceWorker() {
-    await sleep(1900);
+    // Forced 3s idle timeout (plus grace), matching the slow-runner Firefox setup.
+    await sleep(3800);
     return true;
   }
 

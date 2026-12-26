@@ -628,6 +628,8 @@ async function main() {
   let extCopy = null;
   let profileDir = null;
   let proxy = null;
+  let targetPortProxy = null;
+  let targetHostProxy = null;
   let htmlServer = null;
 
   for (const target of ['chrome', 'firefox']) {
@@ -648,6 +650,8 @@ async function main() {
       }
     };
     htmlServer = await startHtmlLoginServer(HTML_PORT);
+    targetPortProxy = await new FaultProxy({ listenPort: 18083, targetBase: VW_URL }).start();
+    targetHostProxy = await new FaultProxy({ listenPort: 18084, targetBase: VW_URL }).start();
     await waitForServer(VW_URL, 60000);
 
     const tSeed = Date.now();
@@ -1948,7 +1952,7 @@ async function main() {
       await ensureServerUp();
       await ensureSetup();
       proxy.reset();
-      proxy.setConfig({ delayTokenMs: 5000 });
+      proxy.setConfig({ delayTokenMs: 7000 });
       try {
         const mark = proxy.mark();
         await page.fill('#srv', proxy.url);
@@ -1957,7 +1961,7 @@ async function main() {
         await page.click('#sf button[type=submit]');
         await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
         await session.stopServiceWorker();
-        const err = await alertText(12000);
+        const err = await alertText(14000);
         expect(/interrupted before it finished|interrupted/i.test(err), 'mid-setup stop message wrong: ' + err);
         const ui = await page.eval('({setup:!!document.querySelector("#sf"),mp:document.getElementById("mp")?.value||"",disabled:document.querySelector("#sf button[type=submit]")?.disabled===true})');
         expect(ui.setup, 'popup did not recover to setup after background stopped mid-setup');
@@ -1969,7 +1973,7 @@ async function main() {
         await page.click('#sf button[type=submit]');
         await waitList(3, 30000);
         const desc = await verifyRowsAgainstServer(daily, 'after-bg-stop-setup');
-        return 'recovered setup with password kept; no partial state; retry ok: ' + desc + '; Firefox relies on forced 1s idle stop';
+        return 'recovered setup with password kept; no partial state; retry ok: ' + desc + '; Firefox relies on forced 3s idle stop';
       } finally {
         proxy.reset();
       }
@@ -1984,14 +1988,14 @@ async function main() {
       proxy.reset();
       await connectAccount(firstSyncAcct, { serverUrl: proxy.url });
       await endSessionByDeauth(firstSyncAcct);
-      proxy.setConfig({ delayTokenMs: 5000 });
+      proxy.setConfig({ delayTokenMs: 7000 });
       try {
         const mark = proxy.mark();
         await page.fill('#mp', firstSyncAcct.password);
         await page.click('#uf button[type=submit]');
         await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
         await session.stopServiceWorker();
-        const err = await alertText(12000);
+        const err = await alertText(14000);
         expect(/Unlocking was interrupted\. Try again\./.test(err), 'mid-unlock stop message wrong: ' + err);
         const ui = await page.eval('({locked:!!document.querySelector("#uf"),mp:document.getElementById("mp")?.value||"",bad:!!document.querySelector("#uf .box.bad"),invalid:document.getElementById("mp")?.getAttribute("aria-invalid")==="true",active:document.activeElement?.id||"",disabled:document.querySelector("#uf button[type=submit]")?.disabled===true})');
         expect(ui.locked, 'popup did not stay/recover locked after background stopped mid-unlock');
@@ -2006,7 +2010,7 @@ async function main() {
         await page.click('#uf button[type=submit]');
         await waitList(1, 30000);
         const desc = await verifyRowsAgainstServer(firstSyncAcct, 'after-bg-stop-unlock');
-        return 'interrupted hint shown, password kept, stayed locked, retry ok in dark: ' + desc + '; Firefox relies on forced 1s idle stop';
+        return 'interrupted hint shown, password kept, stayed locked, retry ok in dark: ' + desc + '; Firefox relies on forced 3s idle stop';
       } finally {
         proxy.reset();
       }
@@ -2018,7 +2022,7 @@ async function main() {
       proxy.reset();
       await connectAccount(proxyAcct, { serverUrl: proxy.url });
       const before = await storageSummary();
-      proxy.setConfig({ delaySyncMs: 5000 });
+      proxy.setConfig({ delaySyncMs: 7000 });
       try {
         const mark = proxy.mark();
         await page.click('.foot [data-act=sync]');
@@ -2042,7 +2046,7 @@ async function main() {
           return /Up to date/i.test(t) && st2 && st2.syncing === false && !st2.serverNote;
         }, 15000, 100);
         await verifyRowsAgainstServer(proxyAcct, 'after-bg-stop-sync');
-        return 'popup recovered unlocked state with cache intact; retry sync completed with server-matching rows; Firefox relies on forced 1s idle stop';
+        return 'popup recovered unlocked state with cache intact; retry sync completed with server-matching rows; Firefox relies on forced 3s idle stop';
       } finally {
         proxy.reset();
       }
@@ -2501,6 +2505,7 @@ async function main() {
         expect(locked.hasAccount && !locked.hasSyncCache && locked.sessionKeys.length === 0, 'precondition failed: expected saved account, no vault cache, locked session');
         proxy.reset();
         await adminConfig(VW_URL, SSO_CONFIG);
+        await page.eval("globalThis.__qaSkeleton=false; new MutationObserver(()=>{if(document.querySelector('.sk')) globalThis.__qaSkeleton=true;}).observe(document.getElementById('app'),{childList:true,subtree:true}); true");
         const unlockMark = proxy.mark();
         await page.fill('#mp', firstSyncAcct.password);
         await page.click('#uf button[type=submit]');
@@ -2518,6 +2523,8 @@ async function main() {
         const st = await bgState();
         expect(st && st.screen === 'syncing' && st.syncing === false && st.needsSignIn === true, 'first-sync refusal background state wrong: ' + JSON.stringify({ screen: st && st.screen, syncing: st && st.syncing, needsSignIn: st && st.needsSignIn }));
         expect(syncReqs.length === 0, 'doomed sync request was sent after refusal with no saved vault: count=' + syncReqs.length);
+        const flashed = await page.eval('globalThis.__qaSkeleton === true');
+        expect(!flashed, 'first sync after refusal flashed a loading skeleton before Sign in again');
         await shot('first-sync-refused-light');
         await page.press('Enter');
         await waitLocked();
@@ -2802,6 +2809,419 @@ async function main() {
       return 'no secret in DOM/storage/browser errors; 0 proxy request bodies containing a master password; wrong-password sentinels absent';
     });
 
+    // ================= S2A: Back/Escape, redirects, reply limits, big vault =================
+    const REDIRECT_TEXT = 'That address redirects somewhere else. Enter your server’s final address.';
+
+    await check('s2a-back-during-2fa-signin', 'Back during running two-step sign-in stays signed out, also after reopen; second attempt works', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      try {
+        await page.fill('#srv', proxy.url);
+        await page.fill('#em', main.email);
+        await page.fill('#mp', main.password);
+        await page.click('#sf button[type=submit]');
+        await page.waitForSelector('#tf', 20000);
+        proxy.setConfig({ delayTokenMs: 3000 });
+        const mark = proxy.mark();
+        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.click('#tf button[type=submit]');
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
+        await page.click('[data-act=cancel2fa]');
+        await waitSetup();
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 10000, 100);
+        await sleep(500);
+        const dom = await page.eval("({setup:!!document.querySelector('#sf'),tf:!!document.querySelector('#tf'),list:!!document.querySelector('#list'),alerts:Array.from(document.querySelectorAll('[role=alert]')).map(e=>e.textContent),mp:document.getElementById('mp')?.value??null})");
+        expect(dom.setup && !dom.tf && !dom.list, 'Back during 2FA sign-in did not stay signed out: ' + JSON.stringify(dom));
+        expect(dom.alerts.length === 0, 'late reply wrote an alert after Back: ' + JSON.stringify(dom.alerts));
+        const st = await bgState();
+        expect(st && st.screen === 'setup', 'background finished the backed-out sign-in: screen=' + (st && st.screen));
+        const s = await storageSummary();
+        assertSignedOutStorage(s, 'Back during 2FA sign-in');
+        await freshPopup();
+        await waitSetup();
+        proxy.reset();
+        await page.fill('#srv', proxy.url);
+        await page.fill('#em', main.email);
+        await page.fill('#mp', main.password);
+        await page.click('#sf button[type=submit]');
+        await page.waitForSelector('#tf', 20000);
+        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.click('#tf button[type=submit]');
+        await waitList(2, 30000);
+        await verifyRowsAgainstServer(main, 'after-back-2fa-signin');
+        return 'stayed signed out after Back (background + reopened popup); immediate second attempt signed in';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    await check('s2a-escape-during-2fa-unlock', 'Escape during running two-step unlock stays locked with same reason, also after reopen; second attempt works', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      try {
+        await page.fill('#srv', proxy.url);
+        await page.fill('#em', main.email);
+        await page.fill('#mp', main.password);
+        await page.click('#sf button[type=submit]');
+        await page.waitForSelector('#tf', 20000);
+        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.click('#tf button[type=submit]');
+        await waitList(2, 30000);
+        await endSessionByDeauth(main);
+        const reason0 = await page.eval('document.getElementById("lock-reason")?.textContent || ""');
+        await page.fill('#mp', main.password);
+        await page.click('#uf button[type=submit]');
+        await page.waitForSelector('#tf', 10000);
+        proxy.setConfig({ delayTokenMs: 3000 });
+        const mark = proxy.mark();
+        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.click('#tf button[type=submit]');
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
+        await page.press('Escape');
+        await waitLocked();
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 10000, 100);
+        await sleep(500);
+        const dom = await page.eval("({locked:!!document.querySelector('#uf'),tf:!!document.querySelector('#tf'),list:!!document.querySelector('#list'),alerts:Array.from(document.querySelectorAll('[role=alert]')).map(e=>e.textContent),reason:document.getElementById('lock-reason')?.textContent||'',active:document.activeElement?.id||''})");
+        expect(dom.locked && !dom.tf && !dom.list, 'Escape during 2FA unlock did not stay locked: ' + JSON.stringify(dom));
+        expect(dom.alerts.length === 0, 'late reply wrote an alert after Escape: ' + JSON.stringify(dom.alerts));
+        expect(dom.reason === reason0, 'lock reason changed after Escape: ' + dom.reason);
+        expect(dom.active === 'mp', 'locked focus after Escape expected #mp, got ' + dom.active);
+        const st = await bgState();
+        expect(st && st.screen === 'locked', 'background opened the vault after Escape: screen=' + (st && st.screen));
+        const s = await storageSummary();
+        assertLockedStorage(s, 'Escape during 2FA unlock');
+        await freshPopup();
+        await waitLocked();
+        proxy.reset();
+        await page.fill('#mp', main.password);
+        await page.click('#uf button[type=submit]');
+        await page.waitForSelector('#tf', 10000);
+        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.click('#tf button[type=submit]');
+        await waitList(2, 30000);
+        await verifyRowsAgainstServer(main, 'after-escape-2fa-unlock');
+        return 'stayed locked with same reason after Escape (background + reopened popup); second attempt opened vault';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    await check('s2a-escape-during-weak-protection', 'Escape while Continue anyway is running stays signed out, also after reopen; second attempt works', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      try {
+        await page.fill('#srv', proxy.url);
+        await page.fill('#em', weakAcct.email);
+        await page.fill('#mp', weakAcct.password);
+        await page.click('#sf button[type=submit]');
+        await page.waitForSelector('#wt', 20000);
+        proxy.setConfig({ delayTokenMs: 3000 });
+        const mark = proxy.mark();
+        await page.click('[data-act=weakgo]');
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
+        await page.press('Escape');
+        await waitSetup();
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 10000, 100);
+        await sleep(500);
+        const dom = await page.eval("({setup:!!document.querySelector('#sf'),wt:!!document.querySelector('#wt'),list:!!document.querySelector('#list'),alerts:Array.from(document.querySelectorAll('[role=alert]')).map(e=>e.textContent),mp:document.getElementById('mp')?.value??null})");
+        expect(dom.setup && !dom.wt && !dom.list, 'Escape during weak-protection continue did not stay signed out: ' + JSON.stringify(dom));
+        expect(dom.alerts.length === 0, 'late reply wrote an alert after Escape: ' + JSON.stringify(dom.alerts));
+        expect(dom.mp === weakAcct.password, 'Escape from weak protection lost the typed password');
+        const st = await bgState();
+        expect(st && st.screen === 'setup', 'background finished the backed-out weak sign-in: screen=' + (st && st.screen));
+        const s = await storageSummary();
+        assertSignedOutStorage(s, 'Escape during weak protection');
+        await freshPopup();
+        await waitSetup();
+        proxy.reset();
+        await page.click('#sf button[type=submit]');
+        await page.waitForSelector('#wt', 20000);
+        await page.click('[data-act=weakgo]');
+        await waitList(1, 30000);
+        await verifyRowsAgainstServer(weakAcct, 'after-escape-weak');
+        return 'stayed signed out after Escape (background + reopened popup); password kept; second attempt signed in';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    await check('s2a-redirect-setup-all-statuses', 'Setup redirects 301/302/307/308 (same host, other port, other hostname): refused, clear message, nothing sent to target, works after redirect gone without restart', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      const statuses = [301, 302, 307, 308];
+      const seen = [];
+      try {
+        for (const status of statuses) {
+          await ensureSetup();
+          proxy.reset();
+          targetPortProxy.requests = [];
+          targetHostProxy.requests = [];
+          const mark = proxy.mark();
+          proxy.setConfig({ redirectOnPrefix: '/identity/connect/token', redirectStatus: status, redirectLocation: proxy.url + '/__redirect_target' });
+          await page.fill('#srv', proxy.url);
+          await page.fill('#em', daily.email);
+          await page.fill('#mp', daily.password);
+          await page.click('#sf button[type=submit]');
+          const err = await alertText(10000);
+          expect(err === REDIRECT_TEXT, 'setup redirect ' + status + ' message wrong: ' + err);
+          expect(proxy.requestsSince(mark).filter((r) => r.path === '/__redirect_target').length === 0, 'same-host redirect ' + status + ' was followed');
+          expect(targetPortProxy.requests.length === 0 && targetHostProxy.requests.length === 0, 'setup redirect ' + status + ' reached a second server');
+          const ui = await page.eval('({setup:!!document.querySelector("#sf"),mp:document.getElementById("mp")?.value||"",disabled:document.querySelector("#sf button[type=submit]")?.disabled===true,focus:document.activeElement?.id||""})');
+          expect(ui.setup && !ui.disabled && ui.mp === daily.password, 'setup redirect ' + status + ' UI state wrong: ' + JSON.stringify(ui));
+          const s = await storageSummary();
+          expect(!s.hasAccount && !s.hasSyncCache && !s.sessionHasUserKey, 'setup redirect ' + status + ' wrote state');
+          seen.push(status);
+        }
+        for (const [label, status, location, target] of [
+          ['other port', 307, 'http://127.0.0.1:18083/__redirect_target', targetPortProxy],
+          ['other hostname', 301, 'http://long-server-name-for-qa-layout-check.example.test:18084/__redirect_target', targetHostProxy],
+        ]) {
+          await ensureSetup();
+          proxy.reset();
+          targetPortProxy.requests = [];
+          targetHostProxy.requests = [];
+          proxy.setConfig({ redirectOnPrefix: '/identity/connect/token', redirectStatus: status, redirectLocation: location });
+          await page.fill('#srv', proxy.url);
+          await page.fill('#em', daily.email);
+          await page.fill('#mp', daily.password);
+          await page.click('#sf button[type=submit]');
+          const err = await alertText(10000);
+          expect(err === REDIRECT_TEXT, label + ' redirect message wrong: ' + err);
+          expect(target.requests.length === 0, label + ' redirect target received traffic: ' + JSON.stringify(target.requests));
+          seen.push(status + ':' + label);
+        }
+        // Once the redirect is gone, connect without restarting the browser.
+        proxy.reset();
+        targetPortProxy.requests = [];
+        targetHostProxy.requests = [];
+        await ensureSetup();
+        await page.fill('#srv', proxy.url);
+        await page.fill('#em', daily.email);
+        await page.fill('#mp', daily.password);
+        await page.click('#sf button[type=submit]');
+        await waitList(3, 30000);
+        await verifyRowsAgainstServer(daily, 'after-setup-redirects');
+        await shot('redirect-setup-recovered-light');
+        return 'refused ' + seen.join(', ') + '; target hits 0; same browser then connected and synced 3 rows';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    await check('s2a-redirect-unlock-note-recovers', 'Unlock redirect to other port: clear note, cached vault opens, nothing sent to target, recovers once redirect gone', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url });
+      await endSessionByDeauth(proxyAcct);
+      targetPortProxy.requests = [];
+      targetHostProxy.requests = [];
+      const mark = proxy.mark();
+      proxy.setConfig({ redirectOnPrefix: '/identity/connect/token', redirectStatus: 302, redirectLocation: 'http://127.0.0.1:18083/__redirect_target' });
+      try {
+        await page.fill('#mp', proxyAcct.password);
+        await page.click('#uf button[type=submit]');
+        await waitList(1, 30000);
+        await waitBgState((s) => s.screen === 'unlocked' && s.serverNote && s.serverNote.kind === 'problem', 15000);
+        const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',btn:document.querySelector('.note button')?.textContent||'',act:document.querySelector('.note button')?.dataset?.act||'',rows:document.querySelectorAll('.row').length,sync:document.querySelectorAll('[data-act=sync]').length})");
+        expect(dom.note.includes(REDIRECT_TEXT), 'unlock redirect note wrong: ' + dom.note.slice(0, 220));
+        expect(!/Can’t reach/.test(dom.note), 'unlock redirect wrongly called offline');
+        expect(dom.rows === 1, 'cached vault row missing under redirect note');
+        expect(targetPortProxy.requests.length === 0 && targetHostProxy.requests.length === 0 && proxy.requestsSince(mark).filter((r) => r.path === '/__redirect_target').length === 0, 'unlock redirect target received traffic');
+        await shot('redirect-unlock-note-light');
+        proxy.reset();
+        if (dom.act === 'lock') {
+          await page.click('.note button');
+          await waitLocked();
+          await page.fill('#mp', proxyAcct.password);
+          await page.click('#uf button[type=submit]');
+        } else {
+          await page.click('.note button');
+        }
+        await waitList(1, 30000);
+        await waitBgState((s) => s.screen === 'unlocked' && !s.serverNote && !s.syncing, 15000);
+        await verifyRowsAgainstServer(proxyAcct, 'after-unlock-redirect');
+        return 'unlock redirect note shown; target hits 0; cached vault opened; recovered without browser restart';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    await check('s2a-redirect-sync-note-recovers', 'Sync redirect to other hostname: clear problem note, not offline, target gets nothing, recovers once redirect gone', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url });
+      const before = await storageSummary();
+      targetPortProxy.requests = [];
+      targetHostProxy.requests = [];
+      const mark = proxy.mark();
+      proxy.setConfig({ redirectOnPrefix: '/api/sync', redirectStatus: 308, redirectLocation: 'http://long-server-name-for-qa-layout-check.example.test:18084/__redirect_target' });
+      try {
+        await page.click('.foot [data-act=sync]');
+        await page.waitForSelector('.note', 15000);
+        await waitBgState((s) => s.screen === 'unlocked' && s.serverNote && s.serverNote.kind === 'problem' && !s.syncing, 15000);
+        const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',btn:document.querySelector('.note button')?.textContent||'',act:document.querySelector('.note button')?.dataset?.act||'',rows:document.querySelectorAll('.row').length,spin:!!document.querySelector('.foot .spin')})");
+        expect(dom.note.includes(REDIRECT_TEXT), 'sync redirect note wrong: ' + dom.note.slice(0, 220));
+        expect(!/Can’t reach/.test(dom.note), 'sync redirect wrongly called unreachable');
+        expect(dom.rows === 1 && !dom.spin, 'saved vault not intact or spinner remained after sync redirect: ' + JSON.stringify(dom));
+        expect(targetHostProxy.requests.length === 0 && targetPortProxy.requests.length === 0 && proxy.requestsSince(mark).filter((r) => r.path === '/__redirect_target').length === 0, 'sync redirect target received traffic');
+        const s = await storageSummary();
+        expect(s.syncedAt === before.syncedAt && s.cacheCount === before.cacheCount, 'sync redirect changed saved cache');
+        await shot('redirect-sync-note-light');
+        proxy.reset();
+        await page.click('.note button');
+        await waitUntil(async () => {
+          const st = await bgState();
+          return st && st.screen === 'unlocked' && !st.serverNote && !st.syncing;
+        }, 15000, 100);
+        await verifyRowsAgainstServer(proxyAcct, 'after-sync-redirect');
+        return 'sync redirect note shown (not offline); target hits 0; cache intact; recovered without browser restart';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    await check('s2a-oversize-signin', 'Sign-in reply over 1 MiB is refused with clear message, no state, password kept', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      proxy.setConfig({ oversizePrefix: '/identity/connect/token', oversizeBytes: 1536 * 1024 });
+      try {
+        await page.fill('#srv', proxy.url);
+        await page.fill('#em', daily.email);
+        await page.fill('#mp', daily.password);
+        const t0 = Date.now();
+        await page.click('#sf button[type=submit]');
+        const err = await alertText(15000);
+        const elapsed = Date.now() - t0;
+        expect(err === 'The server sent more data than expected, so notchkey stopped.', 'oversize sign-in message wrong: ' + err);
+        expect(elapsed < 10000, 'oversize sign-in did not stop promptly: ' + elapsed + 'ms');
+        const ui = await page.eval('({setup:!!document.querySelector("#sf"),disabled:document.querySelector("#sf button[type=submit]")?.disabled===true,mp:document.getElementById("mp")?.value||"",bad:!!document.querySelector("#sf .box.bad")})');
+        expect(ui.setup && !ui.disabled && ui.mp === daily.password && !ui.bad, 'oversize sign-in UI state wrong: ' + JSON.stringify(ui));
+        const s = await storageSummary();
+        expect(!s.hasAccount && !s.hasSyncCache && !s.sessionHasUserKey, 'oversize sign-in wrote state');
+        await shot('oversize-signin-light');
+        return '1.5 MiB sign-in reply stopped in ' + elapsed + 'ms with "' + err + '"; no state; password kept';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    await check('s2a-oversize-sync', 'Sync reply over 64 MiB is refused with clear note, saved vault survives and opens again', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url });
+      const before = await storageSummary();
+      proxy.setConfig({ oversizePrefix: '/api/sync', oversizeBytes: 65 * 1024 * 1024 });
+      try {
+        const t0 = Date.now();
+        await page.click('.foot [data-act=sync]');
+        await waitBgState((s) => s.screen === 'unlocked' && s.serverNote && s.serverNote.kind === 'problem' && !s.syncing, 25000);
+        const elapsed = Date.now() - t0;
+        const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',rows:document.querySelectorAll('.row').length,spin:!!document.querySelector('.foot .spin')})");
+        expect(dom.note.includes('The server sent more data than expected, so notchkey stopped.'), 'oversize sync note wrong: ' + dom.note.slice(0, 220));
+        expect(!/Can’t reach/.test(dom.note), 'oversize sync wrongly called offline');
+        expect(dom.rows === 1 && !dom.spin, 'saved vault not intact after oversize sync: ' + JSON.stringify(dom));
+        expect(elapsed < 20000, 'oversize sync took too long to stop: ' + elapsed + 'ms');
+        const s = await storageSummary();
+        expect(s.syncedAt === before.syncedAt && s.cacheCount === before.cacheCount, 'oversize sync changed saved cache');
+        await shot('oversize-sync-note-light');
+        proxy.reset();
+        await lockNow();
+        await page.fill('#mp', proxyAcct.password);
+        await page.click('#uf button[type=submit]');
+        await waitList(1, 30000);
+        await verifyRowsAgainstServer(proxyAcct, 'after-oversize-sync');
+        return '65 MiB sync reply stopped in ' + elapsed + 'ms; old cache intact; lock/unlock opened saved vault again';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    await check('s2a-autolock-during-dripping-sync', 'Auto-lock fires on time while a dripping sync is still running; stays locked, cache unchanged, vault opens after', async () => {
+      await ensureServerUp();
+      await ensureSetup();
+      proxy.reset();
+      await connectAccount(proxyAcct, { serverUrl: proxy.url });
+      const before = await storageSummary();
+      await page.eval('(async()=>{const api=globalThis.browser??globalThis.chrome;const s=await api.storage.session.get(null);await api.storage.session.set({lockAt:Date.now()+8000});return true;})()');
+      proxy.setConfig({ dripSyncTotalMs: 30000, dripSyncIntervalMs: 2000 });
+      try {
+        const mark = proxy.mark();
+        const t0 = Date.now();
+        await page.click('.foot [data-act=sync]');
+        await waitBgState((s) => s.screen === 'locked', 15000);
+        const lockElapsed = Date.now() - t0;
+        expect(lockElapsed >= 6500 && lockElapsed <= 12000, 'auto-lock did not fire on time during dripping sync: ' + lockElapsed + 'ms');
+        const locked = await storageSummary();
+        assertLockedStorage(locked, 'auto-lock during dripping sync');
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/api/sync' && r.status === 200), 35000, 150);
+        await sleep(600);
+        const st = await bgState();
+        expect(st && st.screen === 'locked', 'dripping sync reopened vault after auto-lock');
+        const after = await storageSummary();
+        assertLockedStorage(after, 'after dripping sync finished');
+        expect(after.syncedAt === before.syncedAt && after.cacheCount === before.cacheCount, 'late dripping sync changed saved cache');
+        await freshPopup();
+        await waitLocked();
+        proxy.reset();
+        await page.fill('#mp', proxyAcct.password);
+        await page.click('#uf button[type=submit]');
+        await waitList(1, 30000);
+        await verifyRowsAgainstServer(proxyAcct, 'after-autolock-drip');
+        await shot('autolock-during-drip-locked-light');
+        return 'auto-lock fired at ' + lockElapsed + 'ms while sync dripped; stayed locked after sync ended; cache intact; reopen/unlock ok';
+      } finally {
+        proxy.reset();
+      }
+    });
+
+    if (BROWSER === 'chrome') {
+      await check('s2a-big-vault-storage-full', 'Chrome vault too big for storage: clear note, old saved copy survives and opens again', async () => {
+        await ensureServerUp();
+        await ensureSetup();
+        proxy.reset();
+        await connectAccount(proxyAcct, { serverUrl: proxy.url });
+        const before = await storageSummary();
+        proxy.setConfig({ bigSyncBytes: 12 * 1024 * 1024, bigSyncItemBytes: 10000 });
+        try {
+          await page.click('.foot [data-act=sync]');
+          await waitBgState((s) => s.screen === 'unlocked' && s.serverNote && s.serverNote.kind === 'problem' && !s.syncing, 25000);
+          const dom = await page.eval("({note:document.querySelector('.note')?.textContent||'',rows:document.querySelectorAll('.row').length,spin:!!document.querySelector('.foot .spin')})");
+          expect(dom.note.includes('Something went wrong while syncing. Try again.'), 'big-vault storage-full note wrong: ' + dom.note.slice(0, 220));
+          expect(!/Can’t reach/.test(dom.note), 'big-vault storage-full wrongly called offline');
+          expect(dom.rows === 1 && !dom.spin, 'old saved vault not shown after storage-full: ' + JSON.stringify(dom));
+          const s = await storageSummary();
+          expect(s.syncedAt === before.syncedAt && s.cacheCount === before.cacheCount, 'storage-full sync replaced/corrupted old cache');
+          await shot('big-vault-storage-full-light');
+          await freshPopup();
+          await waitList(1, 10000);
+          const reopened = await page.eval("({rows:document.querySelectorAll('.row').length,note:document.querySelector('.note')?.textContent||''})");
+          expect(reopened.rows === 1, 'old saved copy did not open after storage-full sync');
+          proxy.reset();
+          await page.click('.note button');
+          await waitUntil(async () => {
+            const st = await bgState();
+            return st && st.screen === 'unlocked' && !st.serverNote && !st.syncing;
+          }, 15000, 100);
+          await verifyRowsAgainstServer(proxyAcct, 'after-storage-full-recovery');
+          return '12 MiB vault rejected by storage quota with clear note; old copy and sync timestamp intact; reopened and retried ok';
+        } finally {
+          proxy.reset();
+        }
+      });
+    } else {
+      untested('s2a-big-vault-storage-full', 'Vault too big for browser storage (10 MB in Chrome)', 'Specified for Chrome storage quota; Firefox storage quota differs and is outside this check');
+    }
+
+    untested('s2a-redirect-https-to-http', 'HTTPS to HTTP redirect refused', 'Throwaway server is plain HTTP on 127.0.0.1; no trusted HTTPS origin/certificate is available in the test environment');
+
     // ================= S5: final locked state / disk scan =================
     await check('s5-final-locked-state', 'Final locked state keeps encrypted cache, clears session, no plaintext in storage', async () => {
       await ensureServerUp();
@@ -2885,6 +3305,16 @@ async function main() {
     if (htmlServer) {
       try {
         await htmlServer.stop();
+      } catch {}
+    }
+    if (targetPortProxy) {
+      try {
+        await targetPortProxy.stop();
+      } catch {}
+    }
+    if (targetHostProxy) {
+      try {
+        await targetHostProxy.stop();
       } catch {}
     }
   }

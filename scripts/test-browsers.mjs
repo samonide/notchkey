@@ -839,21 +839,30 @@ async function launchFirefox(extDir, profileDir, { idleMs = 1000 } = {}) {
       if (len > 20) break;
       await sleep(50);
     }
+    // BiDi refuses input on extension pages, so the key goes through the browser window itself.
+    // It lands on whatever has focus in the popup page, like a real one.
     const pressEnter = async () => {
-      await bidi.send('browsingContext.activate', { context });
-      await bidi.send('input.performActions', {
-        context,
-        actions: [
-          {
-            type: 'key',
-            id: 'keyboard',
-            actions: [
-              { type: 'keyDown', value: '\uE007' },
-              { type: 'keyUp', value: '\uE007' },
-            ],
-          },
-        ],
+      const { contexts } = await bidi.send('browsingContext.getTree', { 'moz:scope': 'chrome' });
+      const main = contexts.find((c) => c.url === 'chrome://browser/content/browser.xhtml');
+      assert(main, 'Firefox main window not found');
+      const r = await bidi.send('script.evaluate', {
+        expression: `(async () => {
+          const tab = gBrowser.tabs.find((t) => t.linkedBrowser.currentURI.spec.endsWith('/popup.html'));
+          gBrowser.selectedTab = tab;
+          window.focus();
+          tab.linkedBrowser.focus();
+          await new Promise((r) => setTimeout(r, 300));
+          const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);
+          if (!tip.beginInputTransactionForTests(window)) throw new Error('no input transaction');
+          const enter = new KeyboardEvent('', { key: 'Enter', code: 'Enter', keyCode: 13 });
+          tip.keydown(enter);
+          tip.keyup(enter);
+        })()`,
+        target: { context: main.context },
+        awaitPromise: true,
+        resultOwnership: 'none',
       });
+      if (r.type === 'exception') throw new Error(`Firefox key press: ${r.exceptionDetails?.text}`);
     };
     return { context, evalJs, screenshot: async () => {}, close, pressEnter };
   }

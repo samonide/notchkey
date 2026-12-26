@@ -1282,7 +1282,7 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
         const api = globalThis.browser ?? globalThis.chrome;
         globalThis.__raw = 'pending';
         api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Changed-Elsewhere!', stayDuration: '12h' })
-          .then((r) => { globalThis.__raw = 'resolved with ' + typeof r; }, (e) => { globalThis.__raw = 'rejected: ' + e.message; });
+          .then((r) => { globalThis.__raw = 'resolved: ' + (r ? r.error || r.state?.screen : String(r)); }, (e) => { globalThis.__raw = 'rejected: ' + e.message; });
       }`);
       await submitUnlock('Changed-Elsewhere!');
       await waitHung();

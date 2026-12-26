@@ -406,8 +406,8 @@ function flashStatus(msg: string, refocusSelector?: string): void {
   }, 1800);
 }
 
-// If the background part stops before it answers, Chrome rejects the message and Firefox resolves it
-// with nothing. Null covers both.
+// Null when no answer came, for example because the browser stopped the background part. The message
+// then rejects (seen in Chrome and Firefox), and an empty reply means the same.
 async function trySend(req: BgRequest): Promise<BgResponse | null> {
   try {
     return (await ext.runtime.sendMessage<BgResponse | undefined>(req)) ?? null;

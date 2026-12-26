@@ -523,6 +523,7 @@ async function ensureHostPermission(serverUrl: string): Promise<boolean> {
 }
 
 async function triggerInitialSync(): Promise<void> {
+  if (ui.state?.needsSignIn) return; // Nothing to sync with until the password is entered
   if (ui.state) {
     ui.state = { ...ui.state, syncing: true };
     render();

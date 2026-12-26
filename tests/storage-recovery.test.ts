@@ -17,7 +17,7 @@ const LOCAL_STORAGE_GEN = 'storageGen';
 import type { WebExtApi } from '../src/platform/ext.js';
 import type { KdfParams, StoredAccount, StoredSyncCache } from '../src/types/vault.js';
 
-const TEST_KDF: KdfParams = { kdf: 0, iterations: 100000 };
+const TEST_KDF: KdfParams = { kdf: 0, iterations: 600000 };
 const TEST_URL = 'https://vault.example.test';
 const TEST_EMAIL = 'user@example.test';
 const TEST_PW = 'CorrectHorseBattery-2026!';
@@ -234,11 +234,15 @@ async function makeFixture() {
 }
 
 function makeFetch(fx: Awaited<ReturnType<typeof makeFixture>>, getOffline: () => boolean = () => false): typeof fetch {
+  const jsonHeaders = { 'content-type': 'application/json' };
   return async (input) => {
     if (getOffline()) throw new TypeError('Network unreachable');
     const url = String(input);
-    if (url.endsWith('/identity/accounts/prelogin')) {
-      return new Response(JSON.stringify({ kdf: TEST_KDF.kdf, kdfIterations: TEST_KDF.iterations }), { status: 200 });
+    if (url.endsWith('/prelogin/password') || url.endsWith('/identity/accounts/prelogin')) {
+      return new Response(JSON.stringify({ kdf: TEST_KDF.kdf, kdfIterations: TEST_KDF.iterations }), {
+        status: 200,
+        headers: jsonHeaders,
+      });
     }
     if (url.endsWith('/identity/connect/token')) {
       return new Response(
@@ -249,11 +253,14 @@ function makeFetch(fx: Awaited<ReturnType<typeof makeFixture>>, getOffline: () =
           Kdf: TEST_KDF.kdf,
           KdfIterations: TEST_KDF.iterations,
         }),
-        { status: 200 },
+        { status: 200, headers: jsonHeaders },
       );
     }
     if (url.endsWith('/api/sync')) {
-      return new Response(JSON.stringify({ profile: { key: fx.wrappedUserKey }, ciphers: fx.ciphers }), { status: 200 });
+      return new Response(JSON.stringify({ profile: { key: fx.wrappedUserKey }, ciphers: fx.ciphers }), {
+        status: 200,
+        headers: jsonHeaders,
+      });
     }
     return new Response('not found', { status: 404 });
   };
@@ -547,17 +554,20 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       assert.equal(opfs.files.has('nk-backup.json'), true);
 
       // Case B: complete account in storage + truncated backup -> drop backup and continue
-      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+      const seedOpfs = createMockOpfs();
       const seedMock = createMockExt({ origin: 'chrome' });
-      const seedCtrl = createBackgroundController(seedMock.api, makeFetch(fx));
-      await seedCtrl.handleMessage({
-        type: 'connect',
-        serverUrl: TEST_URL,
-        email: TEST_EMAIL,
-        masterPassword: TEST_PW,
-        stayDuration: '4h',
+      await withMockNavigatorOpfs(seedOpfs.root, async () => {
+        const seedCtrl = createBackgroundController(seedMock.api, makeFetch(fx));
+        await seedCtrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
       });
       for (const [k, v] of seedMock.localData) mock.localData.set(k, v);
+      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
       const st = await ctrl2.handleMessage({ type: 'getState' });
       assert.equal(st.state?.email, TEST_EMAIL);
       assert.equal(opfs.files.has('nk-backup.json'), false, 'broken backup dropped when complete account exists');

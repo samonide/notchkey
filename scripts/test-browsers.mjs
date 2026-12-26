@@ -332,6 +332,10 @@ async function startMockServer() {
     overridePreloginKdf: null,
     hang: null, // URL part whose requests are accepted and never answered
     hung: [],
+    hold: null, // URL part whose requests wait until the test lets them go
+    held: [],
+    redirect: null, // { path, status, to } answers matching requests with a redirect
+    redirectHits: 0, // requests that followed one
     syncStatus: 0, // answer sync with this HTTP error
     refuse: null, // server text that refuses a correct password
     dripSyncMs: 0, // send the sync reply in 10 pieces over this time
@@ -365,6 +369,17 @@ async function startMockServer() {
       res.end(JSON.stringify(obj));
     };
 
+    if (req.url.startsWith('/elsewhere')) {
+      state.redirectHits++;
+      return json(200, {});
+    }
+    if (state.redirect && req.url.includes(state.redirect.path)) {
+      res.writeHead(state.redirect.status, { Location: state.redirect.to });
+      return res.end();
+    }
+    if (state.hold && req.url.includes(state.hold)) {
+      await new Promise((go) => state.held.push(go));
+    }
     if (state.hang && req.url.includes(state.hang)) {
       state.hung.push(req.socket);
       return;
@@ -512,7 +527,15 @@ async function startMockServer() {
 
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
-  return { server, url: `http://127.0.0.1:${port}`, state };
+  // Another origin, only there to be redirected to
+  const other = http.createServer((_req, res) => {
+    state.redirectHits++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise((r) => other.listen(0, '127.0.0.1', r));
+  const otherUrl = `http://127.0.0.1:${other.address().port}`;
+  return { server, other, url: `http://127.0.0.1:${port}`, otherUrl, state };
 }
 
 // --- Chromium CDP harness ---
@@ -1270,6 +1293,10 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
 
   const release = () => {
     mock.state.hang = null;
+    mock.state.hold = null;
+    for (const go of mock.state.held.splice(0)) go();
+    mock.state.redirect = null;
+    mock.state.redirectHits = 0;
     mock.state.refuse = null;
     mock.state.syncStatus = 0;
     mock.state.revokeSession = false;
@@ -1623,6 +1650,163 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await shot('10-no-answer');
     });
 
+    // Leaving a screen while its request is still running. The late reply must change nothing.
+    const click = (act) => popup.evalJs(`document.querySelector('[data-act=${act}]').click()`);
+    const waitHeld = () => waitUntil(async () => mock.state.held.length > 0, 'the held request');
+    const background = () =>
+      popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        const res = await api.runtime.sendMessage({ type: 'getState' });
+        return res.state.screen;
+      })()`);
+    const lateReply = async () => {
+      mock.state.hold = null;
+      for (const go of mock.state.held.splice(0)) go();
+      await sleep(1500);
+    };
+    const submitCode = () =>
+      popup.evalJs(`document.getElementById('totp').value = '123456'; document.getElementById('tf').requestSubmit();`);
+    const setupAs = (em, pw) =>
+      popup.evalJs(`
+        document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+        document.getElementById('em').value = '${em}';
+        document.getElementById('mp').value = '${pw}';
+        document.getElementById('sf').requestSubmit();
+      `);
+    // Type into the new screen, let the old reply arrive, and expect everything as it was
+    const expectUntouched = async (form, screen) => {
+      await waitForSelector(popup.evalJs, `#${form}`);
+      await popup.evalJs(`document.getElementById('mp').value = 'typed-since'`);
+      await lateReply();
+      const now = await popup.evalJs(`JSON.stringify({
+        form: document.querySelector('form')?.id || 'none',
+        mp: document.getElementById('mp')?.value ?? null,
+        alert: document.querySelector('[role=alert]')?.textContent || '',
+      })`);
+      const bg = await background();
+      const { form: shown, mp, alert } = JSON.parse(now);
+      assert(
+        shown === form && mp === 'typed-since' && alert === '' && bg === screen,
+        `late reply changed something: ${now}, background is ${bg}`,
+      );
+    };
+
+    await check('switching account during an unlock: a late refusal is ignored', async () => {
+      await connectAndLock();
+      await endSession();
+      mock.state.refuse = 'SSO sign-in is required';
+      mock.state.hold = '/connect/token';
+      await submitUnlock('Changed-Elsewhere!');
+      await waitHeld();
+      await click('switchAccount');
+      await expectUntouched('sf', 'setup');
+    });
+
+    const connectTwoStep = async () => {
+      await setupAs('v2user@example.test', 'Correct-V2-Password!');
+      await waitForSelector(popup.evalJs, '#tf');
+    };
+    // Locked, session ended, so the next unlock asks for a code
+    const twoStepLocked = async () => {
+      await connectTwoStep();
+      await submitCode();
+      await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
+      mock.state.revokeSession = true;
+      await click('sync');
+      await waitForSelector(popup.evalJs, '#uf');
+      mock.state.revokeSession = false;
+    };
+
+    await check('switching account during an unlock: no late jump to the two-step screen', async () => {
+      await twoStepLocked();
+      mock.state.hold = '/connect/token';
+      await submitUnlock('Correct-V2-Password!');
+      await waitHeld();
+      await click('switchAccount');
+      await expectUntouched('sf', 'setup');
+    });
+
+    await check('Back during a two-step sign-in: stays signed out, also in the background', async () => {
+      await connectTwoStep();
+      mock.state.hold = '/connect/token';
+      await submitCode();
+      await waitHeld();
+      await click('cancel2fa');
+      await expectUntouched('sf', 'setup');
+    });
+
+    await check('Back during a two-step unlock: stays locked, also in the background', async () => {
+      await twoStepLocked();
+      await submitUnlock('Correct-V2-Password!');
+      await waitForSelector(popup.evalJs, '#tf');
+      mock.state.hold = '/connect/token';
+      await submitCode();
+      await waitHeld();
+      await click('cancel2fa');
+      await expectUntouched('uf', 'locked');
+      assert(/server ended/i.test(await text('#lock-reason')), 'the lock reason changed');
+    });
+
+    await check('Escape from weak protection during a sign-in: stays signed out', async () => {
+      await setupAs('oldweak@example.test', 'OldWeak-Password!');
+      await waitForSelector(popup.evalJs, '#wt');
+      mock.state.hold = '/connect/token';
+      await click('weakgo');
+      await waitHeld();
+      await popup.evalJs('window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))');
+      await expectUntouched('sf', 'setup');
+    });
+
+    await check('locking during a sync: the late reply does not clear a typed password', async () => {
+      await submitSetup();
+      await waitForSelector(popup.evalJs, item);
+      mock.state.hold = '/api/sync';
+      await popup.evalJs('document.querySelector(".foot [data-act=sync]").click()');
+      await waitHeld();
+      await click('lock');
+      await expectUntouched('uf', 'locked');
+    });
+
+    await check('refused with no saved vault: no pointless sync, Sign in again has focus', async () => {
+      await connectAndLock();
+      await endSession();
+      await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.remove('syncCache')`);
+      mock.state.refuse = 'SSO sign-in is required';
+      await popup.evalJs(`
+        globalThis.__skeleton = false;
+        new MutationObserver(() => {
+          if (document.querySelector('.sk')) globalThis.__skeleton = true;
+        }).observe(document.getElementById('app'), { childList: true });
+      `);
+      await submitUnlock(password);
+      await waitForSelector(popup.evalJs, '.empty [data-act=lock]');
+      await sleep(300);
+      assert((await text('.empty h2')) === 'The server refused the sign-in', `wrong heading: ${await text('.empty h2')}`);
+      assert(await popup.evalJs(`document.activeElement?.matches('.empty [data-act=lock]') || false`), 'no focus on Sign in again');
+      assert(!(await popup.evalJs('globalThis.__skeleton')), 'a sync that cannot work was started');
+      await shot('17-first-sync-refused');
+    });
+
+    const REDIRECTS = /^That address redirects somewhere else\. Enter your server’s final address\.$/;
+    await check('sign-in redirected to another server: stopped, nothing is sent there', async () => {
+      mock.state.redirect = { path: '/connect/token', status: 307, to: `${mock.otherUrl}/elsewhere` };
+      await submitSetup();
+      await waitAlert(REDIRECTS);
+      assert(mock.state.redirectHits === 0, 'the login hash was sent to the redirect target');
+      await shot('18-redirect');
+    });
+
+    await check('sync redirected on the same server: stopped, and not called unreachable', async () => {
+      await submitSetup();
+      await waitForSelector(popup.evalJs, item);
+      mock.state.redirect = { path: '/api/sync', status: 308, to: `${mock.url}/elsewhere` };
+      await popup.evalJs('document.querySelector(".foot [data-act=sync]").click()');
+      await waitForSelector(popup.evalJs, '.note');
+      assert(/^That address redirects somewhere else/.test(await text('.note')), `wrong note: ${await text('.note')}`);
+      assert(mock.state.redirectHits === 0, 'the redirect was followed');
+      await waitForSelector(popup.evalJs, item);
+    });
+
     await check('server never answers the first sync: clear message, then Enter tries again', async () => {
       mock.state.hang = '/api/sync';
       await submitSetup();
@@ -1669,6 +1853,7 @@ try {
   console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);
 } finally {
   mock.server.close();
+  mock.other.close();
   fs.rmSync(chromeExtCopy, { recursive: true, force: true });
   fs.rmSync(firefoxExtCopy, { recursive: true, force: true });
 }

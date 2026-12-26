@@ -334,7 +334,7 @@ export * from './src/api/client.ts';`,
         await fillUntilBrowserRefuses(popup);
         await popup.eval(`document.querySelector('[data-act=settings]')?.click()`);
         await sleep(200);
-        await popup.eval(`document.querySelector('[data-act=signout]')?.click()`);
+        await popup.eval(`document.querySelector('[data-act=signOut]')?.click()`);
         await sleep(800);
         const state = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`);
         const storageKeys = await popup.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.get(null).then(r => Object.keys(r))`);
@@ -383,7 +383,7 @@ export * from './src/api/client.ts';`,
           const stay = document.querySelector('#stay');
           const theme = document.querySelector('#theme');
           if (!stay || !theme) return { ok: false, reason: 'settings controls missing' };
-          stay.value = '1440';
+          stay.value = '1d';
           stay.dispatchEvent(new Event('change', { bubbles: true }));
           theme.value = 'dark';
           theme.dispatchEvent(new Event('change', { bubbles: true }));
@@ -401,9 +401,9 @@ export * from './src/api/client.ts';`,
         })()`);
         expect(res && res.ok, `Settings test failed: ${JSON.stringify(res)}`);
         expect(!res.jumpedBack, 'Late settings reply jumped popup back to Settings');
-        expect(res.stay === '1440', `Expected stay=1440, got ${res.stay}`);
+        expect(res.stay === '1d', `Expected stay=1d, got ${res.stay}`);
         expect(res.theme === 'dark', `Expected theme=dark, got ${res.theme}`);
-        return 'stayDuration=1440 and theme=dark persisted; no jump back after leaving Settings';
+        return 'stayDuration=1d and theme=dark persisted; no jump back after leaving Settings';
       });
     }, 90000);
 

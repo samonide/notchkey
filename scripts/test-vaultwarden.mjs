@@ -278,8 +278,11 @@ const suffix = Date.now();
   });
   assert(getAuthRes.ok, `get-authenticator failed: ${getAuthRes.status}`);
   const authJson = await getAuthRes.json();
-  const totpSecret = authJson.Key ?? authJson.key;
-  assert(typeof totpSecret === 'string' && totpSecret.length >= 16, 'Missing TOTP setup key');
+  const totpSecret = authJson.Key ?? authJson.key ?? authJson.Secret ?? authJson.secret;
+  assert(
+    typeof totpSecret === 'string' && totpSecret.length >= 16,
+    `Missing TOTP setup key (keys: ${Object.keys(authJson).join(',')})`,
+  );
 
   const setupCode = generateTotp(totpSecret);
   const enableRes = await fetch(`${VW_URL}/api/two-factor/authenticator`, {

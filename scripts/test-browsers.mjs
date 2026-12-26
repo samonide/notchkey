@@ -537,6 +537,12 @@ async function launchChrome(extDir, userDataDir) {
       }
       return r.result?.value;
     };
+    cdp.ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.sessionId === sessionId && m.method === 'Runtime.exceptionThrown') {
+        console.error('  [chrome page exception]', m.params?.exceptionDetails?.text, m.params?.exceptionDetails?.exception?.description);
+      }
+    });
     const screenshot = async (name) => {
       if (!SCREENSHOT_DIR) return;
       const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
@@ -747,8 +753,8 @@ async function waitForSelector(evalJs, selector, timeoutMs = 8000) {
     if (found) return;
     await sleep(60);
   }
-  const html = await evalJs('document.getElementById("app")?.innerText || ""');
-  throw new Error(`Timed out waiting for ${selector}. Screen text: ${html}`);
+  const diag = await evalJs('({ href: location.href, text: (document.getElementById("app")?.textContent || "").slice(0, 300), body: (document.body?.innerHTML || "").slice(0, 300) })');
+  throw new Error(`Timed out waiting for ${selector}. Diag: ${JSON.stringify(diag)}`);
 }
 
 async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
@@ -835,11 +841,11 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     mock.state.syncDelayMs = 0;
 
     await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
-    const listText = await popup.evalJs('document.getElementById("list").innerText');
-    assert(listText.includes('Acme Cloud'), 'Missing decrypted V2 item Acme Cloud');
-    assert(listText.includes('alice@acme.example'), 'Missing decrypted V2 username');
-    assert(listText.includes('Code Forge'), 'Missing decrypted V1 compat item');
-    assert(listText.includes('Could not decrypt item'), 'Missing isolated error row for corrupt item');
+    const listText = await popup.evalJs('document.getElementById("list").textContent');
+    assert(listText.includes('Acme Cloud'), `Missing decrypted V2 item Acme Cloud; got: ${listText}`);
+    assert(listText.includes('alice@acme.example'), `Missing decrypted V2 username; got: ${listText}`);
+    assert(listText.includes('Code Forge'), `Missing decrypted V1 compat item; got: ${listText}`);
+    assert(listText.includes('Could not decrypt item'), `Missing isolated error row for corrupt item; got: ${listText}`);
     await setThemeAndShot(popup, '04-unlocked');
     console.log(`  [ok] ${browserName}: V2 + TOTP 2FA + first sync + per-item corruption isolation`);
 
@@ -951,8 +957,8 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
       document.getElementById('sf').requestSubmit();
     `);
     await waitForSelector(popup.evalJs, '[data-item-id="argon-item-1"]');
-    const argonText = await popup.evalJs('document.getElementById("list").innerText');
-    assert(argonText.includes('Argon Mail'), 'Missing decrypted V1 Argon2id item');
+    const argonText = await popup.evalJs('document.getElementById("list").textContent');
+    assert(argonText.includes('Argon Mail'), `Missing decrypted V1 Argon2id item; got: ${argonText}`);
     console.log(`  [ok] ${browserName}: V1 + Argon2id account connects, syncs, and decrypts`);
 
     // 11. Browser restart clears storage.session and shows restart lock reason

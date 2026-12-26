@@ -11,7 +11,9 @@ import type { KdfParams } from '../src/types/vault.js';
 interface HookCtrl {
   onLocalSet?: (items: Record<string, unknown>) => Promise<void> | void;
   onLocalGet?: (keys: string | string[] | null | undefined) => Promise<void> | void;
-  onLocalRemove?: (keys: string | string[]) => Promise<void> | void;
+  /** Return 'ignored' to act like Firefox on a full disk: no error, and nothing removed. */
+  onLocalRemove?: (keys: string | string[]) => Promise<void> | void | 'ignored';
+  onLocalClear?: () => Promise<void> | void;
   onSessionClear?: () => Promise<void> | void;
   onSessionSet?: (items: Record<string, unknown>) => Promise<void> | void;
 }
@@ -42,11 +44,12 @@ function createMockExt(hooks: HookCtrl = {}) {
           for (const [k, v] of Object.entries(items)) localData.set(k, structuredClone(v));
         },
         async remove(keys: string | string[]) {
-          await hooks.onLocalRemove?.(keys);
+          if ((await hooks.onLocalRemove?.(keys)) === 'ignored') return;
           const list = Array.isArray(keys) ? keys : [keys];
           for (const k of list) localData.delete(k);
         },
         async clear() {
+          await hooks.onLocalClear?.();
           localData.clear();
         },
       },
@@ -509,7 +512,7 @@ describe('R2: deterministic paused-step races & crash recovery', () => {
       mock.hooks.onLocalSet = () => {
         throw new Error('BG_KILLED');
       };
-      await assert.rejects(() => ctrl1.handleMessage({ type: 'lock' }), /BG_KILLED/);
+      await ctrl1.handleMessage({ type: 'lock' });
 
       // Fresh controller simulates background restart
       mock.hooks.onLocalSet = undefined;
@@ -529,13 +532,13 @@ describe('R2: deterministic paused-step races & crash recovery', () => {
         masterPassword: fx.pw,
         stayDuration: '12h',
       });
-      mock.hooks.onLocalRemove = () => {
+      mock.hooks.onLocalRemove = mock.hooks.onLocalClear = () => {
         throw new Error('BG_KILLED');
       };
-      await assert.rejects(() => ctrl1.handleMessage({ type: 'signOut' }), /BG_KILLED/);
+      assert.equal((await ctrl1.handleMessage({ type: 'signOut' })).ok, false);
 
       // Fresh controller finishes signOut cleanup automatically
-      mock.hooks.onLocalRemove = undefined;
+      mock.hooks.onLocalRemove = mock.hooks.onLocalClear = undefined;
       const ctrl2 = createBackgroundController(mock.api, makeServerFetch(fx));
       const st = await ctrl2.handleMessage({ type: 'getState' });
       assert.equal(st.ok && st.state.screen, 'setup', 'must finish signOut cleanup on restart');
@@ -1197,6 +1200,7 @@ describe('Backing out of a sign-in that is still running', () => {
   it('unlocking a vault that is already open does not make it this tab’s to lock', async () => {
     const { ctrl, connect, unlock } = await paused();
     await ctrl.handleMessage(connect);
+    await ctrl.handleMessage({ type: 'sync' });
     await ctrl.handleMessage({ ...unlock, signInId: 'other tab' });
     await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'other tab' });
     assert.equal((await screen(ctrl))?.screen, 'unlocked');
@@ -1216,7 +1220,10 @@ describe('Backing out of a sign-in that is still running', () => {
   });
 });
 
-const NO_ROOM = 'notchkey couldn’t save to this computer. Free up some disk space, then try again.';
+const NO_ROOM =
+  'notchkey couldn’t save to this computer. Free up some disk space, then try again. If that doesn’t help, restart your browser.';
+const STILL_HERE =
+  'Signing out didn’t finish. Your encrypted vault is still on this computer. Free up some disk space, then sign out again.';
 
 describe('A sync that is stopped leaves the saved vault as it was', () => {
   it('redirect, too much data, and a vault that cannot be saved each give their own note', async () => {
@@ -1278,5 +1285,308 @@ describe('A sync that is stopped leaves the saved vault as it was', () => {
     assert.equal(!res.ok && res.error, NO_ROOM);
     assert.equal(mock.sessionData.size, 0);
     assert.deepEqual(mock.localData.get('syncCache'), saved);
+  });
+});
+
+describe('A full disk never keeps a vault open', () => {
+  const noSpace = () => {
+    throw new Error('IO error: /profile/000005.ldb: FILE_ERROR_NO_SPACE');
+  };
+
+  async function open(stayDuration: '4h' | '7d' = '7d') {
+    const fx = await makeFixture();
+    const server = { ended: false, disabled: false, tokenCalls: 0 };
+    const mock = createMockExt();
+    const base = makeServerFetch(fx);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const refusal = (body: object, status: number) =>
+        new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+      if (String(input).endsWith('/connect/token')) {
+        server.tokenCalls++;
+        if (server.disabled) return refusal({ message: 'This user has been disabled' }, 400);
+        if (server.ended) return refusal({ error: 'invalid_grant' }, 400);
+      }
+      if ((server.ended || server.disabled) && String(input).endsWith('/api/sync')) return refusal({}, 401);
+      return base(input, init);
+    };
+    const start = () => createBackgroundController(mock.api, fetchImpl);
+    const ctrl = start();
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration,
+      signInId: 'mine',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    const unlock = { type: 'unlock', masterPassword: fx.pw, stayDuration, signInId: 'again' } as const;
+    /** From now on nothing can be written. Firefox even says a removal worked when it did not. */
+    const fill = (removal: 'refused' | 'ignored' = 'refused') => {
+      mock.hooks.onLocalSet = noSpace;
+      mock.hooks.onLocalRemove = removal === 'refused' ? noSpace : () => 'ignored';
+      mock.hooks.onLocalClear = noSpace;
+    };
+    const free = () => {
+      mock.hooks.onLocalSet = mock.hooks.onLocalRemove = mock.hooks.onLocalClear = undefined;
+    };
+    const locked = async (res: BgResponse, reason: string) => {
+      assert.equal(res.state?.screen, 'locked');
+      assert.equal(res.state?.lockReason?.kind, reason);
+      assert.equal(res.state?.items.length, 0);
+      assert.equal(mock.sessionData.has('userKeyB64'), false, 'the key is still in memory');
+      assert.equal(mock.sessionData.has('accessToken'), false);
+      // Also after the background part stops: the browser keeps session memory, nothing else
+      const later = await start().handleMessage({ type: 'getState' });
+      assert.equal(later.state?.screen, 'locked');
+      assert.equal(later.state?.lockReason?.kind, reason);
+    };
+    return { fx, server, mock, ctrl, start, unlock, fill, free, locked };
+  }
+
+  it('Lock', async () => {
+    const { ctrl, fill, locked } = await open();
+    fill();
+    await locked(await ctrl.handleMessage({ type: 'lock' }), 'manual');
+  });
+
+  it('time ran out, noticed by the alarm or by opening the popup', async () => {
+    for (const byAlarm of [true, false]) {
+      const { ctrl, mock, fill, locked } = await open();
+      fill();
+      mock.sessionData.set('lockAt', Date.now() - 1000);
+      if (byAlarm) await ctrl.handleAlarm('notchkey-autolock');
+      await locked(await ctrl.handleMessage({ type: 'getState' }), 'timeout');
+    }
+  });
+
+  it('server ended the session or disabled the account', async () => {
+    for (const kind of ['ended', 'disabled'] as const) {
+      const { server, ctrl, fill, locked, unlock } = await open();
+      fill();
+      server[kind] = true;
+      await locked(await ctrl.handleMessage({ type: 'sync' }), 'session_ended');
+      const again = await ctrl.handleMessage(unlock);
+      assert.equal(again.ok, false);
+      assert.notEqual((await ctrl.handleMessage({ type: 'getState' })).state?.screen, 'unlocked');
+    }
+  });
+
+  it('Back on an unlock that just finished', async () => {
+    const { ctrl, unlock, fill, locked } = await open();
+    await ctrl.handleMessage({ type: 'lock' });
+    await ctrl.handleMessage(unlock);
+    fill();
+    await locked(
+      await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'again' }),
+      'manual',
+    );
+  });
+
+  it('browser restart: locked, and nothing unlocks by itself', async () => {
+    const { mock, start, ctrl, fill } = await open();
+    fill();
+    await ctrl.handleMessage({ type: 'lock' });
+    mock.sessionData.clear();
+    const state = (await start().handleMessage({ type: 'getState' })).state;
+    assert.equal(state?.screen, 'locked');
+    assert.equal(state?.lockReason?.kind, 'restart');
+  });
+
+  it('a sync that was running cannot save or unlock anything after a lock or sign-out', async () => {
+    for (const type of ['lock', 'signOut'] as const) {
+      const { fx, mock, fill, free } = await open();
+      let go = () => {};
+      const waiting = new Promise<void>((r) => (go = r));
+      let started = () => {};
+      const running = new Promise<void>((r) => (started = r));
+      const base = makeServerFetch(fx);
+      const ctrl = createBackgroundController(mock.api, async (input, init) => {
+        if (String(input).endsWith('/api/sync')) {
+          started();
+          await waiting;
+        }
+        return base(input, init);
+      });
+      const sync = ctrl.handleMessage({ type: 'sync' });
+      await running;
+      fill();
+      await ctrl.handleMessage({ type });
+      // The vault is opened again before the old reply comes, so only the epoch can stop it
+      free();
+      if (type === 'signOut') await ctrl.handleMessage({ type });
+      const before = structuredClone(mock.localData.get('syncCache'));
+      go();
+      await sync;
+      assert.deepEqual(mock.localData.get('syncCache'), before);
+      assert.equal(mock.sessionData.has('userKeyB64'), false);
+    }
+  });
+
+  it('sign-out: when deleting is refused, wiping the whole storage still works', async () => {
+    const { ctrl, mock, fill } = await open();
+    fill();
+    mock.hooks.onLocalClear = undefined; // What a real Chrome does on a full disk
+    const res = await ctrl.handleMessage({ type: 'signOut' });
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'setup');
+    assert.equal(mock.localData.size, 0);
+  });
+
+  it('sign-out: if the browser keeps the data, notchkey says so, and finishes later', async () => {
+    for (const removal of ['refused', 'ignored'] as const) {
+      const { ctrl, mock, start, unlock, fill, free } = await open();
+      fill(removal);
+      if (removal === 'ignored') mock.hooks.onLocalClear = undefined;
+      const clear = mock.api.storage.local.clear;
+      if (removal === 'ignored') mock.api.storage.local.clear = async () => {};
+      const res = await ctrl.handleMessage({ type: 'signOut' });
+      assert.equal(!res.ok && res.error, STILL_HERE);
+      assert.equal(res.state?.screen, 'locked');
+      assert.equal(res.state?.signOutNote, STILL_HERE);
+      assert.equal(mock.sessionData.has('userKeyB64'), false);
+      const tryUnlock = await ctrl.handleMessage(unlock);
+      assert.equal(!tryUnlock.ok && tryUnlock.error, STILL_HERE);
+
+      free();
+      mock.api.storage.local.clear = clear;
+      const later = await start().handleMessage({ type: 'getState' });
+      assert.equal(later.state?.screen, 'setup');
+      assert.equal(mock.localData.has('account'), false);
+      assert.equal(mock.localData.has('syncCache'), false);
+    }
+  });
+
+  it('sign-out works when only writing is refused', async () => {
+    const { ctrl, mock } = await open();
+    mock.hooks.onLocalSet = noSpace;
+    const res = await ctrl.handleMessage({ type: 'signOut' });
+    assert.equal(res.ok && res.state.screen, 'setup');
+    assert.equal(mock.localData.has('account'), false);
+    assert.equal(mock.localData.has('syncCache'), false);
+  });
+
+  it('a shorter time counts at once, a longer one only when it is saved', async () => {
+    const HOUR = 60 * 60 * 1000;
+    const shorter = await open('7d');
+    shorter.fill();
+    const less = await shorter.ctrl.handleMessage({ type: 'setStayDuration', stayDuration: '4h' });
+    assert.equal(!less.ok && less.error, NO_ROOM);
+    assert.equal(less.state?.stayDuration, '4h');
+    assert.ok((less.state?.lockAt ?? Infinity) <= Date.now() + 4 * HOUR);
+    assert.equal(shorter.mock.sessionData.get('lockAt'), less.state?.lockAt);
+    assert.equal(shorter.mock.alarms.get('notchkey-autolock'), less.state?.lockAt);
+
+    const longer = await open('4h');
+    longer.fill();
+    for (const stayDuration of ['7d', 'browser'] as const) {
+      const more = await longer.ctrl.handleMessage({ type: 'setStayDuration', stayDuration });
+      assert.equal(!more.ok && more.error, NO_ROOM);
+      assert.equal(more.state?.stayDuration, '4h');
+      assert.ok((more.state?.lockAt ?? Infinity) <= Date.now() + 4 * HOUR);
+    }
+  });
+
+  it('a theme that cannot be saved is reported, with the one really in force', async () => {
+    const { ctrl, fill } = await open();
+    fill();
+    const res = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+    assert.equal(!res.ok && res.error, NO_ROOM);
+    assert.equal(res.state?.theme, null);
+  });
+
+  it('unlock and sign-in: say why, and do not call it a network problem', async () => {
+    const { fx, ctrl, unlock, fill, free, mock } = await open();
+    await ctrl.handleMessage({ type: 'lock' });
+    fill();
+    const opened = await ctrl.handleMessage(unlock);
+    assert.equal(!opened.ok && opened.error, NO_ROOM);
+    assert.equal(!opened.ok && opened.errorCode, undefined);
+    free();
+    await ctrl.handleMessage({ type: 'signOut' });
+    fill();
+    const res = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(!res.ok && res.error, NO_ROOM);
+    assert.equal(mock.localData.has('account'), false);
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+  });
+
+  it('an old plaintext refresh token on a full disk does not stop the popup from opening', async () => {
+    const { ctrl, mock, fill } = await open();
+    mock.localData.set('account', { ...(mock.localData.get('account') as object), refreshToken: 'old' });
+    fill();
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.screen, 'unlocked');
+  });
+
+  it('each single write failing in turn: every action answers, and nothing stays open that should not', async () => {
+    const actions = ['lock', 'signOut', 'ended'] as const;
+    for (const action of actions) {
+      for (let failing = 1; failing <= 4; failing++) {
+        const { ctrl, server, mock } = await open();
+        let n = 0;
+        const maybe = () => {
+          if (++n === failing) noSpace();
+        };
+        mock.hooks.onLocalSet = mock.hooks.onLocalRemove = mock.hooks.onLocalClear = maybe;
+        if (action === 'ended') server.ended = true;
+        const res = await ctrl.handleMessage({ type: action === 'ended' ? 'sync' : action });
+        assert.notEqual(res.state?.screen, 'unlocked', `${action}, write ${failing}`);
+        assert.equal(mock.sessionData.has('userKeyB64'), false, `${action}, write ${failing}`);
+        if (res.state?.screen === 'setup') assert.equal(mock.localData.has('account'), false);
+      }
+    }
+  });
+});
+
+describe('Two tabs, one open vault', () => {
+  it('a late unlock keeps the lock time and session of the tab that opened it', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+    const before = structuredClone(Object.fromEntries(mock.sessionData));
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '7d',
+      signInId: 'other tab',
+    });
+    assert.equal(res.ok && res.state.screen, 'unlocked');
+    assert.deepEqual(Object.fromEntries(mock.sessionData), before);
+  });
+
+  it('a cancel without an ID does nothing', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    const connect = {
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    } as const;
+    for (const signInId of [undefined, ''] as unknown as string[]) {
+      await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect', signInId });
+      assert.equal((await ctrl.handleMessage(connect)).state?.screen, 'syncing');
+      await ctrl.handleMessage({ type: 'sync' });
+      await ctrl.handleMessage({ type: 'lock' });
+      await ctrl.handleMessage({ type: 'cancelSignIn', mode: 'connect', signInId });
+      assert.equal(mock.localData.has('account'), true, 'the account was removed');
+      await ctrl.handleMessage({ type: 'signOut' });
+    }
   });
 });

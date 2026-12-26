@@ -61,6 +61,14 @@ jobs:
             -e SIGNUPS_VERIFY=false \
             -e SHOW_PASSWORD_HINT=false \
             vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          echo "Vaultwarden failed to become ready"
+          docker ps -a || true
+          docker logs vw-qa || true
+          exit 1
       - name: Run independent Chrome QA against real Vaultwarden
         env:
           QA_CONTAINER_NAME: vw-qa
@@ -103,6 +111,14 @@ jobs:
             -e SIGNUPS_VERIFY=false \
             -e SHOW_PASSWORD_HINT=false \
             vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          echo "Vaultwarden failed to become ready"
+          docker ps -a || true
+          docker logs vw-qa || true
+          exit 1
       - name: Run independent Firefox QA against real Vaultwarden
         env:
           QA_CONTAINER_NAME: vw-qa

@@ -1462,6 +1462,7 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await popup.evalJs('document.querySelector(".foot [data-act=sync]").click()');
       await waitForSelector(popup.evalJs, '.note');
       assert(/^The server had a problem.*Your logins still work/.test(await text('.note')), 'wrong note for a server fault');
+      assert(!(await text('.foot')).includes('Up to date'), 'footer says up to date after a failed sync');
       await shot('16-server-problem');
     });
 

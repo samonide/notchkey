@@ -307,6 +307,35 @@ function renderTwoFactor(): string {
 function renderLocked(st: PopupStateSnapshot): string {
   const reasonText = formatLockReason(st.lockReason);
   const badMp = Boolean(ui.error) && ui.errorField === 'mp';
+  const body = st.signOutNote
+    ? `<div class="gform">
+    <p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error || st.signOutNote)}</p>
+    <button class="btn solid wide" type="button" data-act="switchAccount" ${ui.busy ? 'disabled' : ''}>Sign out again</button>
+  </div>`
+    : `<form class="gform" id="uf" novalidate>
+    <div>
+      <label class="lab" for="mp">Master password</label>
+      <div class="box ${badMp ? 'bad' : ''}">
+        <input id="mp" type="${ui.reveal ? 'text' : 'password'}" autocomplete="off" ${badMp ? 'aria-invalid="true" aria-describedby="mpe"' : ''}>
+        ${ib('reveal', ui.reveal ? 'eye-off' : 'eye', ui.reveal ? 'Hide' : 'Show')}
+      </div>
+      ${
+        badMp
+          ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+          : ui.error
+            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+            : st.offline
+              ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
+              : ''
+      }
+    </div>
+    <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Unlocking…' : 'Unlock'}<span class="key">↵</span></button>
+    <div class="stay"><span>Stay unlocked for</span>${staySelect(ui.unlockStay)}</div>
+    <p class="fine" style="margin-top:-10px" id="untl">${esc(stayHintText(ui.unlockStay))}</p>
+    <div style="margin-top:auto" class="fine">
+      <button type="button" class="link" data-act="switchAccount">Use another account or server</button>
+    </div>
+  </form>`;
   return `<section class="plate hue own gate">
     <div class="who">
       ${tile('v', '', { own: true, size: 30, inverted: true })}
@@ -319,30 +348,7 @@ function renderLocked(st: PopupStateSnapshot): string {
     <p class="soft" style="font-size:15px;padding-bottom:12px" id="lock-reason">${esc(reasonText)}</p>
     ${plateEdge('', 400, { own: true })}
   </section>
-  <form class="gform" id="uf" novalidate>
-    <div>
-      <label class="lab" for="mp">Master password</label>
-      <div class="box ${badMp ? 'bad' : ''}">
-        <input id="mp" type="${ui.reveal ? 'text' : 'password'}" autocomplete="off" ${badMp ? 'aria-invalid="true" aria-describedby="mpe"' : ''}>
-        ${ib('reveal', ui.reveal ? 'eye-off' : 'eye', ui.reveal ? 'Hide' : 'Show')}
-      </div>
-      ${
-        badMp
-          ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
-          : ui.error || st.signOutNote
-            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error || st.signOutNote || '')}</p>`
-            : st.offline
-              ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
-              : ''
-      }
-    </div>
-    <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Unlocking…' : 'Unlock'}<span class="key">↵</span></button>
-    <div class="stay"><span>Stay unlocked for</span>${staySelect(ui.unlockStay)}</div>
-    <p class="fine" style="margin-top:-10px" id="untl">${esc(stayHintText(ui.unlockStay))}</p>
-    <div style="margin-top:auto" class="fine">
-      <button type="button" class="link" data-act="switchAccount">${st.signOutNote ? 'Sign out again' : 'Use another account or server'}</button>
-    </div>
-  </form>`;
+  ${body}`;
 }
 
 function renderServerNote(st: PopupStateSnapshot, vaultText: string): string {
@@ -544,7 +550,7 @@ function render(focusSelector?: string | null): void {
     setup: '#srv',
     weak: '[data-act=weakback]',
     '2fa': '#totp',
-    locked: '#mp',
+    locked: st?.signOutNote ? '[data-act=switchAccount]' : '#mp',
     syncing: '.empty .btn',
     unlocked: '',
     settings: '[data-act=back]',
@@ -906,7 +912,7 @@ app.addEventListener('click', (e) => {
 
   if (act === 'armReset') {
     ui.resetArmed = true;
-    render('[data-act=confirmReset]');
+    render('[data-act=cancelReset]');
     return;
   }
 
@@ -1134,8 +1140,8 @@ app.addEventListener('change', (e) => {
 });
 
 window.addEventListener('keydown', (e: KeyboardEvent) => {
-  // A held Enter from the form before must not press "Go back" on arrival.
-  if (e.key === 'Enter' && e.repeat && ui.view === 'weak') {
+  // A held Enter from the form before must not press "Go back" on arrival or confirm a local reset.
+  if (e.key === 'Enter' && e.repeat && (ui.view === 'weak' || (ui.view === 'unreadable' && ui.resetArmed))) {
     e.preventDefault();
     return;
   }

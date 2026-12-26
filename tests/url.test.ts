@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeServerUrl, serverOriginPattern } from '../src/api/url.js';
-import { parseJsonOrNetworkError } from '../src/api/client.js';
+import { fetchPrelogin, parseJsonOrNetworkError } from '../src/api/client.js';
 
 describe('Server URL validation & permission patterns', () => {
   it('accepts HTTPS URLs and strips trailing slash', () => {
@@ -43,5 +43,18 @@ describe('Non-JSON server response handling', () => {
       headers: { 'Content-Type': 'text/html' },
     });
     await assert.rejects(() => parseJsonOrNetworkError(htmlRes), /NetworkError|Unexpected response/i);
+  });
+
+  it('D3: safeFetch turns raw browser fetch errors into plain user message', async () => {
+    const failingFetch: typeof fetch = async () => {
+      throw new TypeError('Failed to fetch');
+    };
+    await assert.rejects(
+      () => fetchPrelogin('https://vault.example.test', 'alice@example.test', failingFetch),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message === 'No answer. Check the address, or your VPN.' &&
+        !err.message.includes('Failed to fetch'),
+    );
   });
 });

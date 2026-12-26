@@ -125,7 +125,12 @@ try {
     await shot('sync-total-4min-timeout-light');
     proxy.reset();
     await page.click('.note button');
-    await waitUntil(async () => { const s = await bgState(); return s && !s.serverNote && !s.syncing; }, 15000, 150);
+    await page.waitForSelector('.foot [data-act=lock]', 15000);
+    await waitUntil(async () => {
+      const dom = await page.eval("({note:!!document.querySelector('.note'),lock:!!document.querySelector('.foot [data-act=lock]')})");
+      const s = await bgState();
+      return dom.lock && !dom.note && s && !s.serverNote && !s.syncing;
+    }, 15000, 150);
     await page.click('.foot [data-act=lock]');
     await page.waitForSelector('#uf', 10000);
     await page.fill('#mp', acct.password);

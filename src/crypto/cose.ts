@@ -32,18 +32,29 @@ const CT_SEALED = 'application/x.bitwarden.cbor-padded';
 const HDR_OBJECT = -80002;
 const HDR_CONTENT = -80001;
 
+const MAX_CBOR_DEPTH = 32;
+const MAX_CBOR_ITEMS = 10_000;
+const MAX_CBOR_BYTES = 2 * 1024 * 1024;
+
 export function cborDecode(bytes: Uint8Array): CborValue {
+  if (bytes.length > MAX_CBOR_BYTES) {
+    throw new Error('CBOR size limit exceeded');
+  }
   let at = 0;
+  let itemCount = 0;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
   const take = (n: number): Uint8Array => {
-    if (n < 0 || at + n > bytes.length) throw new Error('CBOR ends early');
+    if (n < 0 || n > MAX_CBOR_BYTES || at + n > bytes.length) throw new Error('CBOR ends early');
     const slice = bytes.slice(at, at + n);
     at += n;
     return slice;
   };
 
-  const readItem = (): CborValue => {
+  const readItem = (depth: number): CborValue => {
+    if (depth > MAX_CBOR_DEPTH) throw new Error('CBOR nesting depth exceeded');
+    if (++itemCount > MAX_CBOR_ITEMS) throw new Error('CBOR item count exceeded');
+
     const first = take(1)[0]!;
     const major = first >> 5;
     const short = first & 31;
@@ -61,44 +72,51 @@ export function cborDecode(bytes: Uint8Array): CborValue {
       const size = 1 << (short - 24);
       const start = at;
       take(size);
-      n =
-        size === 1
-          ? view.getUint8(start)
-          : size === 2
-            ? view.getUint16(start)
-            : size === 4
-              ? view.getUint32(start)
-              : Number(view.getBigUint64(start));
-      const minForSize = [24, 2 ** 8, 2 ** 16, 2 ** 32][short - 24]!;
-      if (n < minForSize || !Number.isSafeInteger(n)) {
-        throw new Error('Non-minimal or unsafe CBOR integer');
+      if (size === 8) {
+        const big = view.getBigUint64(start);
+        if (big < 0x100000000n || big > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Error('Unsafe CBOR integer precision');
+        }
+        n = Number(big);
+      } else {
+        n =
+          size === 1
+            ? view.getUint8(start)
+            : size === 2
+              ? view.getUint16(start)
+              : view.getUint32(start);
+        const minForSize = [24, 2 ** 8, 2 ** 16][short - 24]!;
+        if (n < minForSize) throw new Error('Non-minimal CBOR integer');
       }
     }
 
     if (major === 0) return n;
-    if (major === 1) return -1 - n;
+    if (major === 1) {
+      if (n > Number.MAX_SAFE_INTEGER - 1) throw new Error('Unsafe CBOR integer precision');
+      return -1 - n;
+    }
     if (major === 2) return take(n);
     if (major === 3) return bytesToUtf8(take(n));
     if (major === 4) {
-      if (n > bytes.length - at) throw new Error('CBOR array exceeds input');
+      if (n > bytes.length - at || n > MAX_CBOR_ITEMS) throw new Error('CBOR array exceeds input');
       const arr: CborValue[] = [];
-      for (let i = 0; i < n; i++) arr.push(readItem());
+      for (let i = 0; i < n; i++) arr.push(readItem(depth + 1));
       return arr;
     }
     if (major === 5) {
-      if (n > bytes.length - at) throw new Error('CBOR map exceeds input');
+      if (n > bytes.length - at || n > MAX_CBOR_ITEMS) throw new Error('CBOR map exceeds input');
       const map = new Map<CborValue, CborValue>();
       for (let i = 0; i < n; i++) {
-        const key = readItem();
+        const key = readItem(depth + 1);
         if (map.has(key)) throw new Error('Duplicate CBOR map key');
-        map.set(key, readItem());
+        map.set(key, readItem(depth + 1));
       }
       return map;
     }
     throw new Error('Unsupported CBOR major type');
   };
 
-  const out = readItem();
+  const out = readItem(0);
   if (at !== bytes.length) throw new Error('CBOR has trailing bytes');
   return out;
 }
@@ -304,6 +322,9 @@ async function openCose(
   }
 
   const parsedKey = parseV2Key(key);
+  if (parsedKey.ops.length > 0 && !parsedKey.ops.includes(4)) {
+    throw new Error('COSE key_ops does not permit decrypt');
+  }
   const header = cborDecode(rawHeader);
   if (!(header instanceof Map)) throw new Error('Malformed COSE protected header');
 
@@ -339,6 +360,9 @@ async function sealCose(
   extraHeaders: [number, CborValue][] = [],
 ): Promise<Uint8Array> {
   const parsedKey = parseV2Key(key);
+  if (parsedKey.ops.length > 0 && !parsedKey.ops.includes(3)) {
+    throw new Error('COSE key_ops does not permit encrypt');
+  }
   const hdrMap = new Map<CborValue, CborValue>([
     [1, parsedKey.alg],
     [3, contentType],
@@ -370,6 +394,17 @@ export async function decryptV2(bytes: Uint8Array, key: Uint8Array): Promise<Uin
   }
   if (contentType === CT_TEXT) return unpadBytes(plain);
   if (contentType === CT_V2_KEY) return padBytes(plain, 65);
+  return plain;
+}
+
+export async function decryptV2LegacyKey(bytes: Uint8Array, key: Uint8Array): Promise<Uint8Array> {
+  const { header, plain } = await openCose(bytes, key);
+  if (header.has(HDR_OBJECT) || header.get(3) !== CT_V1_KEY) {
+    throw new Error('Expected legacy-key content type');
+  }
+  if (plain.length !== 64) {
+    throw new Error('Expected 64-byte legacy cipher key');
+  }
   return plain;
 }
 

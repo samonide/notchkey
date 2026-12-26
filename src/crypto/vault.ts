@@ -1,6 +1,6 @@
 import type { VaultItemSummary } from '../types/vault.js';
 import { base64ToBytes, bytesToUtf8 } from './bytes.js';
-import { decryptV2, isV2Key, openV2Item, type CborValue } from './cose.js';
+import { decryptV2, decryptV2LegacyKey, isV2Key, openV2Item, type CborValue } from './cose.js';
 import { decryptV1, decryptV1String, parseEncString } from './enc-v1.js';
 
 export interface UnwrappedUserKey {
@@ -55,11 +55,13 @@ async function unwrapCipherKey(
   const parsed = parseEncString(encCipherKey);
   if (parsed.type === 7 && parsed.raw) {
     if (userKey.version !== 2) throw new Error('V2 cipher key requires V2 user key');
-    return decryptV2(parsed.raw, userKey.rawKey);
+    return decryptV2LegacyKey(parsed.raw, userKey.rawKey);
   }
   if (parsed.type === 2) {
     if (userKey.version !== 1) throw new Error('V1 wrapped cipher key requires V1 user key');
-    return decryptV1(encCipherKey, userKey.rawKey);
+    const out = await decryptV1(encCipherKey, userKey.rawKey);
+    if (out.length !== 64) throw new Error('Expected 64-byte V1 cipher key');
+    return out;
   }
   throw new Error(`Unsupported cipher key type: ${parsed.type}`);
 }

@@ -2116,24 +2116,27 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await click('lock');
       await waitForSelector(popup.evalJs, '#uf');
       mock.state.delayTokenMs = 3800;
-      mock.state.sessionEnded = true;
-      await submitUnlock(password);
-      await waitForSelector(popup.evalJs, item, 8000);
-      // Now wait for the late 400 to arrive and lock the already-open popup
-      await waitForSelector(popup.evalJs, '#uf', 6000);
-      assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0, 'items left on screen after late lock');
-      const lockReason = await text('#lock-reason');
-      assert(/ended the session/i.test(lockReason), `expected ended-session reason, got: ${lockReason}`);
-      if (browserName === 'chrome') {
-        for (const theme of ['light', 'dark']) {
-          await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
-          await sleep(60);
-          await popup.screenshot(`26-late-lock-${theme}`);
+      mock.state.expired = true;
+      try {
+        await submitUnlock(password);
+        await waitForSelector(popup.evalJs, item, 8000);
+        // Now wait for the late 400 to arrive and lock the already-open popup
+        await waitForSelector(popup.evalJs, '#uf', 6000);
+        assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0, 'items left on screen after late lock');
+        const lockReason = await text('#lock-reason');
+        assert(/ended the session/i.test(lockReason), `expected ended-session reason, got: ${lockReason}`);
+        if (browserName === 'chrome') {
+          for (const theme of ['light', 'dark']) {
+            await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+            await sleep(60);
+            await popup.screenshot(`26-late-lock-${theme}`);
+          }
+          await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
         }
-        await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
+      } finally {
+        mock.state.delayTokenMs = 0;
+        mock.state.expired = false;
       }
-      mock.state.delayTokenMs = 0;
-      mock.state.sessionEnded = false;
     });
   });
 

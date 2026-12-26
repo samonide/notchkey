@@ -821,7 +821,7 @@ const suffix = Date.now();
 
   // Real Vaultwarden 1.38.0 disabled account: fast unlock, >3s held unlock, offline stays shut, re-enable works
   {
-    const ext = createMockExt();
+    const { fakeExt, sessionMap } = makeFakeExt();
     let holdMs = 0;
     let offlineNow = false;
     const recorded = [];
@@ -841,7 +841,7 @@ const suffix = Date.now();
       }
       return res;
     };
-    const ctrl = app.createBackgroundController(ext.api, tapFetch, { fastCheckMs: 100 });
+    const ctrl = app.createBackgroundController(fakeExt, tapFetch, { fastCheckMs: 100 });
     const conn = await ctrl.handleMessage({
       type: 'connect',
       serverUrl: VW_URL,
@@ -863,13 +863,13 @@ const suffix = Date.now();
         !fastRes.ok && /disabled/i.test(fastRes.error),
         `expected disabled error in (a), got: ${JSON.stringify(fastRes)}`,
       );
-      assert(!ext.sessionData.has('userKeyB64'), 'vault opened in (a)');
+      assert(!sessionMap.has('userKeyB64'), 'vault opened in (a)');
 
       // Offline after disabled must stay shut, also after simulated restart
       offlineNow = true;
-      ext.sessionData.clear();
+      sessionMap.clear();
       const offRes = await ctrl.handleMessage(unlock);
-      assert(!offRes.ok && !ext.sessionData.has('userKeyB64'), 'disabled vault opened offline after restart');
+      assert(!offRes.ok && !sessionMap.has('userKeyB64'), 'disabled vault opened offline after restart');
       offlineNow = false;
 
       // Re-enable: unlock works again

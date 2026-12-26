@@ -272,11 +272,14 @@ function makeTestExtCopy() {
   );
   fs.writeFileSync(path.join(tmp, 'qa-probe.js'), 'window.__qaProbeReady = true;\n');
 
-  // Test-only wrapper page for reset-safety in Firefox (BiDi forbids preload scripts on moz-extension://).
-  // Loads the exact unmodified popup.js while returning two simulated getState read failures.
-  fs.writeFileSync(
-    path.join(tmp, 'qa-fail-init.js'),
-    `(() => {
+  // For Firefox reset-safety only (BiDi forbids preload scripts on moz-extension://),
+  // add a hash-gated script in the disposable extCopy/popup.html that activates ONLY on #unreadable.
+  // Regular popup.html tabs (and all other groups) run completely unmodified.
+  if (BROWSER === 'firefox' && GROUP === 'reset-safety') {
+    fs.writeFileSync(
+      path.join(tmp, 'qa-fail-init.js'),
+      `(() => {
+  if (location.hash !== '#unreadable') return;
   const api = globalThis.browser ?? globalThis.chrome;
   if (!api || !api.runtime) return;
   const orig = api.runtime.sendMessage.bind(api.runtime);
@@ -289,12 +292,13 @@ function makeTestExtCopy() {
     return orig(msg);
   };
 })();\n`,
-  );
-  const popupHtml = fs.readFileSync(path.join(tmp, 'popup.html'), 'utf8');
-  fs.writeFileSync(
-    path.join(tmp, 'qa-unreadable.html'),
-    popupHtml.replace('<script type="module"', '<script src="qa-fail-init.js"></script><script type="module"'),
-  );
+    );
+    const popupHtml = fs.readFileSync(path.join(tmp, 'popup.html'), 'utf8');
+    fs.writeFileSync(
+      path.join(tmp, 'popup.html'),
+      popupHtml.replace('<script type="module"', '<script src="qa-fail-init.js"></script><script type="module"'),
+    );
+  }
 
   if (BROWSER === 'firefox') {
     const bgPath = path.join(tmp, 'background.js');
@@ -449,7 +453,8 @@ function wrapFirefoxContext(session, contextId, tabId = null) {
 }
 
 async function openExtraExtensionPage(session, ownerPage, relPath) {
-  const isPopupLike = relPath === 'popup.html' || relPath === 'qa-unreadable.html';
+  const basePath = relPath.split(/[?#]/, 1)[0];
+  const isPopupLike = basePath === 'popup.html';
   if (BROWSER === 'chrome') {
     const p = await openExtraChromePage(session, relPath);
     if (isPopupLike) {
@@ -2554,9 +2559,9 @@ async function run() {
           return p;
         }
         // Firefox BiDi forbids preload scripts on privileged moz-extension:// contexts.
-        // Open qa-unreadable.html (test-only wrapper in extCopy that loads the unmodified popup.js
-        // after injecting two simulated getState read failures).
-        const p = await openExtraExtensionPage(session, ownerPage, 'qa-unreadable.html');
+        // Open popup.html#unreadable (passes isAllowedSender; hash-gated script in extCopy
+        // returns two simulated getState read failures before forwarding normally).
+        const p = await openExtraExtensionPage(session, ownerPage, 'popup.html#unreadable');
         await p.waitForSelector('[data-act=retryInit]', 10000);
         return p;
       };

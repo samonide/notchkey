@@ -895,7 +895,11 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       // R2: check persistent epoch and commit session atomically inside enqueueWrite!
       const committed = await enqueueWrite(async () => {
         const cur = await readLocalAndRecoverRaw(null);
+        // Another tab has it open already. Its lock time, token and sign-in stay as they are.
+        const open = await readSessionRaw();
+        const alreadyOpen = open.userKey && (open.lockAt === null || open.lockAt > Date.now());
         if (
+          alreadyOpen ||
           cur.epoch !== startEpoch ||
           isCancelled(req.signInId) ||
           !cur.account ||
@@ -921,12 +925,9 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
         // A reason left behind does no harm: it only shows while locked, and locking replaces it.
         await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
         await forgetUnsaved();
-        // If another tab has the vault open already, it stays that tab's sign-in.
-        const open = await readSessionRaw();
-        const alreadyOpen = open.userKey && (open.lockAt === null || open.lockAt > Date.now());
         await ext.storage.session.set({
           [SESSION_NOTE]: serverNote,
-          ...(!alreadyOpen && { [SESSION_SIGN_IN]: req.signInId ?? null }),
+          [SESSION_SIGN_IN]: req.signInId ?? null,
         });
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
         return { aborted: false as const, nextEpoch, updatedAccount };

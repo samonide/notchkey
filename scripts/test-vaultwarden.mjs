@@ -818,6 +818,87 @@ const suffix = Date.now();
   } else {
     failures.push('note cleared after sign-in');
   }
+
+  // Real Vaultwarden 1.38.0 disabled account: fast unlock, >3s held unlock, offline stays shut, re-enable works
+  {
+    const { fakeExt, sessionMap } = makeFakeExt();
+    let holdMs = 0;
+    let offlineNow = false;
+    const recorded = [];
+    const tapFetch = async (input, init) => {
+      if (offlineNow) throw new TypeError('Failed to fetch');
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (holdMs > 0 && url.includes('/connect/token')) {
+        await new Promise((r) => setTimeout(r, holdMs));
+      }
+      const res = await fetch(input, init);
+      if (url.includes('/connect/token')) {
+        const clone = res.clone();
+        const text = await clone.text();
+        const kind = body.includes('refresh_token') ? 'refresh' : 'password';
+        recorded.push(`${kind}:${res.status}:${text}`);
+      }
+      return res;
+    };
+    const ctrl = app.createBackgroundController(fakeExt, tapFetch, { fastCheckMs: 100 });
+    const conn = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: VW_URL,
+      email: plain.email,
+      masterPassword: unlock.masterPassword,
+      stayDuration: '4h',
+    });
+    assert(conn.ok, `connect failed: ${JSON.stringify(conn)}`);
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+    recorded.length = 0;
+
+    await adminUser(plain, 'disable');
+    try {
+      // (b) Held server (> fastCheckMs): opens saved vault early, then late invalid_grant locks it
+      holdMs = 500;
+      const heldRes = await ctrl.handleMessage(unlock);
+      assert(heldRes.ok && heldRes.state?.screen === 'unlocked', `expected early open in (b), got: ${JSON.stringify(heldRes)}`);
+      await new Promise((r) => setTimeout(r, 800));
+      const afterHeld = await ctrl.handleMessage({ type: 'getState' });
+      assert(
+        afterHeld.ok && afterHeld.state?.screen === 'locked' && afterHeld.state?.lockReason?.kind === 'session_ended',
+        `expected session_ended after late reply in (b), got: ${JSON.stringify(afterHeld)}`,
+      );
+      assert(afterHeld.state?.offline === false, 'late lock must not claim offline');
+      holdMs = 0;
+
+      // (a) Next unlock with server reachable: password sign-in reports disabled and stays shut
+      const fastRes = await ctrl.handleMessage(unlock);
+      console.log(`  [info] Vaultwarden 1.38.0 disabled replies: ${recorded.join(' | ')}`);
+      assert(
+        !fastRes.ok && /disabled/i.test(fastRes.error),
+        `expected disabled error in (a), got: ${JSON.stringify(fastRes)}`,
+      );
+      assert(!sessionMap.has('userKeyB64'), 'vault opened in (a)');
+
+      // Offline after disabled must stay shut, also after simulated restart
+      offlineNow = true;
+      sessionMap.clear();
+      const offRes = await ctrl.handleMessage(unlock);
+      assert(!offRes.ok && !sessionMap.has('userKeyB64'), 'disabled vault opened offline after restart');
+      offlineNow = false;
+
+      // Re-enable: unlock works again
+      await adminUser(plain, 'enable');
+      const reEnabled = await ctrl.handleMessage(unlock);
+      assert(
+        reEnabled.ok && reEnabled.state?.screen === 'unlocked',
+        `re-enable unlock failed: ${JSON.stringify(reEnabled)}`,
+      );
+      console.log(
+        '  [ok] Vaultwarden 1.38.0: disabled account (held + fast + offline/restart) and unlocks after re-enable',
+      );
+    } finally {
+      await adminUser(plain, 'enable').catch(() => {});
+    }
+  }
   assert(failures.length === 0, `wrong message for: ${failures.join(', ')}`);
 }
 

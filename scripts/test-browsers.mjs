@@ -368,6 +368,7 @@ async function startMockServer() {
     tokenCalls: 0,
     overridePreloginKdf: null,
     hang: null, // URL part whose requests are accepted and never answered
+    delayTokenMs: 0,
     hung: [],
     hold: null, // URL part whose requests wait until the test lets them go
     held: [],
@@ -416,6 +417,9 @@ async function startMockServer() {
     }
     if (state.hold && req.url.includes(state.hold)) {
       await new Promise((go) => state.held.push(go));
+    }
+    if (state.delayTokenMs > 0 && req.url.includes('/connect/token')) {
+      await sleep(state.delayTokenMs);
     }
     if (state.hang && req.url.includes(state.hang)) {
       state.hung.push(req.socket);
@@ -2089,11 +2093,54 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
 
     await check('server never answers: cached vault still opens', async () => {
       await connectAndLock();
-      mock.state.hang = '/';
+      const tFast = Date.now();
       await submitUnlock(password);
-      await waitForSelector(popup.evalJs, item, 20000);
+      await waitForSelector(popup.evalJs, item);
+      console.log(`  [info] ${browserName}: fast server unlock: ${Date.now() - tFast} ms`);
+      await click('lock');
+      await waitForSelector(popup.evalJs, '#uf');
+      mock.state.hang = '/';
+      const tSilent = Date.now();
+      await submitUnlock(password);
+      await waitForSelector(popup.evalJs, item, 10000);
+      const silentMs = Date.now() - tSilent;
+      console.log(`  [info] ${browserName}: silent server unlock: ${silentMs} ms`);
+      assert(silentMs < 8000, `silent server unlock took too long: ${silentMs} ms`);
       const msg = await text('.note');
       assert(/Can’t reach/.test(msg), `expected offline note, got: ${msg}`);
+
+      // Open popup must follow the late answer without reopening:
+      // delay refresh past 3 s, then answer with ended session -> popup switches to Locked with 0 items
+      mock.state.hang = null;
+      for (const s of mock.state.hung.splice(0)) s.destroy();
+      await click('lock');
+      await waitForSelector(popup.evalJs, '#uf');
+      mock.state.delayTokenMs = 3800;
+      mock.state.revokeSession = true;
+      try {
+        await submitUnlock(password);
+        await waitForSelector(popup.evalJs, item, 8000);
+        // Now wait for the late 400 to arrive and lock the already-open popup
+        await waitForSelector(popup.evalJs, '#uf', 6000);
+        assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0, 'items left on screen after late lock');
+        const lockReason = await text('#lock-reason');
+        assert(/ended the session/i.test(lockReason), `expected ended-session reason, got: ${lockReason}`);
+        assert(
+          !(await popup.evalJs(`document.getElementById('app').innerText.includes('Server unreachable')`)),
+          'locked screen must not show Server unreachable after server answered',
+        );
+        if (browserName === 'chrome') {
+          for (const theme of ['light', 'dark']) {
+            await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+            await sleep(60);
+            await popup.screenshot(`26-late-lock-${theme}`);
+          }
+          await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
+        }
+      } finally {
+        mock.state.delayTokenMs = 0;
+        mock.state.revokeSession = false;
+      }
     });
   });
 
@@ -2440,7 +2487,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       await t.open();
       mock.state[flag] = true;
       await t.click('sync');
-      await t.locked(/^Your server ended the session/);
+      await t.locked(flag === 'disabled' ? /^This account is disabled/ : /^Your server ended the session/);
       await t.fill();
       await t.unlock();
       await sleep(2500);
@@ -2458,8 +2505,8 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     assert(!(await t.memory()).key, 'the key is still in memory');
     say(`sign-out on a full disk leaves: ${left || 'nothing'}`);
     if (left) {
-      await t.see('#uf');
-      assert((await t.text('form [role=alert]')) === STILL_HERE, `alert: ${await t.text('form [role=alert]')}`);
+      await t.see('[data-act=switchAccount]');
+      assert((await t.text('[role=alert]')) === STILL_HERE, `alert: ${await t.text('[role=alert]')}`);
       free();
       for (let i = 1; i <= 3 && (await t.disk()); i++) {
         await t.click('switchAccount');
@@ -2492,8 +2539,10 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       };
     }`);
     await t.click('signOut');
-    await t.see('#uf');
-    assert((await t.text('form [role=alert]')) === STILL_HERE, `alert: ${await t.text('form [role=alert]')}`);
+    await t.see('[data-act=switchAccount]');
+    assert((await t.js(`Boolean(document.getElementById('mp'))`)) === false, 'password field still shown');
+    assert((await t.js(`Boolean(document.getElementById('uf'))`)) === false, 'unlock form still shown');
+    assert((await t.text('[role=alert]')) === STILL_HERE, `alert: ${await t.text('[role=alert]')}`);
     assert((await t.text('[data-act=switchAccount]')) === 'Sign out again', 'no way to sign out again');
     await t.shot('24-sign-out-unfinished');
   });
@@ -2507,30 +2556,16 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     await t.shot('20-disk-full-sign-in');
   });
 
-  await check('full disk: unlock says why, and what it takes to work again', async (t) => {
+  await check('full disk: unlock opens from memory with disk note', async (t) => {
     await t.open();
     await t.click('lock');
     await t.see('#uf');
     await t.fill();
     await t.unlock();
-    await t.refused('form [role=alert]', `document.querySelector('${item}')`);
-    assert((await t.text('form [role=alert]')) === NO_ROOM, `alert: ${await t.text('form [role=alert]')}`);
+    await t.see(item);
+    assert((await t.text('.note b')) === NO_ROOM, `note: ${await t.text('.note')}`);
     await t.shot('21-disk-full-unlock');
     free();
-    let opened = 0;
-    for (let i = 1; i <= 3 && !opened; i++) {
-      await t.unlock();
-      await sleep(2500);
-      if (await t.js(`Boolean(document.querySelector('${item}'))`)) opened = i;
-    }
-    say(`room again, no browser restart: ${opened ? `works at try ${opened}` : 'still refused after 3 tries'}`);
-    if (!opened) {
-      await t.restart();
-      await t.see('#uf');
-      await t.unlock();
-      await t.see(item);
-      say('after a browser restart: works');
-    }
   });
 
   await check('full disk: a shorter time counts at once, a longer one does not, and the screen says so', async (t) => {
@@ -2655,6 +2690,16 @@ async function runRecoveryScreenSuite(browserName, launchFn, extCopy) {
     await waitForSelector(popup.evalJs, '[data-act="armReset"]');
     await click('armReset');
     await waitForSelector(popup.evalJs, '[data-act="confirmReset"]');
+    const focusedAct = await popup.evalJs(`document.activeElement?.dataset?.act || ''`);
+    assert(focusedAct === 'cancelReset', `expected focus on cancelReset, got: ${focusedAct}`);
+    await popup.evalJs(
+      `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }))`,
+    );
+    await sleep(60);
+    assert(
+      await popup.evalJs(`Boolean(document.querySelector('[data-act="confirmReset"]'))`),
+      'held Enter must not confirm reset',
+    );
     await shot('25-unreadable-reset');
 
     await click('confirmReset');

@@ -36,7 +36,13 @@ export class AuthError extends Error {
 }
 
 /** The credentials were right, but the server turned this account off. */
-export class AccountDisabledError extends AuthError {}
+export class AccountDisabledError extends AuthError {
+  constructor(message = 'This account is disabled. Contact whoever runs your server.') {
+    super(message);
+  }
+}
+
+const ACCOUNT_DISABLED_RE = /\b(user|account) (has been|is) (disabled|locked)\b/i;
 
 export class ServerError extends Error {
   override readonly name = 'ServerError';
@@ -322,8 +328,8 @@ export async function requestPasswordToken(
     if (/verify your email|email.*not.*verified/i.test(detail)) {
       throw new RefusedError('Verify your email address with your server first, then try again.');
     }
-    if (/\b(user|account) (has been|is) (disabled|locked)/i.test(detail)) {
-      throw new AccountDisabledError('This account is disabled. Contact whoever runs your server.');
+    if (ACCOUNT_DISABLED_RE.test(detail)) {
+      throw new AccountDisabledError();
     }
     if (
       opts.twoFactorCode &&
@@ -390,6 +396,10 @@ export async function refreshAccessToken(
   const data = await parseJsonOrNetworkError(res);
 
   if (res.status === 400 || res.status === 401) {
+    const desc = extractServerErrorText(data);
+    if (ACCOUNT_DISABLED_RE.test(desc)) {
+      throw new AccountDisabledError();
+    }
     throw new SessionEndedError('Server rejected refresh token');
   }
   if (!res.ok) {

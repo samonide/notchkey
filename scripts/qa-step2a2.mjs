@@ -154,7 +154,7 @@ async function fillUntilBrowserRefuses(popup) {
   keepFullTimer ??= setInterval(topUpSmallDisk, 10);
   for (let i = 0, refused = 0; i < 400; i++) {
     topUpSmallDisk();
-    const ok = await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local
+    const ok = await popup.eval(`(globalThis.browser ?? globalThis.chrome).storage.local
       .set({ ['__qaPad' + Date.now()]: 'x'.repeat(700) }).then(() => true, () => false)`).catch(() => false);
     refused = ok ? 0 : refused + 1;
     if (refused === 2) return;
@@ -179,7 +179,7 @@ async function check(id, title, fn, timeoutMs = 120000) {
 }
 
 async function connectAccount(popup, serverUrl, acct) {
-  await popup.evalJs(`(async () => {
+  await popup.eval(`(async () => {
     const setVal = (sel, val) => {
       const el = document.querySelector(sel);
       if (!el) return;
@@ -194,7 +194,7 @@ async function connectAccount(popup, serverUrl, acct) {
     if (btn) btn.click();
   })()`);
   const ok = await waitUntil(async () => {
-    const s = await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => null);
+    const s = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => null);
     return s && s.ok && s.state && s.state.screen === 'unlocked';
   }, 45000, 250);
   expect(ok, 'Account did not reach unlocked state');
@@ -274,20 +274,20 @@ export * from './src/api/client.ts';`,
     await check('s2a2-full-disk-sync', 'Real full disk on sync shows exact message and preserves old cache', async () => {
       return await withFreshBrowser(async ({ popup }) => {
         await connectAccount(popup, VW_URL, acct);
-        const before = await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then(r => ({ syncedAt: r.syncCache?.syncedAt || 0, count: r.syncCache?.ciphers?.length || 0 }))`);
+        const before = await popup.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then(r => ({ syncedAt: r.syncCache?.syncedAt || 0, count: r.syncCache?.ciphers?.length || 0 }))`);
         await fillUntilBrowserRefuses(popup);
-        await popup.evalJs(`document.querySelector('.foot [data-act=sync]')?.click()`);
+        await popup.eval(`document.querySelector('.foot [data-act=sync]')?.click()`);
         const noted = await waitUntil(async () => {
-          const t = await popup.evalJs(`(document.querySelector('.note')?.textContent || '').trim()`);
+          const t = await popup.eval(`(document.querySelector('.note')?.textContent || '').trim()`);
           return t.length > 0;
         }, 15000, 150);
         expect(noted, 'No .note shown after sync on full disk');
-        const noteText = await popup.evalJs(`(document.querySelector('.note')?.textContent || '').replace(/\\s+/g, ' ').trim()`);
+        const noteText = await popup.eval(`(document.querySelector('.note')?.textContent || '').replace(/\\s+/g, ' ').trim()`);
         expect(noteText.includes(NO_ROOM), `Unexpected note text: ${noteText}`);
-        const after = await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then(r => ({ syncedAt: r.syncCache?.syncedAt || 0, count: r.syncCache?.ciphers?.length || 0 }))`);
+        const after = await popup.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then(r => ({ syncedAt: r.syncCache?.syncedAt || 0, count: r.syncCache?.ciphers?.length || 0 }))`);
         expect(after.syncedAt === before.syncedAt && after.count === before.count, `Old cache changed on full disk: before=${JSON.stringify(before)} after=${JSON.stringify(after)}`);
         for (const theme of ['light', 'dark']) {
-          await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+          await popup.eval(`document.documentElement.dataset.theme = '${theme}'`);
           await sleep(200);
           await popup.screenshot(`s2a2-disk-full-sync-${theme}`);
         }
@@ -301,9 +301,9 @@ export * from './src/api/client.ts';`,
       return await withFreshBrowser(async ({ session, popup, profileDir }) => {
         await connectAccount(popup, VW_URL, acct);
         await fillUntilBrowserRefuses(popup);
-        await popup.evalJs(`document.querySelector('[data-act=lock]')?.click()`);
+        await popup.eval(`document.querySelector('[data-act=lock]')?.click()`);
         const locked = await waitUntil(async () => {
-          const s = await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => null);
+          const s = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => null);
           return s && s.ok && s.state && s.state.screen === 'locked';
         }, 15000, 150);
         expect(locked, 'Vault did not lock on full disk');
@@ -318,7 +318,7 @@ export * from './src/api/client.ts';`,
           idleMs: 30000,
         });
         try {
-          const state = await relaunched.popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`);
+          const state = await relaunched.popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`);
           expect(state?.state?.screen === 'locked', `Expected locked after restart, got ${state?.state?.screen}`);
         } finally {
           await relaunched.session.stop().catch(() => {});
@@ -332,13 +332,13 @@ export * from './src/api/client.ts';`,
       return await withFreshBrowser(async ({ popup }) => {
         await connectAccount(popup, VW_URL, acct);
         await fillUntilBrowserRefuses(popup);
-        await popup.evalJs(`document.querySelector('[data-act=settings]')?.click()`);
+        await popup.eval(`document.querySelector('[data-act=settings]')?.click()`);
         await sleep(200);
-        await popup.evalJs(`document.querySelector('[data-act=signout]')?.click()`);
+        await popup.eval(`document.querySelector('[data-act=signout]')?.click()`);
         await sleep(800);
-        const state = await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`);
-        const storageKeys = await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get(null).then(r => Object.keys(r))`);
-        const bodyText = await popup.evalJs(`(document.body?.innerText || '').replace(/\\s+/g, ' ').trim()`);
+        const state = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`);
+        const storageKeys = await popup.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.get(null).then(r => Object.keys(r))`);
+        const bodyText = await popup.eval(`(document.body?.innerText || '').replace(/\\s+/g, ' ').trim()`);
         if (BROWSER === 'chrome') {
           expect(!storageKeys.includes('account') && !storageKeys.includes('syncCache'), `Chrome still has keys after sign-out: ${JSON.stringify(storageKeys)}`);
           return `Chrome removed account/syncCache on full disk (remaining keys: ${storageKeys.length})`;
@@ -356,7 +356,7 @@ export * from './src/api/client.ts';`,
     await check('s2a2-two-tabs-cancel-signin-guard', 'Foreign cancelSignIn for connect and unlock leaves open vault untouched', async () => {
       return await withFreshBrowser(async ({ popup }) => {
         await connectAccount(popup, VW_URL, acct);
-        const res = await popup.evalJs(`(async () => {
+        const res = await popup.eval(`(async () => {
           const api = globalThis.browser ?? globalThis.chrome;
           await api.runtime.sendMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'foreign-connect-id' });
           const afterConnect = await api.runtime.sendMessage({ type: 'getState' });
@@ -377,7 +377,7 @@ export * from './src/api/client.ts';`,
     await check('s2a2-settings-leave-before-reply', 'Leaving Settings right after changing stayDuration/theme keeps new values without jump', async () => {
       return await withFreshBrowser(async ({ popup }) => {
         await connectAccount(popup, VW_URL, acct);
-        const res = await popup.evalJs(`(async () => {
+        const res = await popup.eval(`(async () => {
           document.querySelector('[data-act="settings"]')?.click();
           await new Promise((r) => setTimeout(r, 150));
           const stay = document.querySelector('#stay');

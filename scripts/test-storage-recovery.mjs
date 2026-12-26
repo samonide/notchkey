@@ -742,13 +742,17 @@ async function main() {
             overwriteExtInPlace(upgDirH, distDir);
             return await withBrowser(upgDirH, async ({ popup }) => {
               await popup.waitForSelector('#uf', 15000);
-              await getState(popup);
+              const ver = await popup.eval(`chrome.runtime.getManifest().version`);
+              const st = await getState(popup);
+              const keys = await popup.eval(`chrome.storage.local.get(null).then(o => Object.keys(o).sort())`);
               const files = await listOpfs(popup);
+              const swLen = await popup.eval(`fetch(chrome.runtime.getURL('background.js')).then(r => r.text()).then(t => t.length)`);
+              const hasHealStr = await popup.eval(`fetch(chrome.runtime.getURL('background.js')).then(r => r.text()).then(t => t.includes('nk-clean'))`);
               proxy.setConfig({ offline: true });
               await submitUnlock(popup, aUpg.password);
               const ok = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
-              expect(ok && files.includes('nk-clean'), `healthy upgrade failed: ok=${ok} files=${files}`);
-              return { openedOffline: ok, opfsFiles: files };
+              expect(ok && files.includes('nk-clean'), `healthy upgrade failed: ok=${ok} ver=${ver} swLen=${swLen} hasHeal=${hasHealStr} keys=${keys} files=${files} err=${st?.error}`);
+              return { openedOffline: ok, ver, swLen, hasHealStr, opfsFiles: files };
             }, sharedProfile);
           });
         } finally {
@@ -768,21 +772,25 @@ async function main() {
             }, sharedDmgProfile);
             overwriteExtInPlace(upgDirD, distDir);
             // Upgrade to HEAD: R1 writes storageGen+1 to both local (lost) and OPFS (kept); R2 detects & heals!
-              return await withBrowser(upgDirD, async ({ session, popup }) => {
-                await popup.waitForSelector('#uf', 15000);
-                const r1Files = await listOpfs(popup);
-                await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
-                await restartSession(session);
-                let p = await session.openFreshPopup();
-                await p.waitForSelector('#uf', 15000);
-                const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
-                await restartSession(session);
-                p = await session.openFreshPopup();
-                await p.waitForSelector('#uf', 15000);
-                const st = (await getState(p))?.state;
-                expect(r?.ok === true && st?.theme === 'light', `damaged upgrade did not heal by R2: ok=${r?.ok} theme=${st?.theme} r1Files=${r1Files}`);
-                return { r1Files, r2WriteOk: r.ok, survivedR3Theme: st.theme };
-              }, sharedDmgProfile);
+            return await withBrowser(upgDirD, async ({ session, popup }) => {
+              await popup.waitForSelector('#uf', 15000);
+              const ver = await popup.eval(`chrome.runtime.getManifest().version`);
+              const r1Files = await listOpfs(popup);
+              const r1 = await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+              const r1Keys = await popup.eval(`chrome.storage.local.get(null).then(o => ({ keys: Object.keys(o).sort(), gen: o.storageGen, theme: o.prefs?.theme }))`);
+              const r1Opfs = await listOpfs(popup);
+              await restartSession(session);
+              let p = await session.openFreshPopup();
+              await p.waitForSelector('#uf', 15000);
+              const r2Opfs = await listOpfs(p);
+              const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
+              await restartSession(session);
+              p = await session.openFreshPopup();
+              await p.waitForSelector('#uf', 15000);
+              const st = (await getState(p))?.state;
+              expect(r?.ok === true && st?.theme === 'light', `damaged upgrade did not heal by R2: ver=${ver} r1Ok=${r1?.ok} r1Keys=${JSON.stringify(r1Keys)} r1Opfs=${r1Opfs} r2Opfs=${r2Opfs} r2Ok=${r?.ok} theme=${st?.theme}`);
+              return { ver, r1Files, r1Opfs, r2Opfs, r2WriteOk: r.ok, survivedR3Theme: st.theme };
+            }, sharedDmgProfile);
           });
         } finally {
           try { fs.rmSync(sharedDmgProfile, { recursive: true, force: true }); } catch {}

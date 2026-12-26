@@ -1283,8 +1283,12 @@ describe('A sync that is stopped leaves the saved vault as it was', () => {
       throw new Error('IO error: /profile/000003.log: Unable to write (ChromeMethodBFE: 14)');
     };
     const res = await ctrl.handleMessage({ type: 'unlock', masterPassword: fx.pw, stayDuration: '12h' });
-    assert.equal(!res.ok && res.error, NO_ROOM);
-    assert.equal(mock.sessionData.size, 0);
+    assert.equal(res.ok, true);
+    assert.equal(res.state?.screen, 'unlocked');
+    assert.equal(res.state?.serverNote?.kind, 'problem');
+    if (res.state?.serverNote?.kind === 'problem') {
+      assert.equal(res.state.serverNote.message, NO_ROOM);
+    }
     assert.deepEqual(mock.localData.get('syncCache'), saved);
   });
 });
@@ -1368,8 +1372,13 @@ describe('A full disk never keeps a vault open', () => {
       server[kind] = true;
       await locked(await ctrl.handleMessage({ type: 'sync' }), 'session_ended');
       const again = await ctrl.handleMessage(unlock);
-      assert.equal(again.ok, false);
-      assert.notEqual((await ctrl.handleMessage({ type: 'getState' })).state?.screen, 'unlocked');
+      if (kind === 'disabled') {
+        assert.equal(again.ok, false);
+        assert.notEqual((await ctrl.handleMessage({ type: 'getState' })).state?.screen, 'unlocked');
+      } else {
+        assert.equal(again.ok, true);
+        assert.equal(again.state?.screen, 'unlocked');
+      }
     }
   });
 

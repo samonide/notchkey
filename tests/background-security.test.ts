@@ -810,3 +810,97 @@ describe('R6: weaker password protection at first setup', () => {
     if (!resHard.ok) assert.notEqual(resHard.errorCode, 'weak_kdf');
   });
 });
+
+describe('R9 & R10: true error classification during unlock (never falsely offline)', () => {
+  it('R9: server key failing unwrap check during changed-password unlock is refused without saying offline', async () => {
+    const fx = await makeFixture();
+    let returnBadKey = false;
+    const fetchImpl = makeServerFetch(fx, {
+      onToken: () =>
+        new Response(
+          JSON.stringify({
+            access_token: 'acc-1',
+            refresh_token: 'tok-1',
+            Key: returnBadKey
+              ? '2.AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAA==|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+              : fx.wrappedUserKey,
+          }),
+          { headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, fetchImpl);
+    const conn = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(conn.ok, true);
+    await ctrl.handleMessage({ type: 'lock' });
+
+    returnBadKey = true;
+    const res = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: 'Different-New-Password!',
+      stayDuration: '12h',
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(/offline/i.test(res.error), false, `R9 must not say offline: ${res.error}`);
+      assert.match(res.error, /key|verif/i);
+    }
+  });
+
+  it('R10: 429 and 500 on unlock return true rate-limit/server messages, never offline or wrong password', async () => {
+    const fx = await makeFixture();
+    let mode: 'ok' | '429' | '500' = 'ok';
+    const fetchImpl = makeServerFetch(fx, {
+      onToken: () => {
+        if (mode === '429') return new Response('Too Many Requests', { status: 429 });
+        if (mode === '500') return new Response('Internal Server Error', { status: 500 });
+        return new Response(
+          JSON.stringify({ access_token: 'acc-1', refresh_token: 'tok-1', Key: fx.wrappedUserKey }),
+          { headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, fetchImpl);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'lock' });
+
+    mode = '429';
+    const res429 = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: 'Typo-Password!',
+      stayDuration: '12h',
+    });
+    assert.equal(res429.ok, false);
+    if (!res429.ok) {
+      assert.match(res429.error, /too many tries/i);
+      assert.equal(/offline|wrong/i.test(res429.error), false);
+    }
+
+    mode = '500';
+    const res500 = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: 'Typo-Password!',
+      stayDuration: '12h',
+    });
+    assert.equal(res500.ok, false);
+    if (!res500.ok) {
+      assert.match(res500.error, /server had a problem/i);
+      assert.equal(/offline|wrong/i.test(res500.error), false);
+    }
+  });
+});

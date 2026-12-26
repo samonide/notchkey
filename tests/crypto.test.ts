@@ -22,13 +22,14 @@ import {
   wrapV1KeyWithV2,
   openV2Item,
   sealV2Item,
+  type CborValue,
 } from '../src/crypto/cose.js';
 import {
   unwrapUserKey,
   decryptVaultItems,
   type RawCipher,
 } from '../src/crypto/vault.js';
-import { hexToBytes, bytesToHex, bytesToBase64, utf8ToBytes } from '../src/crypto/bytes.js';
+import { hexToBytes, bytesToHex, bytesToBase64, utf8ToBytes, toArrayBuffer } from '../src/crypto/bytes.js';
 
 describe('KDF known-answer vectors', () => {
   it('PBKDF2-SHA256 matches RFC/standard known-answer vectors', async () => {
@@ -86,7 +87,7 @@ describe('KDF known-answer vectors', () => {
     // Verify against WebCrypto HMAC-SHA256(mk, "enc" || 0x01) and HMAC-SHA256(mk, "mac" || 0x01)
     const hmacKey = await crypto.subtle.importKey(
       'raw',
-      mk,
+      toArrayBuffer(mk),
       { name: 'HMAC', hash: 'SHA-256' },
       false,
       ['sign'],
@@ -174,7 +175,9 @@ describe('V2 CBOR / COSE / XAES-256-GCM known-answer vectors', () => {
     const nonce = utf8ToBytes('ABCDEFGHIJKLMNOPQRSTUVWX');
     const pt = utf8ToBytes('XAES-256-GCM');
     const [aesKey, iv] = await xaesDerive(key, nonce, 'encrypt');
-    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, pt));
+    const ct = new Uint8Array(
+      await crypto.subtle.encrypt({ name: 'AES-GCM', iv: toArrayBuffer(iv) }, aesKey, toArrayBuffer(pt)),
+    );
     assert.equal(
       bytesToHex(ct),
       'ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271',
@@ -182,7 +185,7 @@ describe('V2 CBOR / COSE / XAES-256-GCM known-answer vectors', () => {
   });
 
   it('roundtrips CBOR and rejects duplicate map keys or trailing bytes', () => {
-    const m = new Map<unknown, unknown>([
+    const m = new Map<CborValue, CborValue>([
       [1, 4],
       [2, new Uint8Array([1, 2, 3])],
       [-70010, 'xaes'],
@@ -209,7 +212,7 @@ describe('V2 CBOR / COSE / XAES-256-GCM known-answer vectors', () => {
     const kid = new Uint8Array(16).fill(0x11);
     const rawKey = new Uint8Array(32).fill(0x22);
     const rawCoseKey = cborEncode(
-      new Map<number, unknown>([
+      new Map<CborValue, CborValue>([
         [1, 4],
         [2, kid],
         [3, -70010],
@@ -239,11 +242,11 @@ describe('V2 CBOR / COSE / XAES-256-GCM known-answer vectors', () => {
     await assert.rejects(() => decryptV2(tampered, v2UserKey));
 
     // Seal & open V2 item
-    const content = new Map<string, unknown>([
+    const content = new Map<CborValue, CborValue>([
       ['name', 'Example Bank'],
       [
         'typeData',
-        new Map<string, unknown>([
+        new Map<CborValue, CborValue>([
           ['type', 'login'],
           ['username', 'alice@example.test'],
           ['password', 'sup3r-s3cr3t'],
@@ -271,7 +274,7 @@ describe('Vault decryption & per-item corruption isolation', () => {
     const kid = new Uint8Array(16).fill(0x7a);
     const rawKey = new Uint8Array(32).fill(0x3b);
     const rawCoseKey = cborEncode(
-      new Map<number, unknown>([
+      new Map<CborValue, CborValue>([
         [1, 4],
         [2, kid],
         [3, -70010],
@@ -293,15 +296,15 @@ describe('Vault decryption & per-item corruption isolation', () => {
     const cipherKey = new Uint8Array(64).fill(0x44);
     const wrappedCipherKey = '7.' + bytesToBase64(await wrapV1KeyWithV2(cipherKey, v2UserKey));
     const { envelope, key: cek } = await sealV2Item(
-      new Map<string, unknown>([
+      new Map<CborValue, CborValue>([
         ['name', 'GitHub'],
         [
           'typeData',
-          new Map<string, unknown>([
+          new Map<CborValue, CborValue>([
             ['type', 'login'],
             ['username', 'dev@example.test'],
             ['password', 'gh-pass'],
-            ['uris', [new Map<string, unknown>([['uri', 'https://github.com']])]],
+            ['uris', [new Map<CborValue, CborValue>([['uri', 'https://github.com']])]],
           ]),
         ],
       ]),

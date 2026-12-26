@@ -24,6 +24,8 @@ export interface PopupStateSnapshot {
   syncedAt: number | null;
   offline: boolean;
   serverNote?: ServerNote | null;
+  /** Unlocked with nothing left to sync with, until the master password is entered again. */
+  needsSignIn?: boolean;
   syncing: boolean;
   keyRotationWarning?: boolean;
   theme: ThemeMode | null;

@@ -332,6 +332,7 @@ async function startMockServer() {
     overridePreloginKdf: null,
     hang: null, // URL part whose requests are accepted and never answered
     hung: [],
+    syncStatus: 0, // answer sync with this HTTP error
     refuse: null, // server text that refuses a correct password
     dripSyncMs: 0, // send the sync reply in 10 pieces over this time
   };
@@ -474,6 +475,7 @@ async function startMockServer() {
     }
 
     if (req.url === '/api/sync' && req.method === 'GET') {
+      if (state.syncStatus) return json(state.syncStatus, {});
       if (state.syncDelayMs > 0) await sleep(state.syncDelayMs);
       if (state.revokeSession) {
         return json(401, vwError('Unauthorized'));
@@ -591,7 +593,7 @@ async function launchChrome(extDir, userDataDir) {
   );
 
   let wsUrl = '';
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + 45000; // cloud runners can be slow to start it
   let stderrBuf = '';
   proc.stderr.on('data', (d) => {
     stderrBuf += d.toString();
@@ -677,7 +679,14 @@ async function launchChrome(extDir, userDataDir) {
       if (len > 20) break;
       await sleep(50);
     }
-    return { targetId, sessionId, evalJs, screenshot, close };
+    // A real key press, so it only works if the right button has focus
+    const pressEnter = async () => {
+      await cdp.send('Page.bringToFront', {}, sessionId);
+      const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', ...key }, sessionId);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, sessionId);
+    };
+    return { targetId, sessionId, evalJs, screenshot, close, pressEnter };
   }
 
   async function stopServiceWorker() {
@@ -774,7 +783,7 @@ async function launchFirefox(extDir, profileDir, { idleMs = 1000 } = {}) {
     const m = stderrBuf.match(/WebDriver BiDi listening on (ws:\/\/[^\s]+)/);
     if (m) wsUrl = m[1];
   });
-  const deadline = Date.now() + 20000;
+  const deadline = Date.now() + 45000;
   while (!wsUrl && Date.now() < deadline) await sleep(100);
   if (!wsUrl) {
     proc.kill('SIGKILL');
@@ -830,7 +839,23 @@ async function launchFirefox(extDir, profileDir, { idleMs = 1000 } = {}) {
       if (len > 20) break;
       await sleep(50);
     }
-    return { context, evalJs, screenshot: async () => {}, close };
+    const pressEnter = async () => {
+      await bidi.send('browsingContext.activate', { context });
+      await bidi.send('input.performActions', {
+        context,
+        actions: [
+          {
+            type: 'key',
+            id: 'keyboard',
+            actions: [
+              { type: 'keyDown', value: '\uE007' },
+              { type: 'keyUp', value: '\uE007' },
+            ],
+          },
+        ],
+      });
+    };
+    return { context, evalJs, screenshot: async () => {}, close, pressEnter };
   }
 
   async function stopServiceWorker() {
@@ -1237,6 +1262,7 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
   const release = () => {
     mock.state.hang = null;
     mock.state.refuse = null;
+    mock.state.syncStatus = 0;
     mock.state.revokeSession = false;
     mock.state.offline = false;
     mock.state.dripSyncMs = 0;
@@ -1271,6 +1297,40 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await sleep(250);
       await popup.screenshot(`${name}-${theme}`);
     }
+  };
+  // What the form shows after a failed try. `red` means the field itself is marked as wrong.
+  const formState = async (field) =>
+    JSON.parse(
+      await popup.evalJs(`JSON.stringify({
+        busy: document.querySelector('form [type=submit]')?.disabled,
+        alert: document.querySelector('form [role=alert]')?.textContent || '',
+        red: Boolean(document.querySelector('form .box.bad, form .hint.bad, form [aria-invalid]')),
+        value: document.getElementById('${field}')?.value,
+      })`),
+    );
+  const waitAlert = (pattern) =>
+    waitUntil(async () => pattern.test(await text('form [role=alert]')), `alert ${pattern}`);
+  const waitUntil = async (fn, what, timeoutMs = 8000) => {
+    for (const end = Date.now() + timeoutMs; Date.now() < end; ) {
+      if (await fn()) return;
+      await sleep(60);
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  };
+  // The server ends the session, and the extension finds out while unlocking
+  const endSession = async () => {
+    mock.state.revokeSession = true;
+    await submitUnlock(password);
+    await waitUntil(async () => /server ended/i.test(await text('#lock-reason')), 'session end');
+    mock.state.revokeSession = false;
+  };
+  const failedFirstSync = async (heading, body) => {
+    await waitForSelector(popup.evalJs, '.empty', 30000);
+    const h = await text('.empty h2');
+    const p = await text('.empty p');
+    assert(h === heading && body.test(p), `wrong text: ${h} / ${p}`);
+    const focused = await popup.evalJs(`document.activeElement?.matches('.empty [data-act=sync]') || false`);
+    assert(focused, 'Try again does not have focus');
   };
   const check = async (name, fn) => {
     try {
@@ -1323,18 +1383,98 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await inst.stopServiceWorker();
       await sleep(1500);
       console.log(`  [info] ${browserName}: message to a stopped background ${await popup.evalJs('globalThis.__raw')}`);
-      const ui = await popup.evalJs(`JSON.stringify({
-        locked: Boolean(document.getElementById('uf')),
-        busy: document.querySelector('#uf [type=submit]')?.disabled,
-        error: document.getElementById('mpe')?.textContent || '',
-      })`);
-      const { locked, busy, error } = JSON.parse(ui);
-      assert(locked && busy === false, `popup stuck: ${ui}`);
-      assert(error === 'That was interrupted before it finished. Try again.', `wrong text: ${ui}`);
+      const ui = await formState('mp');
+      assert(Boolean(await text('#lock-reason')) && ui.busy === false, `popup stuck: ${JSON.stringify(ui)}`);
+      assert(ui.alert === 'Unlocking was interrupted. Try again.', `wrong text: ${ui.alert}`);
+      assert(!ui.red, 'the password field is blamed for an interruption');
+      assert(ui.value === 'Changed-Elsewhere!', 'the password was not kept in the field');
+      const stored = await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        const state = await api.runtime.sendMessage({ type: 'getState' });
+        return JSON.stringify([await api.storage.local.get(null), await api.storage.session.get(null), state]);
+      })()`);
+      assert(!stored.includes('Changed-Elsewhere!'), 'the kept password left the input field');
       await shot('09-interrupted');
       release();
+      await popup.evalJs(`document.getElementById('uf').requestSubmit()`);
+      await waitForSelector(popup.evalJs, '#mpe');
+      const wrong = await formState('mp');
+      assert(wrong.red && wrong.value === '', `a wrong password must be red and cleared: red ${wrong.red}`);
       await submitUnlock(password);
       await waitForSelector(popup.evalJs, item);
+      await popup.evalJs('document.querySelector("[data-act=lock]").click()');
+      await waitForSelector(popup.evalJs, '#uf');
+      assert((await formState('mp')).value === '', 'the password is still there after unlock and lock');
+    });
+
+    await check('a kept password is gone after closing the popup and after switching account', async () => {
+      await connectAndLock();
+      const interrupt = async () => {
+        mock.state.hang = '/prelogin';
+        await submitUnlock('Changed-Elsewhere!');
+        await waitHung();
+        await inst.stopServiceWorker();
+        await waitAlert(/interrupted/);
+        assert((await formState('mp')).value === 'Changed-Elsewhere!', 'the password was not kept');
+        release();
+      };
+      await interrupt();
+      await popup.close();
+      popup = await inst.openPopup();
+      await waitForSelector(popup.evalJs, '#uf');
+      assert((await formState('mp')).value === '', 'the password survived closing the popup');
+      await interrupt();
+      await popup.evalJs('document.querySelector("[data-act=switchAccount]").click()');
+      await waitForSelector(popup.evalJs, '#sf');
+      assert((await formState('mp')).value === '', 'the password survived switching account');
+    });
+
+    await check('background stops during the first sync: says interrupted, Enter tries again', async () => {
+      mock.state.hang = '/api/sync';
+      await submitSetup();
+      await waitHung();
+      await inst.stopServiceWorker();
+      await failedFirstSync('Download interrupted', /^Your vault didn’t finish downloading from 127\.0\.0\.1:\d+\.$/);
+      await shot('11c-first-sync-interrupted');
+      release();
+      await popup.pressEnter();
+      await waitForSelector(popup.evalJs, item);
+    });
+
+    await check('server fault during the first sync: says so, Enter tries again', async () => {
+      mock.state.syncStatus = 503;
+      await submitSetup();
+      await failedFirstSync('Couldn’t get your vault', /^The server had a problem\. Try again in a moment\.$/);
+      await shot('11b-first-sync-problem');
+      mock.state.syncStatus = 0;
+      await popup.pressEnter();
+      await waitForSelector(popup.evalJs, item);
+      mock.state.syncStatus = 503;
+      await popup.evalJs('document.querySelector(".foot [data-act=sync]").click()');
+      await waitForSelector(popup.evalJs, '.note');
+      assert(/^The server had a problem.*Your logins still work/.test(await text('.note')), 'wrong note for a server fault');
+      await shot('16-server-problem');
+    });
+
+    await check('two-step screen: only a wrong code is red', async () => {
+      await popup.evalJs(`
+        document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+        document.getElementById('em').value = 'v2user@example.test';
+        document.getElementById('mp').value = 'Correct-V2-Password!';
+        document.getElementById('sf').requestSubmit();
+      `);
+      await waitForSelector(popup.evalJs, '#tf');
+      const submitCode = (code) =>
+        popup.evalJs(`document.getElementById('totp').value = '${code}'; document.getElementById('tf').requestSubmit();`);
+      mock.state.offline = true;
+      await submitCode('123456');
+      await waitAlert(/No answer/);
+      assert(!(await formState('totp')).red, 'the code is blamed for a network error');
+      await shot('15-two-step-no-answer');
+      mock.state.offline = false;
+      await submitCode('000000');
+      await waitAlert(/That code did not work/);
+      assert((await formState('totp')).red, 'a wrong code must be red');
     });
 
     await check('background stops after the vault opened: popup shows the open vault', async () => {
@@ -1377,7 +1517,12 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
         assert(pattern.test(msg), `${when}: wrong note: ${msg}`);
       };
       await has('after unlock');
-      await popup.evalJs('document.querySelector(".foot [data-act=sync]").click()');
+      // After a refusal the button is hidden, so ask the background directly
+      await popup.evalJs(`(async () => {
+        const button = document.querySelector('.foot [data-act=sync]');
+        if (button) return button.click();
+        await (globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'sync' });
+      })()`);
       await sleep(400);
       await has('after Sync now');
       await popup.close();
@@ -1388,14 +1533,23 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
 
     await check('server refuses the sign-in: cached vault opens and the note says why', async () => {
       await connectAndLock();
-      mock.state.revokeSession = true;
-      await submitUnlock(password);
-      for (let i = 0; i < 100 && !/server ended/i.test(await text('#lock-reason')); i++) await sleep(50);
-      mock.state.revokeSession = false;
+      await endSession();
       mock.state.refuse = 'SSO sign-in is required';
       await submitUnlock(password);
       await noteStays(/^The server refused the sign-in.*only allows single sign-on.*Your logins still work/);
       await shot('12-refused');
+      assert(!(await popup.evalJs('Boolean(document.querySelector(".foot [data-act=sync]"))')), 'a sync button that cannot work is shown');
+      // A refusal can last for days, so an old sync shows its date
+      await popup.evalJs(`(async () => {
+        const { local } = (globalThis.browser ?? globalThis.chrome).storage;
+        const { syncCache } = await local.get('syncCache');
+        await local.set({ syncCache: { ...syncCache, syncedAt: new Date(2026, 11, 3, 9, 42).getTime() } });
+      })()`);
+      await popup.close();
+      popup = await inst.openPopup();
+      await waitForSelector(popup.evalJs, '.note');
+      assert(/Last synced 3 Dec, 09:42\./.test(await text('.note')), `no date: ${await text('.note')}`);
+      await shot('12b-refused-with-date');
       release();
       await popup.evalJs('document.querySelector(".note [data-act=lock]").click()');
       await waitForSelector(popup.evalJs, '#uf');
@@ -1403,6 +1557,41 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await waitForSelector(popup.evalJs, item);
       const left = await text('.note');
       assert(left === '', `note stayed after a good sign-in: ${left}`);
+    });
+
+    await check('ended session and server down: Sign in again, and the cached vault keeps opening', async () => {
+      await connectAndLock();
+      await endSession();
+      mock.state.offline = true;
+      const opensWithSignIn = async () => {
+        await submitUnlock(password);
+        await waitForSelector(popup.evalJs, '.note [data-act=lock]');
+        await waitForSelector(popup.evalJs, item);
+        assert(/^Can’t reach.*Sign in again$/.test(await text('.note')), `wrong note: ${await text('.note')}`);
+        assert(!(await popup.evalJs('Boolean(document.querySelector("[data-act=sync]"))')), 'a sync button that cannot work is shown');
+      };
+      await opensWithSignIn();
+      await shot('13-ended-session-offline');
+      await popup.evalJs('document.querySelector(".note [data-act=lock]").click()');
+      await waitForSelector(popup.evalJs, '#uf');
+      await opensWithSignIn();
+      mock.state.offline = false;
+      await popup.evalJs('document.querySelector(".note [data-act=lock]").click()');
+      await waitForSelector(popup.evalJs, '#uf');
+      await submitUnlock(password);
+      await waitForSelector(popup.evalJs, '.foot [data-act=sync]');
+      assert((await text('.note')) === '', 'note stayed after signing in again');
+    });
+
+    await check('disabled account: stays locked with a plain message', async () => {
+      await connectAndLock();
+      await endSession();
+      mock.state.refuse = 'This user has been disabled';
+      await submitUnlock(password);
+      await waitAlert(/^This account is disabled\. Contact whoever runs your server\.$/);
+      const ui = await formState('mp');
+      assert(!ui.red, 'the password field is blamed for a disabled account');
+      await shot('14-disabled');
     });
 
     await check('server unreachable: the note says so and stays', async () => {
@@ -1420,19 +1609,20 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await submitSetup();
       await waitForSelector(popup.evalJs, '#srve', 20000);
       const msg = await text('#srve');
-      assert(msg === 'The server didn’t answer in time. Check the address, or your VPN.', `wrong text: ${msg}`);
+      assert(msg === 'No answer in time. Check the address, or your VPN.', `wrong text: ${msg}`);
       await shot('10-no-answer');
     });
 
-    await check('server never answers the first sync: clear message, then Try again works', async () => {
+    await check('server never answers the first sync: clear message, then Enter tries again', async () => {
       mock.state.hang = '/api/sync';
       await submitSetup();
-      await waitForSelector(popup.evalJs, '.note', 30000);
-      const msg = await text('.note');
-      assert(msg.includes('Your vault hasn’t been downloaded yet.'), `wrong text: ${msg}`);
+      await failedFirstSync(
+        'Can’t reach your server',
+        /^You’re signed in, but 127\.0\.0\.1:\d+ stopped answering before your vault arrived\. Check your connection, or your VPN\.$/,
+      );
       await shot('11-first-sync-failed');
       release();
-      await popup.evalJs('document.querySelector(".note [data-act=sync]").click()');
+      await popup.pressEnter();
       await waitForSelector(popup.evalJs, item);
     });
 

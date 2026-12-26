@@ -918,6 +918,23 @@ async function run() {
               const api = globalThis.browser ?? globalThis.chrome;
               const orig = api.runtime.sendMessage.bind(api.runtime);
               window.__qaUnlockReplies = [];
+              window.__qaKeyEverSeen = false;
+              window.__qaKeyEvents = [];
+              api.storage.onChanged.addListener((changes, area) => {
+                if (area === 'session' && changes.userKeyB64 && changes.userKeyB64.newValue) {
+                  window.__qaKeyEverSeen = true;
+                  window.__qaKeyEvents.push({ src: 'onChanged', at: Date.now() });
+                }
+              });
+              window.__qaKeyPoll = setInterval(async () => {
+                try {
+                  const s = await api.storage.session.get('userKeyB64');
+                  if (s && s.userKeyB64) {
+                    window.__qaKeyEverSeen = true;
+                    window.__qaKeyEvents.push({ src: 'poll', at: Date.now() });
+                  }
+                } catch {}
+              }, 15);
               api.runtime.sendMessage = function(msg) {
                 const p = orig(msg);
                 if (msg && msg.type === 'unlock') {
@@ -973,12 +990,18 @@ async function run() {
               } catch (e) { secondTry = String(e); }
               throw new Error(`Expected disabled message on 1st unlock after restart; reqsBefore=${JSON.stringify(reqsBefore)} reqsAfter=${JSON.stringify(reqsAfter)} directCheck=${JSON.stringify(directCheck)} secondTry=${secondTry} pre=${JSON.stringify(preSubmit)} diag=${JSON.stringify(diag)} errs=${JSON.stringify(restarted.session.errors.slice(-5))}`);
             }
+            const keyWatch = await restarted.popup.eval(`(() => {
+              clearInterval(window.__qaKeyPoll);
+              return { everSeen: Boolean(window.__qaKeyEverSeen), events: window.__qaKeyEvents || [], replies: window.__qaUnlockReplies || [] };
+            })()`);
             const sessRestart = await getSession(restarted.popup, ['userKeyB64']);
             expect(!sessRestart.userKeyB64, 'Session key appeared after disabled unlock post-restart');
+            expect(!keyWatch.everSeen, `Vault briefly opened during disabled unlock! keyEvents=${JSON.stringify(keyWatch.events)}`);
+            expect(keyWatch.replies.length === 1 && keyWatch.replies[0].error === DISABLED_TEXT, `Expected disabled on 1st try, got ${JSON.stringify(keyWatch.replies)}`);
           } finally {
             await restarted.session.stop().catch(() => {});
           }
-          return 'locked on full disk, refused unlock with disabled message, stayed shut after restart';
+          return 'locked on full disk, disabled message on FIRST right password after restart, session key never seen (0 transient writes)';
         });
       }, 180000);
 
@@ -1290,9 +1313,10 @@ async function run() {
         });
       }, 180000);
 
-      // Check 6: Firefox unfinished sign-out + restart with disk STILL full, then free space and sign out
+      // Check 6 (C): Firefox unfinished sign-out, 0-byte restart (never blank, light/dark shots, free w/o & w/ restart, Reset if still broken, sign in)
       if (BROWSER === 'firefox') {
-        await check('c6-ff-signout-restart-full-disk', 'Firefox: unfinished sign-out, restart with disk STILL full (observe), then free & sign out', async () => {
+        await check('c6-ff-signout-restart-full-disk', 'Firefox: unfinished sign-out, 0-byte restart (never blank, unreadable screen, recovery/Reset, sign in)', async () => {
+          const UNREADABLE = 'notchkey can’t read its saved data';
           const profileDir = fs.mkdtempSync(path.join(SMALL_DISK, 'nk-rest-ff-c6-'));
           let session = null;
           let restarted = null;
@@ -1317,20 +1341,94 @@ async function run() {
             const beforeRestartKeys = Object.keys(await getLocal(popup));
             const beforeRestartText = await bodyText(popup);
             const beforeRestartState = (await getState(popup))?.state?.screen;
-            process.stdout.write(`[INFO] c6 beforeRestart: screen=${beforeRestartState} keys=${JSON.stringify(beforeRestartKeys)} hasStillHere=${beforeRestartText.includes(STILL_HERE)} text="${beforeRestartText.slice(0, 200)}"\n`);
+            const beforeRestartReason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+            process.stdout.write(`[INFO] c6 beforeRestart: screen=${beforeRestartState} lockReason="${beforeRestartReason}" keys=${JSON.stringify(beforeRestartKeys)} hasStillHere=${beforeRestartText.includes(STILL_HERE)}\n`);
             await shot(popup, 'c6-before-restart');
 
-            // Stop Firefox while keeping SMALL_DISK STILL FULL (do not call freeSmallDisk).
+            // Stop Firefox while keeping SMALL_DISK at 0 bytes free
             await session.stop();
             session = null;
             await sleep(500);
             topUpSmallDisk();
 
-            let restartNote = '';
-            let openedOldVault = 'n/a';
-            let afterRestartKeys = [];
-            let afterRestartText = '';
-            try {
+            const listStorageDiffFiles = () => {
+              try {
+                const stDir = path.join(profileDir, 'storage');
+                if (!fs.existsSync(stDir)) return ['missing'];
+                return fs.readdirSync(stDir, { recursive: true })
+                  .map(String)
+                  .filter((f) => /metadata|sqlite|wal|ls-archive/i.test(f))
+                  .slice(0, 20);
+              } catch { return ['err']; }
+            };
+
+            // Restart STILL FULL (0 bytes free)
+            restarted = await launchBrowserSession('firefox', {
+              extDir: extCopy,
+              profileDir,
+              screenshotDir: SHOTS_DIR,
+              secrets,
+              idleMs: 30000,
+            });
+            let rp = restarted.popup;
+            const fullText = await bodyText(rp);
+            const fullProbe = await rp.eval(`(async () => {
+              const api = globalThis.browser ?? globalThis.chrome;
+              let getErr = '';
+              try { await api.storage.local.get(null); } catch (e) { getErr = String(e?.message || e); }
+              return { getErr, appLen: (document.getElementById('app')?.innerHTML || '').length, hasRetry: Boolean(document.querySelector('[data-act=retryInit]')) };
+            })()`);
+            const fullFiles = listStorageDiffFiles();
+            process.stdout.write(`[INFO] c6 restartFullDisk: appLen=${fullProbe.appLen} getErr=${JSON.stringify(fullProbe.getErr)} hasRetry=${fullProbe.hasRetry} text="${fullText.slice(0, 180)}" storageFiles=${JSON.stringify(fullFiles)}\n`);
+
+            expect(fullProbe.appLen > 20, 'Popup was blank after 0-byte restart!');
+            const sawUnreadable = fullText.includes(UNREADABLE);
+            if (sawUnreadable) {
+              expect(fullProbe.hasRetry, 'Unreadable screen missing Try again button');
+              // Screenshots in light and dark on the unreadable screen
+              for (const theme of ['light', 'dark']) {
+                await rp.eval(`document.documentElement.dataset.theme = '${theme}'`);
+                await sleep(150);
+                await shot(rp, `c6-unreadable-full-${theme}`);
+              }
+              // Click Try again while still full so Reset option appears
+              await rp.click('[data-act=retryInit]');
+              await waitUntil(async () => await rp.eval(`Boolean(document.querySelector('[data-act=armReset]'))`), 10000, 150);
+              for (const theme of ['light', 'dark']) {
+                await rp.eval(`document.documentElement.dataset.theme = '${theme}'`);
+                await sleep(150);
+                await shot(rp, `c6-unreadable-reset-${theme}`);
+              }
+            }
+
+            // Free space and check recovery WITHOUT restart
+            freeSmallDisk();
+            const sf = fs.statfsSync(SMALL_DISK);
+            process.stdout.write(`[INFO] c6 freed disk bfree=${sf.bfree} bsize=${sf.bsize}\n`);
+            let recoveredNoRestart = false;
+            if (await rp.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`)) {
+              await rp.click('[data-act=retryInit]');
+              recoveredNoRestart = await waitUntil(async () => {
+                return await rp.eval(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('#list'))`);
+              }, 8000, 150);
+            } else {
+              recoveredNoRestart = await rp.eval(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('#list'))`);
+            }
+            process.stdout.write(`[INFO] c6 recoveredWithoutRestart=${recoveredNoRestart}\n`);
+
+            let recoveredWithRestart = false;
+            let usedReset = false;
+            let resetClearWorked = 'n/a';
+            let signedInAfter = false;
+
+            if (!recoveredNoRestart) {
+              // Restart with space free
+              await restarted.session.stop().catch(() => {});
+              restarted = null;
+              await sleep(500);
+              for (const lf of ['parent.lock', '.parentlock', 'lock']) {
+                try { fs.rmSync(path.join(profileDir, lf), { force: true }); } catch {}
+              }
               restarted = await launchBrowserSession('firefox', {
                 extDir: extCopy,
                 profileDir,
@@ -1338,96 +1436,73 @@ async function run() {
                 secrets,
                 idleMs: 30000,
               });
-              const rp = restarted.popup;
-              afterRestartKeys = Object.keys(await getLocal(rp));
-              afterRestartText = await bodyText(rp);
-              const afterScreen = (await getState(rp))?.state?.screen;
-              await shot(rp, 'c6-after-restart-full');
-
-              // Try unlocking the old vault while disk is still full
-              if (afterScreen === 'locked') {
-                await rp.fill('#mp', acctSignOut.password);
-                await rp.click('#uf button[type=submit]');
-                await sleep(3000);
-                const postUnlockScreen = (await getState(rp))?.state?.screen;
-                const postUnlockText = await bodyText(rp);
-                openedOldVault =
-                  postUnlockScreen === 'unlocked'
-                    ? `YES (opened unlocked, text="${postUnlockText.slice(0, 120)}")`
-                    : `NO (screen=${postUnlockScreen}, text="${postUnlockText.slice(0, 160)}")`;
-                await shot(rp, 'c6-after-unlock-attempt-full');
-              } else {
-                openedOldVault = `screen was ${afterScreen}`;
-              }
-              restartNote = `restarted cleanly on full disk (screen=${afterScreen}, keys=${JSON.stringify(afterRestartKeys)}, text="${afterRestartText.slice(0, 160)}")`;
-            } catch (err) {
-              restartNote = `Firefox could not render popup after restart on 0-byte tmpfs (err=${err.message})`;
-              try {
-                const stDir = path.join(profileDir, 'storage');
-                const entries = fs.existsSync(stDir) ? fs.readdirSync(stDir, { recursive: true }).slice(0, 20) : ['missing'];
-                process.stdout.write(`[INFO] c6 full-disk profile storage entries: ${JSON.stringify(entries)}\n`);
-              } catch {}
-            }
-
-            process.stdout.write(`[INFO] c6 restartFullDisk: ${restartNote}; openedOldVault=${openedOldVault}\n`);
-            // Now free space and sign out cleanly
-            freeSmallDisk();
-            try {
-              const sf = fs.statfsSync(SMALL_DISK);
-              process.stdout.write(`[INFO] c6 after freeSmallDisk bfree=${sf.bfree} bsize=${sf.bsize}\n`);
-            } catch {}
-            if (!restarted) {
-              for (const lf of ['parent.lock', '.parentlock', 'lock']) {
-                try { fs.rmSync(path.join(profileDir, lf), { force: true }); } catch {}
-              }
-              await sleep(600);
-              try {
-                restarted = await launchBrowserSession('firefox', {
-                  extDir: extCopy,
-                  profileDir,
-                  screenshotDir: SHOTS_DIR,
-                  secrets,
-                  idleMs: 30000,
-                });
-              } catch (freeErr) {
-                for (const lf of ['parent.lock', '.parentlock', 'lock']) {
-                  try { fs.rmSync(path.join(profileDir, lf), { force: true }); } catch {}
+              rp = restarted.popup;
+              const postRestartText = await bodyText(rp);
+              const postRestartProbe = await rp.eval(`(async () => {
+                const api = globalThis.browser ?? globalThis.chrome;
+                let getErr = '';
+                try { await api.storage.local.get(null); } catch (e) { getErr = String(e?.message || e); }
+                return { getErr, appLen: (document.getElementById('app')?.innerHTML || '').length };
+              })()`);
+              process.stdout.write(`[INFO] c6 afterFreeRestart: appLen=${postRestartProbe.appLen} getErr=${JSON.stringify(postRestartProbe.getErr)} text="${postRestartText.slice(0, 180)}" storageFiles=${JSON.stringify(listStorageDiffFiles())}\n`);
+              expect(postRestartProbe.appLen > 20, 'Popup was blank after free-space restart!');
+              if (postRestartText.includes(UNREADABLE)) {
+                // Capture light/dark unreadable screen after free-space restart too
+                for (const theme of ['light', 'dark']) {
+                  await rp.eval(`document.documentElement.dataset.theme = '${theme}'`);
+                  await sleep(150);
+                  await shot(rp, `c6-unreadable-after-free-${theme}`);
                 }
-                const diag = await probeFirefoxRaw(extCopy, profileDir).catch((e) => ({ probeErr: String(e) }));
-                throw new Error(`c6 free-space relaunch failed (restartNote=${restartNote}): ${freeErr.message}; rawProbe=${JSON.stringify(diag)}`);
+                await rp.click('[data-act=retryInit]');
+                await waitUntil(async () => await rp.eval(`Boolean(document.querySelector('[data-act=armReset]') || document.querySelector('#sf') || document.querySelector('#uf'))`), 10000, 150);
+                if (await rp.eval(`Boolean(document.querySelector('[data-act=armReset]'))`)) {
+                  usedReset = true;
+                  await rp.click('[data-act=armReset]');
+                  await rp.waitForSelector('[data-act=confirmReset]', 5000);
+                  await rp.click('[data-act=confirmReset]');
+                  const resetOk = await waitUntil(async () => await rp.eval(`Boolean(document.querySelector('#sf'))`), 10000, 150);
+                  if (resetOk) {
+                    resetClearWorked = 'YES (reached setup)';
+                    await connectViaUi(rp, VW_URL, acctSignOut);
+                    signedInAfter = true;
+                  } else {
+                    resetClearWorked = `NO (text="${(await bodyText(rp)).slice(0, 180)}")`;
+                  }
+                } else {
+                  recoveredWithRestart = true;
+                }
+              } else {
+                recoveredWithRestart = true;
               }
             }
-            const fp = restarted.popup;
-            await sleep(300);
-            const curScreen = (await getState(fp))?.state?.screen;
-            if (curScreen === 'unlocked' || curScreen === 'syncing') {
-              await fp.click('.foot [data-act=settings]');
-              await fp.waitForSelector('[data-act=signOut]', 10000);
-              await fp.click('[data-act=signOut]');
-            } else if (curScreen === 'locked') {
-              await fp.click('[data-act=switchAccount]');
+
+            // If we recovered to locked/unlocked without Reset, verify clean sign-out now empties storage
+            if (!usedReset && !signedInAfter) {
+              const curScreen = (await getState(rp))?.state?.screen;
+              if (curScreen === 'unlocked' || curScreen === 'syncing') {
+                await rp.click('.foot [data-act=settings]');
+                await rp.waitForSelector('[data-act=signOut]', 10000);
+                await rp.click('[data-act=signOut]');
+              } else if (curScreen === 'locked') {
+                await rp.click('[data-act=switchAccount]');
+              }
+              const atSetup = await waitUntil(async () => (await getState(rp))?.state?.screen === 'setup', 15000, 200);
+              expect(atSetup, `Did not reach setup after free-space sign-out; screen=${(await getState(rp))?.state?.screen}`);
+              const finalLocal = await getLocal(rp);
+              const finalSess = await getSession(rp, ['userKeyB64']);
+              expect(!('account' in finalLocal) && !('syncCache' in finalLocal) && !('signingOut' in finalLocal), `Leftover local keys: ${JSON.stringify(Object.keys(finalLocal))}`);
+              expect(!finalSess.userKeyB64, 'userKeyB64 remained after sign-out');
+              await shot(rp, 'c6-after-free-signout');
             }
-            const signedOut = await waitUntil(async () => {
-              const s = await getState(fp);
-              return s?.state?.screen === 'setup';
-            }, 15000, 200);
-            expect(signedOut, `Expected setup screen after freeing space and signing out; screen=${(await getState(fp))?.state?.screen}`);
 
-            const finalLocal = await getLocal(fp);
-            const finalSession = await getSession(fp, ['userKeyB64', 'accessToken']);
-            const remainingData = ['account', 'syncCache', 'signingOut'].filter((k) => k in finalLocal);
-            await shot(fp, 'c6-after-free-signout');
-            expect(remainingData.length === 0, `Data remained after free-space sign-out: ${JSON.stringify(remainingData)}`);
-            expect(!finalSession.userKeyB64, 'userKeyB64 remained in storage.session after free-space sign-out');
-
-            return `before(screen=${beforeRestartState}, keys=${JSON.stringify(beforeRestartKeys)}, hasStillHere=${beforeRestartText.includes(STILL_HERE)}); ${restartNote}; openedOldVault=${openedOldVault}; afterFreeSignOut(localKeys=${JSON.stringify(Object.keys(finalLocal))}, sessionKey=false)`;
+            return `before(screen=${beforeRestartState}, lockReason="${beforeRestartReason}", stillHere=${beforeRestartText.includes(STILL_HERE)}); fullRestart(sawUnreadable=${sawUnreadable}, getErr=${JSON.stringify(fullProbe.getErr)}); recoveredNoRestart=${recoveredNoRestart}; recoveredWithRestart=${recoveredWithRestart}; usedReset=${usedReset}; resetClearWorked=${resetClearWorked}; signedInAfter=${signedInAfter}`;
           } finally {
             freeSmallDisk();
             if (session) await session.stop().catch(() => {});
             if (restarted) await restarted.session.stop().catch(() => {});
             fs.rmSync(profileDir, { recursive: true, force: true });
           }
-        }, 180000);
+        }, 210000);
       } else {
         // Chrome comparison row: full-disk sign-out empties storage immediately
         await check('c6-chrome-signout-full-disk', 'Chrome: full-disk sign-out removes account and syncCache cleanly', async () => {
@@ -1922,6 +1997,380 @@ async function run() {
         }, { useSmallDisk: false });
       });
     }
+
+    // -----------------------------------------------------------------------
+    // Group: dead-session-unlock (B1-B7, normal disk)
+    // -----------------------------------------------------------------------
+    if (shouldRun('dead-session-unlock')) {
+      const b1Acct = await createOneAccount(app, {
+        email: `qa.b1.${tag}@example.test`,
+        password: 'QaB1-Master-Password-2026!',
+        items: basicItems('B1'),
+      });
+      const b2Acct = await createOneAccount(app, {
+        email: `qa.b2.${tag}@example.test`,
+        password: 'QaB2-Master-Password-2026!',
+        v2: true,
+        totp: true,
+        items: basicItems('B2'),
+      });
+      const b3Acct = await createOneAccount(app, {
+        email: `qa.b3.${tag}@example.test`,
+        password: 'QaB3-Master-Password-2026!',
+        items: basicItems('B3'),
+      });
+      const b4Acct = await createOneAccount(app, {
+        email: `qa.b4.${tag}@example.test`,
+        password: 'QaB4-Master-Password-2026!',
+        items: basicItems('B4'),
+      });
+      const b5Acct = await createOneAccount(app, {
+        email: `qa.b5.${tag}@example.test`,
+        password: 'QaB5-Master-Password-2026!',
+        items: basicItems('B5'),
+      });
+      const b6Acct = await createOneAccount(app, {
+        email: `qa.b6.${tag}@example.test`,
+        password: 'QaB6-Master-Password-2026!',
+        items: basicItems('B6'),
+      });
+      const b7Acct = await createOneAccount(app, {
+        email: `qa.b7.${tag}@example.test`,
+        password: 'QaB7-Master-Password-2026!',
+        v2: true,
+        totp: true,
+        items: basicItems('B7'),
+      });
+
+      const lockAndDeauth = async (page, acct, alsoDisable = false) => {
+        await connectViaUi(page, proxy.url, acct, '4h');
+        await lockViaUi(page);
+        if (alsoDisable) await adminUser(VW_URL, acct.email, 'disable');
+        await adminUser(VW_URL, acct.email, 'deauth');
+      };
+
+      // B1: first right password opens and syncs, no second prompt (must FAIL on 5076005!)
+      await check('b1-dead-session-unlock-once', 'Dead session while locked: first right password opens and syncs, no second prompt', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await lockAndDeauth(popup, b1Acct);
+          // Add a fresh item on server while locked to prove sync actually ran
+          await postCipher(app, b1Acct.accessToken, b1Acct.userKey, {
+            name: 'B1 Fresh Server Item',
+            username: 'b1.fresh@example.test',
+            password: 'Pw-B1-Fresh!',
+            uri: 'https://b1-fresh.example.test',
+          }, false).catch(() => {});
+          // Note: deauth killed b1Acct.accessToken, so also track syncedAt increase instead
+          const beforeSyncAt = (await getLocal(popup, ['syncCache'])).syncCache?.syncedAt || 0;
+          await sleep(100);
+
+          await popup.fill('#mp', b1Acct.password);
+          await popup.click('#uf button[type=submit]');
+          const ok = await waitUntil(async () => {
+            const st = await getState(popup);
+            if (st?.state?.screen === 'unlocked') {
+              const after = (await getLocal(popup, ['syncCache'])).syncCache?.syncedAt || 0;
+              return after > beforeSyncAt;
+            }
+            return false;
+          }, 15000, 150);
+          await sleep(1500);
+          const stFinal = await getState(popup);
+          const afterSyncAt = (await getLocal(popup, ['syncCache'])).syncCache?.syncedAt || 0;
+          expect(ok && stFinal?.state?.screen === 'unlocked', `Did not open & sync on first right password; screen=${stFinal?.state?.screen} reason=${stFinal?.state?.lockReason?.kind} syncDelta=${afterSyncAt - beforeSyncAt}`);
+          expect(afterSyncAt > beforeSyncAt, `syncCache.syncedAt did not advance (before=${beforeSyncAt} after=${afterSyncAt})`);
+          return `Opened & synced on first right password (syncDelta=${afterSyncAt - beforeSyncAt}ms), no second prompt`;
+        }, { useSmallDisk: false });
+      });
+
+      // B2: with two-step on: code screen, then open
+      await check('b2-dead-session-unlock-2fa', 'Dead session while locked (2FA): shows code screen without opening, then opens after TOTP', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await lockAndDeauth(popup, b2Acct);
+          await popup.eval(`(() => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            window.__qaKeyEverSeen = false;
+            api.storage.onChanged.addListener((c, a) => {
+              if (a === 'session' && c.userKeyB64 && c.userKeyB64.newValue) window.__qaKeyEverSeen = true;
+            });
+          })()`);
+          await popup.fill('#mp', b2Acct.password);
+          await popup.click('#uf button[type=submit]');
+          await popup.waitForSelector('#tf', 20000);
+          const keyBefore2fa = await popup.eval(`Boolean(window.__qaKeyEverSeen)`);
+          expect(!keyBefore2fa, 'Session key appeared BEFORE entering 2FA code!');
+
+          const code = await getFreshTotp(b2Acct);
+          await popup.fill('#totp', code);
+          await popup.click('#tf button[type=submit]');
+          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 25000, 150);
+          expect(opened, `Did not open after valid 2FA code; body=${(await bodyText(popup)).slice(0, 200)}`);
+          return 'Showed #tf without opening vault prematurely, then unlocked & synced after TOTP';
+        }, { useSmallDisk: false });
+      });
+
+      // B3: wrong password -> normal wrong-password message
+      await check('b3-dead-session-unlock-wrong-pw', 'Dead session while locked: wrong password shows normal wrong-password message', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await lockAndDeauth(popup, b3Acct);
+          await popup.fill('#mp', 'TotallyWrong-Password-999!');
+          await popup.click('#uf button[type=submit]');
+          const sawWrong = await waitUntil(async () => /didn’t open the vault/i.test(await bodyText(popup)), 15000, 150);
+          const st = await getState(popup);
+          const sess = await getSession(popup, ['userKeyB64']);
+          expect(sawWrong, `Expected wrong-password message; body=${(await bodyText(popup)).slice(0, 220)}`);
+          expect(st?.state?.screen === 'locked' && !sess.userKeyB64, 'Wrong password opened vault or left key');
+          return 'Normal wrong-password message shown, stayed locked, no key';
+        }, { useSmallDisk: false });
+      });
+
+      // B4: account disabled while locked -> disabled at FIRST try, key never written
+      await check('b4-dead-session-unlock-disabled', 'Dead session + disabled while locked: disabled at first try, key never seen', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await lockAndDeauth(popup, b4Acct, true);
+          await popup.eval(`(() => {
+            const api = globalThis.browser ?? globalThis.chrome;
+            window.__qaKeyEverSeen = false;
+            api.storage.onChanged.addListener((c, a) => {
+              if (a === 'session' && c.userKeyB64 && c.userKeyB64.newValue) window.__qaKeyEverSeen = true;
+            });
+            window.__qaKeyPoll = setInterval(async () => {
+              try { if ((await api.storage.session.get('userKeyB64')).userKeyB64) window.__qaKeyEverSeen = true; } catch {}
+            }, 15);
+          })()`);
+          await popup.fill('#mp', b4Acct.password);
+          await popup.click('#uf button[type=submit]');
+          const sawDisabled = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
+          const everSeen = await popup.eval(`(() => { clearInterval(window.__qaKeyPoll); return Boolean(window.__qaKeyEverSeen); })()`);
+          expect(sawDisabled, `Expected disabled message on first try; body=${(await bodyText(popup)).slice(0, 220)}`);
+          expect(!everSeen, 'Session key appeared transiently for disabled account!');
+          return 'Disabled message on FIRST try, session key never seen';
+        }, { useSmallDisk: false });
+      });
+
+      // B5: server down -> opens offline
+      await check('b5-dead-session-unlock-offline', 'Dead session while locked + server down: opens cached vault offline', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await lockAndDeauth(popup, b5Acct);
+          proxy.setConfig({ offline: true });
+          await popup.fill('#mp', b5Acct.password);
+          await popup.click('#uf button[type=submit]');
+          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 20000, 150);
+          const st = await getState(popup);
+          expect(opened, `Did not open offline; body=${(await bodyText(popup)).slice(0, 220)}`);
+          expect(st?.state?.items?.length === 2, `Expected 2 cached items, got ${st?.state?.items?.length}`);
+          expect(st?.state?.serverNote?.kind === 'offline', `Expected offline note, got ${JSON.stringify(st?.state?.serverNote)}`);
+          return 'Opened cached vault offline (2 items, offline note shown)';
+        }, { useSmallDisk: false });
+      });
+
+      // B6: server accepts and never answers -> measure exact time until saved vault opens
+      await check('b6-dead-session-unlock-hang-time', 'Dead session while locked + server hangs on refresh: measure time until saved vault opens', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await lockAndDeauth(popup, b6Acct);
+          proxy.setConfig({ hangRefresh: true });
+          const t0 = Date.now();
+          await popup.fill('#mp', b6Acct.password);
+          await popup.click('#uf button[type=submit]');
+          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 45000, 150);
+          const openMs = Date.now() - t0;
+          const st = await getState(popup);
+          expect(opened, `Saved vault did not open after hanging refresh (${openMs}ms)`);
+          expect(st?.state?.items?.length === 2, `Expected 2 items, got ${st?.state?.items?.length}`);
+          return `Saved vault opened in ${openMs}ms (${TEST_LABEL}; note=${st?.state?.serverNote?.kind || 'none'})`;
+        }, { useSmallDisk: false });
+      });
+
+      // B7: Back during the new token check (2FA delayed reply) -> stays locked, next try works
+      await check('b7-dead-session-unlock-back', 'Dead session while locked: Back during delayed new token check stays locked, next try works', async () => {
+        return await withFreshBrowser(async ({ popup }) => {
+          await lockAndDeauth(popup, b7Acct);
+          await popup.fill('#mp', b7Acct.password);
+          await popup.click('#uf button[type=submit]');
+          await popup.waitForSelector('#tf', 20000);
+
+          const code1 = await getFreshTotp(b7Acct);
+          const mark = proxy.mark();
+          proxy.setConfig({ delayTokenResponseMs: 3500 });
+          await popup.fill('#totp', code1);
+          await popup.click('#tf button[type=submit]');
+          const inFlight = await waitUntil(async () => {
+            return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
+          }, 15000, 100);
+          expect(inFlight, 'Delayed token check did not reach Vaultwarden with 200');
+          await popup.click('[data-act=cancel2fa]');
+          await sleep(4500);
+
+          const stAfterBack = await getState(popup);
+          const sessAfterBack = await getSession(popup, ['userKeyB64']);
+          expect(stAfterBack?.state?.screen === 'locked' && !sessAfterBack.userKeyB64, `Did not stay locked after Back; screen=${stAfterBack?.state?.screen} key=${Boolean(sessAfterBack.userKeyB64)}`);
+
+          // Next try with fresh TOTP step works cleanly
+          proxy.reset();
+          await popup.waitForSelector('#uf', 10000);
+          await popup.fill('#mp', b7Acct.password);
+          await popup.click('#uf button[type=submit]');
+          await popup.waitForSelector('#tf', 20000);
+          const code2 = await getFreshTotp(b7Acct);
+          await popup.fill('#totp', code2);
+          await popup.click('#tf button[type=submit]');
+          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 25000, 150);
+          expect(opened, 'Next try after Back did not unlock vault');
+          return 'Stayed locked after Back during delayed token check; next try unlocked cleanly';
+        }, { useSmallDisk: false });
+      }, 180000);
+    }
+
+    // -----------------------------------------------------------------------
+    // Group: reset-safety (D1-D2)
+    // -----------------------------------------------------------------------
+    if (shouldRun('reset-safety')) {
+      const d1Acct = await createOneAccount(app, {
+        email: `qa.d1.${tag}@example.test`,
+        password: 'QaD1-Master-Password-2026!',
+        items: basicItems('D1'),
+      });
+      const d2Acct = await createOneAccount(app, {
+        email: `qa.d2.${tag}@example.test`,
+        password: 'QaD2-Master-Password-2026!',
+        items: basicItems('D2'),
+      });
+
+      const getServerCipherIds = async (acct) => {
+        const res = await fetchT(`${VW_URL}/api/sync`, { headers: { Authorization: `Bearer ${acct.accessToken}` } });
+        expect(res.ok, `GET /api/sync failed: ${res.status}`);
+        const json = await res.json();
+        return (json.ciphers || []).map((c) => c.id).sort();
+      };
+
+      // Helper to load popup.html with initial getState returning error twice so Reset appears naturally in UI
+      const openUnreadableTab = async (session, ownerPage) => {
+        if (BROWSER === 'chrome') {
+          const cdp = session.cdp;
+          const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+          const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+          await cdp.send('Page.enable', {}, sessionId);
+          await cdp.send('Runtime.enable', {}, sessionId);
+          await cdp.send('Emulation.setDeviceMetricsOverride', { width: 400, height: 600, deviceScaleFactor: 1, mobile: false }, sessionId);
+          await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+            source: `(() => {
+              const api = globalThis.browser ?? globalThis.chrome;
+              if (!api || !api.runtime) return;
+              const orig = api.runtime.sendMessage.bind(api.runtime);
+              let fails = 2;
+              api.runtime.sendMessage = function(msg) {
+                if (msg && msg.type === 'getState' && fails > 0) {
+                  fails--;
+                  return Promise.resolve({ ok: false, error: 'Simulated read failure' });
+                }
+                return orig(msg);
+              };
+            })()`,
+          }, sessionId);
+          const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 15000);
+          await cdp.send('Page.navigate', { url: `chrome-extension://${session.extId}/popup.html` }, sessionId);
+          await loaded;
+          const p = session.makeChromePage({ targetId, sessionId });
+          await p.waitForSelector('[data-act=retryInit]', 10000);
+          return p;
+        }
+        // Firefox: add preload script on the session BEFORE opening second popup.html tab
+        await session.bidi.send('script.addPreloadScript', {
+          functionDeclaration: `function() {
+            const api = globalThis.browser ?? globalThis.chrome;
+            if (!api || !api.runtime || window.__qaFailGetStateDone) return;
+            window.__qaFailGetStateDone = true;
+            const orig = api.runtime.sendMessage.bind(api.runtime);
+            let fails = 2;
+            api.runtime.sendMessage = function(msg) {
+              if (msg && msg.type === 'getState' && fails > 0 && !location.hash.includes('normal')) {
+                fails--;
+                return Promise.resolve({ ok: false, error: 'Simulated read failure' });
+              }
+              return orig(msg);
+            };
+          }`,
+        });
+        const p = await openExtraExtensionPage(session, ownerPage, 'popup.html');
+        await p.waitForSelector('[data-act=retryInit]', 10000);
+        return p;
+      };
+
+      // D1: Reset while a sync is running -> old data must NOT come back, new sign-in works, server vault untouched
+      await check('d1-reset-during-sync', 'Reset while sync is running: old data does not return, new sign-in works, server untouched', async () => {
+        const beforeIds = await getServerCipherIds(d1Acct);
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, d1Acct, '4h');
+          const tabB = await openUnreadableTab(session, tabA);
+          await tabB.click('[data-act=retryInit]');
+          await tabB.waitForSelector('[data-act=armReset]', 10000);
+
+          // Start a slow sync in Tab A (delayed 5s in FaultProxy)
+          const mark = proxy.mark();
+          proxy.setConfig({ delaySyncMs: 5000 });
+          await tabA.click('.foot [data-act=sync]');
+          const syncInFlight = await waitUntil(async () => {
+            return proxy.requestsSince(mark).some((r) => r.path === '/api/sync');
+          }, 10000, 100);
+          expect(syncInFlight, 'Sync did not hit proxy before Reset');
+
+          // Reset in Tab B while sync is still running
+          await tabB.click('[data-act=armReset]');
+          await tabB.waitForSelector('[data-act=confirmReset]', 5000);
+          await tabB.click('[data-act=confirmReset]');
+          await tabB.waitForSelector('#sf', 10000);
+
+          // Wait until delayed sync finishes and settles
+          await sleep(6000);
+          const loc = await getLocal(tabB, ['account', 'syncCache']);
+          const sess = await getSession(tabB, ['userKeyB64']);
+          expect(!loc.account && !loc.syncCache, `Old data came back after sync finished! keys=${JSON.stringify(Object.keys(loc))}`);
+          expect(!sess.userKeyB64, 'Session key came back after Reset during sync!');
+
+          // New sign-in works cleanly
+          proxy.reset();
+          await connectViaUi(tabB, proxy.url, d1Acct, '4h');
+          const afterIds = await getServerCipherIds(d1Acct);
+          expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
+          return `Reset mid-sync stayed clean, new sign-in worked, server vault untouched (${afterIds.length} items)`;
+        }, { useSmallDisk: false });
+      }, 150000);
+
+      // D2: Reset after unfinished sign-out -> old data does not return, new sign-in works, server untouched
+      await check('d2-reset-after-unfinished-signout', 'Reset after unfinished sign-out: old data gone, new sign-in works, server untouched', async () => {
+        const beforeIds = await getServerCipherIds(d2Acct);
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, d2Acct, '4h');
+          await fillUntilBrowserRefuses(tabA);
+          await tabA.click('.foot [data-act=settings]');
+          await tabA.waitForSelector('[data-act=signOut]', 10000);
+          await tabA.click('[data-act=signOut]');
+          await sleep(800);
+          freeSmallDisk();
+
+          // Open recovery tab hitting unreadable twice and run Reset
+          const tabB = await openUnreadableTab(session, tabA);
+          await tabB.click('[data-act=retryInit]');
+          await tabB.waitForSelector('[data-act=armReset]', 10000);
+          await tabB.click('[data-act=armReset]');
+          await tabB.waitForSelector('[data-act=confirmReset]', 5000);
+          await tabB.click('[data-act=confirmReset]');
+          await tabB.waitForSelector('#sf', 10000);
+          await sleep(500);
+
+          const loc = await getLocal(tabB, ['account', 'syncCache', 'signingOut']);
+          const sess = await getSession(tabB, ['userKeyB64']);
+          expect(!loc.account && !loc.syncCache && !loc.signingOut, `Old data remained after Reset: ${JSON.stringify(Object.keys(loc))}`);
+          expect(!sess.userKeyB64, 'Session key remained after Reset');
+
+          await connectViaUi(tabB, proxy.url, d2Acct, '4h');
+          const afterIds = await getServerCipherIds(d2Acct);
+          expect(JSON.stringify(afterIds) === JSON.stringify(beforeIds), `Server vault changed! before=${beforeIds} after=${afterIds}`);
+          return `Reset after unfinished sign-out cleared all local keys, new sign-in worked, server untouched (${afterIds.length} items)`;
+        });
+      }, 150000);
+    }
+
   } finally {
     freeSmallDisk();
     try {

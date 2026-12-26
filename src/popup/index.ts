@@ -223,8 +223,8 @@ function renderTwoFactor(): string {
         <input id="totp" class="mono num" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="8" ${badTotp ? 'aria-invalid="true" aria-describedby="tpe"' : ''}>
       </div>
       ${badTotp ? `<p class="hint bad" id="tpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
+      ${ui.error && !badTotp ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     </div>
-    ${ui.error && !badTotp ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Checking…' : 'Verify and unlock'}<span class="key">↵</span></button>
     <div style="margin-top:auto" class="fine">
       <button type="button" class="link" data-act="cancel2fa">Back</button>
@@ -801,6 +801,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'sync') {
+    ui.statusMsg = ''; // "Up to date" may still show from the sync before
     if (ui.state) {
       ui.state = { ...ui.state, syncing: true };
       render('[data-act=sync]');

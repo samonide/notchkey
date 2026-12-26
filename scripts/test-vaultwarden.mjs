@@ -286,17 +286,21 @@ const suffix = Date.now();
   );
 
   const setupCode = generateTotp(totpSecret);
+  const enableBody = {
+    masterPasswordHash: loginHash,
+    key: totpSecret,
+    token: setupCode,
+  };
+  if (authJson.userVerificationToken) {
+    enableBody.userVerificationToken = authJson.userVerificationToken;
+  }
   const enableRes = await fetch(`${VW_URL}/api/two-factor/authenticator`, {
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${tok.accessToken}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      masterPasswordHash: loginHash,
-      key: totpSecret,
-      token: setupCode,
-    }),
+    body: JSON.stringify(enableBody),
   });
   assert(enableRes.ok, `enable authenticator failed: ${enableRes.status}`);
 

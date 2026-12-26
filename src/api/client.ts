@@ -8,15 +8,24 @@ const DEVICE_TYPE = '2'; // Chrome / browser extension
 const DEVICE_NAME = 'notchkey';
 const SCOPE = 'api offline_access';
 
-// Both limits stay under 30 s: Chrome stops a background part whose fetch has no answer by then,
-// and Firefox stops an idle one.
-// Prelogin and token refresh are small lookups on the server.
-const QUICK_LIMIT_MS = 15_000;
-// Sign-in can wait on the server's mail (Vaultwarden gives that 15 s), and a big vault takes time to build.
-const SLOW_LIMIT_MS = 25_000;
+interface Limits {
+  /** For the whole reply */
+  totalMs: number;
+  /** Without any data. Starts again with every piece that arrives */
+  silenceMs?: number;
+  maxBytes: number;
+}
 
-/** `totalMs` covers the whole reply. `silenceMs` starts again with every piece that arrives. */
-type TimeLimit = { totalMs: number } | { silenceMs: number };
+const MIB = 1024 * 1024;
+// Waiting without an answer stays under 30 s: Chrome stops a background part whose fetch has no
+// answer by then, and Firefox stops an idle one.
+// Prelogin and token refresh are small lookups on the server.
+const QUICK: Limits = { totalMs: 15_000, maxBytes: MIB };
+// Sign-in can wait on the server's mail (Vaultwarden gives that 15 s).
+const SIGN_IN: Limits = { totalMs: 25_000, maxBytes: MIB };
+// A big vault takes time to build and send. Chrome ends any single task after 5 minutes, and an
+// unlock can spend about a minute on other requests first, so 4 minutes leaves room for the message.
+const SYNC: Limits = { totalMs: 240_000, silenceMs: 25_000, maxBytes: 64 * MIB };
 
 export class NetworkError extends Error {
   override readonly name = 'NetworkError';
@@ -105,21 +114,23 @@ async function safeFetch(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit,
-  limit: TimeLimit,
+  limit: Limits,
   onData?: () => void,
 ): Promise<Response> {
   const abort = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let expire: () => void = () => {};
-  const expired = new Promise<never>((_, reject) => {
-    expire = () => {
-      reject(new NetworkError('No answer in time. Check the address, or your VPN.'));
+  let silence: ReturnType<typeof setTimeout> | undefined;
+  let stop: (err: Error) => void = () => {};
+  const stopped = new Promise<never>((_, reject) => {
+    stop = (err) => {
+      reject(err);
       abort.abort();
     };
   });
-  const startTimer = (ms: number) => {
-    clearTimeout(timer);
-    timer = setTimeout(expire, ms);
+  const noAnswer = () =>
+    stop(new NetworkError('No answer in time. Check the address, or your VPN.'));
+  const waitForData = () => {
+    clearTimeout(silence);
+    if (limit.silenceMs) silence = setTimeout(noAnswer, limit.silenceMs);
   };
 
   const load = async (): Promise<Response> => {
@@ -131,12 +142,19 @@ async function safeFetch(
       );
     }
     const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let size = 0;
     const reader = res.body?.getReader();
     while (reader) {
-      if ('silenceMs' in limit) startTimer(limit.silenceMs);
+      waitForData();
       onData?.();
       const { done, value } = await reader.read();
       if (done) break;
+      size += value.byteLength;
+      if (size > limit.maxBytes) {
+        const err = new ServerError('The server sent more data than expected, so notchkey stopped.');
+        stop(err);
+        throw err;
+      }
       chunks.push(value);
     }
     return new Response(chunks.length > 0 ? new Blob(chunks) : null, {
@@ -145,14 +163,22 @@ async function safeFetch(
     });
   };
 
-  startTimer('totalMs' in limit ? limit.totalMs : limit.silenceMs);
+  waitForData();
+  // With a silence limit, running out of total time means data was still arriving
+  const total = setTimeout(
+    limit.silenceMs
+      ? () => stop(new ServerError('Your vault took too long to download. Try again.'))
+      : noAnswer,
+    limit.totalMs,
+  );
   try {
-    return await Promise.race([load(), expired]);
+    return await Promise.race([load(), stopped]);
   } catch (err) {
     if (err instanceof NetworkError || err instanceof ServerError) throw err;
     throw new NetworkError('No answer. Check the address, or your VPN.');
   } finally {
-    clearTimeout(timer);
+    clearTimeout(silence);
+    clearTimeout(total);
   }
 }
 
@@ -199,14 +225,14 @@ export async function fetchPrelogin(
     method: 'POST',
     headers,
     body,
-  }, { totalMs: QUICK_LIMIT_MS });
+  }, QUICK);
 
   if (res.status === 404 || res.status === 405) {
     res = await safeFetch(fetchImpl, `${serverUrl}/identity/accounts/prelogin`, {
       method: 'POST',
       headers,
       body,
-    }, { totalMs: QUICK_LIMIT_MS });
+    }, QUICK);
   }
 
   if (!res.ok) {
@@ -255,7 +281,7 @@ export async function requestPasswordToken(
       'Auth-Email': bytesToBase64(utf8ToBytes(normalizedEmail)),
     },
     body: form.toString(),
-  }, { totalMs: SLOW_LIMIT_MS });
+  }, SIGN_IN);
 
   // Check 429 / 5xx before JSON parsing so reverse-proxy rate-limit or error pages
   // report the true server condition instead of looking offline.
@@ -345,7 +371,7 @@ export async function refreshAccessToken(
       'Bitwarden-Client-Version': CLIENT_VERSION,
     },
     body: form.toString(),
-  }, { totalMs: QUICK_LIMIT_MS });
+  }, QUICK);
 
   if (!res.ok && res.status !== 400 && res.status !== 401) {
     throwForHttpStatus(res.status);
@@ -382,7 +408,7 @@ export async function fetchSync(
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/json',
     },
-  }, { silenceMs: SLOW_LIMIT_MS }, onData);
+  }, SYNC, onData);
 
   if (res.status === 401) {
     throw new SessionEndedError('Access token expired');

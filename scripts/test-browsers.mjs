@@ -316,7 +316,21 @@ async function startMockServer() {
     syncDelayMs: 0,
     tokens: new Map(),
     tokenCalls: 0,
+    overridePreloginKdf: null,
   };
+
+  // Match real Vaultwarden 1.38.0 error JSON format (src/error.rs): empty error/error_description, message in message & errorModel.message
+  const vwError = (msg) => ({
+    message: msg,
+    validationErrors: { '': [msg] },
+    errorModel: { message: msg, object: 'error' },
+    error: '',
+    error_description: '',
+    exceptionMessage: null,
+    exceptionStackTrace: null,
+    innerExceptionMessage: null,
+    object: 'error',
+  });
 
   const server = http.createServer(async (req, res) => {
     if (state.offline) {
@@ -336,12 +350,19 @@ async function startMockServer() {
     if (req.url === '/identity/accounts/prelogin/password' && req.method === 'POST') {
       const { email } = JSON.parse(bodyText);
       const acct = accounts.get(String(email).toLowerCase());
-      const kdf = acct?.kdf ?? { kdf: 0, iterations: 600000 };
+      const kdf = state.overridePreloginKdf ?? acct?.kdf ?? { kdf: 0, iterations: 600000 };
       return json(200, {
         kdf: kdf.kdf,
         kdfIterations: kdf.iterations,
         kdfMemory: kdf.memory ?? null,
         kdfParallelism: kdf.parallelism ?? null,
+        kdfSettings: {
+          iterations: kdf.iterations,
+          kdfType: kdf.kdf,
+          memory: kdf.memory ?? null,
+          parallelism: kdf.parallelism ?? null,
+        },
+        salt: null,
       });
     }
 
@@ -369,24 +390,27 @@ async function startMockServer() {
       const pwHash = params.get('password');
       const acct = accounts.get(email);
       if (!acct || acct.loginHash !== pwHash) {
-        return json(400, { error: 'invalid_grant', error_description: 'Invalid username or password' });
+        return json(400, vwError('Username or password is incorrect. Try again'));
       }
 
       if (acct.twoFactorProviders.length > 0) {
         const code = params.get('twoFactorToken');
         const provider = params.get('twoFactorProvider');
         if (!code) {
+          const providers2 = Object.fromEntries(acct.twoFactorProviders.map((p) => [p, null]));
           return json(400, {
+            MasterPasswordPolicy: { Object: 'masterPasswordPolicy' },
+            TwoFactorProviders: acct.twoFactorProviders,
+            TwoFactorProviders2: providers2,
             error: 'invalid_grant',
             error_description: 'Two factor required.',
-            TwoFactorProviders: acct.twoFactorProviders,
           });
         }
         if (provider !== '0' || code !== acct.validTotp) {
-          return json(400, {
-            error: 'invalid_grant',
-            error_description: 'Two-factor token is invalid.',
-          });
+          return json(
+            400,
+            vwError('Invalid TOTP code! Server time: 2026-12-26 12:00:00 UTC IP: 127.0.0.1'),
+          );
         }
       }
 
@@ -417,15 +441,16 @@ async function startMockServer() {
     if (req.url === '/api/sync' && req.method === 'GET') {
       if (state.syncDelayMs > 0) await sleep(state.syncDelayMs);
       if (state.revokeSession) {
-        return json(401, { error: 'unauthorized' });
+        return json(401, vwError('Unauthorized'));
       }
       const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
       const email = state.tokens.get(auth);
       const acct = email ? accounts.get(email) : null;
-      if (!acct) return json(401, { error: 'unauthorized' });
+      if (!acct) return json(401, vwError('Unauthorized'));
       return json(200, {
         profile: { email: acct.email, key: acct.wrappedUserKey },
         ciphers: acct.ciphers,
+        object: 'sync',
       });
     }
 
@@ -926,12 +951,30 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     await waitForSelector(popup.evalJs, '#tf');
     await setThemeAndShot(popup, '02-2fa');
 
-    // Wrong TOTP code rejected
+    // Wrong TOTP code rejected with plain message (no raw IP/timestamp leaked)
     await popup.evalJs(`
       document.getElementById('totp').value = '000000';
       document.getElementById('tf').requestSubmit();
     `);
     await waitForSelector(popup.evalJs, '#tpe');
+    const totpErr = await popup.evalJs('document.getElementById("tpe").textContent');
+    assert(
+      totpErr.includes('That code did not work. Try the current 6-digit code.') &&
+        !totpErr.includes('127.0.0.1') &&
+        !totpErr.includes('UTC'),
+      `R10 wrong 2FA text mismatch: ${totpErr}`,
+    );
+
+    // R8: if server protection weakens during 2FA, popup switches to the weaker protection screen
+    mock.state.overridePreloginKdf = { kdf: 0, iterations: 100000 };
+    await popup.evalJs(`
+      document.getElementById('totp').value = '123456';
+      document.getElementById('tf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#wt');
+    mock.state.overridePreloginKdf = null;
+    await popup.evalJs('document.querySelector("[data-act=weakgo]").click()');
+    await waitForSelector(popup.evalJs, '#tf');
 
     // Correct TOTP code -> first sync -> unlocked list
     await popup.evalJs(`

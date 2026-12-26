@@ -640,12 +640,30 @@ async function handleTwoFactorSubmit(): Promise<void> {
 
   if (res.ok) {
     ui.pending2fa = null;
+    ui.pendingWeak = null;
     ui.reveal = false;
     applySnapshot(res.state);
     render();
     if (res.state.screen === 'syncing') {
       void triggerInitialSync();
     }
+    return;
+  }
+
+  // R8: if server KDF weakened during 2FA, switch to the weaker protection screen.
+  if (res.errorCode === 'weak_kdf' && res.weakKdf) {
+    ui.pendingWeak = {
+      serverUrl: pending.serverUrl,
+      email: pending.email,
+      masterPassword: pending.masterPassword,
+      stayDuration: pending.stayDuration,
+      kdf: res.weakKdf,
+    };
+    ui.pending2fa = null;
+    ui.view = 'weak';
+    ui.error = '';
+    ui.errorField = '';
+    render('[data-act=weakback]');
     return;
   }
 

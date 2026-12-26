@@ -1341,43 +1341,142 @@ async function run() {
         password: 'QaS5e-Master-Password-2026!',
         items: basicItems('S5e'),
       });
+      const s5e2Acct = await createOneAccount(app, {
+        email: `qa.s5e2.${tag}@example.test`,
+        password: 'QaS5e2-Master-Password-2026!',
+        items: basicItems('S5e2'),
+      });
+      const s5e3Acct = await createOneAccount(app, {
+        email: `qa.s5e3.${tag}@example.test`,
+        password: 'QaS5e3-Master-Password-2026!',
+        items: basicItems('S5e3'),
+      });
+      const s5e4Acct = await createOneAccount(app, {
+        email: `qa.s5e4.${tag}@example.test`,
+        password: 'QaS5e4-Master-Password-2026!',
+        items: basicItems('S5e4'),
+      });
       const s5fAcct = await createOneAccount(app, {
         email: `qa.s5f.${tag}@example.test`,
         password: 'QaS5f-Master-Password-2026!',
         items: basicItems('S5f'),
       });
+      const s5gAcct = await createOneAccount(app, {
+        email: `qa.s5g.${tag}@example.test`,
+        password: 'QaS5g-Master-Password-2026!',
+        items: basicItems('S5g'),
+      });
+
+      // Waits for the unlock submit to genuinely start and settle (never returns early on stale plate text).
+      const submitUnlockAndWait = async (page, password, { viaProxy = false, timeoutMs = 20000 } = {}) => {
+        await page.wait(
+          `Boolean(document.querySelector('#uf')) && !document.querySelector('#uf button[type=submit]')?.disabled`,
+          10000,
+        );
+        const beforeReqs = proxy.requests.length;
+        await page.fill('#mp', password);
+        await page.eval(`(() => {
+          window.__qaUnlockSawBusy = false;
+          window.__qaUnlockPrevObs?.disconnect?.();
+          const obs = new MutationObserver(() => {
+            const btn = document.querySelector('#uf button[type=submit]');
+            if (!btn || btn.disabled || (btn.textContent || '').includes('Unlocking')) {
+              window.__qaUnlockSawBusy = true;
+            }
+          });
+          obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+          window.__qaUnlockPrevObs = obs;
+        })()`);
+        await page.click('#uf button[type=submit]');
+        const started = await waitUntil(async () => {
+          if (viaProxy && proxy.requests.length > beforeReqs) return true;
+          return await page.eval(`Boolean(window.__qaUnlockSawBusy || !document.querySelector('#uf'))`);
+        }, 8000, 40);
+        await page.eval(`(() => { window.__qaUnlockPrevObs?.disconnect?.(); })()`);
+        expect(started, 'Unlock submit did not start');
+        const settled = await waitUntil(async () => {
+          return await page.eval(`(() => {
+            const uf = document.querySelector('#uf');
+            if (!uf) return true;
+            const btn = uf.querySelector('button[type=submit]');
+            return Boolean(btn && !btn.disabled && !(btn.textContent || '').includes('Unlocking'));
+          })()`);
+        }, timeoutMs, 80);
+        expect(settled, `Unlock submit did not settle within ${timeoutMs}ms`);
+      };
+
+      const manualLockFromSecondTab = async (tabB) => {
+        const bHasLock = await tabB.eval(`Boolean(document.querySelector('.foot [data-act=lock]'))`);
+        if (bHasLock) {
+          await tabB.click('.foot [data-act=lock]');
+        } else {
+          await tabB.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'lock' })`);
+        }
+        return bHasLock;
+      };
+
+      const triggerAutoLockTimeout = async (page) => {
+        await page.eval(`(async () => {
+          const api = globalThis.browser ?? globalThis.chrome;
+          await api.storage.session.set({ lockAt: Date.now() - 1000 });
+          await api.alarms.create('notchkey-autolock', { when: Date.now() + 50 });
+        })()`);
+        const locked = await waitUntil(async () => (await getState(page))?.state?.screen === 'locked', 10000, 120);
+        expect(locked, 'Auto-lock timeout did not lock the vault');
+      };
+
+      const setupReenabledFullDiskUnlock = async (popup, acct) => {
+        await connectViaUi(popup, proxy.url, acct, '4h');
+        await lockViaUi(popup);
+        await adminUser(VW_URL, acct.email, 'disable');
+        await submitUnlockAndWait(popup, acct.password, { viaProxy: true });
+        const disSt = (await getState(popup))?.state;
+        const disText = await bodyText(popup);
+        expect(disSt?.lockReason?.kind === 'disabled' && disText.includes(DISABLED_TEXT), `Did not hit disabled state first; kind=${disSt?.lockReason?.kind}`);
+
+        await adminUser(VW_URL, acct.email, 'enable');
+        await fillUntilBrowserRefuses(popup);
+        topUpSmallDisk();
+        await submitUnlockAndWait(popup, acct.password, { viaProxy: true });
+        const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 20000, 150);
+        expect(opened, `Re-enabled account did not open on full disk; body="${(await bodyText(popup)).slice(0, 220)}"`);
+      };
 
       const verifyDisabledStaysShutAndReenable = async (session, popup, acct, label) => {
-        // Offline stays shut (key never set; honest offline message or disabled message)
+        // Offline stays shut (key never set; "Can't check that password while offline" under disabled reason is fine)
         proxy.setConfig({ offline: true });
-        await popup.fill('#mp', acct.password);
-        await popup.click('#uf button[type=submit]');
-        const sawErr = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
+        await submitUnlockAndWait(popup, acct.password, { viaProxy: true });
         const offText = await bodyText(popup);
         const offSt = (await getState(popup))?.state;
-        expect(sawErr && offSt?.screen === 'locked', `${label}: expected disabled message offline; body="${offText.slice(0, 200)}"`);
+        expect(
+          offSt?.screen === 'locked' && offSt?.lockReason?.kind === 'disabled' && offText.includes(DISABLED_TEXT),
+          `${label}: expected disabled message & state offline; kind=${offSt?.lockReason?.kind} body="${offText.slice(0, 200)}"`,
+        );
         expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, `${label}: key leaked offline`);
-        process.stdout.write(`[INFO] ${label} offlineMsg="${offText.slice(0, 200)}"\n`);
+        process.stdout.write(`[INFO] ${label} offlineMsg="${offText.slice(0, 200)}"
+`);
 
         // After restart stays shut (online against real disabled Vaultwarden)
         proxy.reset();
         await session.restart();
         const rp = await session.openFreshPopup();
         await rp.waitForSelector('#uf', 15000);
-        await rp.fill('#mp', acct.password);
-        await rp.click('#uf button[type=submit]');
-        const sawRestart = await waitUntil(async () => (await bodyText(rp)).includes(DISABLED_TEXT), 15000, 150);
-        expect(sawRestart, `${label}: did not stay shut after restart; body="${(await bodyText(rp)).slice(0, 200)}"`);
+        await submitUnlockAndWait(rp, acct.password, { viaProxy: true });
+        const restartText = await bodyText(rp);
+        const restartSt = (await getState(rp))?.state;
+        expect(
+          restartSt?.screen === 'locked' && restartSt?.lockReason?.kind === 'disabled' && restartText.includes(DISABLED_TEXT),
+          `${label}: did not stay shut after restart; kind=${restartSt?.lockReason?.kind} body="${restartText.slice(0, 200)}"`,
+        );
         expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, `${label}: key leaked after restart`);
 
-        // Also check manual lock attempt / plate reason after restart
         const restartReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
-        process.stdout.write(`[INFO] ${label} afterRestartPlateReason="${restartReason}"\n`);
+        process.stdout.write(`[INFO] ${label} afterRestartPlateReason="${restartReason}"
+`);
 
-        // Re-enable opens cleanly
+        // Re-enable opens cleanly (previous submit already settled)
         await adminUser(VW_URL, acct.email, 'enable');
-        await rp.fill('#mp', acct.password);
-        await rp.click('#uf button[type=submit]');
+        await submitUnlockAndWait(rp, acct.password, { viaProxy: true });
         const reopened = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 20000, 150);
         expect(reopened, `${label}: did not open after re-enable; body="${(await bodyText(rp)).slice(0, 200)}"`);
       };
@@ -1387,17 +1486,17 @@ async function run() {
           await connectViaUi(popup, proxy.url, s5aAcct, '4h');
           await lockViaUi(popup);
           await adminUser(VW_URL, s5aAcct.email, 'disable');
-          await popup.fill('#mp', s5aAcct.password);
-          await popup.click('#uf button[type=submit]');
-          const saw = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
-          expect(saw, `Expected disabled text fast; body="${(await bodyText(popup)).slice(0, 200)}"`);
+          await submitUnlockAndWait(popup, s5aAcct.password, { viaProxy: true });
+          const st = (await getState(popup))?.state;
+          const text = await bodyText(popup);
+          expect(st?.lockReason?.kind === 'disabled' && text.includes(DISABLED_TEXT), `Expected disabled text fast; kind=${st?.lockReason?.kind} body="${text.slice(0, 200)}"`);
           expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, 'Key set on disabled account');
           await verifyDisabledStaysShutAndReenable(session, popup, s5aAcct, 's5a');
           return 'Disabled fast stayed shut offline & after restart; re-enable opened cleanly';
         }, { useSmallDisk: false });
       });
 
-      await check('s5b-disabled-held-past-3s', 'Real Vaultwarden disabled (held 5s): locks after late reply, stays shut after disabled reply, re-enable opens', async () => {
+      await check('s5b-disabled-held-past-3s', 'Real Vaultwarden disabled (held 5s): bare invalid_grant locks as session_ended, password sign-in reveals disabled', async () => {
         return await withFreshBrowser(async ({ session, popup }) => {
           await connectViaUi(popup, proxy.url, s5bAcct, '4h');
           await lockViaUi(popup);
@@ -1408,71 +1507,127 @@ async function run() {
 
           const locked = await waitUntil(async () => (await getState(popup))?.state?.screen === 'locked', 12000, 150);
           expect(locked, 'Vault did not lock after held disabled refresh answered');
+          const firstSt = (await getState(popup))?.state;
           const firstReason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
-          process.stdout.write(`[INFO] s5b firstReason="${firstReason}"\n`);
+          process.stdout.write(`[INFO] s5b firstReason="${firstReason}" kind=${firstSt?.lockReason?.kind}
+`);
+          expect(firstSt?.lockReason?.kind === 'session_ended', `Expected session_ended from bare invalid_grant refresh, got ${JSON.stringify(firstSt?.lockReason)}`);
 
           // Next unlock triggers fresh password sign-in which returns real disabled message
           proxy.reset();
-          await popup.waitForSelector('#uf', 10000);
-          await popup.fill('#mp', s5bAcct.password);
-          await popup.click('#uf button[type=submit]');
-          const sawDisabled = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
-          expect(sawDisabled, `Expected disabled message after second try; body="${(await bodyText(popup)).slice(0, 220)}"`);
+          await submitUnlockAndWait(popup, s5bAcct.password, { viaProxy: true });
+          const disSt = (await getState(popup))?.state;
+          const disText = await bodyText(popup);
+          expect(disSt?.lockReason?.kind === 'disabled' && disText.includes(DISABLED_TEXT), `Expected disabled message after password sign-in; kind=${disSt?.lockReason?.kind} body="${disText.slice(0, 220)}"`);
+          expect(!(await getSession(popup, ['userKeyB64'])).userKeyB64, 'Key set on disabled account');
           await verifyDisabledStaysShutAndReenable(session, popup, s5bAcct, 's5b');
-          return `Held open ${res.uiListMs}ms -> locked ("${firstReason}") -> disabled stayed shut offline & restart -> re-enable opened`;
+          return `Held open ${res.uiListMs}ms -> session_ended ("${firstReason}") -> disabled stayed shut offline & restart -> re-enable opened`;
         }, { useSmallDisk: false });
       }, 180000);
 
-      // (a) Two popups open, first locks as disabled, click Lock in second, server unreachable -> stays shut; also after timeout & restart
-      await check('s5c-disabled-survives-lock-timeout-restart', 'Two popups: disabled survives manual Lock in 2nd tab, offline retry, timeout, and restart', async () => {
+      // (a) Normal disk, two popups: real sync returns bare invalid_grant (session_ended); password sign-in marks disabled; survives 2nd-tab Lock, offline, timeout, restart
+      await check('s5c-disabled-survives-lock-timeout-restart', 'Normal disk, two popups: disabled survives manual Lock in 2nd tab, offline retry, timeout, and restart', async () => {
         return await withFreshBrowser(async ({ session, popup: tabA }) => {
           await connectViaUi(tabA, proxy.url, s5cAcct, '4h');
           const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
           await tabB.waitForSelector('#list', 10000);
           await adminUser(VW_URL, s5cAcct.email, 'disable');
 
-          // First popup locks via sync seeing disabled
+          // Real Vaultwarden sync refresh returns bare invalid_grant -> session_ended (disabled is only known after password sign-in)
           await tabA.click('.foot [data-act=sync]');
           const aLocked = await waitUntil(async () => (await getState(tabA))?.state?.screen === 'locked', 15000, 150);
-          expect(aLocked, 'Tab A did not lock on disabled account');
-          const st1 = (await getState(tabA))?.state;
-          expect(st1?.lockReason?.kind === 'disabled', `Expected disabled lockReason after sync, got ${JSON.stringify(st1?.lockReason)}`);
+          expect(aLocked, 'Tab A did not lock on disabled account sync');
+          const syncSt = (await getState(tabA))?.state;
+          process.stdout.write(`[INFO] s5c afterSyncKind=${syncSt?.lockReason?.kind}
+`);
+          expect(syncSt?.lockReason?.kind === 'session_ended', `Expected session_ended after real disabled refresh, got ${JSON.stringify(syncSt?.lockReason)}`);
 
-          // Click Lock in second tab (before it refreshes UI)
-          const bHasLock = await tabB.eval(`Boolean(document.querySelector('.foot [data-act=lock]'))`);
-          if (bHasLock) await tabB.click('.foot [data-act=lock]');
+          // Password sign-in reveals real disabled reason
+          await submitUnlockAndWait(tabA, s5cAcct.password, { viaProxy: true });
+          const st1 = (await getState(tabA))?.state;
+          expect(st1?.lockReason?.kind === 'disabled' && (await bodyText(tabA)).includes(DISABLED_TEXT), `Expected disabled lockReason after password sign-in, got ${JSON.stringify(st1?.lockReason)}`);
+          expect(!(await getSession(tabA, ['userKeyB64'])).userKeyB64, 'Session key set on disabled account');
+
+          // Manual Lock from second tab must not overwrite disabled reason
+          const bHadLock = await manualLockFromSecondTab(tabB);
+          await sleep(300);
           const stAfterLock = (await getState(tabA))?.state;
           expect(stAfterLock?.lockReason?.kind === 'disabled', `Manual Lock in 2nd tab overwrote disabled reason! got ${JSON.stringify(stAfterLock?.lockReason)}`);
 
-          // Server unreachable: vault must stay shut
+          // Server unreachable: vault must stay shut ("Can't check that password while offline" under disabled reason is fine)
           proxy.setConfig({ offline: true });
           const pA = await session.openFreshPopup();
           await pA.waitForSelector('#uf', 10000);
-          await pA.fill('#mp', s5cAcct.password);
-          await pA.click('#uf button[type=submit]');
-          await sleep(800);
+          await submitUnlockAndWait(pA, s5cAcct.password, { viaProxy: true });
           const offSt = (await getState(pA))?.state;
-          expect(offSt?.screen === 'locked' && offSt?.lockReason?.kind === 'disabled', `Offline retry opened or lost disabled reason! ${JSON.stringify(offSt?.lockReason)}`);
+          const offText = await bodyText(pA);
+          expect(offSt?.screen === 'locked' && offSt?.lockReason?.kind === 'disabled' && offText.includes(DISABLED_TEXT), `Offline retry opened or lost disabled reason! kind=${offSt?.lockReason?.kind}`);
           expect(!(await getSession(pA, ['userKeyB64'])).userKeyB64, 'Session key set while disabled offline');
 
           // Timeout lock attempt must not overwrite disabled reason
-          await pA.eval(`(async () => {
-            const api = globalThis.browser ?? globalThis.chrome;
-            await api.storage.session.set({ lockAt: Date.now() - 1000 });
-            await api.alarms.create('notchkey-autolock', { when: Date.now() + 50 });
-          })()`);
-          await sleep(600);
+          await triggerAutoLockTimeout(pA);
           const afterTimeout = (await getState(pA))?.state;
           expect(afterTimeout?.lockReason?.kind === 'disabled', `Timeout overwrote disabled reason! got ${JSON.stringify(afterTimeout?.lockReason)}`);
 
-          // Restart stays shut as disabled
+          // Restart stays shut as disabled (including online password retry)
+          proxy.reset();
           await session.restart();
           const rp = await session.openFreshPopup();
           await rp.waitForSelector('#uf', 15000);
           const restartSt = (await getState(rp))?.state;
           expect(restartSt?.lockReason?.kind === 'disabled', `Restart lost disabled reason! got ${JSON.stringify(restartSt?.lockReason)}`);
-          return `Disabled survived 2nd-tab Lock (bHadLock=${bHasLock}), offline retry, timeout, and restart`;
+          await submitUnlockAndWait(rp, s5cAcct.password, { viaProxy: true });
+          const retrySt = (await getState(rp))?.state;
+          expect(retrySt?.screen === 'locked' && retrySt?.lockReason?.kind === 'disabled', `Online retry opened or lost disabled reason after restart! kind=${retrySt?.lockReason?.kind}`);
+          expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Session key set on disabled account after restart');
+          return `Real sync=session_ended; password sign-in=disabled survived 2nd-tab Lock (bHadLock=${bHadLock}), offline retry, timeout, and restart`;
         }, { useSmallDisk: false });
+      }, 180000);
+
+      // (a2) Full disk, two popups: really disabled account must stay shut
+      await check('s5g-disabled-two-tabs-full-disk', 'Full disk, two popups: really disabled account stays shut after 2nd-tab Lock, offline retry, timeout, and restart', async () => {
+        return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          await connectViaUi(tabA, proxy.url, s5gAcct, '4h');
+          const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
+          await tabB.waitForSelector('#list', 10000);
+          await adminUser(VW_URL, s5gAcct.email, 'disable');
+          await fillUntilBrowserRefuses(tabA);
+          topUpSmallDisk();
+
+          await lockViaUi(tabA);
+          await submitUnlockAndWait(tabA, s5gAcct.password, { viaProxy: true });
+          const disSt = (await getState(tabA))?.state;
+          expect(disSt?.screen === 'locked' && disSt?.lockReason?.kind === 'disabled' && (await bodyText(tabA)).includes(DISABLED_TEXT), `Expected disabled state on full disk, got ${JSON.stringify(disSt?.lockReason)}`);
+          expect(!(await getSession(tabA, ['userKeyB64'])).userKeyB64, 'Key leaked on disabled full-disk sign-in');
+
+          const bHadLock = await manualLockFromSecondTab(tabB);
+          await sleep(300);
+          const afterLockSt = (await getState(tabA))?.state;
+          expect(afterLockSt?.lockReason?.kind === 'disabled', `2nd-tab Lock overwrote disabled on full disk! got ${JSON.stringify(afterLockSt?.lockReason)}`);
+
+          proxy.setConfig({ offline: true });
+          await submitUnlockAndWait(tabA, s5gAcct.password, { viaProxy: true });
+          const offSt = (await getState(tabA))?.state;
+          expect(offSt?.screen === 'locked' && offSt?.lockReason?.kind === 'disabled', `Offline retry opened or lost disabled on full disk! kind=${offSt?.lockReason?.kind}`);
+          expect(!(await getSession(tabA, ['userKeyB64'])).userKeyB64, 'Key leaked offline while disabled on full disk');
+
+          await triggerAutoLockTimeout(tabA);
+          const afterTimeout = (await getState(tabA))?.state;
+          expect(afterTimeout?.lockReason?.kind === 'disabled', `Timeout overwrote disabled on full disk! got ${JSON.stringify(afterTimeout?.lockReason)}`);
+
+          proxy.reset();
+          await session.restart();
+          const rp = await session.openFreshPopup();
+          await rp.waitForSelector('#uf', 15000);
+          const restartPlate = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          process.stdout.write(`[INFO] s5g restartWhileFull plate="${restartPlate}"
+`);
+          await submitUnlockAndWait(rp, s5gAcct.password, { viaProxy: true });
+          const retrySt = (await getState(rp))?.state;
+          expect(retrySt?.screen === 'locked' && retrySt?.lockReason?.kind === 'disabled', `Really disabled account opened or lost disabled after full-disk restart! kind=${retrySt?.lockReason?.kind}`);
+          expect(!(await getSession(rp, ['userKeyB64'])).userKeyB64, 'Key leaked on disabled account after full-disk restart');
+          return `Full-disk disabled stayed shut across 2nd-tab Lock (bHadLock=${bHadLock}), offline retry, timeout, and restart`;
+        });
       }, 180000);
 
       // (b1) Normal disk: disabled -> re-enable -> opens -> manual Lock -> manual reason -> opens offline
@@ -1481,14 +1636,11 @@ async function run() {
           await connectViaUi(popup, proxy.url, s5dAcct, '4h');
           await lockViaUi(popup);
           await adminUser(VW_URL, s5dAcct.email, 'disable');
-          await popup.fill('#mp', s5dAcct.password);
-          await popup.click('#uf button[type=submit]');
-          const sawDis = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
-          expect(sawDis, 'Did not hit disabled state first');
+          await submitUnlockAndWait(popup, s5dAcct.password, { viaProxy: true });
+          expect((await bodyText(popup)).includes(DISABLED_TEXT), 'Did not hit disabled state first');
 
           await adminUser(VW_URL, s5dAcct.email, 'enable');
-          await popup.fill('#mp', s5dAcct.password);
-          await popup.click('#uf button[type=submit]');
+          await submitUnlockAndWait(popup, s5dAcct.password, { viaProxy: true });
           const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 20000, 150);
           expect(opened, 'Re-enabled account did not open');
 
@@ -1498,52 +1650,161 @@ async function run() {
           expect(stLocked?.lockReason?.kind === 'manual', `Expected manual reason after re-enable + Lock, got ${JSON.stringify(stLocked?.lockReason)} ("${reason}")`);
 
           proxy.setConfig({ offline: true });
-          await popup.fill('#mp', s5dAcct.password);
-          await popup.click('#uf button[type=submit]');
+          await submitUnlockAndWait(popup, s5dAcct.password, { viaProxy: true });
           const offOpen = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
           expect(offOpen, `Re-enabled working account did not open offline! body="${(await bodyText(popup)).slice(0, 200)}"`);
           return `Manual reason ("${reason}") restored and opened offline cleanly`;
         }, { useSmallDisk: false });
       }, 180000);
 
-      // (b2) Full disk: disabled -> re-enable -> opens on full disk -> manual Lock -> free space -> restart
-      await check('s5e-disabled-reenable-full-disk', 'Full disk: disabled then re-enabled opens, manual Lock must not bring disabled back (nor after free + restart)', async () => {
+      // (b2) Full disk: disabled -> re-enable -> full-disk unlock -> manual Lock -> free space -> open popup once -> restart -> manual & opens offline
+      await check('s5e-disabled-reenable-full-disk', 'Full disk: disabled then re-enabled, manual Lock, free space, popup opened once, restart -> manual & opens offline', async () => {
         return await withFreshBrowser(async ({ session, popup }) => {
-          await connectViaUi(popup, proxy.url, s5eAcct, '4h');
-          await lockViaUi(popup);
-          await adminUser(VW_URL, s5eAcct.email, 'disable');
-          await popup.fill('#mp', s5eAcct.password);
-          await popup.click('#uf button[type=submit]');
-          const sawDis = await waitUntil(async () => (await bodyText(popup)).includes(DISABLED_TEXT), 15000, 150);
-          expect(sawDis, 'Did not hit disabled state first');
-
-          // Re-enable, fill disk, unlock working account from full disk
-          await adminUser(VW_URL, s5eAcct.email, 'enable');
-          await fillUntilBrowserRefuses(popup);
-          topUpSmallDisk();
-          await popup.fill('#mp', s5eAcct.password);
-          await popup.click('#uf button[type=submit]');
-          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 20000, 150);
-          expect(opened, `Re-enabled account did not open on full disk; body="${(await bodyText(popup)).slice(0, 220)}"`);
+          await setupReenabledFullDiskUnlock(popup, s5eAcct);
 
           await lockViaUi(popup);
           const fullReason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
           const fullSt = (await getState(popup))?.state;
-          process.stdout.write(`[INFO] s5e afterFullDiskManualLock: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"\n`);
+          process.stdout.write(`[INFO] s5e afterFullDiskManualLock: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"
+`);
+          expect(fullSt?.lockReason?.kind === 'manual', `BUG: disabled came back after full-disk manual Lock! kind=${fullSt?.lockReason?.kind} reason="${fullReason}"`);
 
-          // Free space and restart; check whether disabled comes back for a working account
           freeSmallDisk();
+          const once = await session.openFreshPopup();
+          await once.waitForSelector('#uf', 15000);
+          const onceSt = (await getState(once))?.state;
+          process.stdout.write(`[INFO] s5e afterFreeOpenOnce: kind=${onceSt?.lockReason?.kind}
+`);
+          expect(onceSt?.lockReason?.kind === 'manual', `Expected manual after free + open popup once, got ${JSON.stringify(onceSt?.lockReason)}`);
+
           await session.restart();
           const rp = await session.openFreshPopup();
           await rp.waitForSelector('#uf', 15000);
           const restartReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
           const restartSt = (await getState(rp))?.state;
-          process.stdout.write(`[INFO] s5e afterFreeRestart: kind=${restartSt?.lockReason?.kind} reason="${restartReason}"\n`);
+          process.stdout.write(`[INFO] s5e afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind} reason="${restartReason}"
+`);
+          expect(restartSt?.lockReason?.kind === 'manual', `BUG: disabled persisted after free + open once + restart! kind=${restartSt?.lockReason?.kind} reason="${restartReason}"`);
 
-          expect(fullSt?.lockReason?.kind === 'manual', `BUG: disabled came back after full-disk manual Lock! kind=${fullSt?.lockReason?.kind} reason="${fullReason}" (afterFreeRestart kind=${restartSt?.lockReason?.kind})`);
-          expect(restartSt?.lockReason?.kind !== 'disabled', `BUG: disabled persisted after free space + restart! kind=${restartSt?.lockReason?.kind} reason="${restartReason}"`);
-          return `Full-disk manual lock=${fullSt?.lockReason?.kind}; after free+restart=${restartSt?.lockReason?.kind}`;
+          proxy.setConfig({ offline: true });
+          await submitUnlockAndWait(rp, s5eAcct.password, { viaProxy: true });
+          const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
+          expect(offOpen, `Re-enabled account did not open offline after free + open once + restart! body="${(await bodyText(rp)).slice(0, 200)}"`);
+          return `Full-disk manual lock=${fullSt?.lockReason?.kind}; after free+open+restart=${restartSt?.lockReason?.kind}; opened offline`;
         });
+      }, 180000);
+
+      // (b3) Full disk: timeout instead of manual lock
+      await check('s5e2-disabled-reenable-full-disk-timeout', 'Full disk: disabled then re-enabled, timeout Lock, free space, popup opened once, restart -> timeout & opens offline', async () => {
+        return await withFreshBrowser(async ({ session, popup }) => {
+          await setupReenabledFullDiskUnlock(popup, s5e2Acct);
+
+          await triggerAutoLockTimeout(popup);
+          const fullReason = await popup.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          const fullSt = (await getState(popup))?.state;
+          process.stdout.write(`[INFO] s5e2 afterFullDiskTimeout: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"
+`);
+          expect(fullSt?.lockReason?.kind === 'timeout', `BUG: expected timeout after full-disk timeout, got kind=${fullSt?.lockReason?.kind} reason="${fullReason}"`);
+
+          freeSmallDisk();
+          const once = await session.openFreshPopup();
+          await once.waitForSelector('#uf', 15000);
+          const onceSt = (await getState(once))?.state;
+          process.stdout.write(`[INFO] s5e2 afterFreeOpenOnce: kind=${onceSt?.lockReason?.kind}
+`);
+          expect(onceSt?.lockReason?.kind === 'timeout', `Expected timeout after free + open popup once, got ${JSON.stringify(onceSt?.lockReason)}`);
+
+          await session.restart();
+          const rp = await session.openFreshPopup();
+          await rp.waitForSelector('#uf', 15000);
+          const restartReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          const restartSt = (await getState(rp))?.state;
+          process.stdout.write(`[INFO] s5e2 afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind} reason="${restartReason}"
+`);
+          expect(restartSt?.lockReason?.kind === 'timeout', `BUG: disabled persisted after full-disk timeout + free + open once + restart! kind=${restartSt?.lockReason?.kind} reason="${restartReason}"`);
+
+          proxy.setConfig({ offline: true });
+          await submitUnlockAndWait(rp, s5e2Acct.password, { viaProxy: true });
+          const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
+          expect(offOpen, `Re-enabled account did not open offline after timeout + free + open once + restart!`);
+          return `Full-disk timeout=${fullSt?.lockReason?.kind}; after free+open+restart=${restartSt?.lockReason?.kind}; opened offline`;
+        });
+      }, 180000);
+
+      // (b4) Accepted limit: browser closed while disk is STILL full may show old disabled message until one online unlock (record, do not fail)
+      await check('s5e3-disabled-reenable-full-disk-restart-still-full', 'Full disk accepted limit: restart while still full records reason; one online unlock recovers', async () => {
+        return await withFreshBrowser(async ({ session, popup }) => {
+          await setupReenabledFullDiskUnlock(popup, s5e3Acct);
+
+          await lockViaUi(popup);
+          const fullSt = (await getState(popup))?.state;
+          expect(fullSt?.lockReason?.kind === 'manual', `Expected manual lock while open on full disk, got ${JSON.stringify(fullSt?.lockReason)}`);
+
+          // Restart while disk is STILL full (accepted limit: may revert to old disabled until one online unlock)
+          await session.restart();
+          const rp = await session.openFreshPopup();
+          await rp.waitForSelector('#uf', 15000);
+          const stillFullSt = (await getState(rp))?.state;
+          const stillFullReason = await rp.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          process.stdout.write(`[INFO] s5e3 restartWhileStillFull (accepted limit): kind=${stillFullSt?.lockReason?.kind} reason="${stillFullReason}"
+`);
+
+          // Free space and perform one online unlock; should recover cleanly to manual on next lock
+          freeSmallDisk();
+          await submitUnlockAndWait(rp, s5e3Acct.password, { viaProxy: true });
+          const reopened = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 20000, 150);
+          expect(reopened, `One online unlock after free space did not recover! body="${(await bodyText(rp)).slice(0, 200)}"`);
+          await lockViaUi(rp);
+          const recoveredSt = (await getState(rp))?.state;
+          expect(recoveredSt?.lockReason?.kind === 'manual', `Expected manual after recovery unlock + Lock, got ${JSON.stringify(recoveredSt?.lockReason)}`);
+          return `Recorded restart-still-full kind=${stillFullSt?.lockReason?.kind}; online unlock recovered to manual`;
+        });
+      }, 180000);
+
+      // (b5) Full disk: background stopped between unlock and lock
+      await check('s5e4-disabled-reenable-full-disk-bg-stop', 'Full disk: disabled then re-enabled, background stopped between unlock and lock -> manual & opens offline after free+open+restart', async () => {
+        return await withFreshBrowser(async ({ session, popup }) => {
+          await setupReenabledFullDiskUnlock(popup, s5e4Acct);
+
+          if (BROWSER === 'chrome') {
+            await session.stopServiceWorker();
+          } else {
+            await sleep(4500);
+          }
+
+          const next = await session.openFreshPopup();
+          const stAfterBgStop = (await getState(next))?.state;
+          process.stdout.write(`[INFO] s5e4 afterBgStop: screen=${stAfterBgStop?.screen} kind=${stAfterBgStop?.lockReason?.kind}
+`);
+          expect(stAfterBgStop?.screen === 'unlocked', `Expected vault to stay unlocked after bg stop, got screen=${stAfterBgStop?.screen}`);
+
+          await lockViaUi(next);
+          const fullSt = (await getState(next))?.state;
+          const fullReason = await next.eval(`document.getElementById('lock-reason')?.textContent || ''`);
+          process.stdout.write(`[INFO] s5e4 afterBgStopManualLock: kind=${fullSt?.lockReason?.kind} reason="${fullReason}"
+`);
+          expect(fullSt?.lockReason?.kind === 'manual', `BUG: disabled came back after bg stop + manual Lock! kind=${fullSt?.lockReason?.kind} reason="${fullReason}"`);
+
+          freeSmallDisk();
+          const once = await session.openFreshPopup();
+          await once.waitForSelector('#uf', 15000);
+          const onceSt = (await getState(once))?.state;
+          expect(onceSt?.lockReason?.kind === 'manual', `Expected manual after bg stop + free + open once, got ${JSON.stringify(onceSt?.lockReason)}`);
+
+          await session.restart();
+          const rp = await session.openFreshPopup();
+          await rp.waitForSelector('#uf', 15000);
+          const restartSt = (await getState(rp))?.state;
+          process.stdout.write(`[INFO] s5e4 afterFreeOpenRestart: kind=${restartSt?.lockReason?.kind}
+`);
+          expect(restartSt?.lockReason?.kind === 'manual', `BUG: disabled persisted after bg stop + free + open once + restart! kind=${restartSt?.lockReason?.kind}`);
+
+          proxy.setConfig({ offline: true });
+          await submitUnlockAndWait(rp, s5e4Acct.password, { viaProxy: true });
+          const offOpen = await waitUntil(async () => (await getState(rp))?.state?.screen === 'unlocked', 15000, 150);
+          expect(offOpen, `Re-enabled account did not open offline after bg stop + free + open once + restart!`);
+          return `After bg stop manual lock=${fullSt?.lockReason?.kind}; after free+open+restart=${restartSt?.lockReason?.kind}; opened offline`;
+        }, { idleMs: 1500 });
       }, 180000);
 
       // (d) Refusal like "Password login is disabled for this account" must NOT be treated as disabled account
@@ -1561,9 +1822,7 @@ async function run() {
               },
             },
           });
-          await popup.fill('#mp', s5fAcct.password);
-          await popup.click('#uf button[type=submit]');
-          await sleep(1200);
+          await submitUnlockAndWait(popup, s5fAcct.password, { viaProxy: true });
           const st = (await getState(popup))?.state;
           const text = await bodyText(popup);
           expect(st?.lockReason?.kind !== 'disabled', `Misclassified password-login refusal as disabled account! reason=${JSON.stringify(st?.lockReason)}`);

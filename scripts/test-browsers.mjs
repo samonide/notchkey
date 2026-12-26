@@ -81,6 +81,13 @@ function makeHeadlessExtCopy(srcDir, target) {
   const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
   m.host_permissions = ['http://127.0.0.1/*'];
   fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+  if (target === 'firefox') {
+    // Firefox WebDriver BiDi blocks navigating a web tab to moz-extension://,
+    // so open popup.html from the temp test copy's background script on load.
+    const bgPath = path.join(tmpDir, 'background.js');
+    const opener = `\n;(async()=>{try{const u=browser.runtime.getURL('popup.html');const ts=await browser.tabs.query({});if(!ts.some(t=>t.url===u))await browser.tabs.create({url:u});}catch{}})();\n`;
+    fs.appendFileSync(bgPath, opener);
+  }
   return tmpDir;
 }
 
@@ -389,6 +396,7 @@ class CDP {
     this.ws = new WebSocket(wsUrl);
     this.id = 0;
     this.pending = new Map();
+    this.eventWaiters = [];
     this.ws.addEventListener('message', (ev) => {
       const m = JSON.parse(ev.data);
       if (m.id && this.pending.has(m.id)) {
@@ -396,6 +404,14 @@ class CDP {
         this.pending.delete(m.id);
         if (m.error) reject(new Error(m.error.message));
         else resolve(m.result);
+      } else if (m.method) {
+        for (let i = this.eventWaiters.length - 1; i >= 0; i--) {
+          const w = this.eventWaiters[i];
+          if (w.method === m.method && (!w.sessionId || w.sessionId === m.sessionId)) {
+            this.eventWaiters.splice(i, 1);
+            w.resolve(m.params);
+          }
+        }
       }
     });
   }
@@ -411,6 +427,21 @@ class CDP {
     const msg = sessionId ? { id, method, params, sessionId } : { id, method, params };
     this.ws.send(JSON.stringify(msg));
     return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+  }
+  waitForEvent(method, sessionId, timeoutMs = 10000) {
+    return new Promise((resolve, reject) => {
+      const entry = { method, sessionId, resolve: null };
+      const timer = setTimeout(() => {
+        const idx = this.eventWaiters.indexOf(entry);
+        if (idx >= 0) this.eventWaiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for CDP event ${method}`));
+      }, timeoutMs);
+      entry.resolve = (params) => {
+        clearTimeout(timer);
+        resolve(params);
+      };
+      this.eventWaiters.push(entry);
+    });
   }
   close() {
     this.ws.close();
@@ -473,16 +504,28 @@ async function launchChrome(extDir, userDataDir) {
   assert(extId, 'Chrome extension service worker did not register');
 
   async function openPopup() {
-    const { targetId } = await cdp.send('Target.createTarget', {
-      url: `chrome-extension://${extId}/popup.html`,
-    });
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: 400,
-      height: 600,
-      deviceScaleFactor: 2,
-      mobile: false,
-    }, sessionId);
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Runtime.enable', {}, sessionId);
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      {
+        width: 400,
+        height: 600,
+        deviceScaleFactor: 2,
+        mobile: false,
+      },
+      sessionId,
+    );
+    const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 10000);
+    await cdp.send(
+      'Page.navigate',
+      { url: `chrome-extension://${extId}/popup.html` },
+      sessionId,
+    );
+    await loaded;
+
     const evalJs = async (expr) => {
       const r = await cdp.send(
         'Runtime.evaluate',
@@ -502,8 +545,7 @@ async function launchChrome(extDir, userDataDir) {
     const close = async () => {
       await cdp.send('Target.closeTarget', { targetId });
     };
-    // Wait for initial render
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 60; i++) {
       const len = await evalJs('document.getElementById("app")?.innerHTML.length || 0');
       if (len > 20) break;
       await sleep(50);
@@ -575,23 +617,27 @@ async function launchFirefox(extDir, profileDir) {
   const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 
   // Pre-seed user.js so extension UUID is deterministic across restarts
+  // and MV3 event page suspends after 1s idle so we can verify stop/wake.
   const userJs = path.join(profileDir, 'user.js');
   if (!fs.existsSync(userJs)) {
     fs.writeFileSync(
       userJs,
       [
         `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID }))});`,
+        `user_pref("extensions.background.idle.timeout", 1000);`,
+        `user_pref("extensions.eventPages.enabled", true);`,
         `user_pref("xpinstall.signatures.required", false);`,
-        `user_pref("extensions.experiments.enabled", true);`,
       ].join('\n') + '\n',
     );
   }
 
-  const port = 29000 + Math.floor(Math.random() * 10000);
   const proc = spawn(
     FIREFOX_BIN,
-    ['--headless', '--no-remote', '-profile', profileDir, `--remote-debugging-port=${port}`],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    ['--headless', '--no-remote', '--profile', profileDir, '--remote-debugging-port=0', 'about:blank'],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' },
+    },
   );
 
   let wsUrl = '';
@@ -615,13 +661,28 @@ async function launchFirefox(extDir, profileDir) {
     extensionData: { type: 'path', path: extDir },
   });
 
+  let popupContext = null;
+
+  async function findPopupContext() {
+    for (let i = 0; i < 60; i++) {
+      const { contexts } = await bidi.send('browsingContext.getTree', {});
+      const found = contexts.find(
+        (c) => c.url && c.url.startsWith('moz-extension://') && c.url.endsWith('/popup.html'),
+      );
+      if (found) return found.context;
+      await sleep(100);
+    }
+    const { contexts } = await bidi.send('browsingContext.getTree', {});
+    throw new Error('Firefox popup context not found: ' + JSON.stringify(contexts.map((c) => c.url)));
+  }
+
   async function openPopup() {
-    const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
-    await bidi.send('browsingContext.navigate', {
-      context,
-      url: `moz-extension://${EXT_UUID}/popup.html`,
-      wait: 'complete',
-    });
+    if (!popupContext) {
+      popupContext = await findPopupContext();
+    } else {
+      await bidi.send('browsingContext.reload', { context: popupContext, wait: 'complete' });
+    }
+    const context = popupContext;
     const evalJs = async (expr) => {
       const r = await bidi.send('script.evaluate', {
         expression: expr,
@@ -635,14 +696,20 @@ async function launchFirefox(extDir, profileDir) {
       return unwrapBiDiValue(r.result);
     };
     const close = async () => {
-      await bidi.send('browsingContext.close', { context });
+      // Keep the moz-extension tab handle so reopen() can reload it after event-page suspend.
     };
     for (let i = 0; i < 60; i++) {
-      const len = await evalJs('document.getElementById("app")?.innerHTML.length || 0');
+      const len = await evalJs('document.getElementById("app")?.innerHTML.length || 0').catch(() => 0);
       if (len > 20) break;
       await sleep(50);
     }
     return { context, evalJs, screenshot: async () => {}, close };
+  }
+
+  async function stopServiceWorker() {
+    // Wait past extensions.background.idle.timeout (1000ms) so the MV3 event page suspends.
+    await sleep(1600);
+    return true;
   }
 
   async function stop() {
@@ -655,7 +722,7 @@ async function launchFirefox(extDir, profileDir) {
     if (proc.exitCode === null) proc.kill('SIGKILL');
   }
 
-  return { openPopup, stop };
+  return { openPopup, stopServiceWorker, stop };
 }
 
 function unwrapBiDiValue(v) {

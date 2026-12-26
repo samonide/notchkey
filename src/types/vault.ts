@@ -27,7 +27,9 @@ export interface StoredAccount {
   kdf: KdfParams;
   wrappedUserKey: string;
   deviceId: string;
-  refreshToken: string | null;
+  encryptedRefreshToken: string | null;
+  /** Legacy plaintext field, migrated or dropped automatically. */
+  refreshToken?: string | null;
 }
 
 export interface StoredSyncCache {

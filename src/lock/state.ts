@@ -1,0 +1,112 @@
+import type { LockReason, StayDuration } from '../types/vault.js';
+
+export type { LockReason, StayDuration };
+
+export const STAY_LABELS: Record<StayDuration, string> = {
+  browser: 'Until the browser closes',
+  '4h': '4 hours',
+  '12h': '12 hours',
+  '7d': '7 days',
+};
+
+export const STAY_DURATIONS_MS: Record<Exclude<StayDuration, 'browser'>, number> = {
+  '4h': 4 * 60 * 60 * 1000,
+  '12h': 12 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+};
+
+export function computeLockAt(duration: StayDuration, now: number = Date.now()): number | null {
+  if (duration === 'browser') return null;
+  return now + STAY_DURATIONS_MS[duration];
+}
+
+export function isSessionExpired(lockAt: number | null, now: number = Date.now()): boolean {
+  if (lockAt === null) return false;
+  return now >= lockAt;
+}
+
+export interface SessionStatusInput {
+  hasAccount: boolean;
+  hasSessionKey: boolean;
+  lockAt: number | null;
+  stayDuration: StayDuration;
+  storedLockReason: LockReason | null;
+  now?: number;
+}
+
+export interface SessionStatusResult {
+  state: 'setup' | 'locked' | 'unlocked';
+  lockReason: LockReason | null;
+  expiredNow: boolean;
+}
+
+export function resolveSessionStatus(input: SessionStatusInput): SessionStatusResult {
+  const now = input.now ?? Date.now();
+  if (!input.hasAccount) {
+    return { state: 'setup', lockReason: null, expiredNow: false };
+  }
+
+  if (input.hasSessionKey) {
+    if (isSessionExpired(input.lockAt, now)) {
+      const duration: Exclude<StayDuration, 'browser'> =
+        input.stayDuration === 'browser' ? '12h' : input.stayDuration;
+      return {
+        state: 'locked',
+        lockReason: { kind: 'timeout', at: input.lockAt ?? now, duration },
+        expiredNow: true,
+      };
+    }
+    return { state: 'unlocked', lockReason: null, expiredNow: false };
+  }
+
+  if (input.storedLockReason) {
+    return { state: 'locked', lockReason: input.storedLockReason, expiredNow: false };
+  }
+
+  return {
+    state: 'locked',
+    lockReason: { kind: 'restart', at: now },
+    expiredNow: false,
+  };
+}
+
+function formatClockTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+}
+
+export function formatLockReason(reason: LockReason | null): string {
+  if (!reason) return '';
+  switch (reason.kind) {
+    case 'manual':
+      return `You locked the vault at ${formatClockTime(reason.at)}.`;
+    case 'timeout': {
+      const span = STAY_LABELS[reason.duration];
+      return `Your ${span} ran out at ${formatClockTime(reason.at)}.`;
+    }
+    case 'restart':
+      return 'Locked because the browser restarted.';
+    case 'session_ended':
+      return 'Your server ended the session. Enter your master password to sign in again.';
+  }
+}
+
+export function formatUntilLabel(
+  duration: StayDuration,
+  lockAt: number | null,
+  now: number = Date.now(),
+): string {
+  if (duration === 'browser' || lockAt === null) return 'the browser closes';
+  const target = new Date(lockAt);
+  const current = new Date(now);
+  const time = formatClockTime(lockAt);
+  if (target.toDateString() === current.toDateString()) {
+    return time;
+  }
+  // D11: from 6 days ahead, show the calendar date ("2 January 18:05") instead of weekday.
+  if (lockAt - now >= 6 * 24 * 60 * 60 * 1000) {
+    const date = target.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
+    return `${date} ${time}`;
+  }
+  const weekday = target.toLocaleDateString('en-GB', { weekday: 'long' });
+  return `${weekday} ${time}`;
+}

@@ -1,0 +1,942 @@
+import {
+  AuthError,
+  fetchPrelogin,
+  fetchSync,
+  NetworkError,
+  refreshAccessToken,
+  requestPasswordToken,
+  ServerError,
+  SessionEndedError,
+  TwoFactorRequiredError,
+} from '../api/client.js';
+import { normalizeServerUrl, serverDisplayHost } from '../api/url.js';
+import { base64ToBytes, bytesToBase64 } from '../crypto/bytes.js';
+import {
+  assertKdfNotWeakened,
+  deriveMasterKey,
+  hashMasterPassword,
+  isWeakKdf,
+  kdfParamsEqual,
+  stretchMasterKey,
+} from '../crypto/kdf.js';
+import {
+  decryptRefreshToken,
+  encryptRefreshToken,
+  type TokenBinding,
+} from '../crypto/token.js';
+import {
+  decryptVaultItems,
+  unwrapUserKey,
+  type RawCipher,
+  type UnwrappedUserKey,
+} from '../crypto/vault.js';
+import { computeLockAt, resolveSessionStatus } from '../lock/state.js';
+import type { WebExtApi } from '../platform/ext.js';
+import type { BgRequest, BgResponse, PopupStateSnapshot } from '../types/messages.js';
+import type {
+  LockReason,
+  StayDuration,
+  StoredAccount,
+  StoredPrefs,
+  StoredSyncCache,
+  VaultItemSummary,
+} from '../types/vault.js';
+
+export const ALARM_AUTOLOCK = 'notchkey-autolock';
+
+const LOCAL_ACCOUNT = 'account';
+const LOCAL_SYNC_CACHE = 'syncCache';
+const LOCAL_PREFS = 'prefs';
+const LOCAL_LOCK_REASON = 'lockReason';
+const LOCAL_EPOCH = 'stateEpoch';
+const LOCAL_SIGNING_OUT = 'signingOut';
+
+const SESSION_KEY_B64 = 'userKeyB64';
+const SESSION_KEY_VER = 'userKeyVersion';
+const SESSION_ACCESS_TOKEN = 'accessToken';
+const SESSION_LOCK_AT = 'lockAt';
+const SESSION_STAY = 'stayDuration';
+
+function bindingFor(account: Pick<StoredAccount, 'serverUrl' | 'email' | 'deviceId'>): TokenBinding {
+  return {
+    serverUrl: account.serverUrl,
+    email: account.email,
+    deviceId: account.deviceId,
+  };
+}
+
+export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fetch = fetch) {
+  let syncInFlight = false;
+  let lastSyncOffline = false;
+  let keyRotationWarning = false;
+
+  // Single serialized queue for ALL stored-state reads-check-writes (R2).
+  // Network requests and KDF hashing ALWAYS run outside this queue so lock/signOut never block.
+  let writeChain: Promise<unknown> = Promise.resolve();
+  function enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const next = writeChain.then(fn, fn);
+    writeChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async function ensureTrustedSessionAccess(): Promise<void> {
+    try {
+      await ext.storage.session.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' });
+    } catch {
+      // Firefox restricts storage.session to trusted contexts by default.
+    }
+  }
+
+  async function readEpochRaw(): Promise<number> {
+    const raw = await ext.storage.local.get(LOCAL_EPOCH);
+    return typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
+  }
+
+  interface SessionData {
+    userKey: UnwrappedUserKey | null;
+    accessToken: string | null;
+    lockAt: number | null;
+    stayDuration: StayDuration | null;
+  }
+
+  async function readSessionRaw(): Promise<SessionData> {
+    const raw = await ext.storage.session.get([
+      SESSION_KEY_B64,
+      SESSION_KEY_VER,
+      SESSION_ACCESS_TOKEN,
+      SESSION_LOCK_AT,
+      SESSION_STAY,
+    ]);
+    const keyB64 = typeof raw[SESSION_KEY_B64] === 'string' ? raw[SESSION_KEY_B64] : null;
+    const ver = raw[SESSION_KEY_VER] === 2 ? 2 : raw[SESSION_KEY_VER] === 1 ? 1 : null;
+    const accessToken =
+      typeof raw[SESSION_ACCESS_TOKEN] === 'string' ? raw[SESSION_ACCESS_TOKEN] : null;
+    const lockAt = typeof raw[SESSION_LOCK_AT] === 'number' ? raw[SESSION_LOCK_AT] : null;
+    const stayDuration =
+      typeof raw[SESSION_STAY] === 'string' ? (raw[SESSION_STAY] as StayDuration) : null;
+
+    return {
+      userKey: keyB64 && ver ? { version: ver, rawKey: base64ToBytes(keyB64) } : null,
+      accessToken,
+      lockAt,
+      stayDuration,
+    };
+  }
+
+  async function scheduleAutoLock(lockAt: number | null): Promise<void> {
+    await ext.alarms.clear(ALARM_AUTOLOCK);
+    if (lockAt !== null) {
+      await ext.alarms.create(ALARM_AUTOLOCK, { when: lockAt });
+    }
+  }
+
+  async function writeSessionRaw(
+    userKey: UnwrappedUserKey,
+    accessToken: string | null,
+    stayDuration: StayDuration,
+    lockAt: number | null,
+  ): Promise<void> {
+    await ensureTrustedSessionAccess();
+    await ext.storage.session.set({
+      [SESSION_KEY_B64]: bytesToBase64(userKey.rawKey),
+      [SESSION_KEY_VER]: userKey.version,
+      [SESSION_ACCESS_TOKEN]: accessToken,
+      [SESSION_LOCK_AT]: lockAt,
+      [SESSION_STAY]: stayDuration,
+    });
+    await scheduleAutoLock(lockAt);
+  }
+
+  async function clearSessionRaw(): Promise<void> {
+    await ext.storage.session.clear();
+    await ext.alarms.clear(ALARM_AUTOLOCK);
+  }
+
+  async function readLocalAndRecoverRaw(sessionUserKey: UnwrappedUserKey | null): Promise<{
+    account: StoredAccount | null;
+    syncCache: StoredSyncCache | null;
+    prefs: StoredPrefs;
+    lockReason: LockReason | null;
+    epoch: number;
+  }> {
+    const raw = await ext.storage.local.get([
+      LOCAL_ACCOUNT,
+      LOCAL_SYNC_CACHE,
+      LOCAL_PREFS,
+      LOCAL_LOCK_REASON,
+      LOCAL_EPOCH,
+      LOCAL_SIGNING_OUT,
+    ]);
+
+    const epoch = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
+    const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
+    const prefs: StoredPrefs = {
+      stayDuration: prefsRaw?.stayDuration ?? '12h',
+      theme: prefsRaw?.theme ?? null,
+    };
+
+    // R2 crash recovery: if background died mid-signOut, finish cleanup immediately.
+    if (raw[LOCAL_SIGNING_OUT] === true) {
+      await clearSessionRaw();
+      await ext.storage.local.remove([
+        LOCAL_ACCOUNT,
+        LOCAL_SYNC_CACHE,
+        LOCAL_LOCK_REASON,
+        LOCAL_SIGNING_OUT,
+      ]);
+      return { account: null, syncCache: null, prefs, lockReason: null, epoch };
+    }
+
+    let account = (raw[LOCAL_ACCOUNT] as StoredAccount | undefined) ?? null;
+
+    // R3 migration: migrate legacy plaintext refreshToken if unlocked, or drop it if locked.
+    if (account && 'refreshToken' in account) {
+      let encryptedRefreshToken = account.encryptedRefreshToken ?? null;
+      if (!encryptedRefreshToken && typeof account.refreshToken === 'string' && sessionUserKey) {
+        encryptedRefreshToken = await encryptRefreshToken(
+          account.refreshToken,
+          sessionUserKey,
+          bindingFor(account),
+        );
+      }
+      const cleaned: StoredAccount = {
+        serverUrl: account.serverUrl,
+        email: account.email,
+        kdf: account.kdf,
+        wrappedUserKey: account.wrappedUserKey,
+        deviceId: account.deviceId,
+        encryptedRefreshToken,
+      };
+      await ext.storage.local.set({ [LOCAL_ACCOUNT]: cleaned });
+      account = cleaned;
+    }
+
+    const syncCache = (raw[LOCAL_SYNC_CACHE] as StoredSyncCache | undefined) ?? null;
+    const lockReason = (raw[LOCAL_LOCK_REASON] as LockReason | undefined) ?? null;
+    return { account, syncCache, prefs, lockReason, epoch };
+  }
+
+  // Must only be called inside enqueueWrite!
+  async function lockWithReasonInQueue(reason: LockReason): Promise<number> {
+    // Clear session key FIRST so if background dies mid-lock, vault is already locked.
+    await clearSessionRaw();
+    const nextEpoch = (await readEpochRaw()) + 1;
+    await ext.storage.local.set({
+      [LOCAL_EPOCH]: nextEpoch,
+      [LOCAL_LOCK_REASON]: reason,
+    });
+    return nextEpoch;
+  }
+
+  // Must only be called inside enqueueWrite!
+  async function signOutInQueue(): Promise<number> {
+    // Clear session key FIRST, then persist tombstone + bumped epoch before removing local data.
+    await clearSessionRaw();
+    const nextEpoch = (await readEpochRaw()) + 1;
+    await ext.storage.local.set({
+      [LOCAL_EPOCH]: nextEpoch,
+      [LOCAL_SIGNING_OUT]: true,
+    });
+    await ext.storage.local.remove([
+      LOCAL_ACCOUNT,
+      LOCAL_SYNC_CACHE,
+      LOCAL_LOCK_REASON,
+      LOCAL_SIGNING_OUT,
+    ]);
+    lastSyncOffline = false;
+    keyRotationWarning = false;
+    return nextEpoch;
+  }
+
+  async function buildSnapshotInQueue(): Promise<PopupStateSnapshot> {
+    const session = await readSessionRaw();
+    const { account, syncCache, prefs, lockReason } = await readLocalAndRecoverRaw(session.userKey);
+
+    const stayDuration = session.stayDuration ?? prefs.stayDuration;
+    const resolved = resolveSessionStatus({
+      hasAccount: Boolean(account),
+      hasSessionKey: Boolean(session.userKey),
+      lockAt: session.lockAt,
+      stayDuration,
+      storedLockReason: lockReason,
+    });
+
+    if (resolved.expiredNow && resolved.lockReason) {
+      await lockWithReasonInQueue(resolved.lockReason);
+    }
+
+    let items: VaultItemSummary[] = [];
+    if (resolved.state === 'unlocked' && session.userKey && syncCache?.ciphers) {
+      items = await decryptVaultItems(syncCache.ciphers as RawCipher[], session.userKey);
+    }
+
+    const screen =
+      resolved.state === 'unlocked' && !syncCache ? 'syncing' : resolved.state;
+
+    return {
+      screen,
+      serverUrl: account?.serverUrl ?? null,
+      serverHost: account ? serverDisplayHost(account.serverUrl) : null,
+      email: account?.email ?? null,
+      stayDuration: prefs.stayDuration,
+      lockAt: resolved.state === 'unlocked' ? session.lockAt : null,
+      lockReason: resolved.lockReason,
+      syncedAt: syncCache?.syncedAt ?? null,
+      offline: lastSyncOffline,
+      syncing: syncInFlight,
+      keyRotationWarning,
+      theme: prefs.theme,
+      items,
+    };
+  }
+
+  async function performSync(
+    account: StoredAccount,
+    userKey: UnwrappedUserKey,
+    initialAccessToken: string | null,
+    startEpoch: number,
+  ): Promise<'ok' | 'offline' | 'session_ended' | 'aborted'> {
+    // Decrypt refresh token in memory (never written plaintext to disk).
+    let plainRefreshToken: string | null = null;
+    if (account.encryptedRefreshToken) {
+      try {
+        plainRefreshToken = await decryptRefreshToken(
+          account.encryptedRefreshToken,
+          userKey,
+          bindingFor(account),
+        );
+      } catch {
+        plainRefreshToken = null;
+      }
+    }
+
+    if (!initialAccessToken && !plainRefreshToken) {
+      return 'session_ended';
+    }
+
+    syncInFlight = true;
+    try {
+      let token = initialAccessToken;
+      let syncData;
+
+      try {
+        if (!token) throw new SessionEndedError('No access token');
+        syncData = await fetchSync(account.serverUrl, token, fetchImpl);
+      } catch (err) {
+        if (err instanceof SessionEndedError && plainRefreshToken) {
+          const refreshed = await refreshAccessToken(
+            {
+              serverUrl: account.serverUrl,
+              refreshToken: plainRefreshToken,
+            },
+            fetchImpl,
+          );
+
+          const nextEncRefresh = refreshed.refreshToken
+            ? await encryptRefreshToken(refreshed.refreshToken, userKey, bindingFor(account))
+            : account.encryptedRefreshToken;
+
+          // R2: check persistent epoch inside queue.
+          // If locked (same account still on disk), save ONLY the rotated encrypted refresh token
+          // so the next unlock does not hit a false session_ended; never unlock or write accessToken!
+          // If signed out (no account or different deviceId), discard completely.
+          const commitAction = await enqueueWrite(async () => {
+            const curSession = await readSessionRaw();
+            const cur = await readLocalAndRecoverRaw(curSession.userKey);
+            if (!cur.account || cur.account.deviceId !== account.deviceId) {
+              return 'aborted' as const;
+            }
+            const nextAccount: StoredAccount = {
+              ...cur.account,
+              encryptedRefreshToken: nextEncRefresh,
+            };
+            await ext.storage.local.set({ [LOCAL_ACCOUNT]: nextAccount });
+
+            const resolved = resolveSessionStatus({
+              hasAccount: true,
+              hasSessionKey: Boolean(curSession.userKey),
+              lockAt: curSession.lockAt,
+              stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
+              storedLockReason: cur.lockReason,
+            });
+            if (cur.epoch !== startEpoch || resolved.state !== 'unlocked') {
+              if (resolved.expiredNow && resolved.lockReason) {
+                await lockWithReasonInQueue(resolved.lockReason);
+              }
+              return 'aborted' as const;
+            }
+            await ext.storage.session.set({ [SESSION_ACCESS_TOKEN]: refreshed.accessToken });
+            return 'continue' as const;
+          });
+
+          if (commitAction === 'aborted') return 'aborted';
+          token = refreshed.accessToken;
+          syncData = await fetchSync(account.serverUrl, token, fetchImpl);
+        } else {
+          throw err;
+        }
+      }
+
+      // R2: verify epoch and expiry INSIDE the write queue before writing syncCache.
+      const saved = await enqueueWrite(async () => {
+        const curSession = await readSessionRaw();
+        const cur = await readLocalAndRecoverRaw(curSession.userKey);
+        const resolved = resolveSessionStatus({
+          hasAccount: Boolean(cur.account),
+          hasSessionKey: Boolean(curSession.userKey),
+          lockAt: curSession.lockAt,
+          stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
+          storedLockReason: cur.lockReason,
+        });
+        if (resolved.expiredNow && resolved.lockReason) {
+          await lockWithReasonInQueue(resolved.lockReason);
+          return false;
+        }
+        if (
+          cur.epoch !== startEpoch ||
+          resolved.state !== 'unlocked' ||
+          !cur.account ||
+          cur.account.deviceId !== account.deviceId
+        ) {
+          return false;
+        }
+
+        // H7: never overwrite stored wrappedUserKey with an unverified profile.key.
+        if (syncData.profile?.key && syncData.profile.key !== cur.account.wrappedUserKey) {
+          keyRotationWarning = true;
+        } else {
+          keyRotationWarning = false;
+        }
+
+        const cache: StoredSyncCache = {
+          syncedAt: Date.now(),
+          ciphers: Array.isArray(syncData.ciphers) ? syncData.ciphers : [],
+        };
+        await ext.storage.local.set({ [LOCAL_SYNC_CACHE]: cache });
+        lastSyncOffline = false;
+        return true;
+      });
+
+      return saved ? 'ok' : 'aborted';
+    } catch (err) {
+      if (err instanceof SessionEndedError) {
+        const ended = await enqueueWrite(async () => {
+          const curSession = await readSessionRaw();
+          const cur = await readLocalAndRecoverRaw(curSession.userKey);
+          if (cur.epoch !== startEpoch || !cur.account || cur.account.deviceId !== account.deviceId) {
+            return false;
+          }
+          const stripped: StoredAccount = {
+            ...cur.account,
+            encryptedRefreshToken: null,
+          };
+          await ext.storage.local.set({ [LOCAL_ACCOUNT]: stripped });
+          await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+          return true;
+        });
+        return ended ? 'session_ended' : 'aborted';
+      }
+      if (err instanceof NetworkError) {
+        lastSyncOffline = true;
+        return 'offline';
+      }
+      lastSyncOffline = true;
+      return 'offline';
+    } finally {
+      syncInFlight = false;
+    }
+  }
+
+  async function handleConnect(req: Extract<BgRequest, { type: 'connect' }>): Promise<BgResponse> {
+    let serverUrl: string;
+    try {
+      serverUrl = normalizeServerUrl(req.serverUrl);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Invalid server address.',
+        errorCode: 'invalid_url',
+      };
+    }
+
+    const email = req.email.trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      return { ok: false, error: 'Enter your email address.', errorCode: 'auth' };
+    }
+    if (!req.masterPassword) {
+      return { ok: false, error: 'Enter your master password.', errorCode: 'auth' };
+    }
+
+    const preState = await enqueueWrite(async () => {
+      const s = await readSessionRaw();
+      return readLocalAndRecoverRaw(s.userKey);
+    });
+    const startEpoch = preState.epoch;
+    const existingAccount = preState.account;
+
+    try {
+      const kdf = await fetchPrelogin(serverUrl, email, fetchImpl);
+      const isSameExistingAccount = Boolean(
+        existingAccount &&
+          existingAccount.serverUrl === serverUrl &&
+          existingAccount.email === email,
+      );
+      if (isSameExistingAccount && existingAccount) {
+        assertKdfNotWeakened(existingAccount.kdf, kdf);
+      } else if (isWeakKdf(kdf)) {
+        // R6: First setup pauses before deriving or sending anything from the password.
+        // Confirmation only covers the exact KDF settings the user reviewed.
+        if (!req.acceptedWeakKdf || !kdfParamsEqual(req.acceptedWeakKdf, kdf)) {
+          return {
+            ok: false,
+            error: 'This server protects your master password less than is recommended today.',
+            errorCode: 'weak_kdf',
+            weakKdf: kdf,
+          };
+        }
+      }
+
+      const masterKey = await deriveMasterKey(req.masterPassword, email, kdf);
+      const [stretchedKey, passwordHash] = await Promise.all([
+        stretchMasterKey(masterKey),
+        hashMasterPassword(masterKey, req.masterPassword),
+      ]);
+
+      const deviceId = crypto.randomUUID();
+      const tokenRes = await requestPasswordToken(
+        {
+          serverUrl,
+          email,
+          passwordHash,
+          deviceId,
+          twoFactorCode: req.twoFactorCode,
+        },
+        fetchImpl,
+      );
+
+      const userKey = await unwrapUserKey(tokenRes.wrappedUserKey, stretchedKey);
+      const encryptedRefreshToken = tokenRes.refreshToken
+        ? await encryptRefreshToken(tokenRes.refreshToken, userKey, { serverUrl, email, deviceId })
+        : null;
+
+      // R2: check epoch and commit atomically inside the write queue.
+      const snapshot = await enqueueWrite(async () => {
+        const curEpoch = await readEpochRaw();
+        if (curEpoch !== startEpoch) {
+          return buildSnapshotInQueue();
+        }
+        const { prefs } = await readLocalAndRecoverRaw(null);
+        const account: StoredAccount = {
+          serverUrl,
+          email,
+          kdf,
+          wrappedUserKey: tokenRes.wrappedUserKey,
+          deviceId,
+          encryptedRefreshToken,
+        };
+        const nextPrefs: StoredPrefs = { ...prefs, stayDuration: req.stayDuration };
+        const lockAt = computeLockAt(req.stayDuration);
+
+        keyRotationWarning = false;
+        lastSyncOffline = false;
+        await ext.storage.local.remove([LOCAL_SYNC_CACHE, LOCAL_LOCK_REASON, LOCAL_SIGNING_OUT]);
+        await ext.storage.local.set({
+          [LOCAL_EPOCH]: curEpoch + 1,
+          [LOCAL_ACCOUNT]: account,
+          [LOCAL_PREFS]: nextPrefs,
+        });
+        await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
+        return buildSnapshotInQueue();
+      });
+
+      return { ok: true, state: snapshot };
+    } catch (err) {
+      if (err instanceof TwoFactorRequiredError) {
+        if (err.supportsAuthenticator) {
+          return {
+            ok: false,
+            error: 'Enter the 6-digit code from your authenticator app.',
+            errorCode: '2fa_required',
+          };
+        }
+        return {
+          ok: false,
+          error:
+            'This account uses a two-step method that is not supported yet. Only authenticator apps are supported right now.',
+          errorCode: '2fa_unsupported',
+        };
+      }
+      if (err instanceof AuthError) {
+        return { ok: false, error: err.message, errorCode: 'auth' };
+      }
+      if (err instanceof ServerError) {
+        return { ok: false, error: err.message };
+      }
+      if (err instanceof NetworkError) {
+        return {
+          ok: false,
+          error: err.message || 'No answer. Check the address, or your VPN.',
+          errorCode: 'network',
+        };
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Could not connect to the server.',
+      };
+    }
+  }
+
+  async function handleUnlock(req: Extract<BgRequest, { type: 'unlock' }>): Promise<BgResponse> {
+    const initial = await enqueueWrite(async () => {
+      const s = await readSessionRaw();
+      const loc = await readLocalAndRecoverRaw(s.userKey);
+      return { loc };
+    });
+    const { account, lockReason, epoch: startEpoch } = initial.loc;
+
+    if (!account) {
+      const snap = await enqueueWrite(() => buildSnapshotInQueue());
+      return { ok: false, error: 'No account configured.', state: snap };
+    }
+    if (!req.masterPassword) {
+      return { ok: false, error: 'Enter your master password.', errorCode: 'auth' };
+    }
+
+    try {
+      const masterKey = await deriveMasterKey(req.masterPassword, account.email, account.kdf);
+      const stretchedKey = await stretchMasterKey(masterKey);
+
+      let userKey: UnwrappedUserKey | null = null;
+      let localMatched = false;
+      try {
+        userKey = await unwrapUserKey(account.wrappedUserKey, stretchedKey);
+        localMatched = true;
+      } catch {
+        localMatched = false;
+      }
+
+      let updatedKdf = account.kdf;
+      let updatedWrappedUserKey = account.wrappedUserKey;
+      let accessToken: string | null = null;
+      let freshEncryptedRefreshToken = account.encryptedRefreshToken;
+
+      // D12: if local unwrap failed (password may have been changed elsewhere), OR if
+      // session ended / no refresh token, attempt AT MOST ONE server sign-in with fresh KDF.
+      const needsServerAuth =
+        !localMatched || lockReason?.kind === 'session_ended' || !account.encryptedRefreshToken;
+
+      if (needsServerAuth) {
+        try {
+          const incomingKdf = await fetchPrelogin(account.serverUrl, account.email, fetchImpl);
+          assertKdfNotWeakened(account.kdf, incomingKdf);
+
+          const serverMk =
+            incomingKdf.kdf === account.kdf.kdf &&
+            incomingKdf.iterations === account.kdf.iterations &&
+            (incomingKdf.kdf === 0 ||
+              (account.kdf.kdf === 1 &&
+                incomingKdf.memory === account.kdf.memory &&
+                incomingKdf.parallelism === account.kdf.parallelism))
+              ? masterKey
+              : await deriveMasterKey(req.masterPassword, account.email, incomingKdf);
+          const serverStretched =
+            serverMk === masterKey ? stretchedKey : await stretchMasterKey(serverMk);
+          const passwordHash = await hashMasterPassword(serverMk, req.masterPassword);
+
+          const tokenRes = await requestPasswordToken(
+            {
+              serverUrl: account.serverUrl,
+              email: account.email,
+              passwordHash,
+              deviceId: account.deviceId,
+              twoFactorCode: req.twoFactorCode,
+            },
+            fetchImpl,
+          );
+
+          // Accept the new key only if it unwraps cleanly!
+          const serverUserKey = await unwrapUserKey(tokenRes.wrappedUserKey, serverStretched);
+          userKey = serverUserKey;
+          updatedKdf = incomingKdf;
+          updatedWrappedUserKey = tokenRes.wrappedUserKey;
+          accessToken = tokenRes.accessToken;
+          freshEncryptedRefreshToken = tokenRes.refreshToken
+            ? await encryptRefreshToken(tokenRes.refreshToken, serverUserKey, bindingFor(account))
+            : null;
+          keyRotationWarning = false;
+          lastSyncOffline = false;
+        } catch (err) {
+          if (err instanceof TwoFactorRequiredError) {
+            if (err.supportsAuthenticator) {
+              return {
+                ok: false,
+                error: 'Enter the 6-digit code from your authenticator app.',
+                errorCode: '2fa_required',
+              };
+            }
+            return {
+              ok: false,
+              error:
+                'This account uses a two-step method that is not supported yet. Only authenticator apps are supported right now.',
+              errorCode: '2fa_unsupported',
+            };
+          }
+          if (err instanceof AuthError) {
+            const msg =
+              req.twoFactorCode || /disabled/i.test(err.message)
+                ? err.message
+                : 'That password didn’t open the vault.';
+            return {
+              ok: false,
+              error: msg,
+              errorCode: 'auth',
+            };
+          }
+          if (err instanceof ServerError) {
+            if (!localMatched) {
+              return { ok: false, error: err.message };
+            }
+            // Local unwrap succeeded -> still open the cached encrypted vault.
+            lastSyncOffline = true;
+          } else if (err instanceof Error && /weaker|fewer|kdf/i.test(err.message)) {
+            return { ok: false, error: err.message };
+          } else if (err instanceof NetworkError) {
+            // Only a genuine network failure (no answer / unreachable) may say offline.
+            if (!localMatched) {
+              return {
+                ok: false,
+                error:
+                  'Can’t check that password while offline. If you changed it elsewhere, you need a connection.',
+                errorCode: 'network',
+              };
+            }
+            lastSyncOffline = true;
+          } else {
+            // R9: server returned a vault key that failed its unwrap check (or another non-network fault).
+            return {
+              ok: false,
+              error: 'The server returned a vault key that could not be verified. Sign-in stopped.',
+            };
+          }
+        }
+      }
+
+      if (!userKey) {
+        return {
+          ok: false,
+          error: 'That password didn’t open the vault.',
+          errorCode: 'auth',
+        };
+      }
+
+      // R2: check persistent epoch and commit session atomically inside enqueueWrite!
+      const committed = await enqueueWrite(async () => {
+        const cur = await readLocalAndRecoverRaw(null);
+        if (
+          cur.epoch !== startEpoch ||
+          !cur.account ||
+          cur.account.deviceId !== account.deviceId
+        ) {
+          return { aborted: true as const, snapshot: await buildSnapshotInQueue() };
+        }
+        const nextEpoch = cur.epoch + 1;
+        const updatedAccount: StoredAccount = {
+          ...cur.account,
+          kdf: updatedKdf,
+          wrappedUserKey: updatedWrappedUserKey,
+          encryptedRefreshToken: freshEncryptedRefreshToken,
+        };
+        const nextPrefs: StoredPrefs = { ...cur.prefs, stayDuration: req.stayDuration };
+        const lockAt = computeLockAt(req.stayDuration);
+
+        await ext.storage.local.set({
+          [LOCAL_EPOCH]: nextEpoch,
+          [LOCAL_ACCOUNT]: updatedAccount,
+          [LOCAL_PREFS]: nextPrefs,
+        });
+        await ext.storage.local.remove(LOCAL_LOCK_REASON);
+        await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
+        return { aborted: false as const, nextEpoch, updatedAccount };
+      });
+
+      if (committed.aborted) {
+        return { ok: true, state: committed.snapshot };
+      }
+
+      if (accessToken || committed.updatedAccount.encryptedRefreshToken) {
+        const syncStatus = await performSync(
+          committed.updatedAccount,
+          userKey,
+          accessToken,
+          committed.nextEpoch,
+        );
+        if (syncStatus === 'session_ended') {
+          const snap = await enqueueWrite(() => buildSnapshotInQueue());
+          return {
+            ok: false,
+            error: 'Your server ended the session. Enter your master password to sign in again.',
+            errorCode: 'session_ended',
+            state: snap,
+          };
+        }
+      }
+
+      const snap = await enqueueWrite(() => buildSnapshotInQueue());
+      return { ok: true, state: snap };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Could not unlock the vault due to an unexpected error.',
+        errorCode: 'network',
+      };
+    }
+  }
+
+  async function handleSync(): Promise<BgResponse> {
+    const prep = await enqueueWrite(async () => {
+      const session = await readSessionRaw();
+      const loc = await readLocalAndRecoverRaw(session.userKey);
+      const resolved = resolveSessionStatus({
+        hasAccount: Boolean(loc.account),
+        hasSessionKey: Boolean(session.userKey),
+        lockAt: session.lockAt,
+        stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+        storedLockReason: loc.lockReason,
+      });
+      if (resolved.expiredNow && resolved.lockReason) {
+        await lockWithReasonInQueue(resolved.lockReason);
+        return { run: false as const, snapshot: await buildSnapshotInQueue() };
+      }
+      if (!loc.account || resolved.state !== 'unlocked' || !session.userKey) {
+        return { run: false as const, snapshot: await buildSnapshotInQueue() };
+      }
+      return {
+        run: true as const,
+        account: loc.account,
+        userKey: session.userKey,
+        accessToken: session.accessToken,
+        epoch: loc.epoch,
+      };
+    });
+
+    if (!prep.run) {
+      return { ok: true, state: prep.snapshot };
+    }
+
+    const status = await performSync(prep.account, prep.userKey, prep.accessToken, prep.epoch);
+    const state = await enqueueWrite(() => buildSnapshotInQueue());
+    if (status === 'session_ended') {
+      return {
+        ok: false,
+        error: 'Your server ended the session.',
+        errorCode: 'session_ended',
+        state,
+      };
+    }
+    return { ok: true, state };
+  }
+
+  async function handleMessage(req: BgRequest): Promise<BgResponse> {
+    switch (req.type) {
+      case 'getState':
+        return { ok: true, state: await enqueueWrite(() => buildSnapshotInQueue()) };
+
+      case 'connect':
+        return handleConnect(req);
+
+      case 'unlock':
+        return handleUnlock(req);
+
+      case 'lock':
+        return {
+          ok: true,
+          state: await enqueueWrite(async () => {
+            await lockWithReasonInQueue({ kind: 'manual', at: Date.now() });
+            return buildSnapshotInQueue();
+          }),
+        };
+
+      case 'sync':
+        return handleSync();
+
+      case 'setStayDuration':
+        return {
+          ok: true,
+          state: await enqueueWrite(async () => {
+            const session = await readSessionRaw();
+            const loc = await readLocalAndRecoverRaw(session.userKey);
+            const resolved = resolveSessionStatus({
+              hasAccount: Boolean(loc.account),
+              hasSessionKey: Boolean(session.userKey),
+              lockAt: session.lockAt,
+              stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+              storedLockReason: loc.lockReason,
+            });
+            if (resolved.expiredNow && resolved.lockReason) {
+              await lockWithReasonInQueue(resolved.lockReason);
+              return buildSnapshotInQueue();
+            }
+            const nextPrefs: StoredPrefs = { ...loc.prefs, stayDuration: req.stayDuration };
+            await ext.storage.local.set({ [LOCAL_PREFS]: nextPrefs });
+            if (resolved.state === 'unlocked' && session.userKey) {
+              const nextLockAt = computeLockAt(req.stayDuration);
+              await writeSessionRaw(
+                session.userKey,
+                session.accessToken,
+                req.stayDuration,
+                nextLockAt,
+              );
+            }
+            return buildSnapshotInQueue();
+          }),
+        };
+
+      case 'setTheme':
+        return {
+          ok: true,
+          state: await enqueueWrite(async () => {
+            const s = await readSessionRaw();
+            const loc = await readLocalAndRecoverRaw(s.userKey);
+            const nextPrefs: StoredPrefs = { ...loc.prefs, theme: req.theme };
+            await ext.storage.local.set({ [LOCAL_PREFS]: nextPrefs });
+            return buildSnapshotInQueue();
+          }),
+        };
+
+      case 'signOut':
+        return {
+          ok: true,
+          state: await enqueueWrite(async () => {
+            await signOutInQueue();
+            return buildSnapshotInQueue();
+          }),
+        };
+    }
+  }
+
+  async function handleAlarm(alarmName: string): Promise<void> {
+    if (alarmName !== ALARM_AUTOLOCK) return;
+    await enqueueWrite(async () => {
+      const session = await readSessionRaw();
+      const loc = await readLocalAndRecoverRaw(session.userKey);
+      const resolved = resolveSessionStatus({
+        hasAccount: Boolean(loc.account),
+        hasSessionKey: Boolean(session.userKey),
+        lockAt: session.lockAt,
+        stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+        storedLockReason: loc.lockReason,
+      });
+      if (resolved.expiredNow && resolved.lockReason) {
+        await lockWithReasonInQueue(resolved.lockReason);
+      }
+    });
+  }
+
+  return { ensureTrustedSessionAccess, handleMessage, handleAlarm };
+}

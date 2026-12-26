@@ -716,61 +716,74 @@ async function main() {
         return { r2WriteOk: r.ok, survivedR3Theme: st.theme };
       }));
 
-      // 8. Upgrade from 91085c9 (healthy & already damaged) if OLD_DIST is provided
+      // 8. Upgrade from 91085c9 (healthy & already damaged) if OLD_DIST is provided.
+      // Overwrite the extension in-place at the SAME path so Chrome preserves the extension ID.
       if (OLD_DIST && fs.existsSync(OLD_DIST)) {
-        const oldExtCopy = makeExtCopy(OLD_DIST);
-        try {
-          const aUpg = await mkAcct('upghealthy');
-          const sharedProfile = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-rec-upg-h-`));
-          try {
-            await record('chrome-upgrade-91085c9-healthy', async () => {
-              await withBrowser(oldExtCopy, async ({ popup }) => {
-                await connectViaUi(popup, proxy.url, aUpg);
-              }, sharedProfile);
-              return await withBrowser(extDir, async ({ popup }) => {
-                await popup.waitForSelector('#uf', 15000);
-                const files = await listOpfs(popup);
-                proxy.setConfig({ offline: true });
-                await submitUnlock(popup, aUpg.password);
-                const ok = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
-                expect(ok && files.includes('nk-clean'), `healthy upgrade failed: ok=${ok} files=${files}`);
-                return { openedOffline: ok, opfsFiles: files };
-              }, sharedProfile);
-            });
-          } finally {
-            try { fs.rmSync(sharedProfile, { recursive: true, force: true }); } catch {}
+        const overwriteExtInPlace = (targetDir, srcDir) => {
+          for (const entry of fs.readdirSync(targetDir)) {
+            fs.rmSync(path.join(targetDir, entry), { recursive: true, force: true });
           }
+          fs.cpSync(srcDir, targetDir, { recursive: true });
+          const mPath = path.join(targetDir, 'manifest.json');
+          const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+          m.host_permissions = ['http://127.0.0.1/*'];
+          fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+        };
 
-          const aUpgDmg = await mkAcct('upgdamaged');
-          const sharedDmgProfile = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-rec-upg-d-`));
-          try {
-            await record('chrome-upgrade-91085c9-damaged-heals-via-gen-on-r2', async () => {
-              await withBrowser(oldExtCopy, async ({ popup }) => {
-                await connectViaUi(popup, proxy.url, aUpgDmg);
-                await fillUntilRefused(popup);
-                freeSmallDisk();
-              }, sharedDmgProfile);
-              // Upgrade to HEAD: R1 writes storageGen+1 to both local (lost) and OPFS (kept); R2 detects & heals!
-              return await withBrowser(extDir, async ({ session, popup }) => {
-                await popup.waitForSelector('#uf', 15000);
-                await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
-                await restartSession(session);
-                let p = await session.openFreshPopup();
-                await p.waitForSelector('#uf', 15000);
-                const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
-                await restartSession(session);
-                p = await session.openFreshPopup();
-                await p.waitForSelector('#uf', 15000);
-                const st = (await getState(p))?.state;
-                expect(r?.ok === true && st?.theme === 'light', `damaged upgrade did not heal by R2: ok=${r?.ok} theme=${st?.theme}`);
-                return { r2WriteOk: r.ok, survivedR3Theme: st.theme };
-              }, sharedDmgProfile);
-            });
-          } finally {
-            try { fs.rmSync(sharedDmgProfile, { recursive: true, force: true }); } catch {}
-          }
+        const aUpg = await mkAcct('upghealthy');
+        const upgDirH = makeExtCopy(OLD_DIST);
+        const sharedProfile = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-rec-upg-h-`));
+        try {
+          await record('chrome-upgrade-91085c9-healthy', async () => {
+            await withBrowser(upgDirH, async ({ popup }) => {
+              await connectViaUi(popup, proxy.url, aUpg);
+            }, sharedProfile);
+            overwriteExtInPlace(upgDirH, distDir);
+            return await withBrowser(upgDirH, async ({ popup }) => {
+              await popup.waitForSelector('#uf', 15000);
+              const files = await listOpfs(popup);
+              proxy.setConfig({ offline: true });
+              await submitUnlock(popup, aUpg.password);
+              const ok = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
+              expect(ok && files.includes('nk-clean'), `healthy upgrade failed: ok=${ok} files=${files}`);
+              return { openedOffline: ok, opfsFiles: files };
+            }, sharedProfile);
+          });
         } finally {
-          try { fs.rmSync(oldExtCopy, { recursive: true, force: true }); } catch {}
+          try { fs.rmSync(sharedProfile, { recursive: true, force: true }); } catch {}
+          try { fs.rmSync(upgDirH, { recursive: true, force: true }); } catch {}
+        }
+
+        const aUpgDmg = await mkAcct('upgdamaged');
+        const upgDirD = makeExtCopy(OLD_DIST);
+        const sharedDmgProfile = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-rec-upg-d-`));
+        try {
+          await record('chrome-upgrade-91085c9-damaged-heals-via-gen-on-r2', async () => {
+            await withBrowser(upgDirD, async ({ popup }) => {
+              await connectViaUi(popup, proxy.url, aUpgDmg);
+              await fillUntilRefused(popup);
+              freeSmallDisk();
+            }, sharedDmgProfile);
+            overwriteExtInPlace(upgDirD, distDir);
+            // Upgrade to HEAD: R1 writes storageGen+1 to both local (lost) and OPFS (kept); R2 detects & heals!
+            return await withBrowser(upgDirD, async ({ session, popup }) => {
+              await popup.waitForSelector('#uf', 15000);
+              await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+              await restartSession(session);
+              let p = await session.openFreshPopup();
+              await p.waitForSelector('#uf', 15000);
+              const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
+              await restartSession(session);
+              p = await session.openFreshPopup();
+              await p.waitForSelector('#uf', 15000);
+              const st = (await getState(p))?.state;
+              expect(r?.ok === true && st?.theme === 'light', `damaged upgrade did not heal by R2: ok=${r?.ok} theme=${st?.theme}`);
+              return { r2WriteOk: r.ok, survivedR3Theme: st.theme };
+            }, sharedDmgProfile);
+          });
+        } finally {
+          try { fs.rmSync(sharedDmgProfile, { recursive: true, force: true }); } catch {}
+          try { fs.rmSync(upgDirD, { recursive: true, force: true }); } catch {}
         }
       }
     }

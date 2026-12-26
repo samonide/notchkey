@@ -323,6 +323,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData)));
       const so = await ctrl.handleMessage({ type: 'signOut' });
       assert.equal(so.ok, false, 'signOut must fail if OPFS backup cannot be removed');
+      assert.equal(Boolean(so.state?.signOutNote), true, 'unfinished sign-out must show signOutNote');
       assert.equal(mock.localData.get(LOCAL_SIGNING_OUT), true);
     });
   });

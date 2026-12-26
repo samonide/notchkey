@@ -452,9 +452,13 @@ export function createBackgroundController(
       return Object.keys(left).length === 0;
     };
     const backupsGone = await healer.clearBackupsChecked();
+    if (!backupsGone) {
+      if (healer.enabled) await healer.markDamaged();
+      return false;
+    }
     await ext.storage.local.clear().catch(() => {});
     const storageGone = await isGone().catch(() => false);
-    if (!backupsGone || !storageGone) {
+    if (!storageGone) {
       if (healer.enabled) await healer.markDamaged();
       return false;
     }
@@ -531,12 +535,14 @@ export function createBackgroundController(
 
     const backupsGone = await healer.clearBackupsChecked();
     let storageGone = false;
-    try {
-      await ext.storage.local.clear();
-      const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
-      storageGone = Object.keys(left).length === 0;
-    } catch {
-      storageGone = false;
+    if (backupsGone) {
+      try {
+        await ext.storage.local.clear();
+        const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
+        storageGone = Object.keys(left).length === 0;
+      } catch {
+        storageGone = false;
+      }
     }
     const gone = backupsGone && storageGone;
 

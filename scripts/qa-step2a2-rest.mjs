@@ -1537,7 +1537,40 @@ async function run() {
             } catch {}
           }
           // While Tab B's 2FA connect reply is still held at proxy, Tab A connects hostA directly to VW_URL
-          await connectViaUi(tabA, VW_URL, hostA, '4h');
+          await tabA.waitForSelector('#sf', 15000);
+          await tabA.fill('#srv', VW_URL);
+          await tabA.fill('#em', hostA.email);
+          await tabA.fill('#mp', hostA.password);
+          await selectStay(tabA, '4h');
+          await tabA.eval(`(function(){
+            const api = globalThis.browser ?? globalThis.chrome;
+            const orig = api.runtime.sendMessage.bind(api.runtime);
+            window.__qaTabAReplies = [];
+            api.runtime.sendMessage = function(msg) {
+              const p = orig(msg);
+              if (msg && msg.type === 'connect') {
+                p.then(r => window.__qaTabAReplies.push({ ok: r?.ok, error: r?.error, errorCode: r?.errorCode, email: r?.state?.email }), e => window.__qaTabAReplies.push({ rej: String(e) }));
+              }
+              return p;
+            };
+          })()`);
+          await tabA.click('#sf button[type=submit]');
+          await sleep(1500);
+          const tabASnap = await tabA.eval(`({
+            btn: document.querySelector('#sf button[type=submit]')?.textContent || '',
+            err: document.querySelector('[role=alert]')?.textContent || '',
+            srv: document.querySelector('#srv')?.value || '',
+            em: document.querySelector('#em')?.value || '',
+            mpLen: (document.querySelector('#mp')?.value || '').length,
+            stay: document.querySelector('#stay')?.value || '',
+            replies: window.__qaTabAReplies || [],
+          })`);
+          process.stdout.write(`[INFO] c7a tabA 1.5s after submit: ${JSON.stringify(tabASnap)}\n`);
+          const aOk = await waitUntil(async () => {
+            const s = await getState(tabA);
+            return s && s.ok && s.state && s.state.screen === 'unlocked';
+          }, 45000, 200);
+          expect(aOk, `Tab A did not reach unlocked state; snap=${JSON.stringify(tabASnap)}`);
           const t7aAConnected = Date.now() - t7a;
           const locMid = await getLocal(tabA, ['account']);
           const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;

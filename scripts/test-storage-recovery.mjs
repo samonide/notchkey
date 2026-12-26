@@ -719,7 +719,7 @@ async function main() {
       // 8. Upgrade from 91085c9 (healthy & already damaged) if OLD_DIST is provided.
       // Overwrite the extension in-place at the SAME path so Chrome preserves the extension ID.
       if (OLD_DIST && fs.existsSync(OLD_DIST)) {
-        const overwriteExtInPlace = (targetDir, srcDir) => {
+        const overwriteExtInPlace = (targetDir, srcDir, profileDir) => {
           for (const entry of fs.readdirSync(targetDir)) {
             fs.rmSync(path.join(targetDir, entry), { recursive: true, force: true });
           }
@@ -729,6 +729,9 @@ async function main() {
           m.host_permissions = ['http://127.0.0.1/*'];
           m.version = '0.2.0';
           fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+          // Drop only Chromium's cached SW bytecode so loadUnpacked loads the new background.js
+          // (storage.local in Local Extension Settings and OPFS in File System stay untouched).
+          fs.rmSync(path.join(profileDir, 'Default', 'Service Worker'), { recursive: true, force: true });
         };
 
         const aUpg = await mkAcct('upghealthy');
@@ -739,20 +742,16 @@ async function main() {
             await withBrowser(upgDirH, async ({ popup }) => {
               await connectViaUi(popup, proxy.url, aUpg);
             }, sharedProfile);
-            overwriteExtInPlace(upgDirH, distDir);
-            return await withBrowser(upgDirH, async ({ session, popup }) => {
-              await popup.eval(`chrome.runtime.reload()`).catch(() => {});
-              await sleep(1000);
-              await restartSession(session);
-              const p = await session.openFreshPopup();
-              await p.waitForSelector('#uf', 15000);
-              const ver = await p.eval(`chrome.runtime.getManifest().version`);
-              const st = await getState(p);
-              const keys = await p.eval(`chrome.storage.local.get(null).then(o => Object.keys(o).sort())`);
-              const files = await listOpfs(p);
+            overwriteExtInPlace(upgDirH, distDir, sharedProfile);
+            return await withBrowser(upgDirH, async ({ popup }) => {
+              await popup.waitForSelector('#uf', 15000);
+              const ver = await popup.eval(`chrome.runtime.getManifest().version`);
+              const st = await getState(popup);
+              const keys = await popup.eval(`chrome.storage.local.get(null).then(o => Object.keys(o).sort())`);
+              const files = await listOpfs(popup);
               proxy.setConfig({ offline: true });
-              await submitUnlock(p, aUpg.password);
-              const ok = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+              await submitUnlock(popup, aUpg.password);
+              const ok = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
               expect(ok && files.includes('nk-clean'), `healthy upgrade failed: ok=${ok} ver=${ver} keys=${keys} files=${files} err=${st?.error}`);
               return { openedOffline: ok, ver, opfsFiles: files };
             }, sharedProfile);
@@ -772,21 +771,17 @@ async function main() {
               await fillUntilRefused(popup);
               freeSmallDisk();
             }, sharedDmgProfile);
-            overwriteExtInPlace(upgDirD, distDir);
+            overwriteExtInPlace(upgDirD, distDir, sharedDmgProfile);
             // Upgrade to HEAD: R1 writes storageGen+1 to both local (lost) and OPFS (kept); R2 detects & heals!
             return await withBrowser(upgDirD, async ({ session, popup }) => {
-              await popup.eval(`chrome.runtime.reload()`).catch(() => {});
-              await sleep(1000);
+              await popup.waitForSelector('#uf', 15000);
+              const ver = await popup.eval(`chrome.runtime.getManifest().version`);
+              const r1Files = await listOpfs(popup);
+              const r1 = await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+              const r1Keys = await popup.eval(`chrome.storage.local.get(null).then(o => ({ keys: Object.keys(o).sort(), gen: o.storageGen, theme: o.prefs?.theme }))`);
+              const r1Opfs = await listOpfs(popup);
               await restartSession(session);
               let p = await session.openFreshPopup();
-              await p.waitForSelector('#uf', 15000);
-              const ver = await p.eval(`chrome.runtime.getManifest().version`);
-              const r1Files = await listOpfs(p);
-              const r1 = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
-              const r1Keys = await p.eval(`chrome.storage.local.get(null).then(o => ({ keys: Object.keys(o).sort(), gen: o.storageGen, theme: o.prefs?.theme }))`);
-              const r1Opfs = await listOpfs(p);
-              await restartSession(session);
-              p = await session.openFreshPopup();
               await p.waitForSelector('#uf', 15000);
               const r2Opfs = await listOpfs(p);
               const r = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);

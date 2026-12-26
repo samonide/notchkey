@@ -456,10 +456,11 @@ async function launchChrome(extDir, userDataDir) {
       '--no-sandbox',
       '--disable-gpu',
       '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
       '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
-      `--disable-extensions-except=${extDir}`,
-      `--load-extension=${extDir}`,
+      '--enable-unsafe-extension-debugging',
       '--window-size=400,600',
       'about:blank',
     ],
@@ -483,25 +484,22 @@ async function launchChrome(extDir, userDataDir) {
   const cdp = new CDP(wsUrl);
   await cdp.open();
 
-  // Wait for our extension's service worker target to discover extension ID
-  let extId = null;
+  const { id: extId } = await cdp.send('Extensions.loadUnpacked', { path: extDir });
   let swTargetId = null;
-  for (let i = 0; i < 60 && !extId; i++) {
+  for (let i = 0; i < 60 && !swTargetId; i++) {
     const { targetInfos } = await cdp.send('Target.getTargets');
     const sw = targetInfos.find(
       (t) =>
         t.type === 'service_worker' &&
-        t.url.startsWith('chrome-extension://') &&
-        t.url.endsWith('/background.js'),
+        t.url === `chrome-extension://${extId}/background.js`,
     );
     if (sw) {
-      extId = new URL(sw.url).host;
       swTargetId = sw.targetId;
       break;
     }
     await sleep(100);
   }
-  assert(extId, 'Chrome extension service worker did not register');
+  assert(swTargetId, `Chrome extension service worker did not register for ${extId}`);
 
   async function openPopup() {
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });

@@ -278,7 +278,8 @@ const suffix = Date.now();
   });
   assert(getAuthRes.ok, `get-authenticator failed: ${getAuthRes.status}`);
   const authJson = await getAuthRes.json();
-  const totpSecret = authJson.Key ?? authJson.key ?? authJson.Secret ?? authJson.secret;
+  const inner = authJson.authenticator ?? authJson.Authenticator ?? authJson;
+  const totpSecret = inner?.key ?? inner?.Key ?? inner?.secret ?? inner?.Secret;
   assert(
     typeof totpSecret === 'string' && totpSecret.length >= 16,
     `Missing TOTP setup key (keys: ${Object.keys(authJson).join(',')})`,

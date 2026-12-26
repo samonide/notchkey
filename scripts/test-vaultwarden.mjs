@@ -335,6 +335,115 @@ const suffix = Date.now();
   });
   assert(Boolean(tok2fa.accessToken), '2FA login did not return access token');
   console.log('  [ok] Vaultwarden 1.38.0: real authenticator TOTP 2FA challenge and sign-in');
+
+  // Probe exact Vaultwarden 1.38.0 error/status shapes (sanitized: no secrets/tokens)
+  {
+    const baseHeaders = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+      'Bitwarden-Client-Version': '2026.6.0',
+      'Auth-Email': app.bytesToBase64(app.utf8ToBytes(email)),
+    };
+    const mkForm = (extra) =>
+      new URLSearchParams({
+        grant_type: 'password',
+        username: email,
+        password: loginHash,
+        scope: 'api offline_access',
+        client_id: 'browser',
+        deviceType: '2',
+        deviceIdentifier: crypto.randomUUID(),
+        deviceName: 'notchkey',
+        ...extra,
+      }).toString();
+
+    const preRes = await fetch(`${VW_URL}/identity/accounts/prelogin/password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    console.log('  [shape] prelogin/password:', preRes.status, await preRes.text());
+
+    const badPwRes = await fetch(`${VW_URL}/identity/connect/token`, {
+      method: 'POST',
+      headers: baseHeaders,
+      body: mkForm({ password: app.bytesToBase64(new Uint8Array(32)) }),
+    });
+    console.log('  [shape] token wrong-password:', badPwRes.status, await badPwRes.text());
+
+    const need2faRes = await fetch(`${VW_URL}/identity/connect/token`, {
+      method: 'POST',
+      headers: baseHeaders,
+      body: mkForm({}),
+    });
+    console.log('  [shape] token 2fa-required:', need2faRes.status, await need2faRes.text());
+
+    const bad2faRes = await fetch(`${VW_URL}/identity/connect/token`, {
+      method: 'POST',
+      headers: baseHeaders,
+      body: mkForm({ twoFactorToken: '000000', twoFactorProvider: '0', twoFactorRemember: '0' }),
+    });
+    console.log('  [shape] token wrong-2fa:', bad2faRes.status, await bad2faRes.text());
+
+    const badRefRes = await fetch(`${VW_URL}/identity/connect/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Bitwarden-Client-Version': '2026.6.0',
+      },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: 'browser',
+        refresh_token: 'invalid-refresh-probe',
+      }).toString(),
+    });
+    console.log('  [shape] token bad-refresh:', badRefRes.status, await badRefRes.text());
+
+    const badSyncRes = await fetch(`${VW_URL}/api/sync`, {
+      method: 'GET',
+      headers: { Authorization: 'Bearer invalid-access-probe', Accept: 'application/json' },
+    });
+    console.log('  [shape] sync 401:', badSyncRes.status, badSyncRes.headers.get('content-type'), await badSyncRes.text());
+  }
+
+  // R10: wrong password on real Vaultwarden 1.38.0 must throw AuthError with plain message
+  let wrongPwErr = null;
+  try {
+    await app.requestPasswordToken({
+      serverUrl: VW_URL,
+      email,
+      passwordHash: app.bytesToBase64(new Uint8Array(32)),
+      deviceId: crypto.randomUUID(),
+    });
+  } catch (err) {
+    wrongPwErr = err;
+  }
+  assert(
+    wrongPwErr instanceof app.AuthError &&
+      wrongPwErr.message === 'Email or master password is wrong.',
+    `R10 wrong password expected AuthError("Email or master password is wrong."), got ${wrongPwErr?.constructor?.name}: ${wrongPwErr?.message}`,
+  );
+  console.log('  [ok] Vaultwarden 1.38.0: R10 wrong password throws plain AuthError');
+
+  // R10: wrong TOTP code on real Vaultwarden 1.38.0 must throw AuthError with plain code message
+  let wrong2faErr = null;
+  try {
+    await app.requestPasswordToken({
+      serverUrl: VW_URL,
+      email,
+      passwordHash: loginHash,
+      deviceId: crypto.randomUUID(),
+      twoFactorCode: '000000',
+    });
+  } catch (err) {
+    wrong2faErr = err;
+  }
+  assert(
+    wrong2faErr instanceof app.AuthError &&
+      wrong2faErr.message === 'That code did not work. Try the current 6-digit code.',
+    `R10 wrong 2FA code expected AuthError("That code did not work. Try the current 6-digit code."), got ${wrong2faErr?.constructor?.name}: ${wrong2faErr?.message}`,
+  );
+  console.log('  [ok] Vaultwarden 1.38.0: R10 wrong 2FA code throws plain AuthError');
 }
 
 // 2. V1 account + Argon2id

@@ -1,4 +1,5 @@
 import {
+  AccountDisabledError,
   AuthError,
   fetchPrelogin,
   fetchSync,
@@ -313,6 +314,8 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
       syncedAt: syncCache?.syncedAt ?? null,
       offline: resolved.state === 'unlocked' ? serverNote?.kind === 'offline' : lastSyncOffline,
       serverNote,
+      needsSignIn:
+        resolved.state === 'unlocked' && !account?.encryptedRefreshToken && !session.accessToken,
       syncing: syncInFlight,
       keyRotationWarning,
       theme: prefs.theme,
@@ -601,6 +604,9 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
           errorCode: '2fa_unsupported',
         };
       }
+      if (err instanceof AccountDisabledError) {
+        return { ok: false, error: err.message };
+      }
       if (err instanceof AuthError) {
         return { ok: false, error: err.message, errorCode: 'auth' };
       }
@@ -717,11 +723,12 @@ export function createBackgroundController(ext: WebExtApi, networkFetch: typeof 
               errorCode: '2fa_unsupported',
             };
           }
+          if (err instanceof AccountDisabledError) {
+            // Stays shut on purpose, even though the cached vault would open.
+            return { ok: false, error: err.message };
+          }
           if (err instanceof AuthError) {
-            const msg =
-              req.twoFactorCode || /disabled/i.test(err.message)
-                ? err.message
-                : 'That password didn’t open the vault.';
+            const msg = req.twoFactorCode ? err.message : 'That password didn’t open the vault.';
             return {
               ok: false,
               error: msg,

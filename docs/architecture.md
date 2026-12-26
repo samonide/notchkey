@@ -13,8 +13,8 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 - **Offline unlock and sync:** Opening the vault with the server unreachable verifies the master password locally against the stored wrapped user key and decrypts the cached vault.
 - **Time limits:** Every server request ends in a clear message if the server goes quiet (see below).
 - **Plain refusals:** "Email or master password is wrong." appears only when the server says exactly that. A disabled account, an SSO-only server, an unverified email address, a client version refusal and any other refusal each get their own message. Text from the server is never shown.
-- **Why a vault is not in sync:** An open cached vault says "Can’t reach" only for network failures and time limits. If the server refused the sign-in or had a fault, the note says that instead. The note stays until a sign-in or sync works, or the vault is locked.
-- **Interrupted requests:** If the browser stops the background part before it answers, the popup asks for the true state, shows it, and lets the user try again.
+- **Why a vault is not in sync:** An open cached vault says "Can’t reach" only for network failures and time limits. If the server refused the sign-in or had a fault, the note says that instead. The note stays until a sign-in or sync works, or the vault is locked. When only the master password can bring sync back, the note offers "Sign in again" and the sync button is hidden. A disabled account does not open at all.
+- **Interrupted requests:** If the browser stops the background part before it answers, the popup asks for the true state, shows it, and lets the user try again. The master password stays in the input field for that, and nowhere else. It is cleared after a wrong password, on unlock, on lock, on account switch and when the popup closes.
 - **Per-item integrity:** MAC/AEAD integrity is checked before decrypting. A corrupted item shows an error row for that item without breaking the rest of the vault or overwriting server data.
 - **Plain vault list and theme:** Shows decrypted item names and usernames in light or dark mode, usable by keyboard.
 

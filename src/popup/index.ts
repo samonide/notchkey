@@ -94,7 +94,10 @@ function stayHintText(duration: StayDuration): string {
 
 function formatSyncClock(ts: number | null): string {
   if (!ts) return '';
-  return new Date(ts).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const d = new Date(ts);
+  const time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  if (d.toDateString() === new Date().toDateString()) return time;
+  return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}, ${time}`;
 }
 
 function renderFooter(st: PopupStateSnapshot): string {
@@ -111,7 +114,7 @@ function renderFooter(st: PopupStateSnapshot): string {
     ? `<div class="msg ok" role="status">${icon('check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
     : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
 
-  return `<footer class="foot">${left}<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>${ib('settings', 'settings', 'Settings')}</footer>`;
+  return `<footer class="foot">${left}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('settings', 'settings', 'Settings')}</footer>`;
 }
 
 function renderItemTile(item: VaultItemSummary): string {
@@ -221,6 +224,7 @@ function renderTwoFactor(): string {
       </div>
       ${badTotp ? `<p class="hint bad" id="tpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     </div>
+    ${ui.error && !badTotp ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Checking…' : 'Verify and unlock'}<span class="key">↵</span></button>
     <div style="margin-top:auto" class="fine">
       <button type="button" class="link" data-act="cancel2fa">Back</button>
@@ -230,7 +234,7 @@ function renderTwoFactor(): string {
 
 function renderLocked(st: PopupStateSnapshot): string {
   const reasonText = formatLockReason(st.lockReason);
-  const badMp = Boolean(ui.error);
+  const badMp = Boolean(ui.error) && ui.errorField === 'mp';
   return `<section class="plate hue own gate">
     <div class="who">
       ${tile('v', '', { own: true, size: 30, inverted: true })}
@@ -253,9 +257,11 @@ function renderLocked(st: PopupStateSnapshot): string {
       ${
         badMp
           ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
-          : st.offline
-            ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
-            : ''
+          : ui.error
+            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+            : st.offline
+              ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
+              : ''
       }
     </div>
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Unlocking…' : 'Unlock'}<span class="key">↵</span></button>
@@ -275,12 +281,36 @@ function renderServerNote(st: PopupStateSnapshot, vaultText: string): string {
   else if (note?.kind === 'problem') title = note.message;
   else if (note) title = `Can’t reach ${st.serverHost || ''}`;
   // The message for an unknown refusal starts with the title
-  const reason = refused ? `${note.message.replace(`${title}. `, '')} ` : '';
-  // Another try after a refusal needs the master password, so it goes through the lock screen
-  const button = refused
+  const reason = refused ? note.message.replace(`${title}. `, '') : '';
+  // Signing in again needs the master password, so it goes through the lock screen
+  const button = st.needsSignIn
     ? '<button type="button" class="btn" data-act="lock">Sign in again</button>'
     : '<button type="button" class="btn" data-act="sync">Try again</button>';
-  return `<div class="note" role="status">${icon(note?.kind === 'offline' ? 'cloud-off' : 'alert-triangle')}<p><b>${esc(title)}</b>${esc(reason + vaultText)}</p>${button}</div>`;
+  return `<div class="note${note?.kind === 'offline' ? '' : ' tall'}" role="status">${icon(note?.kind === 'offline' ? 'cloud-off' : refused ? 'ban' : 'alert-triangle')}<p><b>${esc(title)}</b>${reason ? `${esc(reason)}<br>` : ''}${esc(vaultText)}</p>${button}</div>`;
+}
+
+function renderFirstSyncFailed(st: PopupStateSnapshot): string {
+  const note = st.serverNote;
+  const host = `<b>${esc(st.serverHost || '')}</b>`;
+  let title = 'Download interrupted';
+  let body = `Your vault didn’t finish downloading from ${host}.`;
+  if (note?.kind === 'offline') {
+    title = 'Can’t reach your server';
+    body = `You’re signed in, but ${host} stopped answering before your vault arrived. Check your connection, or your VPN.`;
+  } else if (note) {
+    title = note.kind === 'refused' ? 'The server refused the sign-in' : 'Couldn’t get your vault';
+    body = esc(note.message.replace(`${title}. `, ''));
+  }
+  const button = st.needsSignIn
+    ? '<button type="button" class="btn solid" data-act="lock" aria-describedby="fsd">Sign in again</button>'
+    : `<button type="button" class="btn solid" data-act="sync" aria-describedby="fsd">${icon('refresh', 16)}Try again</button>`;
+  return `<div class="scroll under">
+    <div class="empty" role="group" aria-labelledby="fst">
+      <h2 id="fst">${title}</h2>
+      <p id="fsd">${body}</p>
+      <div class="btns">${button}</div>
+    </div>
+  </div>`;
 }
 
 function renderSyncing(st: PopupStateSnapshot): string {
@@ -303,8 +333,7 @@ function renderSyncing(st: PopupStateSnapshot): string {
     <div style="padding:14px 18px 8px;font-weight:600" role="status">Getting your vault from ${esc(st.serverHost || '')}</div>
     <div class="rows" aria-hidden="true">${skeletons}</div>
   </div>`
-      : `${renderServerNote(st, 'Your vault hasn’t been downloaded yet.')}
-  <div class="scroll"></div>`
+      : renderFirstSyncFailed(st)
   }
   ${renderFooter(st)}`;
 }
@@ -327,7 +356,7 @@ function renderUnlocked(st: PopupStateSnapshot): string {
       ? `<div class="empty">
           <h2>Your vault is empty</h2>
           <p>No items were found on ${esc(st.serverHost || 'your server')} yet.</p>
-          <div class="btns"><button type="button" class="btn quiet" data-act="sync">${icon('refresh', 16)}Sync now</button></div>
+          ${st.needsSignIn ? '' : `<div class="btns"><button type="button" class="btn quiet" data-act="sync">${icon('refresh', 16)}Sync now</button></div>`}
         </div>`
       : `<div class="rows">${st.items
           .map(
@@ -405,13 +434,14 @@ function render(focusSelector?: string | null): void {
     weak: '[data-act=weakback]',
     '2fa': '#totp',
     locked: '#mp',
-    syncing: '',
+    syncing: '.empty .btn',
     unlocked: '',
     settings: '[data-act=back]',
   };
   const sel = focusSelector || defaultFocus[ui.view];
-  const target = sel ? app.querySelector<HTMLElement>(sel) : app;
-  target?.focus({ preventScroll: true });
+  // Falls back to the page itself while the button is disabled, so focus is never lost
+  const target = (sel && app.querySelector<HTMLElement>(`${sel}:not(:disabled)`)) || app;
+  target.focus({ preventScroll: true });
 }
 
 function flashStatus(msg: string, refocusSelector?: string): void {
@@ -447,7 +477,10 @@ async function send(req: BgRequest): Promise<BgResponse> {
   if (state && !unfinished) return { ok: true, state };
   return {
     ok: false,
-    error: 'That was interrupted before it finished. Try again.',
+    error:
+      req.type === 'unlock'
+        ? 'Unlocking was interrupted. Try again.'
+        : 'That was interrupted before it finished. Try again.',
     errorCode: 'interrupted',
     state: state ?? (ui.state ? { ...ui.state, syncing: false } : undefined),
   };
@@ -484,7 +517,6 @@ async function triggerInitialSync(): Promise<void> {
     render();
   } else if (res.state) {
     applySnapshot(res.state);
-    ui.error = res.error;
     render();
   }
 }
@@ -649,9 +681,14 @@ async function handleUnlockSubmit(): Promise<void> {
     ui.errorField = '';
   } else {
     ui.error = res.error;
-    ui.errorField = 'mp';
+    ui.errorField = res.errorCode === 'auth' ? 'mp' : '';
   }
   render('#mp');
+  // Keep the password in the field (nowhere else) when it wasn't the problem.
+  if (ui.view === 'locked' && res.errorCode !== 'auth' && res.errorCode !== 'session_ended') {
+    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+    if (nextMp) nextMp.value = masterPassword;
+  }
 }
 
 async function handleTwoFactorSubmit(): Promise<void> {
@@ -720,7 +757,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
   }
 
   ui.error = res.error;
-  ui.errorField = 'totp';
+  ui.errorField = res.errorCode === 'auth' ? 'totp' : '';
   render('#totp');
 }
 

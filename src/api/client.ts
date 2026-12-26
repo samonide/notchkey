@@ -26,6 +26,9 @@ export class AuthError extends Error {
   override readonly name = 'AuthError';
 }
 
+/** The credentials were right, but the server turned this account off. */
+export class AccountDisabledError extends AuthError {}
+
 export class ServerError extends Error {
   override readonly name = 'ServerError';
 }
@@ -107,7 +110,7 @@ async function safeFetch(
   let expire: () => void = () => {};
   const expired = new Promise<never>((_, reject) => {
     expire = () => {
-      reject(new NetworkError('The server didn’t answer in time. Check the address, or your VPN.'));
+      reject(new NetworkError('No answer in time. Check the address, or your VPN.'));
       abort.abort();
     };
   });
@@ -275,7 +278,7 @@ export async function requestPasswordToken(
       throw new RefusedError('Verify your email address with your server first, then try again.');
     }
     if (/\b(user|account) (has been|is) (disabled|locked)/i.test(detail)) {
-      throw new AuthError('This account is disabled. Contact whoever runs your server.');
+      throw new AccountDisabledError('This account is disabled. Contact whoever runs your server.');
     }
     if (
       opts.twoFactorCode &&

@@ -1504,6 +1504,14 @@ async function run() {
       // 7a: B starts connect -> reaches 2FA screen, A opens vault, B submits CORRECT 2FA + delayed reply, click Back in B
       await check('c7a-two-tabs-connect-2fa-back', 'Two tabs: B on 2FA connect, A opens vault, B submits real 2FA + delayed reply, Back in B keeps A open & saved', async () => {
         return await withFreshBrowser(async ({ session, popup: tabA }) => {
+          // Pre-fill Tab A (do NOT submit yet) while it is the active tab
+          await tabA.waitForSelector('#sf', 15000);
+          await tabA.fill('#srv', VW_URL);
+          await tabA.fill('#em', hostA.email);
+          await tabA.fill('#mp', hostA.password);
+          await selectStay(tabA, '4h');
+          const tabATargetId = session.popup?.targetId || null;
+
           const tabB = await openExtraExtensionPage(session, tabA, 'popup.html');
           await tabB.waitForSelector('#sf', 10000);
 
@@ -1514,11 +1522,11 @@ async function run() {
           await tabB.click('#sf button[type=submit]');
           await tabB.waitForSelector('#tf', 25000);
 
-          // Tab B submits CORRECT 2FA code through proxy (held 20s, under 25s SIGN_IN limit)
+          // Tab B submits CORRECT 2FA code through proxy (held 12s, under 25s SIGN_IN limit)
           const code = await getFreshTotp(totpConnectB);
           const mark = proxy.mark();
           const t7a = Date.now();
-          proxy.setConfig({ delayTokenResponseMs: 20000 });
+          proxy.setConfig({ delayTokenResponseMs: 12000 });
           await tabB.fill('#totp', code);
           await tabB.click('#tf button[type=submit]');
 
@@ -1526,64 +1534,29 @@ async function run() {
             return proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200);
           }, 15000, 100);
           expect(inFlight, 'Delayed 2FA connect token request did not reach Vaultwarden with 200');
-          const t7aInFlight = Date.now() - t7a;
 
-          // Activate Tab A in Chrome so its tab is foreground while Tab B's reply is held
-          if (BROWSER === 'chrome' && session.cdp) {
-            try {
-              const { targetInfos } = await session.cdp.send('Target.getTargets', {});
-              const aInfo = (targetInfos || []).find((t) => t.url && t.url.endsWith('/popup.html'));
-              if (aInfo) await session.cdp.send('Target.activateTarget', { targetId: aInfo.targetId });
-            } catch {}
+          // Activate Tab A's exact target and submit pre-filled hostA directly to VW_URL
+          if (BROWSER === 'chrome' && session.cdp && tabATargetId) {
+            await session.cdp.send('Target.activateTarget', { targetId: tabATargetId }).catch(() => {});
           }
-          // While Tab B's 2FA connect reply is still held at proxy, Tab A connects hostA directly to VW_URL
-          await tabA.waitForSelector('#sf', 15000);
-          await tabA.fill('#srv', VW_URL);
-          await tabA.fill('#em', hostA.email);
-          await tabA.fill('#mp', hostA.password);
-          await selectStay(tabA, '4h');
-          await tabA.eval(`(function(){
-            const api = globalThis.browser ?? globalThis.chrome;
-            const orig = api.runtime.sendMessage.bind(api.runtime);
-            window.__qaTabAReplies = [];
-            api.runtime.sendMessage = function(msg) {
-              const p = orig(msg);
-              if (msg && msg.type === 'connect') {
-                p.then(r => window.__qaTabAReplies.push({ ok: r?.ok, error: r?.error, errorCode: r?.errorCode, email: r?.state?.email }), e => window.__qaTabAReplies.push({ rej: String(e) }));
-              }
-              return p;
-            };
-          })()`);
-          await tabA.click('#sf button[type=submit]');
-          await sleep(1500);
-          const tabASnap = await tabA.eval(`({
-            btn: document.querySelector('#sf button[type=submit]')?.textContent || '',
-            err: document.querySelector('[role=alert]')?.textContent || '',
-            srv: document.querySelector('#srv')?.value || '',
-            em: document.querySelector('#em')?.value || '',
-            mpLen: (document.querySelector('#mp')?.value || '').length,
-            stay: document.querySelector('#stay')?.value || '',
-            replies: window.__qaTabAReplies || [],
-          })`);
-          process.stdout.write(`[INFO] c7a tabA 1.5s after submit: ${JSON.stringify(tabASnap)}\n`);
+          await tabA.eval(`document.querySelector('#sf button[type=submit]')?.click()`);
           const aOk = await waitUntil(async () => {
             const s = await getState(tabA);
             return s && s.ok && s.state && s.state.screen === 'unlocked';
-          }, 45000, 200);
-          expect(aOk, `Tab A did not reach unlocked state; snap=${JSON.stringify(tabASnap)}`);
-          const t7aAConnected = Date.now() - t7a;
+          }, 15000, 150);
+          expect(aOk, 'Tab A did not reach unlocked state while Tab B reply was held');
           const locMid = await getLocal(tabA, ['account']);
+          expect(locMid.account?.email === hostA.email, `Expected hostA (${hostA.email}) unlocked before Back, got ${locMid.account?.email}`);
           const lockAtA = (await getSession(tabA, ['lockAt'])).lockAt;
 
-          // Now click Back in Tab B while Tab A already has hostA open
-          const hasCancel = await tabB.eval(`Boolean(document.querySelector('[data-act=cancel2fa]'))`);
-          if (!hasCancel) {
-            const bText = await bodyText(tabB);
-            const reqs = proxy.requestsSince(mark);
-            throw new Error(`cancel2fa missing in Tab B; tInFlight=${t7aInFlight}ms tAConnected=${t7aAConnected}ms midEmail=${locMid.account?.email} tabB=${JSON.stringify(bText.slice(0, 200))} reqs=${JSON.stringify(reqs)}`);
+          // Now click Back in Tab B while Tab A already has hostA open (and Tab B reply still held)
+          if (BROWSER === 'chrome' && session.cdp && tabB.targetId) {
+            await session.cdp.send('Target.activateTarget', { targetId: tabB.targetId }).catch(() => {});
           }
-          await tabB.click('[data-act=cancel2fa]');
-          await sleep(Math.max(2000, 21500 - (Date.now() - t7a)));
+          const hasCancel = await tabB.eval(`Boolean(document.querySelector('[data-act=cancel2fa]'))`);
+          expect(hasCancel, 'cancel2fa missing in Tab B while reply held');
+          await tabB.eval(`document.querySelector('[data-act=cancel2fa]')?.click()`);
+          await sleep(Math.max(2000, 13500 - (Date.now() - t7a)));
 
           const stateA = await getState(tabA);
           const loc = await getLocal(tabA, ['account']);

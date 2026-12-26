@@ -1195,13 +1195,15 @@ async function main() {
       await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
       const before = await storageSummary();
       const syncedAt0 = before.syncedAt;
-      proxy.setConfig({ delaySyncMs: 1500 });
+      proxy.setConfig({ delaySyncMs: 700 });
       try {
+        const mark = proxy.mark();
         await page.click('.foot [data-act=sync]');
-        await sleep(180);
+        await sleep(150);
         await page.click('.foot [data-act=lock]');
         await waitLocked();
-        await sleep(1800);
+        await waitUntil(async () => proxy.requestsSince(mark).some((r) => r.path === '/api/sync' && r.status !== null), 6000, 80);
+        await sleep(350);
         const reason = await page.eval('document.getElementById("lock-reason").textContent');
         expect(/You locked the vault/i.test(reason), 'manual lock reason missing: ' + reason);
         const s = await storageSummary();
@@ -1221,15 +1223,17 @@ async function main() {
     await check('s3-race-signout-during-sync', 'Sign out while sync in flight: setup remains, account/cache not restored', async () => {
       await ensureServerUp();
       await connectAccount(proxyAcct, { serverUrl: proxy.url, stay: '12h' });
-      proxy.setConfig({ delaySyncMs: 1500 });
+      proxy.setConfig({ delaySyncMs: 700 });
       try {
+        const mark = proxy.mark();
         await page.click('.foot [data-act=sync]');
-        await sleep(180);
+        await sleep(150);
         await page.click('.foot [data-act=settings]');
         await page.waitForSelector('[data-act=signOut]');
         await page.click('[data-act=signOut]');
         await waitSetup();
-        await sleep(1900);
+        await waitUntil(async () => proxy.requestsSince(mark).some((r) => r.path === '/api/sync' && r.status !== null), 6000, 80);
+        await sleep(350);
         const s = await storageSummary();
         assertSignedOutStorage(s, 'signOut during sync');
         await freshPopup();
@@ -1269,7 +1273,7 @@ async function main() {
       await page.click('.foot [data-act=sync]');
       await waitLocked();
       proxy.reset();
-      proxy.setConfig({ delayTokenMs: 1500 });
+      proxy.setConfig({ delayTokenMs: 600 });
       try {
         const mark = proxy.mark();
         await page.fill('#mp', proxyAcct.password);
@@ -1300,7 +1304,7 @@ async function main() {
       await page.click('.foot [data-act=sync]');
       await waitLocked();
       proxy.reset();
-      proxy.setConfig({ delayTokenMs: 1500 });
+      proxy.setConfig({ delayTokenMs: 600 });
       try {
         const before = await storageSummary();
         expect(!before.encryptedRefreshTokenPresent, 'precondition: refresh token should be stripped');

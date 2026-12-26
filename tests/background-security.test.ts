@@ -2040,4 +2040,41 @@ describe('Local reset (P1-3) and sign-out during refresh (P3)', () => {
     assert.equal(fresh.ok, true);
     assert.equal(fresh.state?.screen, 'syncing');
   });
+
+  it('a failed resetLocal counts as an unfinished sign-out and blocks unlock until removed (P2-3)', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+
+    const full = () => {
+      throw new Error('QuotaExceededError: storage quota exceeded');
+    };
+    mock.hooks.onLocalSet = mock.hooks.onLocalRemove = mock.hooks.onLocalClear = full;
+    const failed = await ctrl.handleMessage({ type: 'resetLocal' });
+    assert.equal(failed.ok, false);
+
+    // While disk is still full, unlock must stay blocked by the unfinished sign-out
+    const blocked = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(mock.sessionData.has('userKeyB64'), false);
+
+    // Once space is freed, next read finishes removing the old account instead of allowing unlock
+    mock.hooks.onLocalSet = mock.hooks.onLocalRemove = mock.hooks.onLocalClear = undefined;
+    const after = await ctrl.handleMessage({ type: 'getState' });
+    assert.equal(after.ok, true);
+    assert.equal(after.state?.screen, 'setup');
+    assert.equal(mock.localData.has('account'), false);
+  });
 });

@@ -332,6 +332,7 @@ async function startMockServer() {
     overridePreloginKdf: null,
     hang: null, // URL part whose requests are accepted and never answered
     hung: [],
+    refuse: null, // server text that refuses a correct password
     dripSyncMs: 0, // send the sync reply in 10 pieces over this time
   };
 
@@ -413,6 +414,7 @@ async function startMockServer() {
       if (!acct || acct.loginHash !== pwHash) {
         return json(400, vwError('Username or password is incorrect. Try again'));
       }
+      if (state.refuse) return json(400, vwError(state.refuse));
       // Like the real server: V2 accounts need a client of at least 2026.10.1
       const [year, month, patch] = req.headers['bitwarden-client-version'].split('.').map(Number);
       if (acct.v2 && year * 10000 + month * 100 + patch < 20261001) {
@@ -1234,6 +1236,9 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
 
   const release = () => {
     mock.state.hang = null;
+    mock.state.refuse = null;
+    mock.state.revokeSession = false;
+    mock.state.offline = false;
     mock.state.dripSyncMs = 0;
     for (const s of mock.state.hung.splice(0)) s.destroy();
   };
@@ -1361,6 +1366,50 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       mock.state.dripSyncMs = 5000;
       await submitSetup();
       await waitForSelector(popup.evalJs, item, 12000);
+    });
+
+    // The note must survive Sync now, and a popup reopened after the background stopped
+    const noteStays = async (pattern) => {
+      const has = async (when) => {
+        await waitForSelector(popup.evalJs, item);
+        await waitForSelector(popup.evalJs, '.note');
+        const msg = await text('.note');
+        assert(pattern.test(msg), `${when}: wrong note: ${msg}`);
+      };
+      await has('after unlock');
+      await popup.evalJs('document.querySelector(".foot [data-act=sync]").click()');
+      await sleep(400);
+      await has('after Sync now');
+      await popup.close();
+      await inst.stopServiceWorker();
+      popup = await inst.openPopup();
+      await has('after reopening');
+    };
+
+    await check('server refuses the sign-in: cached vault opens and the note says why', async () => {
+      await connectAndLock();
+      mock.state.revokeSession = true;
+      await submitUnlock(password);
+      for (let i = 0; i < 100 && !/server ended/i.test(await text('#lock-reason')); i++) await sleep(50);
+      mock.state.revokeSession = false;
+      mock.state.refuse = 'SSO sign-in is required';
+      await submitUnlock(password);
+      await noteStays(/^The server refused the sign-in.*only allows single sign-on.*Your logins still work/);
+      await shot('12-refused');
+      release();
+      await popup.evalJs('document.querySelector(".note [data-act=lock]").click()');
+      await waitForSelector(popup.evalJs, '#uf');
+      await submitUnlock(password);
+      await waitForSelector(popup.evalJs, item);
+      const left = await text('.note');
+      assert(left === '', `note stayed after a good sign-in: ${left}`);
+    });
+
+    await check('server unreachable: the note says so and stays', async () => {
+      await connectAndLock();
+      mock.state.offline = true;
+      await submitUnlock(password);
+      await noteStays(/^Can’t reach/);
     });
   });
 

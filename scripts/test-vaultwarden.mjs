@@ -690,8 +690,59 @@ const suffix = Date.now();
   const v2 = await register('fullv2', { v2: true });
   const plain = await register('plain');
 
-  const user = await (await admin('GET', `/users/by-mail/${disabled.email}`)).json();
-  await admin('POST', `/users/${user.id ?? user.Id}/disable`);
+  const adminUser = async (account, action) => {
+    const user = await (await admin('GET', `/users/by-mail/${account.email}`)).json();
+    await admin('POST', `/users/${user.id ?? user.Id}/${action}`);
+  };
+
+  // Accounts already set up in the extension, whose session the server then ends. The right password
+  // still opens the cached vault, and the note must give the server's reason.
+  const setUp = async (account) => {
+    const ctrl = app.createBackgroundController(makeFakeExt().fakeExt);
+    const res = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: VW_URL,
+      email: account.email,
+      masterPassword: password,
+      stayDuration: '12h',
+    });
+    assert(res.ok, `setup before the refusal failed: ${res.error}`);
+    const synced = await ctrl.handleMessage({ type: 'sync' });
+    assert(synced.ok, `sync before the refusal failed: ${synced.error}`);
+    return ctrl;
+  };
+  const unlock = { type: 'unlock', masterPassword: password, stayDuration: '12h' };
+  const expectNote = async (name, ctrl, message) => {
+    const unlocked = await ctrl.handleMessage(unlock);
+    const synced = await ctrl.handleMessage({ type: 'sync' });
+    const good = [unlocked, synced].every(
+      ({ state }) =>
+        state?.screen === 'unlocked' &&
+        !state.offline &&
+        state.serverNote?.kind === 'refused' &&
+        state.serverNote.message === message,
+    );
+    if (good) {
+      console.log(`  [ok] Vaultwarden 1.38.0: cached vault opens and says why: ${name}`);
+    } else {
+      failures.push(`note for ${name}`);
+      console.log(
+        `  [FAIL] note for ${name}: screen ${unlocked.state?.screen}, offline ${unlocked.state?.offline}, note ${JSON.stringify(unlocked.state?.serverNote)}`,
+      );
+    }
+  };
+  const cached = await setUp(plain);
+  const cachedDisabled = await setUp(disabled);
+
+  await adminUser(disabled, 'disable');
+  {
+    // As before: a disabled account does not open, and the message says why
+    await cachedDisabled.handleMessage({ type: 'sync' });
+    const res = await cachedDisabled.handleMessage(unlock);
+    const good = !res.ok && res.error === 'This account is disabled. Contact whoever runs your server.';
+    if (!good) failures.push('unlock of a disabled account');
+    console.log(`  ${good ? '[ok]' : '[FAIL]'} Vaultwarden 1.38.0: unlock of a disabled account says so`);
+  }
   await expectRefusal(
     'disabled account',
     disabled,
@@ -725,6 +776,14 @@ const suffix = Date.now();
       'ServerError',
       'This server only allows single sign-on (SSO), which notchkey doesn’t support yet.',
     );
+    await adminUser(plain, 'deauth');
+    const ended = await cached.handleMessage({ type: 'sync' });
+    assert(ended.state?.screen === 'locked', 'expected the server to end the session');
+    await expectNote(
+      'SSO only',
+      cached,
+      'This server only allows single sign-on (SSO), which notchkey doesn’t support yet.',
+    );
 
     // Mail goes to a closed port, so nothing is ever sent.
     await admin('POST', '/config', {
@@ -740,8 +799,22 @@ const suffix = Date.now();
       'ServerError',
       'Verify your email address with your server first, then try again.',
     );
+    await cached.handleMessage({ type: 'lock' });
+    await expectNote(
+      'unverified email',
+      cached,
+      'Verify your email address with your server first, then try again.',
+    );
   } finally {
     await admin('POST', '/config/delete');
+  }
+
+  await cached.handleMessage({ type: 'lock' });
+  const again = await cached.handleMessage(unlock);
+  if (again.ok && !again.state.offline && !again.state.serverNote) {
+    console.log('  [ok] Vaultwarden 1.38.0: the note goes away once the server accepts the sign-in');
+  } else {
+    failures.push('note cleared after sign-in');
   }
   assert(failures.length === 0, `wrong message for: ${failures.join(', ')}`);
 }

@@ -93,6 +93,19 @@ function makeHeadlessExtCopy(srcDir, target) {
   return tmpDir;
 }
 
+// What the real server returns for an account marked as V2. The extension doesn't read these yet.
+const V2_ACCOUNT_KEYS = {
+  publicKeyEncryptionKeyPair: {
+    wrappedPrivateKey: '7.filler',
+    publicKey: 'filler',
+    signedPublicKey: 'filler',
+    object: 'publicKeyEncryptionKeyPair',
+  },
+  securityState: { securityState: 'filler', securityVersion: 2 },
+  signatureKeyPair: { wrappedSigningKey: '7.filler', verifyingKey: 'filler', object: 'signatureKeyPair' },
+  object: 'privateKeys',
+};
+
 // 2. Build realistic mock Vaultwarden server (V2 PBKDF2 + 2FA, V1 Argon2id, unsupported 2FA)
 async function startMockServer() {
   const accounts = new Map();
@@ -400,6 +413,16 @@ async function startMockServer() {
       if (!acct || acct.loginHash !== pwHash) {
         return json(400, vwError('Username or password is incorrect. Try again'));
       }
+      // Like the real server: V2 accounts need a client of at least 2026.10.1
+      const [year, month, patch] = req.headers['bitwarden-client-version'].split('.').map(Number);
+      if (acct.v2 && year * 10000 + month * 100 + patch < 20261001) {
+        const description = 'Please update your app to continue using Bitwarden';
+        return json(400, {
+          error: 'invalid_client_version',
+          error_description: description,
+          ErrorModel: { Message: description, Object: 'error' },
+        });
+      }
 
       if (acct.twoFactorProviders.length > 0) {
         const code = params.get('twoFactorToken');
@@ -437,6 +460,8 @@ async function startMockServer() {
         KdfParallelism: acct.kdf.parallelism ?? null,
       };
       if (acct.v2) {
+        resp.PrivateKey = V2_ACCOUNT_KEYS.publicKeyEncryptionKeyPair.wrappedPrivateKey;
+        resp.AccountKeys = V2_ACCOUNT_KEYS;
         resp.UserDecryptionOptions = {
           masterPasswordUnlock: { masterKeyWrappedUserKey: acct.wrappedUserKey },
         };
@@ -456,7 +481,11 @@ async function startMockServer() {
       const acct = email ? accounts.get(email) : null;
       if (!acct) return json(401, vwError('Unauthorized'));
       const reply = {
-        profile: { email: acct.email, key: acct.wrappedUserKey },
+        profile: {
+          email: acct.email,
+          key: acct.wrappedUserKey,
+          ...(acct.v2 && { accountKeys: V2_ACCOUNT_KEYS }),
+        },
         ciphers: acct.ciphers,
         object: 'sync',
       };

@@ -85,7 +85,7 @@ function generateTotp(secretBase32, nowMs = Date.now()) {
   return String(code).padStart(6, '0');
 }
 
-async function registerAccount({ email, password, kdf, v2, fullV2 = false }) {
+async function registerAccount({ email, password, kdf, v2 }) {
   const mk = await app.deriveMasterKey(password, email, kdf);
   const stretched = await app.stretchMasterKey(mk);
   const masterPasswordHash = await app.hashMasterPassword(mk, password);
@@ -163,7 +163,7 @@ async function registerAccount({ email, password, kdf, v2, fullV2 = false }) {
       },
       // What the web vault sends too. The server then marks the account as V2 and checks the
       // client version. It stores the signature parts without reading them, so fillers will do.
-      ...(fullV2 && {
+      ...(v2 && {
         accountKeys: {
           userKeyEncryptedAccountPrivateKey: encryptedPrivateKey,
           accountPublicKey: app.bytesToBase64(pubSpki),
@@ -244,6 +244,42 @@ async function createCipher(accessToken, userKey, { name, username, password, ur
   assert(res.ok, `POST /api/ciphers failed: ${res.status}`);
 }
 
+// In-memory extension storage, so the real background controller can run here
+function makeFakeExt() {
+  const localMap = new Map();
+  const sessionMap = new Map();
+  const makeArea = (m) => ({
+    async get(keys) {
+      const out = {};
+      if (!keys) {
+        for (const [k, v] of m) out[k] = structuredClone(v);
+        return out;
+      }
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        if (m.has(k)) out[k] = structuredClone(m.get(k));
+      }
+      return out;
+    },
+    async set(itemsObj) {
+      for (const [k, v] of Object.entries(itemsObj)) m.set(k, structuredClone(v));
+    },
+    async remove(keys) {
+      for (const k of Array.isArray(keys) ? keys : [keys]) m.delete(k);
+    },
+    async clear() {
+      m.clear();
+    },
+    async setAccessLevel() {},
+  });
+  const fakeExt = {
+    storage: { local: makeArea(localMap), session: makeArea(sessionMap) },
+    alarms: { async create() {}, async clear() { return true; }, onAlarm: { addListener() {} } },
+    permissions: { async contains() { return true; }, async request() { return true; } },
+    runtime: { id: 'vw-test', getURL: (p) => `chrome-extension://vw-test/${p}`, sendMessage: async () => {}, onMessage: { addListener() {} } },
+  };
+  return { fakeExt, localMap, sessionMap };
+}
+
 await waitForServer();
 console.log('Vaultwarden server is ready.');
 
@@ -270,6 +306,15 @@ const suffix = Date.now();
     passwordHash: loginHash,
     deviceId,
   });
+  const profile = await (
+    await fetch(`${VW_URL}/api/accounts/profile`, {
+      headers: { Authorization: `Bearer ${tok.accessToken}` },
+    })
+  ).json();
+  assert(
+    profile.accountKeys?.securityState?.securityVersion === 2 && profile.privateKey?.startsWith('7.'),
+    'the server did not mark this account as V2',
+  );
   const userKey = await app.unwrapUserKey(tok.wrappedUserKey, stretched);
   assert(userKey.version === 2, 'Expected unwrapped V2 user key');
 
@@ -393,6 +438,57 @@ const suffix = Date.now();
     `R10 wrong 2FA code expected AuthError("That code did not work. Try the current 6-digit code."), got ${wrong2faErr?.constructor?.name}: ${wrong2faErr?.message}`,
   );
   console.log('  [ok] Vaultwarden 1.38.0: R10 wrong 2FA code throws plain AuthError');
+
+  // The whole path through the real background controller, for the same V2 account
+  {
+    const { fakeExt, sessionMap } = makeFakeExt();
+    let online = true;
+    let refreshes = 0;
+    const ctrl = app.createBackgroundController(fakeExt, async (input, init) => {
+      if (!online) throw new TypeError('Failed to fetch');
+      if (String(init?.body ?? '').includes('grant_type=refresh_token')) refreshes++;
+      return fetch(input, init);
+    });
+    const showsItem = (res) =>
+      res.ok &&
+      res.state.screen === 'unlocked' &&
+      res.state.items.length === 1 &&
+      res.state.items[0].name === 'V2 Cloud App' &&
+      res.state.items[0].username === 'v2alice@example.test';
+    // Never print a reply: it can hold vault items
+    const brief = (res) => (res.ok ? `screen ${res.state.screen}` : res.error);
+    const connect = { type: 'connect', serverUrl: VW_URL, email, masterPassword: password, stayDuration: '12h' };
+    const unlock = { type: 'unlock', masterPassword: password, stayDuration: '12h' };
+
+    let res = await ctrl.handleMessage(connect);
+    assert(!res.ok && res.errorCode === '2fa_required', `V2 setup should ask for a code: ${brief(res)}`);
+    // The next step (+30 s) is inside the server's window and was not used yet
+    res = await ctrl.handleMessage({
+      ...connect,
+      twoFactorCode: generateTotp(totpSecret, Date.now() + 30_000),
+    });
+    assert(res.ok, `V2 setup with code failed: ${brief(res)}`);
+    res = await ctrl.handleMessage({ type: 'sync' });
+    assert(showsItem(res), `V2 first sync failed: ${brief(res)}`);
+    assert(sessionMap.get('userKeyVersion') === 2, 'expected a V2 user key in the session');
+
+    sessionMap.set('accessToken', 'expired');
+    res = await ctrl.handleMessage({ type: 'sync' });
+    assert(showsItem(res) && !res.state.offline && refreshes === 1, `V2 token refresh failed: ${brief(res)}`);
+
+    res = await ctrl.handleMessage({ type: 'lock' });
+    assert(res.ok && res.state.screen === 'locked' && sessionMap.size === 0, 'V2 lock failed');
+    res = await ctrl.handleMessage(unlock);
+    assert(showsItem(res) && !res.state.offline && refreshes === 2, `V2 online unlock failed: ${brief(res)}`);
+
+    await ctrl.handleMessage({ type: 'lock' });
+    online = false;
+    res = await ctrl.handleMessage(unlock);
+    assert(showsItem(res) && res.state.offline, `V2 offline unlock failed: ${brief(res)}`);
+    console.log(
+      '  [ok] Vaultwarden 1.38.0: marked V2 account: setup, code, sync, decrypt, token refresh, lock, unlock online and offline',
+    );
+  }
 }
 
 // 2. V1 account + Argon2id
@@ -435,37 +531,7 @@ const suffix = Date.now();
 
   // 3. D12: Master password changed elsewhere on real Vaultwarden 1.38.0
   {
-    const localMap = new Map();
-    const sessionMap = new Map();
-    const makeArea = (m) => ({
-      async get(keys) {
-        const out = {};
-        if (!keys) {
-          for (const [k, v] of m) out[k] = structuredClone(v);
-          return out;
-        }
-        for (const k of Array.isArray(keys) ? keys : [keys]) {
-          if (m.has(k)) out[k] = structuredClone(m.get(k));
-        }
-        return out;
-      },
-      async set(itemsObj) {
-        for (const [k, v] of Object.entries(itemsObj)) m.set(k, structuredClone(v));
-      },
-      async remove(keys) {
-        for (const k of Array.isArray(keys) ? keys : [keys]) m.delete(k);
-      },
-      async clear() {
-        m.clear();
-      },
-      async setAccessLevel() {},
-    });
-    const fakeExt = {
-      storage: { local: makeArea(localMap), session: makeArea(sessionMap) },
-      alarms: { async create() {}, async clear() { return true; }, onAlarm: { addListener() {} } },
-      permissions: { async contains() { return true; }, async request() { return true; } },
-      runtime: { id: 'vw-test', getURL: (p) => `chrome-extension://vw-test/${p}`, sendMessage: async () => {}, onMessage: { addListener() {} } },
-    };
+    const { fakeExt } = makeFakeExt();
 
     // R6: weak older Argon2id (2 passes, 16 MiB) pauses before sending password hash
     let tokenCalls = 0;
@@ -621,7 +687,7 @@ const suffix = Date.now();
   };
 
   const disabled = await register('disabled');
-  const v2 = await register('fullv2', { v2: true, fullV2: true });
+  const v2 = await register('fullv2', { v2: true });
   const plain = await register('plain');
 
   const user = await (await admin('GET', `/users/by-mail/${disabled.email}`)).json();

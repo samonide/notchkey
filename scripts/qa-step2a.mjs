@@ -25,6 +25,8 @@ function argVal(flag, def = null) {
   return i >= 0 && i + 1 < args.length ? args[i + 1] : def;
 }
 const BROWSER = argVal('--browser', 'chrome');
+const GROUP = argVal('--group', 'all');
+const WATCHDOG_MS = 60000;
 const SCREENSHOT_DIR = path.resolve(argVal('--screenshots', path.join(ROOT, 'qa-evidence', 'screenshots', BROWSER)));
 const REPORT_PATH = path.resolve(argVal('--report', path.join(ROOT, 'qa-evidence', 'report-' + BROWSER + '.json')));
 const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
@@ -34,6 +36,7 @@ const HTML_PORT = Number(process.env.QA_HTML_PORT || 18082);
 
 const report = {
   browser: BROWSER,
+  group: GROUP,
   buildCommit: process.env.GITHUB_SHA || '',
   vaultwarden: '1.38.0',
   customPort: Number(new URL(VW_URL).port || 80),
@@ -64,6 +67,9 @@ function log(line) {
   console.log(sanitize(line));
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function fetchT(url, init = {}) {
+  return fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(20000) });
+}
 async function waitUntil(fn, timeoutMs = 10000, intervalMs = 80) {
   const start = Date.now();
   let lastErr = null;
@@ -81,9 +87,63 @@ async function waitUntil(fn, timeoutMs = 10000, intervalMs = 80) {
 function expect(cond, msg) {
   if (!cond) throw new Error(msg);
 }
-async function check(id, title, fn) {
+function groupFor(id) {
+  if (id === 'errors-console-page' || id === 's5-profile-disk-scan') return 'all';
+  if (id.startsWith('s2a-refusal-') || id.startsWith('s2a-ended-session-') || id === 's2a-empty-vault-hidden-sync') return 'refusals';
+  if (
+    id.startsWith('s2a-bg-stop-') ||
+    id.startsWith('s2a-back-') ||
+    id.startsWith('s2a-escape-') ||
+    id.startsWith('s2a-late-') ||
+    id.startsWith('s2a-first-sync-') ||
+    id === 's2a-long-server-name-layout' ||
+    id === 's2a-2fa-network-error-calm-dark'
+  ) return 'interactions';
+  if (
+    id.startsWith('s2a-timeout-') ||
+    id === 's2a-slow-sync-keeps-sending' ||
+    id.startsWith('s2a-oversize-') ||
+    id === 's2a-big-vault-storage-full' ||
+    id === 's2a-autolock-during-dripping-sync' ||
+    id.startsWith('s2a-redirect-')
+  ) return 'limits';
+  return 'step1';
+}
+function checkInGroup(id) {
+  if (GROUP === 'all') return true;
+  const g = groupFor(id);
+  return g === 'all' || g === GROUP;
+}
+async function recoverBrowserAfterWatchdog() {
+  if (!session) return;
   try {
-    const res = await fn();
+    await Promise.race([
+      session.restart(),
+      sleep(30000).then(() => { throw new Error('browser restart watchdog'); }),
+    ]);
+    page = BROWSER === 'chrome' ? await session.openPopup() : session.popup;
+    await page.waitForSelector('#app', 15000);
+    log('[RECOVER] fresh browser started after watchdog');
+  } catch (e) {
+    log('[RECOVER-FAIL] ' + sanitize(e && e.message ? e.message : String(e)));
+  }
+}
+async function check(id, title, fn, watchdogMs = WATCHDOG_MS) {
+  if (!checkInGroup(id)) return;
+  log('[START] ' + id + ' - ' + title);
+  const work = Promise.resolve().then(fn);
+  work.catch(() => {});
+  let timerId = null;
+  const timeout = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      const e = new Error('WATCHDOG: check exceeded ' + watchdogMs + 'ms');
+      e.watchdog = true;
+      reject(e);
+    }, watchdogMs);
+  });
+  try {
+    const res = await Promise.race([work, timeout]);
+    clearTimeout(timerId);
     let actual = 'passed';
     let evidence = [];
     if (typeof res === 'string') actual = res;
@@ -101,19 +161,32 @@ async function check(id, title, fn) {
     });
     log('[PASS] ' + id + ' - ' + title + ' :: ' + actual);
   } catch (e) {
-    const msg = sanitize(e && e.message ? e.message : String(e));
+    clearTimeout(timerId);
+    const isWatchdog = Boolean(e && e.watchdog);
+    let msg = sanitize(e && e.message ? e.message : String(e));
+    if (isWatchdog && page) {
+      try {
+        const diag = await Promise.race([
+          page.eval('({href:location.href,text:(document.getElementById("app")?.textContent||"").slice(0,220),active:(document.activeElement&&(document.activeElement.id||document.activeElement.dataset?.act||document.activeElement.tagName))||""})'),
+          sleep(2000).then(() => null),
+        ]);
+        if (diag) msg += ' diag=' + sanitize(JSON.stringify(diag));
+      } catch {}
+      await recoverBrowserAfterWatchdog();
+    }
     report.checks.push({
       id,
       title,
       status: 'FAIL',
       expected: title,
-      actual: msg,
+      actual: msg.slice(0, 900),
       evidence: [],
     });
     log('[FAIL] ' + id + ' - ' + title + ' :: ' + msg);
   }
 }
 function untested(id, title, reason) {
+  if (!checkInGroup(id)) return;
   report.checks.push({ id, title, status: 'UNTESTED', expected: title, actual: sanitize(reason), evidence: [] });
   log('[UNTESTED] ' + id + ' - ' + title + ' :: ' + reason);
 }
@@ -179,7 +252,7 @@ async function stopServer() {
   if (!CONTAINER) throw new Error('QA_CONTAINER_NAME is not set; cannot stop real Vaultwarden container');
   const run = (cmd, a) => {
     try {
-      execFileSync(cmd, a, { stdio: 'ignore' });
+      execFileSync(cmd, a, { stdio: 'ignore', timeout: 30000 });
       return true;
     } catch {
       return false;
@@ -189,7 +262,7 @@ async function stopServer() {
   expect(ok, 'docker stop failed for Vaultwarden container');
   await waitUntil(async () => {
     try {
-      const res = await fetch(VW_URL + '/alive');
+      const res = await fetchT(VW_URL + '/alive');
       return !res.ok;
     } catch {
       return true;
@@ -197,7 +270,7 @@ async function stopServer() {
   }, 15000, 200).catch(() => {});
   let stillUp = false;
   try {
-    const res = await fetch(VW_URL + '/alive');
+    const res = await fetchT(VW_URL + '/alive');
     stillUp = res.ok;
   } catch {}
   expect(!stillUp, 'Vaultwarden still answers after stop');
@@ -206,7 +279,7 @@ async function startServer() {
   if (!CONTAINER) throw new Error('QA_CONTAINER_NAME is not set; cannot start real Vaultwarden container');
   const run = (cmd, a) => {
     try {
-      execFileSync(cmd, a, { stdio: 'ignore' });
+      execFileSync(cmd, a, { stdio: 'ignore', timeout: 30000 });
       return true;
     } catch {
       return false;
@@ -218,7 +291,7 @@ async function startServer() {
 }
 async function ensureServerUp() {
   try {
-    const res = await fetch(VW_URL + '/alive');
+    const res = await fetchT(VW_URL + '/alive');
     if (res.ok) return;
   } catch {}
   await startServer();
@@ -374,7 +447,7 @@ async function serverSyncIds() {
     "(async()=>{const api=globalThis.browser??globalThis.chrome;const s=await api.storage.session.get('accessToken');return typeof s.accessToken==='string'?s.accessToken:null;})()",
   );
   expect(typeof token === 'string' && token.length > 0, 'no access token in session to compare with server');
-  const res = await fetch(VW_URL + '/api/sync', {
+  const res = await fetchT(VW_URL + '/api/sync', {
     headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
   });
   expect(res.ok, 'server /api/sync returned HTTP ' + res.status);
@@ -539,6 +612,18 @@ async function signOutToSetup() {
   await page.waitForSelector('#sf');
 }
 
+async function waitNextTotpStep(secret, previousCode) {
+  const start = Date.now();
+  while (Date.now() - start < 32000) {
+    const now = Date.now();
+    if (generateTotp(secret, now) !== previousCode) {
+      await sleep(700);
+      return generateTotp(secret, Date.now());
+    }
+    await sleep(1000);
+  }
+  throw new Error('TOTP time step did not advance');
+}
 async function bgState() {
   return await page.eval("(async()=>{const api=globalThis.browser??globalThis.chrome;const r=await api.runtime.sendMessage({type:'getState'});return (r&&r.state)||null;})()");
 }
@@ -701,6 +786,10 @@ async function main() {
     const wrongPwAcct = accounts.wrongpw;
     const firstSyncAcct = accounts.firstsync;
     const endedAcct = accounts.ended;
+    const totpNet = accounts.totpNet;
+    const totpLateBack = accounts.totpLateBack;
+    const totpBack = accounts.totpBack;
+    const totpEscape = accounts.totpEscape;
 
     await check('browser-extension-loaded', BROWSER + ' loads built MV3 extension and popup', async () => {
       await page.waitForSelector('#app');
@@ -1797,7 +1886,7 @@ async function main() {
         scope: 'api offline_access', client_id: 'browser', deviceType: '2',
         deviceIdentifier: 'qa-v2-version-probe-2026', deviceName: 'notchkey-qa-version-probe',
       });
-      const okRes = await fetch(VW_URL + '/identity/connect/token', {
+      const okRes = await fetchT(VW_URL + '/identity/connect/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json', 'Bitwarden-Client-Version': '2026.10.1' },
         body: form.toString(),
@@ -2629,15 +2718,15 @@ async function main() {
       await freshPopup();
       await waitSetup();
       proxy.reset();
-      proxy.setConfig({ twoFactorProviderForEmail: main.email, twoFactorProviders: ['0'] });
+      proxy.setConfig({ twoFactorProviderForEmail: totpNet.email, twoFactorProviders: ['0'] });
       try {
         await page.fill('#srv', proxy.url);
-        await page.fill('#em', main.email);
-        await page.fill('#mp', main.password);
+        await page.fill('#em', totpNet.email);
+        await page.fill('#mp', totpNet.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('#tf', 20000);
         proxy.setConfig({ htmlOnPrefix: '/identity/connect/token' });
-        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.fill('#totp', generateTotp(totpNet.totpSecret, Date.now()));
         await page.click('#tf button[type=submit]');
         const err = await alertText(15000);
         expect(/Unexpected response from server\. Check your network or VPN\./.test(err), '2FA network error message wrong: ' + err);
@@ -2647,11 +2736,11 @@ async function main() {
         expect(ui.active === 'totp', '2FA error focus should stay #totp, got ' + ui.active);
         await shot('2fa-network-error-dark');
         proxy.reset();
-        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.fill('#totp', generateTotp(totpNet.totpSecret, Date.now()));
         await page.click('#tf button[type=submit]');
-        await waitList(2, 30000);
-        await verifyRowsAgainstServer(main, 'after-2fa-network-error');
-        return 'plain non-red hint shown; focus stayed #totp; retry with current code opened 2 rows in dark';
+        await waitList(1, 30000);
+        await verifyRowsAgainstServer(totpNet, 'after-2fa-network-error');
+        return 'plain non-red hint shown; focus stayed #totp; retry with current code opened 1 row in dark';
       } finally {
         proxy.reset();
       }
@@ -2717,16 +2806,16 @@ async function main() {
       proxy.reset();
       try {
         await page.fill('#srv', proxy.url);
-        await page.fill('#em', main.email);
-        await page.fill('#mp', main.password);
+        await page.fill('#em', totpLateBack.email);
+        await page.fill('#mp', totpLateBack.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('#tf', 20000);
-        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.fill('#totp', generateTotp(totpLateBack.totpSecret, Date.now()));
         await page.click('#tf button[type=submit]');
-        await waitList(2, 30000);
-        await endSessionByDeauth(main);
+        await waitList(1, 30000);
+        await endSessionByDeauth(totpLateBack);
         proxy.setConfig({ delayTokenMs: 2000 });
-        await page.fill('#mp', main.password);
+        await page.fill('#mp', totpLateBack.password);
         await page.click('#uf button[type=submit]');
         await page.waitForSelector('#tf', 10000);
         proxy.setConfig({ tokenRefusal: { status: 400, body: { message: 'Invalid TOTP token.', errorModel: { message: 'Invalid TOTP token.' } } } });
@@ -2818,80 +2907,86 @@ async function main() {
     // ================= S2A: Back/Escape, redirects, reply limits, big vault =================
     const REDIRECT_TEXT = 'That address redirects somewhere else. Enter your server’s final address.';
 
-    await check('s2a-back-during-2fa-signin', 'Back during running two-step sign-in stays signed out, also after reopen; second attempt works', async () => {
+    await check('s2a-back-during-2fa-signin', 'Back during running two-step sign-in with a valid code (server 200, reply delayed) stays signed out, also after reopen; second attempt works', async () => {
       await ensureServerUp();
       await ensureSetup();
       proxy.reset();
       try {
         await page.fill('#srv', proxy.url);
-        await page.fill('#em', main.email);
-        await page.fill('#mp', main.password);
+        await page.fill('#em', totpBack.email);
+        await page.fill('#mp', totpBack.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('#tf', 20000);
-        proxy.setConfig({ delayTokenMs: 3000 });
+        const firstCode = generateTotp(totpBack.totpSecret, Date.now());
+        proxy.setConfig({ delayTokenResponseMs: 3000 });
         const mark = proxy.mark();
-        await page.fill('#totp', '000000');
+        await page.fill('#totp', firstCode);
         await page.click('#tf button[type=submit]');
-        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200), 8000, 80);
+        const firstReq = proxy.requestsSince(mark).find((r) => r.path === '/identity/connect/token' && r.status === 200);
+        expect(firstReq && firstReq.status === 200, 'proxy did not observe server 200 for the valid code before Back');
         await page.click('[data-act=cancel2fa]');
         await waitSetup();
-        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 10000, 100);
-        await sleep(500);
+        await sleep(3500);
         const dom = await page.eval("({setup:!!document.querySelector('#sf'),tf:!!document.querySelector('#tf'),list:!!document.querySelector('#list'),alerts:Array.from(document.querySelectorAll('[role=alert]')).map(e=>e.textContent),mp:document.getElementById('mp')?.value??null})");
         expect(dom.setup && !dom.tf && !dom.list, 'Back during 2FA sign-in did not stay signed out: ' + JSON.stringify(dom));
-        expect(dom.alerts.length === 0, 'late reply wrote an alert after Back: ' + JSON.stringify(dom.alerts));
+        expect(dom.alerts.length === 0, 'late 200 reply wrote an alert after Back: ' + JSON.stringify(dom.alerts));
         const st = await bgState();
         expect(st && st.screen === 'setup', 'background finished the backed-out sign-in: screen=' + (st && st.screen));
         const s = await storageSummary();
         assertSignedOutStorage(s, 'Back during 2FA sign-in');
         await freshPopup();
         await waitSetup();
+        const secondCode = await waitNextTotpStep(totpBack.totpSecret, firstCode);
         proxy.reset();
         await page.fill('#srv', proxy.url);
-        await page.fill('#em', main.email);
-        await page.fill('#mp', main.password);
+        await page.fill('#em', totpBack.email);
+        await page.fill('#mp', totpBack.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('#tf', 20000);
-        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.fill('#totp', secondCode);
         await page.click('#tf button[type=submit]');
-        await waitList(2, 30000);
-        await verifyRowsAgainstServer(main, 'after-back-2fa-signin');
-        return 'stayed signed out after Back (background + reopened popup); immediate second attempt signed in';
+        await waitList(1, 30000);
+        await verifyRowsAgainstServer(totpBack, 'after-back-2fa-signin');
+        return 'server answered 200 for valid code before Back; stayed signed out after delayed reply (background + reopened popup); next-step second attempt signed in';
       } finally {
         proxy.reset();
       }
-    });
+    }, 85000);
 
-    await check('s2a-escape-during-2fa-unlock', 'Escape during running two-step unlock stays locked with same reason, also after reopen; second attempt works', async () => {
+    await check('s2a-escape-during-2fa-unlock', 'Escape during running two-step unlock with a valid code (server 200, reply delayed) stays locked with same reason, also after reopen; second attempt works', async () => {
       await ensureServerUp();
       await ensureSetup();
       proxy.reset();
       try {
         await page.fill('#srv', proxy.url);
-        await page.fill('#em', main.email);
-        await page.fill('#mp', main.password);
+        await page.fill('#em', totpEscape.email);
+        await page.fill('#mp', totpEscape.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('#tf', 20000);
-        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        const connectCode = generateTotp(totpEscape.totpSecret, Date.now());
+        await page.fill('#totp', connectCode);
         await page.click('#tf button[type=submit]');
-        await waitList(2, 30000);
-        await endSessionByDeauth(main);
+        await waitList(1, 30000);
+        await endSessionByDeauth(totpEscape);
         const reason0 = await page.eval('document.getElementById("lock-reason")?.textContent || ""');
-        await page.fill('#mp', main.password);
+        await page.fill('#mp', totpEscape.password);
         await page.click('#uf button[type=submit]');
         await page.waitForSelector('#tf', 10000);
-        proxy.setConfig({ delayTokenMs: 3000 });
+        const firstCode = await waitNextTotpStep(totpEscape.totpSecret, connectCode);
+        proxy.setConfig({ delayTokenResponseMs: 3000 });
         const mark = proxy.mark();
-        await page.fill('#totp', '000000');
+        await page.fill('#totp', firstCode);
         await page.click('#tf button[type=submit]');
-        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200), 8000, 80);
+        const firstReq = proxy.requestsSince(mark).find((r) => r.path === '/identity/connect/token' && r.status === 200);
+        expect(firstReq && firstReq.status === 200, 'proxy did not observe server 200 for the valid code before Escape');
         await page.press('Escape');
         await waitLocked();
-        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 10000, 100);
-        await sleep(500);
+        await sleep(3500);
         const dom = await page.eval("({locked:!!document.querySelector('#uf'),tf:!!document.querySelector('#tf'),list:!!document.querySelector('#list'),alerts:Array.from(document.querySelectorAll('[role=alert]')).map(e=>e.textContent),reason:document.getElementById('lock-reason')?.textContent||'',active:document.activeElement?.id||''})");
         expect(dom.locked && !dom.tf && !dom.list, 'Escape during 2FA unlock did not stay locked: ' + JSON.stringify(dom));
-        expect(dom.alerts.length === 0, 'late reply wrote an alert after Escape: ' + JSON.stringify(dom.alerts));
+        expect(dom.alerts.length === 0, 'late 200 reply wrote an alert after Escape: ' + JSON.stringify(dom.alerts));
         expect(dom.reason === reason0, 'lock reason changed after Escape: ' + dom.reason);
         expect(dom.active === 'mp', 'locked focus after Escape expected #mp, got ' + dom.active);
         const st = await bgState();
@@ -2900,19 +2995,20 @@ async function main() {
         assertLockedStorage(s, 'Escape during 2FA unlock');
         await freshPopup();
         await waitLocked();
+        const secondCode = await waitNextTotpStep(totpEscape.totpSecret, firstCode);
         proxy.reset();
-        await page.fill('#mp', main.password);
+        await page.fill('#mp', totpEscape.password);
         await page.click('#uf button[type=submit]');
         await page.waitForSelector('#tf', 10000);
-        await page.fill('#totp', generateTotp(main.totpSecret, Date.now()));
+        await page.fill('#totp', secondCode);
         await page.click('#tf button[type=submit]');
-        await waitList(2, 30000);
-        await verifyRowsAgainstServer(main, 'after-escape-2fa-unlock');
-        return 'stayed locked with same reason after Escape (background + reopened popup); second attempt opened vault';
+        await waitList(1, 30000);
+        await verifyRowsAgainstServer(totpEscape, 'after-escape-2fa-unlock');
+        return 'server answered 200 for valid code before Escape; stayed locked with same reason after delayed reply (background + reopened popup); next-step second attempt opened vault';
       } finally {
         proxy.reset();
       }
-    });
+    }, 115000);
 
     await check('s2a-escape-during-weak-protection', 'Escape while Continue anyway is running stays signed out, also after reopen; second attempt works', async () => {
       await ensureServerUp();
@@ -2924,17 +3020,18 @@ async function main() {
         await page.fill('#mp', weakAcct.password);
         await page.click('#sf button[type=submit]');
         await page.waitForSelector('#wt', 20000);
-        proxy.setConfig({ delayTokenMs: 3000 });
+        proxy.setConfig({ delayTokenResponseMs: 3000 });
         const mark = proxy.mark();
         await page.click('[data-act=weakgo]');
-        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token'), 8000, 80);
+        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status === 200), 8000, 80);
+        const firstReq = proxy.requestsSince(mark).find((r) => r.path === '/identity/connect/token' && r.status === 200);
+        expect(firstReq && firstReq.status === 200, 'proxy did not observe server 200 for the right password before Escape');
         await page.press('Escape');
         await waitSetup();
-        await waitUntil(() => proxy.requestsSince(mark).some((r) => r.path === '/identity/connect/token' && r.status !== null), 10000, 100);
-        await sleep(500);
+        await sleep(3500);
         const dom = await page.eval("({setup:!!document.querySelector('#sf'),wt:!!document.querySelector('#wt'),list:!!document.querySelector('#list'),alerts:Array.from(document.querySelectorAll('[role=alert]')).map(e=>e.textContent),mp:document.getElementById('mp')?.value??null})");
         expect(dom.setup && !dom.wt && !dom.list, 'Escape during weak-protection continue did not stay signed out: ' + JSON.stringify(dom));
-        expect(dom.alerts.length === 0, 'late reply wrote an alert after Escape: ' + JSON.stringify(dom.alerts));
+        expect(dom.alerts.length === 0, 'late 200 reply wrote an alert after Escape: ' + JSON.stringify(dom.alerts));
         expect(dom.mp === weakAcct.password, 'Escape from weak protection lost the typed password');
         const st = await bgState();
         expect(st && st.screen === 'setup', 'background finished the backed-out weak sign-in: screen=' + (st && st.screen));
@@ -2951,7 +3048,7 @@ async function main() {
         await page.click('[data-act=weakgo]');
         await waitList(1, 30000);
         await verifyRowsAgainstServer(weakAcct, 'after-escape-weak');
-        return 'stayed signed out after Escape (background + reopened popup); password kept; second attempt signed in';
+        return 'server answered 200 for right password before Escape; stayed signed out after delayed reply (background + reopened popup); password kept; second attempt signed in';
       } finally {
         proxy.reset();
       }

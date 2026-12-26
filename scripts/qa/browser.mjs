@@ -96,15 +96,28 @@ class CDP {
   async open() {
     if (this.ws.readyState === WebSocket.OPEN) return;
     await new Promise((res, rej) => {
-      this.ws.addEventListener('open', res, { once: true });
-      this.ws.addEventListener('error', rej, { once: true });
+      const timer = setTimeout(() => rej(new Error('CDP open timed out')), 10000);
+      this.ws.addEventListener('open', () => { clearTimeout(timer); res(); }, { once: true });
+      this.ws.addEventListener('error', (e) => { clearTimeout(timer); rej(e); }, { once: true });
     });
   }
   send(method, params = {}, sessionId) {
     const id = ++this.id;
     const msg = sessionId ? { id, method, params, sessionId } : { id, method, params };
-    this.ws.send(JSON.stringify(msg));
-    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error('CDP call timed out after 20s: ' + method));
+      }, 20000);
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      try {
+        this.ws.send(JSON.stringify(msg));
+      } catch (e) {
+        if (this.pending.delete(id)) { clearTimeout(timer); reject(e); }
+      }
+    });
   }
   waitForEvent(method, sessionId, timeoutMs = 15000) {
     return new Promise((resolve, reject) => {
@@ -496,14 +509,27 @@ class BiDi {
   async open() {
     if (this.ws.readyState === WebSocket.OPEN) return;
     await new Promise((res, rej) => {
-      this.ws.addEventListener('open', res, { once: true });
-      this.ws.addEventListener('error', rej, { once: true });
+      const timer = setTimeout(() => rej(new Error('BiDi open timed out')), 10000);
+      this.ws.addEventListener('open', () => { clearTimeout(timer); res(); }, { once: true });
+      this.ws.addEventListener('error', (e) => { clearTimeout(timer); rej(e); }, { once: true });
     });
   }
   send(method, params = {}) {
     const id = ++this.id;
-    this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(new Error('BiDi call timed out after 20s: ' + method));
+      }, 20000);
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (e) {
+        if (this.pending.delete(id)) { clearTimeout(timer); reject(e); }
+      }
+    });
   }
   onEvent(fn) {
     this.listeners.add(fn);

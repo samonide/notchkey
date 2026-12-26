@@ -12,6 +12,10 @@ export function assert(cond, msg) {
   if (!cond) throw new Error('Assertion failed: ' + msg);
 }
 
+function fetchT(url, init = {}) {
+  return fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(20000) });
+}
+
 export function normalizeBase(url) {
   return String(url).replace(/\/+$/, '');
 }
@@ -21,7 +25,7 @@ export async function waitForServer(url, timeoutMs = 60000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
-      const res = await fetch(base + '/alive');
+      const res = await fetchT(base + '/alive', { signal: AbortSignal.timeout(3000) });
       if (res.ok) return true;
     } catch {}
     await new Promise((r) => setTimeout(r, 300));
@@ -100,7 +104,7 @@ async function registerAccount(app, vwUrl, { email, password, kdf, v2 }) {
     ? '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(privPkcs8, rawUserKey))
     : await app.encryptV1(privPkcs8, rawUserKey);
 
-  const verRes = await fetch(vwUrl + '/identity/accounts/register/send-verification-email', {
+  const verRes = await fetchT(vwUrl + '/identity/accounts/register/send-verification-email', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, name: 'QA Test', receiveMarketingEmails: false }),
@@ -114,7 +118,7 @@ async function registerAccount(app, vwUrl, { email, password, kdf, v2 }) {
     else if (parsed && typeof parsed.token === 'string') emailVerificationToken = parsed.token;
   } catch {}
 
-  const finishRes = await fetch(vwUrl + '/identity/accounts/register/finish', {
+  const finishRes = await fetchT(vwUrl + '/identity/accounts/register/finish', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -167,7 +171,7 @@ async function registerAccount(app, vwUrl, { email, password, kdf, v2 }) {
   });
   const userKey = await app.unwrapUserKey(tok.wrappedUserKey, stretched2);
   assert(userKey.version === (v2 ? 2 : 1), 'unexpected user key version');
-  const profileRes = await fetch(vwUrl + '/api/accounts/profile', {
+  const profileRes = await fetchT(vwUrl + '/api/accounts/profile', {
     headers: { Authorization: 'Bearer ' + tok.accessToken },
   });
   assert(profileRes.ok, 'GET /api/accounts/profile failed with status ' + profileRes.status);
@@ -228,7 +232,7 @@ async function createCipher(app, vwUrl, token, userKey, item, v2, brokenKey = nu
       },
     };
   }
-  const res = await fetch(vwUrl + '/api/ciphers', {
+  const res = await fetchT(vwUrl + '/api/ciphers', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -240,7 +244,7 @@ async function createCipher(app, vwUrl, token, userKey, item, v2, brokenKey = nu
 }
 
 async function trashCipher(vwUrl, token, id) {
-  const res = await fetch(vwUrl + '/api/ciphers/' + encodeURIComponent(id), {
+  const res = await fetchT(vwUrl + '/api/ciphers/' + encodeURIComponent(id), {
     method: 'DELETE',
     headers: { Authorization: 'Bearer ' + token },
   });
@@ -248,7 +252,7 @@ async function trashCipher(vwUrl, token, id) {
 }
 
 async function enableAuthenticator(app, vwUrl, acct) {
-  const authRes = await fetch(vwUrl + '/api/two-factor/get-authenticator', {
+  const authRes = await fetchT(vwUrl + '/api/two-factor/get-authenticator', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + acct.accessToken, 'Content-Type': 'application/json' },
     body: JSON.stringify({ masterPasswordHash: acct.loginHash }),
@@ -261,7 +265,7 @@ async function enableAuthenticator(app, vwUrl, acct) {
   const setupCode = generateTotp(secret, Date.now() - 30_000);
   const body = { masterPasswordHash: acct.loginHash, key: secret, token: setupCode };
   if (authJson.userVerificationToken) body.userVerificationToken = authJson.userVerificationToken;
-  const enableRes = await fetch(vwUrl + '/api/two-factor/authenticator', {
+  const enableRes = await fetchT(vwUrl + '/api/two-factor/authenticator', {
     method: 'PUT',
     headers: { Authorization: 'Bearer ' + acct.accessToken, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -333,7 +337,7 @@ export async function changeMasterPassword(app, vwUrl, acct, newPassword) {
   const newStretched = await app.stretchMasterKey(newMk);
   const newLoginHash = await app.hashMasterPassword(newMk, newPassword);
   const newWrappedKey = await app.encryptV1(userKey.rawKey, newStretched);
-  const res = await fetch(base + '/api/accounts/password', {
+  const res = await fetchT(base + '/api/accounts/password', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + tok.accessToken, 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -361,7 +365,7 @@ export async function verifyV2ServerMarking(app, vwUrl, acct) {
     deviceIdentifier: crypto.randomUUID(),
     deviceName: 'notchkey-qa-version-probe',
   });
-  const res = await fetch(base + '/identity/connect/token', {
+  const res = await fetchT(base + '/identity/connect/token', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
@@ -377,13 +381,13 @@ export async function verifyV2ServerMarking(app, vwUrl, acct) {
 
 export async function adminUser(vwUrl, email, action = null) {
   const base = normalizeBase(vwUrl);
-  const res = await fetch(base + '/admin/users/by-mail/' + encodeURIComponent(email));
+  const res = await fetchT(base + '/admin/users/by-mail/' + encodeURIComponent(email));
   assert(res.ok, 'admin get user failed with status ' + res.status);
   const user = await res.json();
   const id = user.id ?? user.Id;
   assert(id, 'admin user response missing id');
   if (!action) return user;
-  const act = await fetch(base + '/admin/users/' + encodeURIComponent(id) + '/' + action, {
+  const act = await fetchT(base + '/admin/users/' + encodeURIComponent(id) + '/' + action, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
   });
@@ -394,14 +398,14 @@ export async function adminUser(vwUrl, email, action = null) {
 export async function adminConfig(vwUrl, config) {
   const base = normalizeBase(vwUrl);
   if (config === null) {
-    const res = await fetch(base + '/admin/config/delete', {
+    const res = await fetchT(base + '/admin/config/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     });
     assert(res.ok, 'admin config delete failed with status ' + res.status);
     return true;
   }
-  const res = await fetch(base + '/admin/config', {
+  const res = await fetchT(base + '/admin/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -540,6 +544,38 @@ export async function seedAll(app, vwUrl) {
     uri: 'https://broken.example.test',
     kind: 'broken',
   });
+  specs.totpNet = {
+    email: 'qa.totp.net@example.test',
+    password: 'QaTotpNet-Master-2026!',
+    kdf: KDF.pbkdf2,
+    v2: true,
+    totp: true,
+    items: [{ name: 'Network 2FA Login', username: 'totp.net@example.test', password: 'TotpNet-Secret-81!', uri: 'https://totp-net.example.test' }],
+  };
+  specs.totpLateBack = {
+    email: 'qa.totp.lateback@example.test',
+    password: 'QaTotpLateBack-Master-2026!',
+    kdf: KDF.pbkdf2,
+    v2: true,
+    totp: true,
+    items: [{ name: 'Late Back Login', username: 'totp.lateback@example.test', password: 'TotpLateBack-Secret-82!', uri: 'https://totp-lateback.example.test' }],
+  };
+  specs.totpBack = {
+    email: 'qa.totp.back@example.test',
+    password: 'QaTotpBack-Master-2026!',
+    kdf: KDF.pbkdf2,
+    v2: true,
+    totp: true,
+    items: [{ name: 'Back 2FA Login', username: 'totp.back@example.test', password: 'TotpBack-Secret-83!', uri: 'https://totp-back.example.test' }],
+  };
+  specs.totpEscape = {
+    email: 'qa.totp.escape@example.test',
+    password: 'QaTotpEscape-Master-2026!',
+    kdf: KDF.pbkdf2,
+    v2: true,
+    totp: true,
+    items: [{ name: 'Escape 2FA Login', username: 'totp.escape@example.test', password: 'TotpEscape-Secret-84!', uri: 'https://totp-escape.example.test' }],
+  };
   specs.empty = {
     email: 'qa.empty@example.test',
     password: 'QaEmpty-Master-2026!',

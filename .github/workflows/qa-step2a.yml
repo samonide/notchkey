@@ -4,13 +4,47 @@ on:
   push:
     branches: [spike/qa-step2a]
   workflow_dispatch:
+    inputs:
+      browser:
+        type: choice
+        description: Browser for a debug run
+        options: [both, chrome, firefox]
+        default: both
+      group:
+        type: choice
+        description: QA group for a debug run
+        options: [all, step1, refusals, interactions, limits]
+        default: all
 
 permissions:
   contents: read
 
+concurrency:
+  group: qa-step2a-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  cancel-stale:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel older in-progress qa step2a runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow "qa step2a" --branch spike/qa-step2a --status in_progress --limit 30 --json databaseId --jq '.[].databaseId' | while read id; do
+            if [ "$id" != "$GITHUB_RUN_ID" ]; then
+              echo "Cancelling old run $id"
+              gh run cancel "$id" --repo "$GITHUB_REPOSITORY" || true
+            fi
+          done
+
   check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,25 +70,36 @@ jobs:
           test -f dist/firefox/background.js
           test -f dist/firefox/popup.js
 
-  qa-chrome:
+  qa-browser:
     runs-on: ubuntu-24.04
     needs: check
-    timeout-minutes: 55
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+        group: [step1, refusals, interactions, limits]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ github.event_name == 'push' || ((inputs.browser == 'both' || inputs.browser == matrix.browser) && (inputs.group == 'all' || inputs.group == matrix.group)) }}
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ github.event_name == 'push' || ((inputs.browser == 'both' || inputs.browser == matrix.browser) && (inputs.group == 'all' || inputs.group == matrix.group)) }}
         with:
           node-version: 22
           cache: npm
       - name: Install dependencies
+        if: ${{ github.event_name == 'push' || ((inputs.browser == 'both' || inputs.browser == matrix.browser) && (inputs.group == 'all' || inputs.group == matrix.group)) }}
         run: npm ci
       - name: Build extensions
+        if: ${{ github.event_name == 'push' || ((inputs.browser == 'both' || inputs.browser == matrix.browser) && (inputs.group == 'all' || inputs.group == matrix.group)) }}
         run: npm run build
       - name: Add long server hostname for layout checks
+        if: ${{ github.event_name == 'push' || ((inputs.browser == 'both' || inputs.browser == matrix.browser) && (inputs.group == 'all' || inputs.group == matrix.group)) }}
         run: echo "127.0.0.1 long-server-name-for-qa-layout-check.example.test" | sudo tee -a /etc/hosts
       - name: Start throwaway Vaultwarden 1.38.0 on custom port 18080
+        if: ${{ github.event_name == 'push' || ((inputs.browser == 'both' || inputs.browser == matrix.browser) && (inputs.group == 'all' || inputs.group == matrix.group)) }}
         run: |
           docker run -d --name vw-qa \
             -p 18080:80 \
@@ -77,76 +122,17 @@ jobs:
           docker ps -a || true
           docker logs vw-qa || true
           exit 1
-      - name: Run independent Chrome QA against real Vaultwarden
+      - name: Run independent ${{ matrix.browser }} QA group ${{ matrix.group }}
+        if: ${{ github.event_name == 'push' || ((inputs.browser == 'both' || inputs.browser == matrix.browser) && (inputs.group == 'all' || inputs.group == matrix.group)) }}
         env:
           QA_CONTAINER_NAME: vw-qa
           VAULTWARDEN_URL: http://127.0.0.1:18080
-        run: node scripts/qa-step2a.mjs --browser chrome --screenshots qa-evidence/screenshots/chrome --report qa-evidence/report-chrome.json
-      - name: Upload Chrome QA evidence
-        if: always()
+        run: node scripts/qa-step2a.mjs --browser ${{ matrix.browser }} --group ${{ matrix.group }} --screenshots qa-evidence/screenshots/${{ matrix.browser }} --report qa-evidence/report-${{ matrix.browser }}.json
+      - name: Upload QA group evidence
+        if: ${{ always() && (github.event_name == 'push' || ((inputs.browser == 'both' || inputs.browser == matrix.browser) && (inputs.group == 'all' || inputs.group == matrix.group))) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-step2a-chrome
-          path: qa-evidence/
-          retention-days: 7
-          if-no-files-found: warn
-      - name: Remove throwaway Vaultwarden container
-        if: always()
-        run: |
-          docker rm -fv vw-qa || true
-          docker volume rm -f vw-qa-data || true
-
-  qa-firefox:
-    runs-on: ubuntu-24.04
-    needs: check
-    timeout-minutes: 55
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Build extensions
-        run: npm run build
-      - name: Add long server hostname for layout checks
-        run: echo "127.0.0.1 long-server-name-for-qa-layout-check.example.test" | sudo tee -a /etc/hosts
-      - name: Start throwaway Vaultwarden 1.38.0 on custom port 18080
-        run: |
-          docker run -d --name vw-qa \
-            -p 18080:80 \
-            -v vw-qa-data:/data \
-            -e DOMAIN=http://127.0.0.1:18080 \
-            -e SIGNUPS_ALLOWED=true \
-            -e SIGNUPS_VERIFY=false \
-            -e SHOW_PASSWORD_HINT=false \
-            -e DISABLE_ADMIN_TOKEN=true \
-            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
-            -e LOGIN_RATELIMIT_SECONDS=1 \
-            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
-            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
-            vaultwarden/server:1.38.0
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
-            sleep 1
-          done
-          echo "Vaultwarden failed to become ready"
-          docker ps -a || true
-          docker logs vw-qa || true
-          exit 1
-      - name: Run independent Firefox QA against real Vaultwarden
-        env:
-          QA_CONTAINER_NAME: vw-qa
-          VAULTWARDEN_URL: http://127.0.0.1:18080
-        run: node scripts/qa-step2a.mjs --browser firefox --screenshots qa-evidence/screenshots/firefox --report qa-evidence/report-firefox.json
-      - name: Upload Firefox QA evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: qa-step2a-firefox
+          name: qa-step2a-${{ matrix.browser }}-${{ matrix.group }}
           path: qa-evidence/
           retention-days: 7
           if-no-files-found: warn
@@ -159,24 +145,30 @@ jobs:
   qa-slow:
     runs-on: ubuntu-24.04
     needs: check
-    timeout-minutes: 25
+    if: ${{ github.event_name == 'push' || inputs.group == 'all' }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         browser: [chrome, firefox]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser }}
         with:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser }}
         with:
           node-version: 22
           cache: npm
       - name: Install dependencies
+        if: ${{ github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser }}
         run: npm ci
       - name: Build extensions
+        if: ${{ github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser }}
         run: npm run build
       - name: Start throwaway Vaultwarden 1.38.0 on custom port 18080
+        if: ${{ github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser }}
         run: |
           docker run -d --name vw-qa-slow \
             -p 18080:80 \
@@ -199,11 +191,12 @@ jobs:
           docker logs vw-qa-slow || true
           exit 1
       - name: Run 4-minute sync ceiling QA (${{ matrix.browser }})
+        if: ${{ github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser }}
         env:
           VAULTWARDEN_URL: http://127.0.0.1:18080
         run: node scripts/qa-step2a-slow.mjs --browser ${{ matrix.browser }} --screenshots qa-evidence/screenshots/${{ matrix.browser }} --report qa-evidence/report-${{ matrix.browser }}.json
       - name: Upload slow-limit QA evidence (${{ matrix.browser }})
-        if: always()
+        if: ${{ always() && (github.event_name == 'push' || inputs.browser == 'both' || inputs.browser == matrix.browser) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qa-step2a-slow-${{ matrix.browser }}
@@ -216,3 +209,25 @@ jobs:
           docker rm -fv vw-qa-slow || true
           docker volume rm -f vw-qa-slow-data || true
 
+  merge:
+    runs-on: ubuntu-24.04
+    needs: [qa-browser, qa-slow]
+    if: ${{ always() && (github.event_name == 'push' || inputs.group == 'all') }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: qa-step2a-*
+          path: artifacts
+      - name: Merge per-browser reports and screenshots
+        run: node scripts/qa-step2a-merge.mjs artifacts qa-evidence
+      - name: Upload merged QA evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-step2a-merged
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: error

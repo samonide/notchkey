@@ -32,6 +32,7 @@ export class FaultProxy {
       htmlOnPrefix: null,
       delaySyncMs: 0,
       delayTokenMs: 0,
+      delayTokenResponseMs: 0,
       delayPreloginMs: 0,
       failSync401: false,
       failSync500: false,
@@ -290,7 +291,7 @@ export class FaultProxy {
         (upRes) => {
           const chunks = [];
           upRes.on('data', (c) => chunks.push(c));
-          upRes.on('end', () => {
+          upRes.on('end', async () => {
             const buf = Buffer.concat(chunks);
             rec.status = upRes.statusCode || 0;
             if (
@@ -304,6 +305,11 @@ export class FaultProxy {
                   this.onRefreshToken(parsed.refresh_token);
                 }
               } catch {}
+            }
+            if (this.config.delayTokenResponseMs > 0 && isToken && rec.status === 200) {
+              rec.responseDelayed = true;
+              await sleep(this.config.delayTokenResponseMs);
+              if (res.destroyed) { resolve(); return; }
             }
             const outHeaders = { ...upRes.headers };
             delete outHeaders['transfer-encoding'];

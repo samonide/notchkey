@@ -1805,6 +1805,10 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       assert(/^That address redirects somewhere else/.test(await text('.note')), `wrong note: ${await text('.note')}`);
       assert(mock.state.redirectHits === 0, 'the redirect was followed');
       await waitForSelector(popup.evalJs, item);
+      // Chrome remembers a permanent redirect unless told not to
+      mock.state.redirect = null;
+      await popup.evalJs('document.querySelector(".note [data-act=sync]").click()');
+      await waitUntil(async () => (await text('.note')) === '', 'sync to work once the redirect is gone');
     });
 
     await check('server never answers the first sync: clear message, then Enter tries again', async () => {

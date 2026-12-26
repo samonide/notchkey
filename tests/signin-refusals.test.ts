@@ -278,6 +278,17 @@ describe('Replies that are too big, too long or redirected', () => {
     }
   }
 
+  it('no request uses the browser cache', async () => {
+    for (const [name, , run] of requests) {
+      let cache: string | undefined;
+      await run(async (_url, init) => {
+        cache = init?.cache;
+        return new Response('{}', { headers: JSON_HEADERS });
+      }).catch(() => {});
+      assert.equal(cache, 'no-store', name);
+    }
+  });
+
   it('a browser hides where a redirect goes, and it is still recognised', async () => {
     const opaque = { type: 'opaqueredirect', status: 0, headers: new Headers(), body: null };
     await assert.rejects(

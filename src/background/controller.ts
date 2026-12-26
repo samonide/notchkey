@@ -34,6 +34,14 @@ import {
   type UnwrappedUserKey,
 } from '../crypto/vault.js';
 import { computeLockAt, resolveSessionStatus } from '../lock/state.js';
+import {
+  LOCAL_ACCOUNT,
+  LOCAL_EPOCH,
+  LOCAL_LOCK_REASON,
+  LOCAL_PREFS,
+  LOCAL_SIGNING_OUT,
+  LOCAL_SYNC_CACHE,
+} from '../platform/storage-keys.js';
 import type { WebExtApi } from '../platform/ext.js';
 import type { BgRequest, BgResponse, PopupStateSnapshot, ServerNote } from '../types/messages.js';
 import type {
@@ -46,13 +54,6 @@ import type {
 } from '../types/vault.js';
 
 export const ALARM_AUTOLOCK = 'notchkey-autolock';
-
-const LOCAL_ACCOUNT = 'account';
-const LOCAL_SYNC_CACHE = 'syncCache';
-const LOCAL_PREFS = 'prefs';
-const LOCAL_LOCK_REASON = 'lockReason';
-const LOCAL_EPOCH = 'stateEpoch';
-const LOCAL_SIGNING_OUT = 'signingOut';
 
 const SESSION_KEY_B64 = 'userKeyB64';
 const SESSION_KEY_VER = 'userKeyVersion';

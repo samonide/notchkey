@@ -6,6 +6,7 @@ import {
   STAY_LABELS,
 } from '../lock/state.js';
 import { ext } from '../platform/ext.js';
+import { clearLocalFallback } from './reset-fallback.js';
 import type { BgRequest, BgResponse, PopupStateSnapshot } from '../types/messages.js';
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import { icon, type IconName } from './icons.js';
@@ -1160,13 +1161,9 @@ async function handleLocalReset(): Promise<void> {
   render(null);
   const res = await trySend({ type: 'resetLocal' });
   if (res === null) {
-    // Background did not answer at all: clear directly and bump epoch so a later wakeup cannot restore data.
+    // Background did not answer at all: clear directly and bump stateEpoch so a later wakeup cannot restore data.
     try {
-      await ext.storage.session.clear().catch(() => {});
-      await ext.storage.local.clear();
-      const left = await ext.storage.local.get(['account', 'syncCache']);
-      if (Object.keys(left).length > 0) throw new Error('Data still present');
-      await ext.storage.local.set({ epoch: Date.now() }).catch(() => {});
+      await clearLocalFallback(ext);
       ui.resetArmed = false;
       ui.resetFailed = false;
       await loadInitialState();

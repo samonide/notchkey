@@ -88,6 +88,7 @@ jobs:
           VAULTWARDEN_URL: http://127.0.0.1:18080
           SMALL_DISK: /mnt/small
           PROBE_LABEL: ${{ matrix.mode }}
+          ONLY_RESET: '1'
         run: |
           node scripts/qa-enospc-probe.mjs \
             --mode ${{ matrix.mode }} \

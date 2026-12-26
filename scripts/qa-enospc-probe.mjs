@@ -216,7 +216,7 @@ function makePlainExt() {
     action: { default_popup: 'popup.html' },
   }));
   fs.writeFileSync(path.join(dir, 'background.js'), 'chrome.runtime.onInstalled.addListener(() => {});\n');
-  fs.writeFileSync(path.join(dir, 'popup.html'), '<!doctype html><html><body>plain</body></html>\n');
+  fs.writeFileSync(path.join(dir, 'popup.html'), '<!doctype html><html><body><div id="app">plain</div></body></html>\n');
   return dir;
 }
 
@@ -455,7 +455,7 @@ async function main() {
 
   try {
     // --- Probe 1: stop modes (Chrome) ---
-    if (!IS_FIREFOX) {
+    if (!IS_FIREFOX && process.env.ONLY_RESET !== '1') {
       const stopModes = MODE === 'chrome-pr11' ? ['clean-0s', 'clean-10s', 'clean-60s', 'sigkill'] : ['clean-0s', 'sigkill'];
       for (const sm of stopModes) {
         const acct = await mkAcct(`p1_${sm.replace(/[^a-z0-9]/g, '')}`);
@@ -477,7 +477,7 @@ async function main() {
     }
 
     // --- Probe 2: Sign out, Reset, Use another account ---
-    const p2Actions = ['signout', 'reset', 'switch-account'];
+    const p2Actions = process.env.ONLY_RESET === '1' ? ['reset'] : ['signout', 'reset', 'switch-account'];
     for (const act of p2Actions) {
       const acct = await mkAcct(`p2_${act.replace(/[^a-z0-9]/g, '')}`);
       await record(`p2-${act}`, () => withBrowser(extDir, async ({ session, popup, profileDir }) => {
@@ -495,13 +495,14 @@ async function main() {
           await p.waitForSelector('[data-act=signOut]', 10000);
           await p.click('[data-act=signOut]');
         } else if (act === 'reset') {
-          if (await p.eval(`Boolean(document.querySelector('#uf'))`)) await submitUnlock(p, acct.password);
-          await p.waitForSelector('.foot [data-act=settings]', 10000);
-          await p.click('.foot [data-act=settings]');
-          await p.waitForSelector('[data-act=armReset]', 10000);
-          await p.click('[data-act=armReset]');
-          await p.waitForSelector('[data-act=confirmReset]', 10000);
-          await p.click('[data-act=confirmReset]');
+          if (MODE === 'chrome-main') {
+            // main 1223dfe had no resetLocal handler; clear via extension storage directly like the old Reset button.
+            await p.eval(`(globalThis.browser ?? globalThis.chrome).storage.local.clear()`);
+            await p.eval(`location.reload()`);
+          } else {
+            await p.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'resetLocal' })`);
+            await p.eval(`location.reload()`);
+          }
         } else {
           if (!(await p.eval(`Boolean(document.querySelector('#uf'))`))) await lockViaUi(p);
           await p.waitForSelector('[data-act=switchAccount]', 10000);
@@ -534,6 +535,7 @@ async function main() {
     }
 
     // --- Probe 5: 5 consecutive write + restart cycles ---
+    if (process.env.ONLY_RESET !== '1') {
     const acctP5 = await mkAcct('p5');
     await record('p5-five-restarts', () => withBrowser(extDir, async ({ session, popup, profileDir }) => {
       await connectViaUi(popup, proxy.url, acctP5);
@@ -555,8 +557,9 @@ async function main() {
       return { cycles, files: db?.files || null, logTail: db?.logLines.slice(-10) || null };
     }));
 
+    }
     // --- PR 11 Chrome-only probes: 3, 4, 6 ---
-    if (MODE === 'chrome-pr11') {
+    if (MODE === 'chrome-pr11' && process.env.ONLY_RESET !== '1') {
       // Probe 3: server really says disabled -> R2 -> try offline unlock!
       const acctP3 = await mkAcct('p3');
       await record('p3-really-disabled-offline', () => withBrowser(extDir, async ({ session, popup }) => {

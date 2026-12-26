@@ -1,7 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeServerUrl, serverOriginPattern } from '../src/api/url.js';
-import { fetchPrelogin, parseJsonOrNetworkError } from '../src/api/client.js';
+import {
+  AuthError,
+  fetchPrelogin,
+  NetworkError,
+  parseJsonOrNetworkError,
+  requestPasswordToken,
+  ServerError,
+} from '../src/api/client.js';
 import { isAllowedSender } from '../src/background/security.js';
 
 describe('Server URL validation & permission patterns (H2)', () => {
@@ -100,6 +107,99 @@ describe('M3 & D3: captive portal / HTML and raw fetch error handling', () => {
         err instanceof Error &&
         err.message === 'No answer. Check the address, or your VPN.' &&
         !err.message.includes('Failed to fetch'),
+    );
+  });
+
+  it('R10: classifies Vaultwarden 1.38.0 errorModel/message replies, 429, disabled account, and 5xx without leaking raw text', async () => {
+    const baseOpts = {
+      serverUrl: 'https://vault.example.test',
+      email: 'alice@example.test',
+      passwordHash: 'hash',
+      deviceId: 'dev-1',
+    };
+
+    // Exact Vaultwarden 1.38.0 wrong password (error and error_description are empty strings)
+    const wrongPwFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          message: 'Username or password is incorrect. Try again',
+          validationErrors: { '': ['Username or password is incorrect. Try again'] },
+          errorModel: { message: 'Username or password is incorrect. Try again', object: 'error' },
+          error: '',
+          error_description: '',
+          object: 'error',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    await assert.rejects(
+      () => requestPasswordToken(baseOpts, wrongPwFetch),
+      (err: unknown) =>
+        err instanceof AuthError && err.message === 'Email or master password is wrong.',
+    );
+
+    // Exact Vaultwarden 1.38.0 wrong TOTP (includes server time and IP that must NOT be shown)
+    const wrongTotpFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          message: 'Invalid TOTP code! Server time: 2026-12-26 12:41:24 UTC IP: 172.18.0.1',
+          errorModel: {
+            message: 'Invalid TOTP code! Server time: 2026-12-26 12:41:24 UTC IP: 172.18.0.1',
+            object: 'error',
+          },
+          error: '',
+          error_description: '',
+          object: 'error',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    await assert.rejects(
+      () => requestPasswordToken({ ...baseOpts, twoFactorCode: '000000' }, wrongTotpFetch),
+      (err: unknown) =>
+        err instanceof AuthError &&
+        err.message === 'That code did not work. Try the current 6-digit code.' &&
+        !err.message.includes('172.18.0.1') &&
+        !err.message.includes('UTC'),
+    );
+
+    // Disabled account
+    const disabledFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          message: 'This user has been disabled',
+          errorModel: { message: 'This user has been disabled', object: 'error' },
+          error: '',
+          error_description: '',
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    await assert.rejects(
+      () => requestPasswordToken(baseOpts, disabledFetch),
+      (err: unknown) => err instanceof AuthError && /disabled/i.test(err.message),
+    );
+
+    // 429 rate limit (even plain-text proxy reply) -> ServerError, never NetworkError/AuthError
+    const rateLimitFetch: typeof fetch = async () =>
+      new Response('Too Many Requests', { status: 429, headers: { 'Content-Type': 'text/plain' } });
+    await assert.rejects(
+      () => requestPasswordToken(baseOpts, rateLimitFetch),
+      (err: unknown) =>
+        err instanceof ServerError &&
+        !(err instanceof NetworkError) &&
+        /too many tries/i.test(err.message),
+    );
+
+    // 502 server fault -> ServerError, never NetworkError/AuthError
+    const serverFaultFetch: typeof fetch = async () =>
+      new Response('<html>502 Bad Gateway</html>', {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    await assert.rejects(
+      () => requestPasswordToken(baseOpts, serverFaultFetch),
+      (err: unknown) =>
+        err instanceof ServerError &&
+        !(err instanceof NetworkError) &&
+        /server had a problem/i.test(err.message),
     );
   });
 });

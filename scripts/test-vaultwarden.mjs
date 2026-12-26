@@ -335,6 +335,45 @@ const suffix = Date.now();
   });
   assert(Boolean(tok2fa.accessToken), '2FA login did not return access token');
   console.log('  [ok] Vaultwarden 1.38.0: real authenticator TOTP 2FA challenge and sign-in');
+
+  // R10: wrong password on real Vaultwarden 1.38.0 must throw AuthError with plain message
+  let wrongPwErr = null;
+  try {
+    await app.requestPasswordToken({
+      serverUrl: VW_URL,
+      email,
+      passwordHash: app.bytesToBase64(new Uint8Array(32)),
+      deviceId: crypto.randomUUID(),
+    });
+  } catch (err) {
+    wrongPwErr = err;
+  }
+  assert(
+    wrongPwErr instanceof app.AuthError &&
+      wrongPwErr.message === 'Email or master password is wrong.',
+    `R10 wrong password expected AuthError("Email or master password is wrong."), got ${wrongPwErr?.constructor?.name}: ${wrongPwErr?.message}`,
+  );
+  console.log('  [ok] Vaultwarden 1.38.0: R10 wrong password throws plain AuthError');
+
+  // R10: wrong TOTP code on real Vaultwarden 1.38.0 must throw AuthError with plain code message
+  let wrong2faErr = null;
+  try {
+    await app.requestPasswordToken({
+      serverUrl: VW_URL,
+      email,
+      passwordHash: loginHash,
+      deviceId: crypto.randomUUID(),
+      twoFactorCode: '000000',
+    });
+  } catch (err) {
+    wrong2faErr = err;
+  }
+  assert(
+    wrong2faErr instanceof app.AuthError &&
+      wrong2faErr.message === 'That code did not work. Try the current 6-digit code.',
+    `R10 wrong 2FA code expected AuthError("That code did not work. Try the current 6-digit code."), got ${wrong2faErr?.constructor?.name}: ${wrong2faErr?.message}`,
+  );
+  console.log('  [ok] Vaultwarden 1.38.0: R10 wrong 2FA code throws plain AuthError');
 }
 
 // 2. V1 account + Argon2id
@@ -481,15 +520,37 @@ const suffix = Date.now();
     });
     assert(unlockNew.ok, `D12 unlock with new password failed: ${JSON.stringify(unlockNew)}`);
 
-    // Lock again -> OLD password must now be rejected!
+    // Lock again -> OLD password must now be rejected with plain wrong-password text (never offline)!
     await ctrl.handleMessage({ type: 'lock' });
     const unlockOld = await ctrl.handleMessage({
       type: 'unlock',
       masterPassword: password,
       stayDuration: '12h',
     });
-    assert(!unlockOld.ok, 'D12 old password must be rejected after password change');
-    console.log('  [ok] Vaultwarden 1.38.0: D12 master password changed elsewhere unlocks with new and rejects old');
+    assert(
+      !unlockOld.ok &&
+        unlockOld.errorCode === 'auth' &&
+        unlockOld.error === 'That password didn’t open the vault.',
+      `R10/D12 unlock typo while online expected auth/"That password didn’t open the vault.", got: ${JSON.stringify(unlockOld)}`,
+    );
+    console.log('  [ok] Vaultwarden 1.38.0: D12/R10 unlock typo while online returns plain wrong-password message');
+
+    // R10: wrong password at setup returns plain setup message (never "Sign-in failed (400)")
+    const badSetup = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: VW_URL,
+      email,
+      masterPassword: 'Wrong-Password-Here!',
+      stayDuration: '12h',
+      acceptedWeakKdf: firstConn.weakKdf,
+    });
+    assert(
+      !badSetup.ok &&
+        badSetup.errorCode === 'auth' &&
+        badSetup.error === 'Email or master password is wrong.',
+      `R10 wrong password at setup expected auth/"Email or master password is wrong.", got: ${JSON.stringify(badSetup)}`,
+    );
+    console.log('  [ok] Vaultwarden 1.38.0: R10 wrong password at setup returns plain auth message');
   }
 }
 

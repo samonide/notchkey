@@ -5,6 +5,7 @@ import {
   NetworkError,
   refreshAccessToken,
   requestPasswordToken,
+  ServerError,
   SessionEndedError,
   TwoFactorRequiredError,
 } from '../api/client.js';
@@ -571,6 +572,9 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
       if (err instanceof AuthError) {
         return { ok: false, error: err.message, errorCode: 'auth' };
       }
+      if (err instanceof ServerError) {
+        return { ok: false, error: err.message };
+      }
       if (err instanceof NetworkError) {
         return {
           ok: false,
@@ -581,7 +585,6 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
       return {
         ok: false,
         error: err instanceof Error ? err.message : 'Could not connect to the server.',
-        errorCode: 'network',
       };
     }
   }
@@ -682,27 +685,42 @@ export function createBackgroundController(ext: WebExtApi, fetchImpl: typeof fet
             };
           }
           if (err instanceof AuthError) {
+            const msg =
+              req.twoFactorCode || /disabled/i.test(err.message)
+                ? err.message
+                : 'That password didn’t open the vault.';
             return {
               ok: false,
-              error: req.twoFactorCode ? err.message : 'That password didn’t open the vault.',
+              error: msg,
               errorCode: 'auth',
             };
           }
-          if (err instanceof Error && /weaker|fewer|kdf/i.test(err.message)) {
-            return { ok: false, error: err.message, errorCode: 'network' };
-          }
-          // Server unreachable:
-          if (!localMatched) {
-            // D12: offline and local check failed — tell user a password changed elsewhere needs a connection.
+          if (err instanceof ServerError) {
+            if (!localMatched) {
+              return { ok: false, error: err.message };
+            }
+            // Local unwrap succeeded -> still open the cached encrypted vault.
+            lastSyncOffline = true;
+          } else if (err instanceof Error && /weaker|fewer|kdf/i.test(err.message)) {
+            return { ok: false, error: err.message };
+          } else if (err instanceof NetworkError) {
+            // Only a genuine network failure (no answer / unreachable) may say offline.
+            if (!localMatched) {
+              return {
+                ok: false,
+                error:
+                  'Can’t check that password while offline. If you changed it elsewhere, you need a connection.',
+                errorCode: 'network',
+              };
+            }
+            lastSyncOffline = true;
+          } else {
+            // R9: server returned a vault key that failed its unwrap check (or another non-network fault).
             return {
               ok: false,
-              error:
-                'Can’t check that password while offline. If you changed it elsewhere, you need a connection.',
-              errorCode: 'network',
+              error: 'The server returned a vault key that could not be verified. Sign-in stopped.',
             };
           }
-          // Local unwrap succeeded -> still open the cached encrypted vault offline!
-          lastSyncOffline = true;
         }
       }
 

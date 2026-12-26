@@ -403,7 +403,7 @@ async function main() {
       await adminUser(VW_URL, a3.email, 'disable');
       // 1st unlock sees invalid_grant on refresh -> password sign-in gets disabled -> locks with disabled -> heals & persists!
       await submitUnlock(p, a3.password);
-      await waitUntil(async () => (await getLocalRaw(p, ['lockReason'])).lockReason?.kind === 'disabled', 10000, 100);
+      const gotDisabled = await waitUntil(async () => (await getLocalRaw(p, ['lockReason'])).lockReason?.kind === 'disabled', 10000, 100);
       const persistedAfterR1 = (await getLocalRaw(p, ['lockReason'])).lockReason?.kind ?? null;
       await restartSession(session);
       p = await session.openFreshPopup();
@@ -412,8 +412,8 @@ async function main() {
       await submitUnlock(p, a3.password);
       const st = (await getState(p))?.state;
       const txt = await bodyText(p);
-      expect(st?.screen === 'locked' && st?.lockReason?.kind === 'disabled', `disabled opened offline! screen=${st?.screen} reason=${st?.lockReason?.kind}`);
-      return { persistedAfterR1, screen: st.screen, lockReason: st.lockReason.kind, hasDisabledText: txt.includes(DISABLED_TEXT) || txt.includes('disabled') };
+      expect(st?.screen === 'locked' && st?.lockReason?.kind === 'disabled', `disabled opened offline! gotDisabled=${gotDisabled} persistedAfterR1=${persistedAfterR1} screen=${st?.screen} reason=${st?.lockReason?.kind}`);
+      return { gotDisabled, persistedAfterR1, screen: st.screen, lockReason: st.lockReason.kind, hasDisabledText: txt.includes(DISABLED_TEXT) || txt.includes('disabled') };
     }));
 
     // 4a. Sync new login survives R2
@@ -622,7 +622,7 @@ async function main() {
         await submitUnlock(p, a10.password);
         await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
         // Re-damage and test lock speed while damaged
-        await triggerDamagedChrome(popup);
+        await triggerDamagedChrome(p);
         const tLock = Date.now();
         const lockRes = await p.eval(`chrome.runtime.sendMessage({ type: 'lock' })`);
         const lockMs = Date.now() - tLock;

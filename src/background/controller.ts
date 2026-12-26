@@ -111,6 +111,7 @@ export function createBackgroundController(
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
   const healer = createStorageHealer(ext);
   let storageGen = 0;
+  let clearEpoch = 0;
   let healTask: Promise<void> | null = null;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = () => {
@@ -172,7 +173,7 @@ export function createBackgroundController(
   // Never call this before locking or signing out: those must work without a disk.
   async function saveLocal(items: Record<string, unknown>): Promise<void> {
     if (healer.enabled && healer.isDamaged()) {
-      const healed = await healer.healNow(() => highestEpoch);
+      const healed = await healer.healNow(() => clearEpoch);
       if (!healed) throw new SaveError();
     }
     const nextGen = healer.enabled ? ++storageGen : 0;
@@ -191,7 +192,7 @@ export function createBackgroundController(
     if (!healer.enabled || healTask) return;
     healTask = (async () => {
       try {
-        const healed = await healer.healNow(() => highestEpoch);
+        const healed = await healer.healNow(() => clearEpoch);
         if (!healed) return;
         await enqueueWrite(async () => {
           const kept = await readUnsaved();
@@ -452,6 +453,7 @@ export function createBackgroundController(
       const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
       return Object.keys(left).length === 0;
     };
+    clearEpoch++;
     await healer.clearBackup();
     await ext.storage.local.clear().catch(() => {});
     if (!(await isGone())) {
@@ -514,6 +516,7 @@ export function createBackgroundController(
     lastSyncOffline = false;
     keyRotationWarning = false;
 
+    clearEpoch++;
     await healer.clearBackup();
     let gone = false;
     try {

@@ -144,6 +144,8 @@ interface LocalHooks {
   onLocalRemove?: (keys: string | string[]) => Promise<void> | void | 'ignored';
   onLocalClear?: () => Promise<void> | void | 'ignored';
   onSessionGet?: (keys: string | string[] | null | undefined) => Promise<void> | void;
+  onSessionSet?: (items: Record<string, unknown>) => Promise<void> | void;
+  onSessionRemove?: (keys: string | string[]) => Promise<void> | void;
   onSessionClear?: () => Promise<void> | void;
 }
 
@@ -202,9 +204,11 @@ function createMockExt(opts: { origin?: 'chrome' | 'firefox'; hooks?: LocalHooks
           return out;
         },
         async set(items: Record<string, unknown>) {
+          await hooks.onSessionSet?.(items);
           for (const [k, v] of Object.entries(items)) sessionData.set(k, structuredClone(v));
         },
         async remove(keys: string | string[]) {
+          await hooks.onSessionRemove?.(keys);
           for (const k of Array.isArray(keys) ? keys : [keys]) sessionData.delete(k);
         },
         async clear() {
@@ -1983,5 +1987,131 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       assert.equal(typeof resetRes.ok, 'boolean', 'resetLocal must return a definite answer');
       assert.ok(resetRes.state, 'resetLocal must include a state snapshot');
     });
+  });
+
+  it('clearSessionRaw retries remove and null-overwrite, and reports ok: false when session key stays', async () => {
+    const fx = await makeFixture();
+
+    // 1. clear fails once -> remove clears key -> lock succeeds.
+    {
+      let clearAttempts = 0;
+      const events: string[] = [];
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => {
+            events.push('clear');
+            if (++clearAttempts === 1) throw new Error('transient session clear error');
+          },
+          onSessionRemove: () => { events.push('remove'); },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        events.length = 0;
+        const r = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(r.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false, 'session key must be gone after remove fallback');
+        assert.ok(events.includes('clear') && events.includes('remove'), `expected clear + remove, got ${JSON.stringify(events)}`);
+      });
+    }
+
+    // 2. clear always fails, remove works -> lock, signOut, resetLocal, and lock timer all clear key.
+    {
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { throw new Error('session clear broken'); },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+        const lockR = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(lockR.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false);
+
+        await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+        mock.sessionData.set('lockAt', Date.now() - 1000);
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(mock.sessionData.has('userKeyB64'), false);
+
+        await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+        const soR = await ctrl.handleMessage({ type: 'signOut' });
+        assert.equal(soR.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false);
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+
+        await ctrl.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+        const rsR = await ctrl.handleMessage({ type: 'resetLocal' });
+        assert.equal(rsR.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false);
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+      });
+    }
+
+    // 3. clear, remove, and null-overwrite all fail -> lock, signOut, resetLocal report ok: false with plain message and still do the rest of the job.
+    for (const action of ['lock', 'signOut', 'resetLocal', 'alarm'] as const) {
+      let blockSession = false;
+      const attempts: string[] = [];
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => {
+            if (blockSession) {
+              attempts.push('clear');
+              throw new Error('clear boom');
+            }
+          },
+          onSessionRemove: () => {
+            if (blockSession) {
+              attempts.push('remove');
+              throw new Error('remove boom');
+            }
+          },
+          onSessionSet: (items) => {
+            if (blockSession && ('userKeyB64' in items || 'userKeyVersion' in items)) {
+              attempts.push('set-null');
+              throw new Error('set boom');
+            }
+          },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+        blockSession = true;
+
+        if (action === 'alarm') {
+          mock.sessionData.set('lockAt', Date.now() - 1000);
+          await ctrl.handleAlarm('notchkey-autolock');
+          assert.ok(attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `alarm must try clear, remove, and set-null: ${JSON.stringify(attempts)}`);
+          assert.equal((mock.localData.get('lockReason') as { kind: string } | undefined)?.kind, 'timeout', 'alarm must still write timeout lock reason');
+          assert.equal(mock.sessionData.has('userKeyB64'), true);
+          return;
+        }
+
+        const res = await ctrl.handleMessage({ type: action });
+        assert.equal(res.ok, false, `${action} must answer ok: false when session key remains`);
+        if (!res.ok) {
+          assert.match(res.error, /close the browser/i, `${action} must tell user to close the browser`);
+          assert.notEqual(res.state?.screen, 'locked', `${action} must not return a false locked screen`);
+          assert.notEqual(res.state?.screen, 'setup', `${action} must not return a false setup screen`);
+        }
+        assert.ok(attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `${action} must try clear, remove, and set-null: ${JSON.stringify(attempts)}`);
+        if (action === 'lock') {
+          assert.equal((mock.localData.get('lockReason') as { kind: string } | undefined)?.kind, 'manual', 'lock must still save lock reason');
+        } else {
+          assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `${action} must still delete saved account`);
+        }
+      });
+    }
   });
 });

@@ -664,9 +664,11 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
           organizationId: 'org-1',
           viewPassword: false,
           name: await enc('Shared App'),
+          fields: [{ name: await enc('Secret PIN'), value: await enc('Hidden-Shared-Pin'), type: 1 }],
           login: {
             username: await enc('team@example.test'),
             password: await enc('Hidden-Shared-Pass'),
+            totp: await enc(TEST_SEED_10),
             uris: [],
           },
           deletedDate: null,
@@ -694,6 +696,24 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
     assert.equal(denied.ok, false);
     if (!denied.ok) assert.equal(denied.reason, 'view_password_denied');
     assert.equal(JSON.stringify(denied).includes('Hidden-Shared-Pass'), false);
+
+    const deniedField = (await env.controller.handleItemMessage({
+      type: 'revealItemSecret',
+      itemId: 'shared-hidden',
+      target: { kind: 'field', index: 0 },
+    })) as BgRevealSecretResponse;
+    assert.equal(deniedField.ok, false);
+    if (!deniedField.ok) assert.equal(deniedField.reason, 'view_password_denied');
+    assert.equal(JSON.stringify(deniedField).includes('Hidden-Shared-Pin'), false);
+
+    // P1-2: viewPassword: false still allows live 2FA codes because the key never leaves the background.
+    const allowedTotp = (await env.controller.handleItemMessage({
+      type: 'getItemTotp',
+      itemId: 'shared-hidden',
+    })) as BgTotpResponse;
+    assert.equal(allowedTotp.ok, true);
+    assert.equal(JSON.stringify(allowedTotp).includes(TEST_SEED_10), false);
+    if (allowedTotp.ok) assert.match(allowedTotp.code, /^\d{6}$/);
 
     const odd = (await env.controller.handleItemMessage({
       type: 'getItemDetail',
@@ -772,6 +792,83 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
       assert.equal(det.detail.uris[0]?.uri, goodUri);
       assert.equal(det.detail.omittedUriCount, 1);
     }
+  });
+
+  it('allows only one verifyReprompt at a time, refuses parallel calls, and frees slot on delay/error/lock', async () => {
+    let clock = 2_000_000;
+    const env = await seedUnlockedVault({
+      v2: false,
+      now: () => clock,
+      repromptBackoffMs: [500, 1000],
+      ciphers: async (enc) => [
+        {
+          id: 'par-1',
+          type: 1,
+          reprompt: 1,
+          name: await enc('Parallel Protected'),
+          login: {
+            username: await enc('u@par.example'),
+            password: await enc('Par-Pass-1!'),
+            uris: [],
+          },
+          deletedDate: null,
+        },
+      ],
+    });
+
+    const results = (await Promise.all([
+      env.controller.handleItemMessage({ type: 'verifyReprompt', itemId: 'par-1', masterPassword: 'wrong-1' }),
+      env.controller.handleItemMessage({ type: 'verifyReprompt', itemId: 'par-1', masterPassword: 'wrong-2' }),
+      env.controller.handleItemMessage({ type: 'verifyReprompt', itemId: 'par-1', masterPassword: 'wrong-3' }),
+    ])) as BgVerifyRepromptResponse[];
+
+    const wrongCount = results.filter((r) => !r.ok && r.reason === 'wrong_password').length;
+    const rateLimited = results.filter((r) => !r.ok && r.reason === 'rate_limited');
+    assert.equal(wrongCount, 1, `expected 1 wrong_password, got ${JSON.stringify(results)}`);
+    assert.equal(rateLimited.length, 2, `expected 2 rate_limited, got ${JSON.stringify(results)}`);
+    for (const r of rateLimited) {
+      if (!r.ok) {
+        assert.equal(r.error, 'Already checking. Wait a moment and try again.');
+        assert.ok(typeof r.retryAfterMs === 'number' && r.retryAfterMs > 0);
+      }
+    }
+
+    // After backoff delay, correct password succeeds
+    clock += 600;
+    const ok = (await env.controller.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'par-1',
+      masterPassword: env.password,
+    })) as BgVerifyRepromptResponse;
+    assert.equal(ok.ok, true);
+
+    // Error (missing item) frees slot
+    const missing = (await env.controller.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'does-not-exist',
+      masterPassword: env.password,
+    })) as BgVerifyRepromptResponse;
+    assert.equal(missing.ok, false);
+    const afterMissing = (await env.controller.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'par-1',
+      masterPassword: env.password,
+    })) as BgVerifyRepromptResponse;
+    assert.equal(afterMissing.ok, true);
+
+    // Lock during verify frees slot
+    const [midLockVerify] = await Promise.all([
+      env.controller.handleItemMessage({ type: 'verifyReprompt', itemId: 'par-1', masterPassword: env.password }),
+      env.controller.handleMessage({ type: 'lock' }),
+    ]);
+    assert.equal(midLockVerify.ok, false);
+    const afterLock = (await env.controller.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'par-1',
+      masterPassword: env.password,
+    })) as BgVerifyRepromptResponse;
+    assert.equal(afterLock.ok, false);
+    if (!afterLock.ok) assert.equal(afterLock.reason, 'locked', 'slot must be freed after lock');
   });
 });
 

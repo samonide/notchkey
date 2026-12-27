@@ -1115,7 +1115,7 @@ async function runSuite(browser, mock) {
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("rmp"))'), `${bname} reprompt opened under password`);
   await shotBothThemes(popup, `${bname}-detail-reprompt`);
 
-  // Wrong password screenshot
+  // Wrong password -> P2-1: clears #rmp, keeps focus on #rmp and shows error
   await popup.evalJs(`(() => {
     document.getElementById('rmp').value = 'wrong-master';
     document.getElementById('rf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -1124,8 +1124,42 @@ async function runSuite(browser, mock) {
     () => popup.evalJs('document.getElementById("rmpe")?.textContent.includes("didn’t match")'),
     `${bname} wrong reprompt password error`,
   );
+  const wrongRmpCheck = await popup.evalJs(`({
+    val: document.getElementById('rmp')?.value ?? null,
+    activeId: document.activeElement?.id ?? null,
+  })`);
+  assert(
+    wrongRmpCheck.val === '' && wrongRmpCheck.activeId === 'rmp',
+    `${bname} P2-1 failed: #rmp must clear and keep focus after wrong password (${JSON.stringify(wrongRmpCheck)})`,
+  );
   await shotBothThemes(popup, `${bname}-detail-reprompt-wrong`);
   await sleep(1100);
+
+  // P2-1: typed text survives "notchkey didn’t answer" error on verifyReprompt
+  await popup.evalJs(`(() => {
+    const api = globalThis.browser || globalThis.chrome;
+    const orig = api.runtime.sendMessage.bind(api.runtime);
+    window.__origVerifyFail = orig;
+    api.runtime.sendMessage = (msg, ...rest) => {
+      if (msg && msg.type === 'verifyReprompt') return Promise.resolve(undefined);
+      return orig(msg, ...rest);
+    };
+    document.getElementById('rmp').value = 'keep-on-timeout';
+    document.getElementById('rf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  })()`);
+  await waitFor(
+    () => popup.evalJs('document.getElementById("rmpe")?.textContent.includes("notchkey didn’t answer")'),
+    `${bname} reprompt no-answer error`,
+  );
+  const keepOnFail = await popup.evalJs(`({
+    val: document.getElementById('rmp')?.value ?? null,
+    activeId: document.activeElement?.id ?? null,
+  })`);
+  assert(
+    keepOnFail.val === 'keep-on-timeout' && keepOnFail.activeId === 'rmp',
+    `${bname} P2-1 failed: typed text must survive no-answer error (${JSON.stringify(keepOnFail)})`,
+  );
+  await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origVerifyFail; })()');
 
   // Silent-reload Bug 2 + Item 2: hold verifyReprompt across sync, release -> password AND 2FA code BOTH open!
   await popup.evalJs(`(() => {

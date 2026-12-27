@@ -1,0 +1,137 @@
+name: qa-step2c
+
+on:
+  push:
+    branches:
+      - spike/qa-step2c
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-step2c-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify pinned target commit has zero product diff
+        run: |
+          PINNED=a00463a447e3a0e74a18eb536e3205e948aa8120
+          echo "HEAD=$(git rev-parse HEAD)"
+          echo "PINNED=$PINNED"
+          git merge-base --is-ancestor "$PINNED" HEAD
+          DIFF=$(git diff "$PINNED" -- src/ core/ design/ package.json package-lock.json scripts/build.mjs scripts/build-core.mjs scripts/build-psl.mjs)
+          if [ -n "$DIFF" ]; then
+            echo "ERROR: product files differ from pinned commit $PINNED"
+            exit 1
+          fi
+          echo "Verified: product files match $PINNED byte-for-byte."
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+      - name: Build extensions
+        run: node scripts/build-core.mjs && node scripts/build-psl.mjs && npm run build
+      - name: Upload built extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-qa-2c
+          path: dist/
+          retention-days: 7
+
+  qa-chrome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [site-safety, locking-part1, locking-repeats, search-and-ui, perf]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-qa-2c
+          path: dist/
+      - name: Run Chrome QA (${{ matrix.group }})
+        run: |
+          timeout 780 node scripts/qa-step2c.mjs \
+            --browser chrome \
+            --group "${{ matrix.group }}" \
+            --screenshots "qa-out/chrome-${{ matrix.group }}/screenshots" \
+            --out "qa-out/chrome-${{ matrix.group }}/results.json"
+      - name: Upload results and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa2c-chrome-${{ matrix.group }}
+          path: qa-out/chrome-${{ matrix.group }}/
+          retention-days: 7
+
+  qa-firefox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [site-safety, locking-part1, locking-repeats, search-and-ui, perf]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-qa-2c
+          path: dist/
+      - name: Run Firefox QA (${{ matrix.group }})
+        run: |
+          timeout 780 node scripts/qa-step2c.mjs \
+            --browser firefox \
+            --group "${{ matrix.group }}" \
+            --screenshots "qa-out/firefox-${{ matrix.group }}/screenshots" \
+            --out "qa-out/firefox-${{ matrix.group }}/results.json"
+      - name: Upload results and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa2c-firefox-${{ matrix.group }}
+          path: qa-out/firefox-${{ matrix.group }}/
+          retention-days: 7

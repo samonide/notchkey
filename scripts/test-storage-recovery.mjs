@@ -631,17 +631,76 @@ async function main() {
       }), 240000);
 
       // 3b. Damaged, restart at 0 bytes free and at 16 KB free: unlock, lock, signOut, resetLocal all answer quickly; then free space, restart, healed.
+      const traceBgPrepend = `(() => {
+        const T0 = Date.now();
+        const ev = [];
+        const rec = (op, info = '') => {
+          const e = { op, info, t: Date.now() - T0, end: null, err: null };
+          ev.push(e);
+          if (ev.length > 80) ev.shift();
+          return e;
+        };
+        const wrapP = (op, info, p) => {
+          const e = rec(op, info);
+          return Promise.resolve(p).then(
+            (v) => { e.end = Date.now() - T0; return v; },
+            (err) => { e.end = Date.now() - T0; e.err = err?.name || String(err); throw err; },
+          );
+        };
+        const wrapDir = (dir) => new Proxy(dir, {
+          get(t, prop) {
+            const v = t[prop];
+            if (typeof v !== 'function') return v;
+            if (prop === 'getFileHandle') return async (name, opts) => wrapFh(name, await wrapP('getFileHandle', name + (opts?.create ? ':c' : ''), v.call(t, name, opts)));
+            if (prop === 'removeEntry') return (name, opts) => wrapP('removeEntry', name, v.call(t, name, opts));
+            return v.bind(t);
+          },
+        });
+        const wrapFh = (name, fh) => new Proxy(fh, {
+          get(t, prop) {
+            const v = t[prop];
+            if (typeof v !== 'function') return v;
+            if (prop === 'createWritable') return async (opts) => wrapW(name, await wrapP('createWritable', name, v.call(t, opts)));
+            if (prop === 'getFile') return () => wrapP('getFile', name, v.call(t));
+            if (prop === 'move') return (dest) => wrapP('move', name + '->' + dest, v.call(t, dest));
+            return v.bind(t);
+          },
+        });
+        const wrapW = (name, w) => new Proxy(w, {
+          get(t, prop) {
+            const v = t[prop];
+            if (typeof v !== 'function') return v;
+            if (prop === 'write' || prop === 'close' || prop === 'abort') return (...a) => wrapP('w.' + prop, name, v.apply(t, a));
+            return v.bind(t);
+          },
+        });
+        if (navigator.storage?.getDirectory) {
+          const origGetDir = navigator.storage.getDirectory.bind(navigator.storage);
+          navigator.storage.getDirectory = async () => wrapDir(await wrapP('getDirectory', '', origGetDir()));
+        }
+        for (const m of ['get', 'set', 'remove', 'clear']) {
+          const orig = chrome.storage.local[m].bind(chrome.storage.local);
+          chrome.storage.local[m] = (...a) => wrapP('local.' + m, m === 'set' ? Object.keys(a[0] || {}).join(',') : (typeof a[0] === 'string' ? a[0] : (Array.isArray(a[0]) ? a[0].join(',') : '')), orig(...a));
+        }
+        chrome.runtime.onMessage.addListener((msg, _s, send) => {
+          if (msg?.type === '__qaTrace') { send({ ok: true, ev }); return true; }
+          if (msg?.type === '__qaMark') { rec('MARK', msg.label); send({ ok: true }); return true; }
+        });
+      })();`;
+      const traceExtDir = makeExtCopy(distDir, traceBgPrepend);
+      try {
       for (const freeBytes of [0, 16 * 1024]) {
         const label = freeBytes === 0 ? '0b' : '16kb';
         const aResp = await mkAcct(`resp${label}`);
-        await record(`chrome-damaged-restart-${label}-responsive-and-heals`, () => withBrowser(extDir, async ({ session, popup }) => {
+        await record(`chrome-damaged-restart-${label}-responsive-and-heals`, () => withBrowser(traceExtDir, async ({ session, popup }) => {
           await connectViaUi(popup, proxy.url, aResp);
           await triggerDamagedChrome(popup);
           await restartSession(session);
           // Hold disk at freeBytes before opening popup / calling operations.
           leaveFreeBytes(freeBytes);
           const p = await session.openFreshPopup();
-          const timed = async (expr) => {
+          const timed = async (name, expr) => {
+            await Promise.race([p.eval(`chrome.runtime.sendMessage({ type: '__qaMark', label: ${JSON.stringify(name)} })`), sleep(1000)]).catch(() => {});
             const t0 = Date.now();
             const res = await Promise.race([
               p.eval(expr),
@@ -649,12 +708,18 @@ async function main() {
             ]);
             return { ms: Date.now() - t0, res };
           };
-          const st = await timed(`chrome.runtime.sendMessage({ type: 'getState' })`);
-          const un = await timed(`chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(aResp.password)}, stayDuration: '4h' })`);
-          const lk = await timed(`chrome.runtime.sendMessage({ type: 'lock' })`);
-          const so = await timed(`chrome.runtime.sendMessage({ type: 'signOut' })`);
-          const rs = await timed(`chrome.runtime.sendMessage({ type: 'resetLocal' })`);
+          const st = await timed('getState', `chrome.runtime.sendMessage({ type: 'getState' })`);
+          const un = await timed('unlock', `chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(aResp.password)}, stayDuration: '4h' })`);
+          const lk = await timed('lock', `chrome.runtime.sendMessage({ type: 'lock' })`);
+          const so = await timed('signOut', `chrome.runtime.sendMessage({ type: 'signOut' })`);
+          const rs = await timed('resetLocal', `chrome.runtime.sendMessage({ type: 'resetLocal' })`);
+          const trace = await Promise.race([
+            p.eval(`chrome.runtime.sendMessage({ type: '__qaTrace' })`),
+            sleep(2000).then(() => ({ ok: false, err: 'trace_timeout' })),
+          ]).catch((e) => ({ ok: false, err: String(e) }));
           freeSmallDisk();
+          log(`${label} timings: st=${st.ms}ms(${st.res?.ok ?? st.res?.__timeout}) un=${un.ms}ms(${un.res?.ok ?? un.res?.__timeout}:${un.res?.error || ''}) lk=${lk.ms}ms(${lk.res?.ok ?? lk.res?.__timeout}) so=${so.ms}ms(${so.res?.ok ?? so.res?.__timeout}) rs=${rs.ms}ms(${rs.res?.ok ?? rs.res?.__timeout})`);
+          log(`${label} trace: ${JSON.stringify(trace?.ev ? trace.ev.slice(-40) : trace)}`);
           for (const [name, out] of [['getState', st], ['unlock', un], ['lock', lk], ['signOut', so], ['resetLocal', rs]]) {
             expect(!out.res?.__timeout && out.ms < 6000, `${label} ${name} hung or too slow: ${out.ms}ms`);
           }
@@ -686,6 +751,9 @@ async function main() {
             healedTheme: st3?.theme,
           };
         }), 240000);
+      }
+      } finally {
+        try { fs.rmSync(traceExtDir, { recursive: true, force: true }); } catch {}
       }
 
       // 4. Truncated backup & restore refused for space -> recovery screen, NEVER setup!

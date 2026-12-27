@@ -117,6 +117,18 @@ async function startServers() {
         'https://secure-login.example/login',
       ),
       await login(
+        'mixed-1',
+        'Mixed Secure Account',
+        'mira@mixed-http.example',
+        'https://mixed-http.example/login',
+      ),
+      await login(
+        'mixed-2',
+        'Mixed Plain Account',
+        'plain@mixed-http.example',
+        'http://mixed-http.example/login',
+      ),
+      await login(
         'long-1',
         'Digital Portal',
         'mira@long.example',
@@ -206,6 +218,68 @@ async function startServers() {
       deletedDate: null,
     },
   ]);
+
+  // 42-login account for 40+ letter-heading proof & screenshots (includes #, E/É, L/Ł, A-Z)
+  await addAccount('list40@example.test', 'List40-Password!', async (enc) => {
+    const names = [
+      '1Password',
+      '🔐 Vault',
+      'Acme Bank',
+      'Alpha Mail',
+      'Beta Cloud',
+      'Bravo Docs',
+      'Cedar Notes',
+      'Cobalt Git',
+      'Delta Pay',
+      'Dune Forum',
+      'Echo Music',
+      'Étoile Shop',
+      'Everest HR',
+      'Falcon VPN',
+      'Fjord Travel',
+      'Gamma Drive',
+      'Harbor Chat',
+      'Indigo Wiki',
+      'Jade Store',
+      'Kestrel CI',
+      'Lab Portal',
+      'Łódź Transit',
+      'Linux Mirror',
+      'Maple Calendar',
+      'Nebula Sync',
+      'Opal Health',
+      'Pine Budget',
+      'Quartz DNS',
+      'River News',
+      'Solaris Lab',
+      'Summit CRM',
+      'Timber Logs',
+      'Umbra Mail',
+      'Vector Maps',
+      'Willow Books',
+      'Xenon Build',
+      'Yarrow Host',
+      'Zephyr Cloud',
+      'Zeta Admin',
+      'Zircon Desk',
+      'Zonal Grid',
+      'Zuben Panel',
+    ];
+    return Promise.all(
+      names.map(async (name, i) => ({
+        id: `l40-${i + 1}`,
+        type: 1,
+        favorite: false,
+        name: await enc(name),
+        login: {
+          username: await enc(`user${i + 1}@list40.example`),
+          password: await enc(`Pass40-${i + 1}`),
+          uris: [{ uri: await enc(`https://site${i + 1}.list40.example/login`) }],
+        },
+        deletedDate: null,
+      })),
+    );
+  });
 
   // Performance benchmark accounts: 1,000 and 10,000 items
   for (const [email, password, count] of [
@@ -779,7 +853,7 @@ async function launchChrome(extDir, userDataDir) {
     };
     const key = async (keyName, code = keyName, text = '') => {
       await cdp.send('Page.bringToFront', {}, sessionId);
-      const map = { ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Escape: 27, Slash: 191, '/': 191, Home: 36, End: 35 };
+      const map = { ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Escape: 27, Slash: 191, '/': 191, Home: 36, End: 35, Tab: 9 };
       const vk = map[code] || map[keyName] || 0;
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: keyName, code, windowsVirtualKeyCode: vk, text }, sessionId);
       await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: keyName, code, windowsVirtualKeyCode: vk }, sessionId);
@@ -940,7 +1014,7 @@ async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
         await new Promise((r) => setTimeout(r, 80));
         const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);
         if (!tip.beginInputTransactionForTests(window)) throw new Error('no input transaction');
-        const map = { ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Escape: 27, '/': 191 };
+        const map = { ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Escape: 27, '/': 191, Tab: 9 };
         const ev = new KeyboardEvent('', { key: ${JSON.stringify(keyName)}, code: ${JSON.stringify(code)}, keyCode: map[${JSON.stringify(keyName)}] || 0 });
         tip.keydown(ev);
         tip.keyup(ev);
@@ -955,13 +1029,25 @@ async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
         }
       })()`);
     };
+    const screenshot = async (name) => {
+      if (!SCREENSHOT_DIR) return;
+      const { data } = await bidi.send('browsingContext.captureScreenshot', { context });
+      fs.writeFileSync(path.join(SCREENSHOT_DIR, `${name}.png`), Buffer.from(data, 'base64'));
+    };
     const close = async () => {};
+    await bidi
+      .send('browsingContext.setViewport', {
+        context,
+        viewport: { width: 400, height: 600 },
+        devicePixelRatio: 2,
+      })
+      .catch(() => {});
     for (let i = 0; i < 60; i++) {
       const len = await evalJs('document.getElementById("app")?.innerHTML.length || 0').catch(() => 0);
       if (len > 20) break;
       await sleep(50);
     }
-    return { context, evalJs, key, typeText, screenshot: async () => {}, close, consoleErrors };
+    return { context, evalJs, key, typeText, screenshot, close, consoleErrors };
   }
 
   async function openPopupAsTab() {
@@ -1306,7 +1392,7 @@ async function runStageA(browserName, servers) {
 async function runPopup2cSuite(browserName, servers) {
   console.log(`\nRunning ${browserName} Step 2c popup home & search suite (synthetic api.tabs stub in temp copy; real tabs API is tested in Stage A)...`);
   const srcDir = browserName === 'chrome' ? DIST_CHROME : DIST_FIREFOX;
-  const takeShots = browserName === 'chrome' && Boolean(SCREENSHOT_DIR);
+  const takeShots = Boolean(SCREENSHOT_DIR);
   const extCopy = makeTempExtCopy(srcDir, browserName, { stubTabs: true });
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-2c-prof-${browserName}-`));
   let inst = null;
@@ -1372,10 +1458,22 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('one.example')`, '1 login for one.example');
     await shot(popup, 'site-1-login');
 
-    // 2 logins
+    // 2 logins + keyboard focus ring on a site login
     await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/')`);
     await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2 && (document.getElementById('site-slot')?.textContent || '').includes('two.example')`, '2 logins for two.example');
     await shot(popup, 'site-2-logins');
+    await popup.evalJs(`document.getElementById('q')?.focus()`);
+    for (let i = 0; i < 5; i++) {
+      if (await popup.evalJs(`Boolean(document.activeElement?.matches('#site-accts .acct'))`)) break;
+      await popup.key('Tab', 'Tab');
+      await sleep(40);
+    }
+    assert(
+      await popup.evalJs(`Boolean(document.activeElement?.matches('#site-accts .acct'))`),
+      `${browserName}: expected Tab to focus a site login`,
+    );
+    await shot(popup, 'site-focus-ring');
+    await popup.evalJs(`document.getElementById('q')?.focus()`);
 
     // Hostile lookalike site -> 0 logins
     await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example.evil.test/')`);
@@ -1398,33 +1496,50 @@ async function runPopup2cSuite(browserName, servers) {
     assert(manyInfo.count === 8 && manyInfo.scrolls && manyInfo.tabsVisible, `${browserName}: 8-login cap failed: ${JSON.stringify(manyInfo)}`);
     await shot(popup, 'site-8-logins');
 
-    // HTTP downgrade warning
+    // HTTP downgrade warning: all-insecure drops redundant row tag; mixed keeps one-line tag on insecure row only.
     await popup.evalJs(`globalThis.__nk2c.setTab('http://secure-login.example/login')`);
     await waitForSelector(popup.evalJs, '.site-warn');
-    assert(/not secure|isn’t secure/i.test(await popup.evalJs('document.querySelector(".site-warn").textContent')));
-    const httpRow = await popup.evalJs(`(() => {
+    assert(/This page isn’t secure\. Check the address before you type your password\./.test(await popup.evalJs('document.querySelector(".site-warn").textContent')));
+    const allInsecureRow = await popup.evalJs(`(() => {
       const btn = document.querySelector('#site-accts .acct');
       const user = btn?.querySelector(':scope > .trunc');
-      const tag = btn?.querySelector('.http-tag');
+      return {
+        tagCount: document.querySelectorAll('#site-accts .http-tag').length,
+        userFull: user ? user.scrollWidth <= user.clientWidth + 1 : false,
+      };
+    })()`);
+    assert(
+      allInsecureRow.tagCount === 0 && allInsecureRow.userFull,
+      `${browserName}: all-insecure HTTP site should drop row tag and keep full username: ${JSON.stringify(allInsecureRow)}`,
+    );
+    await shot(popup, 'site-http-downgrade');
+
+    await popup.evalJs(`globalThis.__nk2c.setTab('http://mixed-http.example/login')`);
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, '2 logins for mixed-http.example');
+    await waitForSelector(popup.evalJs, '.site-warn');
+    const mixedHttpRow = await popup.evalJs(`(() => {
+      const tags = [...document.querySelectorAll('#site-accts .http-tag')];
+      const tag = tags[0] ?? null;
+      const btn = tag?.closest('.acct') ?? null;
+      const user = btn?.querySelector(':scope > .trunc');
       const range = document.createRange();
       if (tag) range.selectNodeContents(tag);
       const tagLines = tag ? range.getClientRects().length : 0;
       const btnR = btn?.getBoundingClientRect();
       const tagR = tag?.getBoundingClientRect();
       return {
+        tagCount: tags.length,
         tagLines,
         tagH: tagR ? Math.round(tagR.height * 10) / 10 : 0,
         userFull: user ? user.scrollWidth <= user.clientWidth + 1 : false,
-        userScrollW: user?.scrollWidth ?? 0,
-        userClientW: user?.clientWidth ?? 0,
         fitsBtn: Boolean(btnR && tagR && tagR.right <= btnR.right + 1),
       };
     })()`);
     assert(
-      httpRow.tagLines === 1 && httpRow.tagH <= 24 && httpRow.userFull && httpRow.fitsBtn,
-      `${browserName}: HTTP downgrade row cramped: ${JSON.stringify(httpRow)}`,
+      mixedHttpRow.tagCount === 1 && mixedHttpRow.tagLines === 1 && mixedHttpRow.tagH <= 24 && mixedHttpRow.userFull && mixedHttpRow.fitsBtn,
+      `${browserName}: mixed HTTP downgrade row failed: ${JSON.stringify(mixedHttpRow)}`,
     );
-    await shot(popup, 'site-http-downgrade');
+    console.log(`  [ok] ${browserName}: HTTP downgrade tag hidden on all-insecure, single-line on mixed`);
 
     // Long host
     await popup.evalJs(`globalThis.__nk2c.setTab('https://anmeldung.serviceportal.verwaltung.digital-staatsmodernisierung.example/auth')`);
@@ -1723,6 +1838,7 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/')`);
     await waitForSelector(popup.evalJs, '.site-loading');
     assert(!/No login for this site/.test(await popup.evalJs('document.getElementById("site-slot").textContent')));
+    await sleep(300);
     await shot(popup, 'site-loading');
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null); globalThis.__nk2c.releaseCoreWaiters();`);
     await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, 'two.example restored');
@@ -1871,8 +1987,21 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `/No favourites yet/.test(document.getElementById('list')?.textContent || '')`, 'empty favourites');
     await shot(popup, 'favourites-empty');
 
+    // 40+ logins list with letter headings (#, A..Z, Ł under L, É under E)
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.runtime.sendMessage({ type: 'signOut' });
+    })()`);
+    await connectViaRuntime(popup.evalJs, servers.vwUrl, 'list40@example.test', 'List40-Password!');
+    await popup.close();
+    popup = await inst.openPopupAsTab();
+    await waitForSelector(popup.evalJs, '#list .letter');
+    await popup.evalJs(`globalThis.__nk2c.setTab('about:blank')`);
+    await waitFor(popup.evalJs, `!document.querySelector('#site-slot .site') && document.querySelectorAll('#list .letter').length > 0`, '40+ list headings visible');
+    await shot(popup, 'list-40-headings');
+
     assert(popup.consoleErrors.length === 0, `${browserName}: console errors: ${popup.consoleErrors.join('; ')}`);
-    console.log(`  [ok] ${browserName}: favourites empty, zero console errors`);
+    console.log(`  [ok] ${browserName}: favourites empty, 40+ list headings, zero console errors`);
   } finally {
     await inst?.stop().catch(() => {});
     fs.rmSync(extCopy, { recursive: true, force: true });

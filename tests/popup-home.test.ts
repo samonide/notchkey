@@ -16,6 +16,7 @@ import {
   highlightMatches,
   hostEnd,
   itemTypeLabel,
+  LETTERS_FROM,
   PendingSearchEnter,
   queryCoreWithRetry,
   readActiveTab,
@@ -317,6 +318,40 @@ describe('virtual list math and subtitles', () => {
     assert.equal(headingLetter('étoile'), 'E');
     assert.equal(headingLetter('বাংলা ব্যাংক'), 'ব');
     assert.equal(headingLetter(''), '#');
+  });
+
+  it('shows letter headings only from 40 logins and keeps Ł/É under L/E in a sorted list', () => {
+    assert.equal(LETTERS_FROM, 40);
+    const makeLogins = (n: number): VaultItemSummary[] =>
+      Array.from({ length: n }, (_, i) => ({
+        id: `l-${i}`,
+        type: 1,
+        name: `Account ${String(i).padStart(2, '0')}`,
+        username: `u${i}@example.test`,
+        host: 'example.test',
+      }));
+    const list39 = groupItemsByTab(makeLogins(39)).logins;
+    const built39 = buildVirtualEntries(list39, list39.length >= LETTERS_FROM);
+    assert.equal(built39.entries.some((e) => e.kind === 'letter'), false, '39 logins must have no headings');
+
+    const list40 = groupItemsByTab(makeLogins(40)).logins;
+    const built40 = buildVirtualEntries(list40, list40.length >= LETTERS_FROM);
+    assert.equal(built40.entries.some((e) => e.kind === 'letter'), true, '40 logins must show headings');
+
+    const accented: VaultItemSummary[] = [
+      { id: '1', type: 1, name: 'Lab', username: 'a', host: 'a.test' },
+      { id: '2', type: 1, name: 'Łódź Transit', username: 'b', host: 'b.test' },
+      { id: '3', type: 1, name: 'Linux', username: 'c', host: 'c.test' },
+      { id: '4', type: 1, name: 'Echo', username: 'd', host: 'd.test' },
+      { id: '5', type: 1, name: 'Étoile', username: 'e', host: 'e.test' },
+      { id: '6', type: 1, name: 'Everest', username: 'f', host: 'f.test' },
+    ];
+    const sorted = groupItemsByTab(
+      [...accented].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
+    ).logins;
+    const built = buildVirtualEntries(sorted, true);
+    const headings = built.entries.filter((e) => e.kind === 'letter').map((e) => e.letter);
+    assert.deepEqual(headings, ['E', 'L'], 'Ł and É must not split L and E headings');
   });
 
   it('shows host in subtitle when query matched host only', () => {

@@ -525,7 +525,7 @@ function renderUnreadable(): string {
   <div class="scroll under">
     <div class="empty" role="alert" aria-labelledby="urt">
       <h2 id="urt">notchkey can’t read its saved data</h2>
-      <p id="urd">Free up some disk space, then restart your browser.</p>
+      <p id="urd">${esc(ui.error && !ui.resetFailed ? ui.error : 'Free up some disk space, then restart your browser.')}</p>
       <div class="btns">
         <button type="button" class="btn solid" data-act="retryInit" aria-describedby="urd" ${ui.busy ? 'disabled' : ''}>${icon('refresh', 16)}${ui.busy ? 'Checking…' : 'Try again'}</button>
       </div>
@@ -1232,6 +1232,7 @@ async function loadInitialState(): Promise<void> {
       void triggerInitialSync();
     }
   } else {
+    ui.error = res.error;
     ui.readFailedCount++;
     ui.view = 'unreadable';
     render();

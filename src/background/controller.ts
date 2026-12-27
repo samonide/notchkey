@@ -765,7 +765,11 @@ export function createBackgroundController(
     return { ok: true, state };
   }
 
-  async function buildSnapshotInQueue(): Promise<PopupStateSnapshot> {
+  class SessionClearError extends Error {}
+
+  async function buildSnapshotInQueue(opts?: {
+    throwOnClearFail?: boolean;
+  }): Promise<PopupStateSnapshot> {
     const session = await readSessionRaw();
     const { account, syncCache, prefs, lockReason, signingOut, signOutReason } =
       await readLocalAndRecoverRaw(session.userKey);
@@ -780,7 +784,8 @@ export function createBackgroundController(
     });
 
     if (resolved.expiredNow && resolved.lockReason) {
-      await lockWithReasonInQueue(resolved.lockReason);
+      const cleared = await lockWithReasonInQueue(resolved.lockReason);
+      if (!cleared && opts?.throwOnClearFail) throw new SessionClearError();
     }
 
     let items: VaultItemSummary[] = [];
@@ -1651,7 +1656,16 @@ export function createBackgroundController(
   async function handleMessage(req: BgRequest): Promise<BgResponse> {
     switch (req.type) {
       case 'getState':
-        return { ok: true, state: await enqueueWrite(() => buildSnapshotInQueue()) };
+        return enqueueWrite(async (): Promise<BgResponse> => {
+          try {
+            return { ok: true, state: await buildSnapshotInQueue({ throwOnClearFail: true }) };
+          } catch (err) {
+            if (err instanceof SessionClearError) {
+              return { ok: false, error: SESSION_CLEAR_ERROR };
+            }
+            throw err;
+          }
+        });
 
       case 'connect':
         return trackSignIn(req.signInId, () => handleConnect(req));
@@ -1677,22 +1691,22 @@ export function createBackgroundController(
         // Clear session key even if reading session or unsaved throws, and capture unsaved before clearing.
         let wasOpen = false;
         const disabledSeqAtRequest = disabledLockSeq;
-        let preCleared = false;
         try {
           wasOpen = Boolean((await readSessionRaw().catch(() => null))?.userKey);
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
-          preCleared = await clearSessionRaw();
+          await clearSessionRaw();
         }
         return enqueueWrite(async (): Promise<BgResponse> => {
           const reason: LockReason = { kind: 'manual', at: Date.now() };
           const disabledSinceRequest = disabledLockSeq !== disabledSeqAtRequest;
-          let cleared = preCleared;
+          let cleared = false;
           try {
-            cleared = (await lockWithReasonInQueue(reason, wasOpen && !disabledSinceRequest)) || preCleared;
+            cleared = await lockWithReasonInQueue(reason, wasOpen && !disabledSinceRequest);
           } catch {
-            // Fall through and report honest status based on cleared.
+            // Re-check whether the session key is actually gone before reporting locked.
+            cleared = (await checkSessionKeyGone()) === true;
           }
           if (!cleared) return { ok: false, error: SESSION_CLEAR_ERROR };
           try {

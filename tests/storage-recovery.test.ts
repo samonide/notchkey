@@ -143,6 +143,7 @@ interface LocalHooks {
   onLocalGet?: (keys: string | string[] | null | undefined) => Promise<void> | void;
   onLocalRemove?: (keys: string | string[]) => Promise<void> | void | 'ignored';
   onLocalClear?: () => Promise<void> | void | 'ignored';
+  onSessionGet?: (keys: string | string[] | null | undefined) => Promise<void> | void;
   onSessionClear?: () => Promise<void> | void;
 }
 
@@ -189,6 +190,7 @@ function createMockExt(opts: { origin?: 'chrome' | 'firefox'; hooks?: LocalHooks
       },
       session: {
         async get(keys?: string | string[] | null) {
+          await hooks.onSessionGet?.(keys);
           const out: Record<string, unknown> = {};
           if (!keys) {
             for (const [k, v] of sessionData) out[k] = structuredClone(v);
@@ -519,7 +521,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       });
       await ctrl1.handleMessage({ type: 'setTheme', theme: 'light' });
       const snap = Object.fromEntries(mock.localData);
-      const olderAcct = { ...(snap[LOCAL_ACCOUNT] as StoredAccount), email: 'old@example.test', deviceId: 'old-device' };
+      const olderAcct = { ...(snap[LOCAL_ACCOUNT] as StoredAccount), email: TEST_EMAIL, deviceId: 'old-device' };
       const olderData = { ...snap, [LOCAL_ACCOUNT]: olderAcct, [LOCAL_STORAGE_GEN]: 1, [LOCAL_EPOCH]: 1 };
       mock.localData.set(LOCAL_STORAGE_GEN, 10);
       opfs.files.set('nk-backup.json', makeEnvelope(olderData, { gen: 1, epoch: 1, deviceId: 'old-device' }));
@@ -1299,5 +1301,451 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       assert.equal(removeCallsDuringSignOut, 1, 'signOut must still run clearBackupsChecked');
       assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
     });
+  });
+
+  it('reset fallback with leftover backup writes signingOut and never restores after restart (nor via lower epoch)', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt({ origin: 'chrome' });
+    const seedCtrl = createBackgroundController(mock.api, makeFetch(fx));
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      await seedCtrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+    });
+
+    const staleBackup = makeEnvelope(
+      Object.fromEntries(mock.localData),
+      { gen: 5, epoch: 3 },
+    );
+    const stubborn = createMockOpfs({
+      onRemove: (name) => {
+        if (name === 'nk-backup.json') return 'ignored';
+      },
+    });
+    stubborn.files.set('nk-backup.json', staleBackup);
+    stubborn.files.set('nk-gen', '5');
+
+    await withMockNavigatorOpfs(stubborn.root, async () => {
+      await assert.rejects(() => clearLocalFallback(mock.api), /present|clear/i);
+    });
+    assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+    assert.equal(mock.localData.get(LOCAL_SIGNING_OUT), true, 'reset fallback must mark signingOut when OPFS clear fails');
+
+    // Restart with backup still present: must NOT restore account A.
+    mock.sessionData.clear();
+    await withMockNavigatorOpfs(stubborn.root, async () => {
+      const restarted = createBackgroundController(mock.api, makeFetch(fx));
+      const st = await restarted.handleMessage({ type: 'getState' });
+      assert.equal(st.state?.screen, 'setup');
+      assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+    });
+
+    // Even without signingOut (e.g. only Date.now() epoch left after clear), lower backup epoch must be ignored.
+    mock.localData.delete(LOCAL_SIGNING_OUT);
+    mock.localData.delete(LOCAL_STORAGE_GEN);
+    mock.localData.set(LOCAL_EPOCH, Date.now());
+    mock.sessionData.clear();
+    const removable = createMockOpfs();
+    removable.files.set('nk-backup.json', staleBackup);
+    await withMockNavigatorOpfs(removable.root, async () => {
+      const restarted = createBackgroundController(mock.api, makeFetch(fx));
+      const st = await restarted.handleMessage({ type: 'getState' });
+      assert.equal(st.state?.screen, 'setup', 'backup with lower epoch must never restore after reset fallback');
+      assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+      assert.equal(removable.files.has('nk-backup.json'), false, 'stale backup must be deleted');
+    });
+  });
+
+  it('stale backup from another account never restores over a complete new account regardless of gen or epoch', async () => {
+    const fxA = await makeFixture();
+    const mockA = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const cA = createBackgroundController(mockA.api, makeFetch(fxA));
+      const rA = await cA.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(rA.ok, true);
+    });
+    const backupA = makeEnvelope(Object.fromEntries(mockA.localData), {
+      gen: 5,
+      epoch: 10,
+      deviceId: 'device-old',
+    });
+
+    // New account B has lower gen (1) and even lower epoch (2) (clock skew case).
+    const fxB = await makeFixture();
+    const mockB = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const cB = createBackgroundController(mockB.api, makeFetch(fxB));
+      const rB = await cB.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(rB.ok, true);
+    });
+    const acctB = { ...(mockB.localData.get(LOCAL_ACCOUNT) as StoredAccount), email: 'new@example.test', deviceId: 'device-new' };
+    mockB.localData.set(LOCAL_ACCOUNT, acctB);
+    mockB.localData.set(LOCAL_STORAGE_GEN, 1);
+    mockB.localData.set(LOCAL_EPOCH, 2);
+    mockB.localData.delete(LOCAL_SIGNING_OUT);
+    mockB.sessionData.clear();
+
+    const opfs = createMockOpfs();
+    opfs.files.set('nk-backup.json', backupA);
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const restarted = createBackgroundController(mockB.api, makeFetch(fxB));
+      const st = await restarted.handleMessage({ type: 'getState' });
+      const after = mockB.localData.get(LOCAL_ACCOUNT) as StoredAccount | undefined;
+      assert.equal(after?.deviceId, acctB.deviceId, `account A backup must never overwrite complete account B (got ${after?.email}, screen=${st.state?.screen})`);
+      assert.equal(st.state?.screen, 'locked');
+      assert.equal(after?.email, 'new@example.test');
+      assert.equal(opfs.files.has('nk-backup.json'), false, 'stale backup from different device must be removed');
+    });
+  });
+
+  it('sync answering disabled while Lock waits in the queue keeps disabled and refuses offline unlock', async () => {
+    const fx = await makeFixture();
+    let disabled = false;
+    let offline = false;
+    let releaseQueueHold!: () => void;
+    let queueHoldActive!: () => void;
+    const holdPromise = new Promise<void>((r) => { releaseQueueHold = r; });
+    const holdStarted = new Promise<void>((r) => { queueHoldActive = r; });
+    let holdNextThemeSet = false;
+    let tokenHit!: () => void;
+    let allowTokenReturn!: () => void;
+    const tokenHitP = new Promise<void>((r) => { tokenHit = r; });
+    const allowTokenReturnP = new Promise<void>((r) => { allowTokenReturn = r; });
+
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onLocalSet: async (items) => {
+          if (holdNextThemeSet && LOCAL_PREFS in items) {
+            holdNextThemeSet = false;
+            queueHoldActive();
+            await holdPromise;
+          }
+        },
+      },
+    });
+    const base = makeFetch(fx);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (offline) throw new TypeError('Failed to fetch');
+      const url = typeof input === 'string' ? input : input.toString();
+      if (disabled && url.includes('/api/sync')) {
+        return new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } });
+      }
+      if (disabled && url.includes('/connect/token')) {
+        tokenHit();
+        await allowTokenReturnP;
+        return new Response(
+          JSON.stringify({ message: 'This user has been disabled' }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return base(input, init);
+    };
+
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const ctrl = createBackgroundController(mock.api, fetchImpl);
+      const conn = await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(conn.ok, true);
+
+      // Start sync first so it passes its initial queue read, pause it at /connect/token,
+      // hold the write queue with setTheme, release /connect/token -> disabled (queues behind theme),
+      // then queue lock behind sync.
+      disabled = true;
+      const syncP = ctrl.handleMessage({ type: 'sync' });
+      await tokenHitP;
+
+      holdNextThemeSet = true;
+      const themeP = ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      await holdStarted;
+
+      allowTokenReturn();
+      await new Promise((r) => setTimeout(r, 30));
+
+      const lockP = ctrl.handleMessage({ type: 'lock' });
+      await new Promise((r) => setTimeout(r, 20));
+      releaseQueueHold();
+
+      await Promise.all([themeP, syncP, lockP]);
+      const st = await ctrl.handleMessage({ type: 'getState' });
+      assert.equal(st.state?.lockReason?.kind, 'disabled', 'manual lock queued behind disabled sync must keep disabled');
+
+      offline = true;
+      const off = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+      assert.equal(off.ok, false, 'disabled account must never unlock offline');
+    });
+  });
+
+  it('session.get throwing on lock, signOut, and resetLocal still clears session key and preserves readable unsaved', async () => {
+    const fx = await makeFixture();
+    let throwOnKeyRead = false;
+    let throwOnAllSessionGet = false;
+    let sessionClearCalls = 0;
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onSessionGet: (keys) => {
+          if (throwOnAllSessionGet) throw new Error('session read failed');
+          if (throwOnKeyRead && Array.isArray(keys) && keys.includes('userKeyB64')) {
+            throw new Error('session key read failed');
+          }
+        },
+        onSessionClear: () => {
+          sessionClearCalls++;
+        },
+      },
+    });
+
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+
+      // lock when key read throws must still clear session AND keep unsaved epoch readable.
+      mock.sessionData.set('unsaved', { epoch: 999, lockReason: { kind: 'manual', at: 1 } });
+      throwOnKeyRead = true;
+      sessionClearCalls = 0;
+      const lockRes = await ctrl.handleMessage({ type: 'lock' });
+      assert.equal(lockRes.ok, true);
+      assert.ok(sessionClearCalls >= 1, 'lock must call session.clear even when readSessionRaw throws');
+      assert.equal(mock.sessionData.has('userKeyB64'), false, 'session key must be cleared');
+      assert.ok((mock.localData.get(LOCAL_EPOCH) as number) >= 1000, 'unsaved epoch must not be lost when readSessionRaw throws');
+      throwOnKeyRead = false;
+
+      // signOut when all session.get throws must still clear session and account.
+      await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+      throwOnAllSessionGet = true;
+      sessionClearCalls = 0;
+      const soRes = await ctrl.handleMessage({ type: 'signOut' });
+      assert.equal(soRes.ok, true);
+      assert.ok(sessionClearCalls >= 1, 'signOut must call session.clear even when session.get throws');
+      assert.equal(mock.sessionData.has('userKeyB64'), false);
+      assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+      throwOnAllSessionGet = false;
+
+      // resetLocal when all session.get throws must still clear session and account.
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      throwOnAllSessionGet = true;
+      sessionClearCalls = 0;
+      const resetRes = await ctrl.handleMessage({ type: 'resetLocal' });
+      assert.equal(resetRes.ok, true);
+      assert.ok(sessionClearCalls >= 1, 'resetLocal must call session.clear even when session.get throws');
+      assert.equal(mock.sessionData.has('userKeyB64'), false);
+      assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+      throwOnAllSessionGet = false;
+    });
+  });
+
+  it('late write waits for abort before removing tmp, late move cleans up backup, and missing move skips heal', async () => {
+    const fx = await makeFixture();
+    const { createStorageHealer } = await import('../src/background/storage-heal.js');
+
+    // 1. Late write: w.write resolves after timeout while w.abort is still pending.
+    {
+      const files = new Map<string, string>();
+      const events: string[] = [];
+      let resolveLateWrite!: () => void;
+      let resolveAbort!: () => void;
+      const notFound = (name: string) => Object.assign(new Error(`missing ${name}`), { name: 'NotFoundError' });
+      const root = {
+        kind: 'directory' as const,
+        name: '',
+        async getFileHandle(name: string, opts?: { create?: boolean }) {
+          if (!files.has(name)) {
+            if (opts?.create) files.set(name, '');
+            else throw notFound(name);
+          }
+          return {
+            kind: 'file' as const,
+            name,
+            async getFile() { return new File([files.get(name) ?? ''], name); },
+            async createWritable() {
+              return {
+                write() {
+                  if (name === 'nk-backup.tmp') {
+                    return new Promise<void>((r) => { resolveLateWrite = r; });
+                  }
+                  return Promise.resolve();
+                },
+                async close() {},
+                abort() {
+                  events.push('abort:start');
+                  return new Promise<void>((r) => { resolveAbort = () => { events.push('abort:end'); r(); }; });
+                },
+              } as unknown as FileSystemWritableFileStream;
+            },
+            async move() {},
+            async isSameEntry() { return false; },
+          };
+        },
+        async removeEntry(name: string) {
+          events.push(`remove:${name}`);
+          if (!files.has(name)) throw notFound(name);
+          files.delete(name);
+        },
+        entries() { return files.keys(); },
+      } as unknown as FileSystemDirectoryHandle;
+
+      const mock = createMockExt({ origin: 'chrome' });
+      mock.localData.set(LOCAL_EPOCH, 1);
+      await withMockNavigatorOpfs(root, async () => {
+        files.set('nk-gen', '1');
+        const healer = createStorageHealer(mock.api);
+        assert.equal(await healer.checkNeedsHeal(1), true);
+        const healed = await healer.healNow({ gen: 1, epoch: 1, deviceId: null });
+        assert.equal(healed, false);
+        assert.equal(mock.calls.clear, 0, 'storage.local must not be cleared on write timeout');
+        // Late write resolves BEFORE abort completes -> removeEntry must NOT fire yet!
+        resolveLateWrite();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(events.includes('remove:nk-backup.tmp'), false, `remove ran before abort finished: ${JSON.stringify(events)}`);
+        resolveAbort();
+        await new Promise((r) => setTimeout(r, 40));
+        const endIdx = events.indexOf('abort:end');
+        const remIdx = events.indexOf('remove:nk-backup.tmp');
+        assert.ok(endIdx >= 0 && remIdx > endIdx, `expected abort:end before remove:nk-backup.tmp, got ${JSON.stringify(events)}`);
+      });
+    }
+
+    // 2. Late move: tmp.move resolves after timeout, leaving storage.local intact and removing late backup.
+    {
+      const files = new Map<string, string>();
+      let resolveLateMove!: () => void;
+      const notFound = (name: string) => Object.assign(new Error(`missing ${name}`), { name: 'NotFoundError' });
+      const root = {
+        kind: 'directory' as const,
+        name: '',
+        async getFileHandle(name: string, opts?: { create?: boolean }) {
+          if (!files.has(name)) {
+            if (opts?.create) files.set(name, '');
+            else throw notFound(name);
+          }
+          return {
+            kind: 'file' as const,
+            name,
+            async getFile() { return new File([files.get(name) ?? ''], name); },
+            async createWritable() {
+              let buf = '';
+              return {
+                async write(c: unknown) { buf += String(c); },
+                async close() { files.set(name, buf); },
+                async abort() {},
+              } as unknown as FileSystemWritableFileStream;
+            },
+            move(dest: string) {
+              return new Promise<void>((r) => {
+                resolveLateMove = () => {
+                  files.set(dest, files.get(name) ?? '');
+                  files.delete(name);
+                  r();
+                };
+              });
+            },
+            async isSameEntry() { return false; },
+          };
+        },
+        async removeEntry(name: string) {
+          if (!files.has(name)) throw notFound(name);
+          files.delete(name);
+        },
+        entries() { return files.keys(); },
+      } as unknown as FileSystemDirectoryHandle;
+
+      const mock = createMockExt({ origin: 'chrome' });
+      mock.localData.set(LOCAL_EPOCH, 1);
+      await withMockNavigatorOpfs(root, async () => {
+        files.set('nk-gen', '1');
+        const healer = createStorageHealer(mock.api);
+        assert.equal(await healer.checkNeedsHeal(1), true);
+        const healed = await healer.healNow({ gen: 1, epoch: 1, deviceId: null });
+        assert.equal(healed, false);
+        assert.equal(mock.calls.clear, 0, 'storage.local must not be cleared on move timeout');
+        resolveLateMove();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(files.has('nk-backup.json'), false, 'late move backup must be removed');
+        assert.equal(files.has('nk-backup.tmp'), false, 'late move tmp must be removed');
+      });
+    }
+
+    // 3. Missing move(): no non-atomic fallback, returns false, clears nothing.
+    {
+      const files = new Map<string, string>();
+      const notFound = (name: string) => Object.assign(new Error(`missing ${name}`), { name: 'NotFoundError' });
+      const root = {
+        kind: 'directory' as const,
+        name: '',
+        async getFileHandle(name: string, opts?: { create?: boolean }) {
+          if (!files.has(name)) {
+            if (opts?.create) files.set(name, '');
+            else throw notFound(name);
+          }
+          return {
+            kind: 'file' as const,
+            name,
+            async getFile() { return new File([files.get(name) ?? ''], name); },
+            async createWritable() {
+              let buf = '';
+              return {
+                async write(c: unknown) { buf += String(c); },
+                async close() { files.set(name, buf); },
+                async abort() {},
+              } as unknown as FileSystemWritableFileStream;
+            },
+            async isSameEntry() { return false; },
+          };
+        },
+        async removeEntry(name: string) {
+          if (!files.has(name)) throw notFound(name);
+          files.delete(name);
+        },
+        entries() { return files.keys(); },
+      } as unknown as FileSystemDirectoryHandle;
+
+      const mock = createMockExt({ origin: 'chrome' });
+      mock.localData.set(LOCAL_ACCOUNT, { email: TEST_EMAIL });
+      mock.localData.set(LOCAL_EPOCH, 1);
+      await withMockNavigatorOpfs(root, async () => {
+        files.set('nk-gen', '1');
+        const healer = createStorageHealer(mock.api);
+        assert.equal(await healer.checkNeedsHeal(1), true);
+        const healed = await healer.healNow({ gen: 1, epoch: 1, deviceId: null });
+        assert.equal(healed, false, 'healNow must refuse healing without atomic move()');
+        assert.equal(mock.calls.clear, 0, 'storage.local must not be cleared without atomic move()');
+        assert.equal(files.has('nk-backup.json'), false, 'must not write non-atomic nk-backup.json');
+      });
+    }
+    void fx;
   });
 });

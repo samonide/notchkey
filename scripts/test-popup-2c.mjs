@@ -1352,7 +1352,11 @@ async function runPopup2cSuite(browserName, servers) {
     for (let i = 0; i < 4; i++) await popup.key('ArrowDown', 'ArrowDown');
     await waitFor(popup.evalJs, `document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') === '3'`, 'cur=3 before same-page sync');
     await popup.evalJs(`window.__itemIdBeforeSamePageSync = document.querySelector('#list .row.cur')?.getAttribute('data-item-id') ?? null; document.getElementById('q')?.focus(); document.querySelector('[data-act="sync"]')?.click();`);
-    await waitFor(popup.evalJs, `/Up to date/.test(document.body.innerText)`, 'same-page sync finished');
+    await waitFor(
+      popup.evalJs,
+      `/Up to date/.test(document.body.innerText) && document.querySelectorAll('#site-accts .acct').length === 2`,
+      'same-page sync finished and site logins reloaded',
+    );
     const afterSamePageSync = await popup.evalJs(`({
       itemId: document.querySelector('#list .row.cur')?.getAttribute('data-item-id') ?? null,
       navI: document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') ?? null,

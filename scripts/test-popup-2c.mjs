@@ -1165,13 +1165,10 @@ async function runStageA(browserName, servers) {
     } else {
       inst = await launchFirefox(cleanCopy, profileDir);
       // Sign in first via a temporary popup tab, then close it so only the site tab is active.
-      const setupTab = await inst.openPopupAsTab();
+      const setupTab = await inst.openSecondPopupAsTab();
       await waitForSelector(setupTab.evalJs, '#sf');
       await connectViaRuntime(setupTab.evalJs, servers.vwUrl, 'stagea@example.test', 'StageA-Password!');
-      await inst.chromeEval(`(() => {
-        const tab = gBrowser.tabs.find((t) => t.linkedBrowser.currentURI.spec.endsWith('/popup.html'));
-        if (tab) gBrowser.removeTab(tab);
-      })()`);
+      await setupTab.close();
 
       // Open localhost test site as the selected tab in Firefox's real browser window.
       await inst.chromeEval(`(async () => {
@@ -1773,6 +1770,13 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
 
     // P1-1: Refused lock keeps error visible, restores site plate, and rows still open.
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Popup-2c-Password!', stayDuration: '12h' });
+    })()`);
+    await popup.close();
+    popup = await inst.openPopupAsTab();
+    await waitForSelector(popup.evalJs, '#q');
     await popup.evalJs(`globalThis.__nk2c.setTab('https://one.example/login')`);
     await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1`, 'one.example ready before refused lock');
     await popup.evalJs(`globalThis.__nk2c.setLockFailOnce(true)`);

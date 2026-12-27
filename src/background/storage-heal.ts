@@ -152,19 +152,27 @@ async function readText(
   name: string,
   dataTimeoutMs: number,
   onTimeout: () => void,
-): Promise<{ ok: true; text: string | null } | { ok: false }> {
+): Promise<{ ok: true; text: string | null } | { ok: false; exists: boolean }> {
+  let fh: FileSystemFileHandle;
   try {
-    const fh = await withOpfsTimeout(root.getFileHandle(name), OPFS_SHORT_TIMEOUT_MS, `getFileHandle:${name}`);
+    fh = await withOpfsTimeout(root.getFileHandle(name), OPFS_SHORT_TIMEOUT_MS, `getFileHandle:${name}`);
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      onTimeout();
+      return { ok: false, exists: false };
+    }
+    if (isNotFoundError(err)) return { ok: true, text: null };
+    return { ok: false, exists: false };
+  }
+  try {
     const f = await withOpfsTimeout(fh.getFile(), dataTimeoutMs, `getFile:${name}`);
     const text = await withOpfsTimeout(f.text(), dataTimeoutMs, `readText:${name}`);
     return { ok: true, text };
   } catch (err) {
     if (err instanceof OpfsTimeoutError) {
       onTimeout();
-      return { ok: false };
     }
-    if (isNotFoundError(err)) return { ok: true, text: null };
-    return { ok: false };
+    return { ok: false, exists: true };
   }
 }
 
@@ -367,6 +375,8 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     const localEpoch = typeof localMeta[LOCAL_EPOCH] === 'number' ? localMeta[LOCAL_EPOCH] : 0;
     const localAcct = localMeta[LOCAL_ACCOUNT];
     const completeAccount = hasCompleteAccount(localAcct);
+    const emptyStorage = !completeAccount && !localAcct;
+    const canProceedWithoutOpfs = completeAccount || emptyStorage;
     const localDeviceId = completeAccount ? localAcct.deviceId : null;
     const signingOut = opts?.signingOut === true || localMeta[LOCAL_SIGNING_OUT] === true;
 
@@ -380,25 +390,35 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     }
 
     if (opfsDisabledThisSession) {
-      return completeAccount ? 'ok' : 'error';
+      return canProceedWithoutOpfs ? 'ok' : 'error';
     }
 
     let root: FileSystemDirectoryHandle;
     try {
       root = await getRoot();
     } catch {
-      return completeAccount ? 'ok' : 'error';
+      if (emptyStorage && !opfsDisabledThisSession) {
+        try {
+          root = await getRoot();
+        } catch {
+          return 'ok';
+        }
+      } else {
+        return canProceedWithoutOpfs ? 'ok' : 'error';
+      }
     }
 
     // Never restore a leftover staging file; storage.local was not cleared before move().
     await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
     if (opfsDisabledThisSession) {
-      return completeAccount ? 'ok' : 'error';
+      return canProceedWithoutOpfs ? 'ok' : 'error';
     }
 
     const read = await readText(root, OPFS_BACKUP_FILE, OPFS_BACKUP_TIMEOUT_MS, tripTimeout);
     if (!read.ok) {
-      return completeAccount ? 'ok' : 'error';
+      // Only block empty storage if a backup file is confirmed present but unreadable.
+      if (read.exists) return completeAccount ? 'ok' : 'error';
+      return canProceedWithoutOpfs ? 'ok' : 'error';
     }
     if (read.text === null) {
       backupChecked = true;

@@ -260,11 +260,33 @@ export function createBackgroundController(
   }
 
   async function readEpochRaw(): Promise<number> {
-    const raw = await ext.storage.local.get(LOCAL_EPOCH);
+    const raw = await ext.storage.local.get(LOCAL_EPOCH).catch(() => ({} as Record<string, unknown>));
     const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
-    const epoch = Math.max(saved, (await readUnsaved())?.epoch ?? 0, highestEpoch);
+    const keptEpoch = (await readUnsaved().catch(() => null))?.epoch ?? unsaved?.epoch ?? 0;
+    const epoch = Math.max(saved, keptEpoch, highestEpoch);
     highestEpoch = epoch;
     return epoch;
+  }
+
+  function fallbackSnapshot(
+    screen: 'locked' | 'setup',
+    extra: Partial<PopupStateSnapshot> = {},
+  ): PopupStateSnapshot {
+    return {
+      screen,
+      serverUrl: null,
+      serverHost: null,
+      email: null,
+      stayDuration: '12h',
+      lockAt: null,
+      lockReason: null,
+      syncedAt: null,
+      offline: lastSyncOffline,
+      syncing: false,
+      theme: null,
+      items: [],
+      ...extra,
+    };
   }
 
   interface SessionData {
@@ -479,6 +501,17 @@ export function createBackgroundController(
   // Always clear storage.local and remove OPFS backups so nothing stays that can be removed.
   // If a backup could not be deleted or OPFS could not be opened, keep LOCAL_SIGNING_OUT set
   // after clearing so a later start never restores the signed-out account.
+  async function writeSigningOutMark(epoch: number): Promise<void> {
+    try {
+      await ext.storage.local.set({
+        [LOCAL_EPOCH]: epoch,
+        [LOCAL_SIGNING_OUT]: true,
+      });
+    } catch {
+      if (healer.enabled) await healer.markDamaged();
+    }
+  }
+
   async function eraseAccount(
     epoch: number,
     prefs: StoredPrefs,
@@ -487,8 +520,12 @@ export function createBackgroundController(
       const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
       return Object.keys(left).length === 0;
     };
+    // Write a tiny signingOut marker before touching OPFS or clearing storage so a kill finishes sign-out.
+    await writeSigningOutMark(epoch);
     const backupStatus = await healer.clearBackupsChecked();
-    await ext.storage.local.clear().catch(() => {});
+    await ext.storage.local.clear().catch(async () => {
+      if (healer.enabled) await healer.markDamaged();
+    });
     const storageGone = await isGone().catch(() => false);
     await clearSessionRaw().catch(() => {});
     if (!storageGone) {
@@ -540,6 +577,7 @@ export function createBackgroundController(
         [LOCAL_SIGNING_OUT]: true,
       });
     } catch {
+      if (healer.enabled) await healer.markDamaged();
       // Disk refused too; keep in session memory so unlocking stays blocked.
     }
     await ext.storage.session.set({ [SESSION_UNSAVED]: rec }).catch(() => {});
@@ -579,8 +617,21 @@ export function createBackgroundController(
   }
 
   async function signOutReply(): Promise<BgResponse> {
-    const res = await signOutInQueue();
-    const state = await buildSnapshotInQueue();
+    let res: { ok: true } | { ok: false; error: string };
+    try {
+      res = await signOutInQueue();
+    } catch {
+      const error = signOutNoteFor('storage', true);
+      return { ok: false, error, state: fallbackSnapshot('locked', { signOutNote: error }) };
+    }
+    let state: PopupStateSnapshot;
+    try {
+      state = await buildSnapshotInQueue();
+    } catch {
+      state = res.ok
+        ? fallbackSnapshot('setup')
+        : fallbackSnapshot('locked', { signOutNote: res.error });
+    }
     return res.ok ? { ok: true, state } : { ok: false, error: res.error, state };
   }
 
@@ -604,6 +655,7 @@ export function createBackgroundController(
     lastSyncOffline = false;
     keyRotationWarning = false;
 
+    await writeSigningOutMark(nextEpoch);
     const backupStatus = await healer.clearBackupsChecked();
     let storageGone = false;
     try {
@@ -611,6 +663,7 @@ export function createBackgroundController(
       const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
       storageGone = Object.keys(left).length === 0;
     } catch {
+      if (healer.enabled) await healer.markDamaged();
       storageGone = false;
     }
     const backupsGone = backupStatus === 'ok';
@@ -630,17 +683,27 @@ export function createBackgroundController(
     } else if (!gone) {
       const reason = !storageGone ? 'storage' : backupStatus === 'unavailable' ? 'opfs' : 'backup';
       await markUnfinishedSignOut(nextEpoch, reason);
-      return {
-        ok: false,
-        error: storageGone
-          ? signOutNoteFor(reason, false)
-          : 'Could not clear saved data on this computer.',
-      };
+      const error = storageGone
+        ? signOutNoteFor(reason, false)
+        : 'Could not clear saved data on this computer.';
+      let state: PopupStateSnapshot;
+      try {
+        state = await buildSnapshotInQueue();
+      } catch {
+        state = fallbackSnapshot('locked', { signOutNote: error });
+      }
+      return { ok: false, error, state };
     } else {
       await saveOrRemember({ epoch: nextEpoch });
       await forgetUnsaved().catch(() => {});
     }
-    return { ok: true, state: await buildSnapshotInQueue() };
+    let state: PopupStateSnapshot;
+    try {
+      state = await buildSnapshotInQueue();
+    } catch {
+      state = fallbackSnapshot('setup');
+    }
+    return { ok: true, state };
   }
 
   async function buildSnapshotInQueue(): Promise<PopupStateSnapshot> {
@@ -969,7 +1032,8 @@ export function createBackgroundController(
         lastSyncOffline = false;
         await ext.storage.local
           .remove([LOCAL_SYNC_CACHE, LOCAL_LOCK_REASON, LOCAL_SIGNING_OUT])
-          .catch(() => {
+          .catch(async () => {
+            if (healer.enabled) await healer.markDamaged();
             throw new SaveError();
           });
         await saveLocal({
@@ -1312,13 +1376,17 @@ export function createBackgroundController(
             [LOCAL_PREFS]: nextPrefs,
           });
           // Clear any old lock reason (such as a stale disabled reason); if the disk refuses, the next read retries.
-          await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
+          await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
+            if (healer.enabled) await healer.markDamaged();
+          });
           await forgetUnsaved();
         } catch (err) {
           if (!(err instanceof SaveError)) throw err;
           // Full disk must not lock the user out of their saved vault: open from memory with the disk note.
           // Still try removing any stale lockReason (such as an old disabled reason) best-effort.
-          await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(() => {});
+          await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
+            if (healer.enabled) await healer.markDamaged();
+          });
           await saveOrRemember({ epoch: nextEpoch });
           serverNote = noteFor(err);
         }
@@ -1554,12 +1622,18 @@ export function createBackgroundController(
         return {
           ok: true,
           state: await enqueueWrite(async () => {
+            const reason: LockReason = { kind: 'manual', at: Date.now() };
             const disabledSinceRequest = disabledLockSeq !== disabledSeqAtRequest;
-            await lockWithReasonInQueue(
-              { kind: 'manual', at: Date.now() },
-              wasOpen && !disabledSinceRequest,
-            );
-            return buildSnapshotInQueue();
+            try {
+              await lockWithReasonInQueue(reason, wasOpen && !disabledSinceRequest);
+            } catch {
+              // Session key is already cleared; still answer with a locked snapshot.
+            }
+            try {
+              return await buildSnapshotInQueue();
+            } catch {
+              return fallbackSnapshot('locked', { lockReason: reason });
+            }
           }),
         };
       }

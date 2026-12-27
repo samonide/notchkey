@@ -1,4 +1,5 @@
 import type { MatchStrength } from '../core/url-parts.js';
+import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
   KdfParams,
   LockReason,
@@ -92,6 +93,57 @@ export type BgRequest =
   | { type: 'setTheme'; theme: ThemeMode }
   | { type: 'signOut' }
   | { type: 'resetLocal' };
+
+export type BgItemErrorReason =
+  | 'locked'
+  | 'not_found'
+  | 'not_login'
+  | 'unreadable'
+  | 'shared_unsupported'
+  | 'invalid_protection'
+  | 'view_password_denied'
+  | 'reprompt_required'
+  | 'wrong_password'
+  | 'rate_limited'
+  | 'totp_missing'
+  | 'totp_unsupported'
+  | 'failed';
+
+export type BgItemRequest =
+  | { type: 'getItemDetail'; itemId: string }
+  | {
+      type: 'revealItemSecret';
+      itemId: string;
+      target: { kind: 'password' } | { kind: 'field'; index: number };
+    }
+  | { type: 'getItemTotp'; itemId: string }
+  | { type: 'verifyReprompt'; itemId: string; masterPassword: string }
+  | { type: 'clearReprompt'; itemId?: string };
+
+export type BgItemDetailResponse =
+  | { ok: true; detail: LoginItemDetail; repromptGranted: boolean }
+  | { ok: false; reason: BgItemErrorReason; error: string };
+
+export type BgRevealSecretResponse =
+  | { ok: true; value: string }
+  | { ok: false; reason: BgItemErrorReason; error: string };
+
+export type BgTotpResponse =
+  | { ok: true; code: string; digits: number; period: number; validUntil: number }
+  | { ok: false; reason: BgItemErrorReason; error: string; detail?: string };
+
+export type BgVerifyRepromptResponse =
+  | { ok: true; expiresAt: number }
+  | { ok: false; reason: BgItemErrorReason; error: string; retryAfterMs?: number };
+
+export type BgClearRepromptResponse = { ok: true };
+
+export type BgItemResponse =
+  | BgItemDetailResponse
+  | BgRevealSecretResponse
+  | BgTotpResponse
+  | BgVerifyRepromptResponse
+  | BgClearRepromptResponse;
 
 export type BgResponse =
   | { ok: true; state: PopupStateSnapshot }

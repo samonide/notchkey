@@ -25,9 +25,10 @@ Every site gets its own cut key: a colour and a notch pattern made from its doma
 - Blood WebAssembly core (`notchkey_core.wasm`) for memory-only site matching (with the bundled Public Suffix List) and multi-word Unicode search, built reproducibly from source with zero host imports
 - Popup home view with current-site matching (`activeTab` only), key-cut site plate, HTTP downgrade warning, and scrolling for sites with more than 3 logins
 - Instant multi-word Unicode search with escaped highlighting, request ordering, and full keyboard navigation (arrows, Enter, Escape, `/`, tab arrows)
-- Browsing tabs for Logins (with letter headings), Favourites (read-only), Cards, Notes, and Other (identity/SSH keys when present), plus a basic item page with Back
+- Browsing tabs for Logins (with letter headings), Favourites (read-only), Cards, Notes, and Other (identity/SSH keys when present)
+- Full login detail view: username, password on request (auto-hides after 30 s, distinguishes letters, digits, symbols, and leading/trailing spaces), live 2FA codes (WebCrypto HMAC TOTP, key stays in background), addresses (with missing-HTTPS badge), notes, custom fields (hidden fields revealed one at a time), passkey notice, master password reprompt verified locally, and `viewPassword: false` enforcement
 
-Login details (passwords, notes, 2FA codes), copying, generator, autofill, and saving new logins are planned for later steps. See [docs/architecture.md](docs/architecture.md) for details.
+Copying, Recent tab, generator, autofill, and saving new logins are planned for later steps. See [docs/architecture.md](docs/architecture.md) for details.
 
 ## Build and test
 

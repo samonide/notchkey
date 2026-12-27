@@ -958,4 +958,194 @@ const suffix = Date.now();
   console.log('  [ok] Vaultwarden 1.38.0: V1 uriChecksum preserved on sync; valid/missing kept, wrong rejected');
 }
 
+// 10. Step 2d1: V1 and V2 accounts with password, 2FA key, notes, custom fields, and reprompt
+for (const v2 of [false, true]) {
+  const label = v2 ? 'V2' : 'V1';
+  const email = `detail2d1-${label.toLowerCase()}-${Date.now()}@example.test`;
+  const password = `Detail-2d1-${label}-Master!`;
+  const kdf = { kdf: 0, iterations: 600000 };
+  const { rawUserKey } = await registerAccount({ email, password, kdf, v2 });
+  const mk = await app.deriveMasterKey(password, email, kdf);
+  const hash = await app.hashMasterPassword(mk, password);
+  const tok = await app.requestPasswordToken({
+    serverUrl: VW_URL,
+    email,
+    passwordHash: hash,
+    deviceId: crypto.randomUUID(),
+  });
+
+  const itemPassword = `Fake-${label}-Login-Pass-42!`;
+  const itemHidden = `Fake-${label}-Hidden-Pin-99`;
+  const itemNotes = `Fake ${label} note line 1\nLine 2`;
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const toB32 = (bytes) => {
+    let bits = 0, val = 0, out = '';
+    for (const b of bytes) {
+      val = (val << 8) | b;
+      bits += 8;
+      while (bits >= 5) { out += alphabet[(val >>> (bits - 5)) & 31]; bits -= 5; }
+    }
+    if (bits > 0) out += alphabet[(val << (5 - bits)) & 31];
+    return out;
+  };
+  const itemTotpKey = toB32(Buffer.from('HelloWorld'));
+  const itemTotpUri = `otpauth://totp/Example:${label}?secret=${itemTotpKey}&digits=6&period=30`;
+
+  let body;
+  if (v2) {
+    const cipherKey = app.randomBytes(64);
+    const wrappedKey = '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(cipherKey, rawUserKey));
+    const { envelope, key: cek } = await app.sealV2Item(
+      new Map([
+        ['name', `${label} Protected Login`],
+        ['notes', itemNotes],
+        [
+          'fields',
+          [
+            new Map([['name', 'Account ID'], ['value', 'ACCT-200'], ['type', 0]]),
+            new Map([['name', 'Recovery PIN'], ['value', itemHidden], ['type', 1]]),
+          ],
+        ],
+        [
+          'typeData',
+          new Map([
+            ['type', 'login'],
+            ['username', `user-${label.toLowerCase()}@example.test`],
+            ['password', itemPassword],
+            ['totp', itemTotpUri],
+            ['uris', [new Map([['uri', 'https://detail.example.test/login'], ['match', null]])]],
+          ]),
+        ],
+      ]),
+    );
+    const wrappedCek = await app.encryptV1(cek, cipherKey);
+    body = {
+      type: 1,
+      reprompt: 1,
+      key: wrappedKey,
+      name: await app.encryptV1(app.utf8ToBytes(`${label} Protected Login`), cipherKey),
+      data: JSON.stringify({
+        format_version: 1,
+        wrapped_cek: wrappedCek,
+        envelope: app.bytesToBase64(envelope),
+      }),
+      login: {
+        username: await app.encryptV1(app.utf8ToBytes(`user-${label.toLowerCase()}@example.test`), cipherKey),
+        password: await app.encryptV1(app.utf8ToBytes(itemPassword), cipherKey),
+        totp: await app.encryptV1(app.utf8ToBytes(itemTotpUri), cipherKey),
+        uris: [{ uri: await app.encryptV1(app.utf8ToBytes('https://detail.example.test/login'), cipherKey), match: null }],
+      },
+    };
+  } else {
+    const enc = (s) => app.encryptV1(app.utf8ToBytes(s), rawUserKey);
+    body = {
+      type: 1,
+      reprompt: 1,
+      name: await enc(`${label} Protected Login`),
+      notes: await enc(itemNotes),
+      fields: [
+        { name: await enc('Account ID'), value: await enc('ACCT-100'), type: 0 },
+        { name: await enc('Recovery PIN'), value: await enc(itemHidden), type: 1 },
+      ],
+      login: {
+        username: await enc(`user-${label.toLowerCase()}@example.test`),
+        password: await enc(itemPassword),
+        totp: await enc(itemTotpKey),
+        uris: [{ uri: await enc('https://detail.example.test/login'), match: null }],
+      },
+    };
+  }
+
+  const postRes = await fetch(`${VW_URL}/api/ciphers`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  assert(postRes.ok, `POST /api/ciphers (${label} 2d1) failed: ${postRes.status}`);
+
+  const ext = makeFakeExt();
+  let netCalls = 0;
+  const ctrl = app.createBackgroundController(ext, async (...a) => {
+    netCalls++;
+    return fetch(...a);
+  });
+  const conn = await ctrl.handleMessage({
+    type: 'connect',
+    serverUrl: VW_URL,
+    email,
+    masterPassword: password,
+    stayDuration: '12h',
+  });
+  assert(conn.ok && conn.state.screen === 'unlocked', `${label} connect failed`);
+  assert(conn.state.items.length === 1, `${label} expected 1 item`);
+  const itemId = conn.state.items[0].id;
+
+  const det = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId });
+  assert(det.ok, `${label} getItemDetail failed: ${JSON.stringify(det)}`);
+  const detJson = JSON.stringify(det);
+  assert(!detJson.includes(itemPassword), `${label} detail leaked password`);
+  assert(!detJson.includes(itemHidden), `${label} detail leaked hidden field`);
+  assert(!detJson.includes(itemTotpKey), `${label} detail leaked TOTP key`);
+  assert(det.detail.reprompt === true, `${label} expected reprompt=true`);
+  assert(det.detail.notes === itemNotes, `${label} notes mismatch`);
+  assert(det.detail.hasPassword && det.detail.hasTotp, `${label} missing password/totp flags`);
+
+  const prePw = await ctrl.handleItemMessage({
+    type: 'revealItemSecret',
+    itemId,
+    target: { kind: 'password' },
+  });
+  assert(!prePw.ok && prePw.reason === 'reprompt_required', `${label} password must require reprompt`);
+
+  const preTotp = await ctrl.handleItemMessage({ type: 'getItemTotp', itemId });
+  assert(!preTotp.ok && preTotp.reason === 'reprompt_required', `${label} totp must require reprompt`);
+
+  const netBeforeVerify = netCalls;
+  const ver = await ctrl.handleItemMessage({
+    type: 'verifyReprompt',
+    itemId,
+    masterPassword: password,
+  });
+  assert(ver.ok, `${label} verifyReprompt failed: ${JSON.stringify(ver)}`);
+  assert(netCalls === netBeforeVerify, `${label} verifyReprompt must not call server`);
+
+  const pwRes = await ctrl.handleItemMessage({
+    type: 'revealItemSecret',
+    itemId,
+    target: { kind: 'password' },
+  });
+  assert(pwRes.ok && pwRes.value === itemPassword, `${label} revealed password mismatch`);
+
+  const fldRes = await ctrl.handleItemMessage({
+    type: 'revealItemSecret',
+    itemId,
+    target: { kind: 'field', index: 1 },
+  });
+  assert(fldRes.ok && fldRes.value === itemHidden, `${label} revealed hidden field mismatch`);
+
+  const totpRes = await ctrl.handleItemMessage({ type: 'getItemTotp', itemId });
+  assert(totpRes.ok && /^\d{6}$/.test(totpRes.code), `${label} TOTP failed: ${JSON.stringify(totpRes)}`);
+  assert(!JSON.stringify(totpRes).includes(itemTotpKey), `${label} TOTP response leaked key`);
+  const expectedNow = generateTotp(itemTotpKey, Date.now());
+  const expectedPrev = generateTotp(itemTotpKey, Date.now() - 30_000);
+  const expectedNext = generateTotp(itemTotpKey, Date.now() + 30_000);
+  assert(
+    totpRes.code === expectedNow || totpRes.code === expectedPrev || totpRes.code === expectedNext,
+    `${label} TOTP code did not match RFC 6238`,
+  );
+
+  await ctrl.handleItemMessage({ type: 'clearReprompt', itemId });
+  const afterLeave = await ctrl.handleItemMessage({
+    type: 'revealItemSecret',
+    itemId,
+    target: { kind: 'password' },
+  });
+  assert(!afterLeave.ok && afterLeave.reason === 'reprompt_required', `${label} clearReprompt failed`);
+
+  await ctrl.handleMessage({ type: 'lock' });
+  const afterLock = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId });
+  assert(!afterLock.ok && afterLock.reason === 'locked', `${label} lock did not block detail`);
+  console.log(`  [ok] Vaultwarden 1.38.0: Step 2d1 ${label} login detail, TOTP, custom fields, and reprompt`);
+}
+
 console.log('\nALL VAULTWARDEN 1.38.0 PROTOCOL TESTS PASSED');

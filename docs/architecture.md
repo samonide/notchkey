@@ -55,9 +55,17 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 - **Live search and failure isolation:** Search queries go through `queryCore` with monotonic request numbering so older responses never overwrite newer ones. The search input stays mounted across typing, clearing, IME composition, and background sync updates. Multi-word Unicode highlighting escapes all text and emits only `<mark>` tags. Background interruption and `stale` each retry once; `locked` wipes popup search memory and returns to the unlock screen; `stale` and `failed` show clear messages and never appear as "nothing matches" or "no login for this site".
 - **Virtual scrolling and keyboard:** The vault list renders only visible rows plus overscan so 10,000-item vaults scroll and filter smoothly. Full keyboard support: typing works immediately on open, Down/Up moves from site logins into the list with `aria-activedescendant`, Enter opens the basic item page, Escape clears search then navigates back then closes the popup, `/` returns to search, and arrow keys switch tabs.
 
+## Login detail, live 2FA codes, and reprompt (Step 2d1)
+
+- **Secret isolation and on-demand reveal:** `VaultItemSummary` and `getState` remain unchanged and never include passwords, notes, hidden field values, or 2FA keys. Opening a login sends `getItemDetail` for that one item and receives metadata only (addresses, notes, non-hidden custom fields, and yes/no presence flags for password, 2FA key, and passkey). Passwords and hidden custom field values are fetched one at a time via `revealItemSecret` only when Show is pressed, and auto-hide after 30 seconds.
+- **Background-only 2FA (TOTP):** The 2FA setup key never leaves the background worker (`src/crypto/totp.ts`). `getItemTotp` computes the current code via WebCrypto HMAC (`SHA-1`, `SHA-256`, `SHA-512`, 6–8 digits, period 1–300 s, plain Base32 or `otpauth://totp/`) and returns only the code, digit count, period, and expiry timestamp. HOTP, Steam, unknown parameters, and invalid keys fail closed with a plain reason and never include the secret in errors or logs.
+- **Queue, lock, and sender enforcement:** Every item request (`getItemDetail`, `revealItemSecret`, `getItemTotp`, `verifyReprompt`, `clearReprompt`) goes through the fail-closed `isAllowedSender` check (own extension ID and `popup.html` only) and validates session state, expiry, and item presence inside `enqueueWrite` with `sessionGen` and `lockWipeGen` re-checks before and after decryption, dropping any answer if a lock occurs mid-operation.
+- **Master password reprompt and `viewPassword: false`:** Items with `reprompt: 1` require local master password confirmation against the stored wrapped user key (no server call, no change to `lockAt`, exponential backoff on wrong attempts). The allowance lives strictly in background memory for that single item and ends on leaving the item (`clearReprompt`), on lock/sign-out, or after 60 seconds. `viewPassword: false` is enforced in the background, and unknown or odd protection values fail closed.
+- **Popup hygiene:** Shown secrets, notes, and 2FA codes are never written to storage, logs, `document.title`, attributes, or element IDs, and are wiped from popup memory and DOM on Hide, Back, switching items, lock, sign-out, and `pagehide`/`unload`. Late replies from an older visit are dropped.
+
 ## What is not built yet
 
-- Full login detail view (passwords, notes, URLs), clipboard copy, 2FA code display, and password generator (Step 2d–2e)
+- Clipboard copy buttons and clipboard clearing, Recent tab, and password generator (Step 2d2–2e)
 - On-page autofill suggestions and filling (Step 3)
 - Save and update prompts (Step 4)
 - Writing or modifying items on the server (Step 1 is strictly read-only)
@@ -92,7 +100,7 @@ Redirects are never followed, not even on the same host. Following one could han
 
 - `core/`: Blood `0.0.23` WebAssembly core (`core.blood`, `package.blood`), pinned toolchain and PSL checksums (`toolchain.json`), and pinned Public Suffix List (`psl/public_suffix_list.dat`)
 - `src/core/`: TypeScript WHATWG `URL` parsing boundary (`url-parts.ts`), binary wire encoder/decoder (`wire.ts`), and zero-import WASM host wrapper (`engine.ts`)
-- `src/crypto/`: WebCrypto KDF (`kdf.ts`), V1 EncType 2 encrypt-then-MAC (`enc-v1.ts`), V2 CBOR/COSE XAES-256-GCM and A256GCM (`cose.ts`), and vault decryption with per-item isolation (`vault.ts`)
+- `src/crypto/`: WebCrypto KDF (`kdf.ts`), V1 EncType 2 encrypt-then-MAC (`enc-v1.ts`), V2 CBOR/COSE XAES-256-GCM and A256GCM (`cose.ts`), WebCrypto HMAC TOTP (`totp.ts`), and vault decryption with per-item isolation (`vault.ts`)
 - `src/api/`: HTTPS URL validation (`url.ts`) and read-only Vaultwarden HTTP client (`client.ts`)
 - `src/lock/`: Pure lock and session state machine (`state.ts`)
 - `src/background/`: MV3 service worker / event page (`index.ts`, `controller.ts`, `core-index.ts`, `security.ts`, `storage-heal.ts`)

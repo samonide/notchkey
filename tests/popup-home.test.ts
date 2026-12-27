@@ -311,7 +311,10 @@ describe('virtual list math and subtitles', () => {
   });
 
   it('handles emoji and Bangla heading letters without splitting surrogate pairs', () => {
-    assert.equal(headingLetter('🔐 Vault'), '🔐');
+    assert.equal(headingLetter('🔐 Vault'), '#');
+    assert.equal(headingLetter('1Password'), '#');
+    assert.equal(headingLetter('Łódź Transit'), 'L');
+    assert.equal(headingLetter('étoile'), 'E');
     assert.equal(headingLetter('বাংলা ব্যাংক'), 'ব');
     assert.equal(headingLetter(''), '#');
   });

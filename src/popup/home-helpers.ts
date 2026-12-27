@@ -373,12 +373,22 @@ export function groupItemsByTab(items: VaultItemSummary[]): TabGroups {
   return { logins, fav, cards, notes, other };
 }
 
+const baseLetters = new Intl.Collator(undefined, { sensitivity: 'base' });
+const LATIN = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+
+/** Letter headings only pay for their space in a long list. */
+export const LETTERS_FROM = 40;
+
 export function headingLetter(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return '#';
   const cp = trimmed.codePointAt(0);
   if (cp === undefined) return '#';
-  return String.fromCodePoint(cp).toUpperCase();
+  const ch = String.fromCodePoint(cp);
+  // É files under E and Ł under L, the same way the list is sorted.
+  const latin = LATIN.find((l) => baseLetters.compare(l, ch) === 0);
+  if (latin) return latin;
+  return /\p{L}/u.test(ch) ? ch.toUpperCase() : '#';
 }
 
 export type VirtualEntry =
@@ -486,7 +496,7 @@ export function findEntryByItemIndex(
 }
 
 export function formatItemSubtitle(item: VaultItemSummary, query: string): string {
-  if (item.error) return item.error;
+  if (item.error) return `${itemTypeLabel(item.type)}, may be damaged`;
   const words = splitSearchWords(query);
   if (words.length > 0 && item.host) {
     const nameLower = item.name.normalize('NFC').toLowerCase();

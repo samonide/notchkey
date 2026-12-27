@@ -40,6 +40,7 @@ import {
   type HomeTab,
   type SiteCoreStatus,
   type VirtualEntry,
+  LETTERS_FROM,
 } from './home-helpers.js';
 import { icon, type IconName } from './icons.js';
 import { hueStyle, plateEdge, tile } from './keycut.js';
@@ -724,8 +725,11 @@ function updateHomePlate(): void {
   plate.className = 'plate hue';
   plate.setAttribute('style', hueStyle(siteState.host));
   const warnHtml = siteState.hasHttpDowngrade
-    ? `<div class="site-warn" role="status">${icon('alert-triangle', 15)}<span>This page isn’t secure (HTTP). Check the address before entering your password.</span></div>`
+    ? `<div class="site-warn" role="status">${icon('alert-triangle', 15)}<span>This page isn’t secure. Check the address before you type your password.</span></div>`
     : '';
+
+  // The warning below already covers every login; the tag only helps to tell them apart.
+  const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
 
   const rowsHtml = visibleMatches
     .map(({ match, item }, i) => {
@@ -733,7 +737,7 @@ function updateHomePlate(): void {
       const isCur = ui.cur === i;
       const primary = item.username || item.name;
       const secondary = item.username && item.name !== item.username ? item.name : '';
-      const downgradeTag = match.httpDowngrade
+      const downgradeTag = match.httpDowngrade && mixed
         ? '<span class="http-tag">Not secure</span>'
         : '';
       const label = `${item.name}${item.username ? `, ${item.username}` : ''}${match.httpDowngrade ? ', page is not secure (HTTP)' : ''}`;
@@ -840,7 +844,7 @@ function renderListRow(item: VaultItemSummary, navIndex: number, query: string):
     : query
       ? highlightMatches(subtitle, query)
       : esc(subtitle);
-  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block${item.error ? ';color:var(--bad)' : ''}">${subHtml}</span></span></button></div>`;
+  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block">${subHtml}</span></span></button></div>`;
 }
 
 function renderVirtualSlice(force: boolean): void {
@@ -970,7 +974,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
       if (pinEl) pinEl.hidden = true;
       listEl.innerHTML = `<div class="empty" role="status">
         <h2>Search isn’t working right now</h2>
-        <p>Search and site matching aren’t working right now. Try again, or clear the search box to browse your vault.</p>
+        <p>Try again, or clear the search to browse your vault.</p>
         <div class="btns"><button type="button" class="btn quiet" data-act="retryCore">${icon('refresh', 16)}Try again</button><button type="button" class="btn bare" data-act="clear">Clear search</button></div>
       </div>`;
       updateSrStatus('Search is not working right now.');
@@ -1007,7 +1011,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
     return;
   }
 
-  const showLetters = !searching && ui.tab === 'logins';
+  const showLetters = !searching && ui.tab === 'logins' && items.length >= LETTERS_FROM;
   const built = buildVirtualEntries(items, showLetters);
   ui.virtualEntries = built.entries;
   ui.virtualTotalHeight = built.totalHeight;
@@ -1108,22 +1112,22 @@ function renderItemPage(): string {
   const fields: string[] = [];
   if (item.error) {
     fields.push(
-      `<div class="note tall" role="alert" style="margin-top:8px">${icon('alert-triangle')}<p><b>${esc(item.error)}</b>It may be damaged. Nothing was changed.</p></div>`,
+      `<div class="note tall" role="alert" style="margin-top:8px">${icon('alert-triangle')}<p><b>It may be damaged</b>Nothing was changed. Try opening it in your server’s web vault.</p></div>`,
     );
   } else {
-    fields.push(
-      `<div class="f"><div class="b"><div class="k">Type</div><div class="val">${esc(itemTypeLabel(item.type))}</div></div></div>`,
-    );
     if (item.username) {
       fields.push(
         `<div class="f"><div class="b"><div class="k">Username</div><div class="val">${esc(item.username)}</div></div></div>`,
       );
     }
-    if (item.host) {
+    if (item.host.length > 40) {
       fields.push(
         `<div class="f"><div class="b"><div class="k">Website</div><div class="val">${esc(item.host)}</div></div></div>`,
       );
     }
+    fields.push(
+      `<p class="item-note">${item.type === 1 ? 'The password can’t be shown or copied here yet.' : 'The details can’t be shown here yet.'} For now, open this item in your server’s web vault.</p>`,
+    );
   }
 
   return `<section class="${plateClass}" ${styleAttr}>

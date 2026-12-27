@@ -7,12 +7,13 @@
 .search .ib[hidden]{display:none!important}
 
 /* Site area inside the top plate */
-.site-body{min-height:44px;display:flex;flex-direction:column;justify-content:center}
-.site-loading{font-size:var(--t-sm);color:var(--plate-ink-2);padding:10px 2px}
-.site-none{font-size:var(--t-md);color:var(--plate-ink-2);padding:10px 2px}
+.site-body{min-height:40px;display:flex;flex-direction:column;justify-content:flex-start}
+.site-loading{font-size:var(--t-sm);color:var(--plate-ink-2);padding:1px 2px;animation:site-late 0s .25s both}
+@keyframes site-late{from{visibility:hidden}to{visibility:visible}}
+.site-none{font-size:var(--t-md);color:var(--plate-ink-2);padding:0 2px}
 
 /* Scroll cap when a site has more than 3 logins: keeps vault tabs and list visible below */
-.site-accts{display:flex;flex-direction:column;gap:2px;max-height:126px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:color-mix(in oklch,var(--plate-ink) 32%,transparent) transparent;overscroll-behavior:contain}
+.site-accts{display:flex;flex-direction:column;gap:2px;max-height:146px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:color-mix(in oklch,var(--plate-ink) 32%,transparent) transparent;overscroll-behavior:contain}
 .site-accts .acct{flex:none;height:40px;padding:0 12px!important;font-size:var(--t-md)!important}
 .site-accts .acct>.trunc{flex:1 1 auto;min-width:0}
 .site-accts .acct .sub{font-size:var(--t-xs);font-weight:400;opacity:.78;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -24,7 +25,7 @@
 .site-accts .acct.on .http-tag{background:color-mix(in oklch,var(--on-plate-ink) 16%,transparent)}
 
 /* Plain warning when https login matches an http page */
-.site-warn{display:flex;align-items:center;gap:7px;margin-top:8px;padding:6px 9px;border-radius:var(--r-sm);background:var(--warn-bg);color:var(--ink);font-size:var(--t-xs);line-height:1.35;font-weight:500}
+.site-warn{display:flex;align-items:center;gap:7px;margin-top:8px;padding:6px 9px;border-radius:var(--r-sm);background:var(--warn-bg);color:var(--ink);font-size:var(--t-sm);line-height:1.35;font-weight:500}
 .site-warn .i{color:var(--ink);flex:none}
 
 /* Inline status inside plate when core is stale or unavailable */
@@ -70,4 +71,18 @@
   .list-wrap{flex:none}
   .scroll.vscroll{overflow:visible}
   .letter-pin{display:none!important}
+}
+
+/* Focus rings sit inside their own box: scroll areas cut them off and neighbours crowd them */
+.site-accts .acct:focus-visible,.tabs button:focus-visible,.row>.open:focus-visible{outline-offset:-2px}
+.site-accts .acct.on:focus-visible{outline-color:var(--on-plate-ink);outline-offset:-4px}
+
+/* Chromium draws arrow buttons on standard scrollbars, so it gets its own. Firefox keeps the thin one. */
+@supports selector(::-webkit-scrollbar){
+  .scroll,.scroll.vscroll,.site-accts{scrollbar-width:auto;scrollbar-color:auto;--thumb:var(--line-strong)}
+  .site-accts{--thumb:color-mix(in oklch,var(--plate-ink) 55%,transparent)}
+  .scroll::-webkit-scrollbar,.site-accts::-webkit-scrollbar{width:10px}
+  .scroll::-webkit-scrollbar-button,.site-accts::-webkit-scrollbar-button{display:none}
+  .scroll::-webkit-scrollbar-track,.site-accts::-webkit-scrollbar-track{background:transparent}
+  .scroll::-webkit-scrollbar-thumb,.site-accts::-webkit-scrollbar-thumb{min-height:32px;border:3px solid transparent;border-radius:5px;background:var(--thumb) content-box}
 }

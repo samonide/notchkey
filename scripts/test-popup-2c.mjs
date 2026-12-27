@@ -1695,7 +1695,7 @@ async function runPopup2cSuite(browserName, servers) {
 
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride({ mode: 'failed' })`);
     await popup.evalJs(`(() => { const q = document.getElementById('q'); q.value = 'fail-test'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-    await waitFor(popup.evalJs, `/aren’t working right now/.test(document.getElementById('list')?.textContent || '')`, 'failed search message');
+    await waitFor(popup.evalJs, `/isn’t working right now/.test(document.getElementById('list')?.textContent || '')`, 'failed search message');
     assert(await popup.evalJs(`Boolean(document.querySelector('#list [data-act="retryCore"]'))`), `${browserName}: #9 search failed state missing Try again button`);
     await shot(popup, 'core-failed');
 

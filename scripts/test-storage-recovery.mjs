@@ -737,6 +737,11 @@ async function main() {
         await record(`chrome-damaged-restart-${label}-responsive-and-heals`, () => withBrowser(useTrace ? traceExtDir : extDir, async ({ session, popup }) => {
           await connectViaUi(popup, proxy.url, aResp);
           await triggerDamagedChrome(popup);
+          // Ensure nk-clean is actually gone so the next session truly enters healNow().
+          await popup.eval(`(async () => { const r = await navigator.storage.getDirectory(); await r.removeEntry('nk-clean').catch(() => {}); })()`);
+          const opfsBefore = await listOpfs(popup);
+          log(`${label} opfsBeforeRestart=${JSON.stringify(opfsBefore)}`);
+          expect(!opfsBefore.includes('nk-clean'), `${label} nk-clean still present before restart`);
           await restartSession(session);
           logT0 = Date.now();
           // Hold disk at freeBytes before opening popup / calling operations.

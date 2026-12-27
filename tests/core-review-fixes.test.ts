@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { createBackgroundController } from '../src/background/controller.js';
+import { ALARM_AUTOLOCK, createBackgroundController } from '../src/background/controller.js';
 import { CoreEngine } from '../src/core/engine.js';
 import {
   MATCH_BASE_DOMAIN,
@@ -11,7 +11,10 @@ import {
   MATCH_HOST,
   MATCH_STARTS_WITH,
   normalizeMatchType,
+  parsePageUrl,
   parseSavedUri,
+  SCHEME_HTTP,
+  SCHEME_HTTPS,
 } from '../src/core/url-parts.js';
 import type { CoreItemInput } from '../src/core/wire.js';
 import { bytesToBase64, utf8ToBytes } from '../src/crypto/bytes.js';
@@ -794,5 +797,445 @@ describe('Review fix #7: per-item URI cap (>65,535) and 32 MiB limit with 10,000
     } finally {
       engine.wipe();
     }
+  });
+});
+
+describe('Review-9 #1: lock race across all pause points and all lock paths', () => {
+  async function setupUnlockedController(opts?: {
+    onLocalGet?: (keys: string[]) => Promise<void> | void;
+    onLoadAssets?: () => Promise<void> | void;
+    networkFetch?: typeof fetch;
+  }) {
+    const { ext, localData, sessionData } = makeFakeExt();
+    const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x71) };
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey.rawKey);
+    const origLocalGet = ext.storage.local.get.bind(ext.storage.local);
+    ext.storage.local.get = async (keys?: string | string[] | Record<string, unknown> | null) => {
+      const list = !keys ? ['*'] : typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys);
+      if (opts?.onLocalGet) await opts.onLocalGet(list);
+      return origLocalGet(keys);
+    };
+
+    await ext.storage.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: 'https://vw.example.test',
+        email: 'u@example.test',
+        kdf: { kdf: 0, iterations: 600000 },
+        wrappedUserKey: '2.fake|fake|fake',
+        deviceId: 'dev-lock-race',
+        encryptedRefreshToken: null,
+      },
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: 1000,
+        ciphers: [
+          {
+            id: 'secret-login-1',
+            type: 1,
+            name: await enc('Bank Login'),
+            login: { username: await enc('bob'), uris: [{ uri: await enc('https://bank.example/login') }] },
+            deletedDate: null,
+          },
+        ],
+      },
+    });
+    await ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: 1,
+      accessToken: 'tok-1',
+      lockAt: Date.now() + 60_000,
+      stayDuration: '4h',
+      signInId: 'si-race-1',
+    });
+
+    const wasmBytes = fs.readFileSync(WASM_PATH);
+    const pslBytes = new Uint8Array(fs.readFileSync(PSL_BIN_PATH));
+    const controller = createBackgroundController(ext, opts?.networkFetch ?? fetch, {
+      coreAssetLoader: async () => {
+        if (opts?.onLoadAssets) await opts.onLoadAssets();
+        return { wasmBytes, pslBytes };
+      },
+    });
+    return { ext, localData, sessionData, controller };
+  }
+
+  type LockPath =
+    | 'lock-button'
+    | 'timer'
+    | 'late-refused-session'
+    | 'cancel-signin'
+    | 'sign-out'
+    | 'switch-account'
+    | 'reset';
+
+  async function triggerLockPath(
+    pathName: LockPath,
+    controller: ReturnType<typeof createBackgroundController>,
+    ext: WebExtApi,
+  ) {
+    switch (pathName) {
+      case 'lock-button':
+        await controller.handleMessage({ type: 'lock' });
+        break;
+      case 'timer':
+        await ext.storage.session.set({ lockAt: Date.now() - 1000 });
+        await controller.handleAlarm(ALARM_AUTOLOCK);
+        break;
+      case 'late-refused-session':
+        await controller.handleMessage({ type: 'sync' });
+        break;
+      case 'cancel-signin':
+        await controller.handleMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'si-race-1' });
+        break;
+      case 'sign-out':
+        await controller.handleMessage({ type: 'signOut' });
+        break;
+      case 'switch-account':
+        await controller.handleMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'si-race-1' });
+        break;
+      case 'reset':
+        await controller.handleMessage({ type: 'resetLocal' });
+        break;
+    }
+  }
+
+  const refusedFetch: typeof fetch = async () =>
+    new Response(JSON.stringify({ error: 'invalid_grant' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  it('blocks every lock path landing right after the queue step (between enqueueWrite and coreIndex.query)', async () => {
+    if (!requireWasmIfCi()) return;
+    const paths: LockPath[] = [
+      'lock-button',
+      'timer',
+      'late-refused-session',
+      'cancel-signin',
+      'sign-out',
+      'switch-account',
+      'reset',
+    ];
+    for (const p of paths) {
+      const { ext, controller } = await setupUnlockedController({ networkFetch: refusedFetch });
+      const origQuery = controller.coreIndex.query.bind(controller.coreIndex);
+      let fired = false;
+      controller.coreIndex.query = async (params) => {
+        if (!fired) {
+          fired = true;
+          await triggerLockPath(p, controller, ext);
+        }
+        return origQuery(params);
+      };
+
+      const res = await controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+      assert.equal(res.coreAvailable, false, `${p}: must not return coreAvailable=true after lock`);
+      assert.equal(res.reason, 'locked', `${p}: expected reason='locked', got ${res.reason}`);
+      assert.deepEqual(res.matches, [], `${p}: must return no matches`);
+      assert.equal(controller.coreIndex.hasActiveInstance(), false, `${p}: must leave no live index`);
+    }
+  });
+
+  it('blocks lock landing at every pause point: after key read, during loading, during decryption, before install', async () => {
+    if (!requireWasmIfCi()) return;
+
+    // 1. After key read (inside enqueueWrite, before snapshot is returned)
+    {
+      let fired = false;
+      let ctrlRef: ReturnType<typeof createBackgroundController> | null = null;
+      const { controller } = await setupUnlockedController({
+        onLocalGet: async () => {
+          if (!fired && ctrlRef) {
+            fired = true;
+            // Lock clears session outside the queue while enqueueWrite is mid-flight!
+            void ctrlRef.handleMessage({ type: 'lock' });
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        },
+      });
+      ctrlRef = controller;
+      const res = await controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+      assert.equal(res.coreAvailable, false, 'after-key-read: must not succeed');
+      assert.equal(res.reason, 'locked', `after-key-read: expected locked, got ${res.reason}`);
+      assert.deepEqual(res.matches, []);
+      assert.equal(controller.coreIndex.hasActiveInstance(), false);
+    }
+
+    // 2. During loading (inside coreAssetLoader)
+    {
+      let ctrlRef: ReturnType<typeof createBackgroundController> | null = null;
+      const { controller } = await setupUnlockedController({
+        onLoadAssets: async () => {
+          await ctrlRef!.handleMessage({ type: 'lock' });
+        },
+      });
+      ctrlRef = controller;
+      const res = await controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+      assert.equal(res.coreAvailable, false);
+      assert.equal(res.reason, 'locked');
+      assert.deepEqual(res.matches, []);
+      assert.equal(controller.coreIndex.hasActiveInstance(), false);
+    }
+
+    // 3. During decryption (inside crypto.subtle.decrypt)
+    {
+      const { controller } = await setupUnlockedController();
+      const origDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+      let fired = false;
+      crypto.subtle.decrypt = (async (...args: Parameters<typeof crypto.subtle.decrypt>) => {
+        if (!fired) {
+          fired = true;
+          await controller.handleMessage({ type: 'lock' });
+        }
+        return origDecrypt(...args);
+      }) as typeof crypto.subtle.decrypt;
+      try {
+        const res = await controller.handleCoreQuery({
+          type: 'queryCore',
+          pageUrl: 'https://bank.example/login',
+          pageOnly: true,
+        });
+        assert.equal(fired, true, 'during-decryption: decrypt hook must have fired');
+        assert.equal(res.coreAvailable, false);
+        assert.equal(res.reason, 'locked');
+        assert.deepEqual(res.matches, []);
+        assert.equal(controller.coreIndex.hasActiveInstance(), false);
+      } finally {
+        crypto.subtle.decrypt = origDecrypt;
+      }
+    }
+
+    // 4. Before install (inside WebAssembly.instantiate, right before buildIndex & install)
+    {
+      const { controller } = await setupUnlockedController();
+      const origInstantiate = WebAssembly.instantiate.bind(WebAssembly);
+      let fired = false;
+      (WebAssembly as unknown as { instantiate: typeof WebAssembly.instantiate }).instantiate = (async (
+        ...args: unknown[]
+      ) => {
+        const result = await (origInstantiate as (...a: unknown[]) => Promise<unknown>)(...args);
+        if (!fired) {
+          fired = true;
+          await controller.handleMessage({ type: 'lock' });
+        }
+        return result;
+      }) as typeof WebAssembly.instantiate;
+      try {
+        const res = await controller.handleCoreQuery({
+          type: 'queryCore',
+          pageUrl: 'https://bank.example/login',
+          pageOnly: true,
+        });
+        assert.equal(fired, true, 'before-install: instantiate hook must have fired');
+        assert.equal(res.coreAvailable, false);
+        assert.equal(res.reason, 'locked');
+        assert.deepEqual(res.matches, []);
+        assert.equal(controller.coreIndex.hasActiveInstance(), false);
+      } finally {
+        (WebAssembly as unknown as { instantiate: typeof WebAssembly.instantiate }).instantiate = origInstantiate;
+      }
+    }
+  });
+});
+
+describe('Review-9 #2: WASM trap reports reason failed (not locked), including with a second query', () => {
+  it('drops instance without bumping lockWipeGen so trap returns failed', async () => {
+    if (!requireWasmIfCi()) return;
+    const { ext } = makeFakeExt();
+    const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x72) };
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey.rawKey);
+
+    await ext.storage.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: 'https://vw.example.test',
+        email: 'u@example.test',
+        kdf: { kdf: 0, iterations: 600000 },
+        wrappedUserKey: '2.fake|fake|fake',
+        deviceId: 'dev-trap',
+        encryptedRefreshToken: null,
+      },
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: 1000,
+        ciphers: [
+          {
+            id: 'trap-item-1',
+            type: 1,
+            name: await enc('Trap Item'),
+            login: { username: await enc('u'), uris: [{ uri: await enc('https://trap.example/') }] },
+            deletedDate: null,
+          },
+        ],
+      },
+    });
+    await ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: 1,
+      lockAt: Date.now() + 60_000,
+      stayDuration: '4h',
+    });
+
+    const wasmBytes = fs.readFileSync(WASM_PATH);
+    const pslBytes = new Uint8Array(fs.readFileSync(PSL_BIN_PATH));
+    const controller = createBackgroundController(ext, fetch, {
+      coreAssetLoader: async () => ({ wasmBytes, pslBytes }),
+    });
+
+    // Warm up the index
+    const warm = await controller.handleCoreQuery({ type: 'queryCore', query: 'trap' });
+    assert.equal(warm.coreAvailable, true);
+    const eng = controller.coreIndex.getEngineForTest() as unknown as {
+      exports: { nk_query: (...a: unknown[]) => number };
+    };
+    assert.ok(eng && eng.exports);
+
+    // Force a real WASM trap inside eng.query()
+    eng.exports.nk_query = () => {
+      throw new WebAssembly.RuntimeError('unreachable');
+    };
+
+    const [r1, r2] = await Promise.all([
+      controller.handleCoreQuery({ type: 'queryCore', query: 'trap' }),
+      controller.handleCoreQuery({ type: 'queryCore', pageUrl: 'https://trap.example/', pageOnly: true }),
+    ]);
+
+    assert.equal(r1.coreAvailable, false);
+    assert.equal(r1.reason, 'failed', `Expected trap to report reason='failed', got ${r1.reason}`);
+    assert.deepEqual(r1.matches, []);
+    // Second query must never see 'locked' either (either 'failed' on the same trapped instance or rebuilt 'coreAvailable: true')
+    assert.notEqual(r2.reason, 'locked', `Second concurrent query must not be misreported as locked`);
+  });
+});
+
+describe('Review-9 #4: memory stays flat over 2,000 queries on 10,000 items', () => {
+  it('runs 2,000 searches on 10,000 items without growing WASM memory or trapping', async () => {
+    if (!requireWasmIfCi()) return;
+    const engine = await CoreEngine.create(
+      fs.readFileSync(WASM_PATH),
+      new Uint8Array(fs.readFileSync(PSL_BIN_PATH)),
+    );
+    try {
+      const items: CoreItemInput[] = Array.from({ length: 10_000 }, (_, i) => ({
+        numericId: i,
+        name: `Service ${i} Account`,
+        username: `user${i}@example.test`,
+        noSiteMatch: false,
+        uris: [{ parsed: parseSavedUri(`https://svc${i % 200}.example/login`), matchType: MATCH_BASE_DOMAIN }],
+      }));
+      assert.equal(engine.buildIndex(items), true);
+
+      const queries = ['service', 'account', 'user1', 'service 500', 'svc42'];
+      // Warmup
+      for (let i = 0; i < 20; i++) {
+        const r = engine.query('https://svc42.example/login', queries[i % queries.length]!, {
+          pageFirst: true,
+          limit: 50,
+        });
+        assert.ok(r && r.totalMatched > 0);
+      }
+
+      const memBefore = engine.getMemoryBufferForTest()!.byteLength;
+      for (let i = 0; i < 2000; i++) {
+        const r = engine.query('https://svc42.example/login', queries[i % queries.length]!, {
+          pageFirst: true,
+          limit: 50,
+        });
+        assert.ok(r !== null, `Query ${i} failed or trapped`);
+        assert.equal(engine.isAlive(), true, `Engine trapped on query ${i}`);
+      }
+      const memAfter = engine.getMemoryBufferForTest()!.byteLength;
+      assert.equal(
+        memAfter,
+        memBefore,
+        `WASM linear memory grew across 2,000 queries: ${memBefore} -> ${memAfter} bytes`,
+      );
+    } finally {
+      engine.wipe();
+    }
+  });
+});
+
+describe('Review-9 #5: direct unit tests for parsePageUrl and parseSavedUri', () => {
+  it('returns exact expected parts for tricky URLs without relying on the reference', () => {
+    // user:1234@evil.test
+    assert.equal(parsePageUrl('user:1234@evil.test'), null);
+    assert.equal(parseSavedUri('user:1234@evil.test'), null);
+    assert.deepEqual(parsePageUrl('https://user:1234@evil.test/login?a=1#h'), {
+      scheme: SCHEME_HTTPS,
+      host: 'evil.test',
+      port: 0,
+      pathQuery: '/login?a=1',
+      hash: '#h',
+    });
+    assert.deepEqual(parseSavedUri('https://user:1234@evil.test/login?a=1#h'), {
+      scheme: SCHEME_HTTPS,
+      host: 'evil.test',
+      port: 0,
+      pathQuery: '/login?a=1',
+      hash: '#h',
+    });
+
+    // http:evil.test
+    assert.deepEqual(parsePageUrl('http:evil.test'), {
+      scheme: SCHEME_HTTP,
+      host: 'evil.test',
+      port: 0,
+      pathQuery: '/',
+      hash: '',
+    });
+    assert.equal(parseSavedUri('http:evil.test'), null);
+
+    // //evil.test
+    assert.equal(parsePageUrl('//evil.test'), null);
+    assert.equal(parseSavedUri('//evil.test'), null);
+
+    // IPv6 with port
+    assert.deepEqual(parsePageUrl('http://[::1]:8080/path?q=1#frag'), {
+      scheme: SCHEME_HTTP,
+      host: '[::1]',
+      port: 8080,
+      pathQuery: '/path?q=1',
+      hash: '#frag',
+    });
+    assert.deepEqual(parsePageUrl('https://[2001:db8::1]:443/'), {
+      scheme: SCHEME_HTTPS,
+      host: '[2001:db8::1]',
+      port: 0,
+      pathQuery: '/',
+      hash: '',
+    });
+    assert.deepEqual(parseSavedUri('[::1]:8080/login'), {
+      scheme: SCHEME_HTTPS,
+      host: '[::1]',
+      port: 8080,
+      pathQuery: '/login',
+      hash: '',
+    });
+
+    // Mixed-case IDN with trailing dot
+    assert.deepEqual(parsePageUrl('https://Bücher.EXAMPLE.de./Path?X=1'), {
+      scheme: SCHEME_HTTPS,
+      host: 'xn--bcher-kva.example.de.',
+      port: 0,
+      pathQuery: '/Path?X=1',
+      hash: '',
+    });
+    assert.deepEqual(parseSavedUri('Bücher.EXAMPLE.de./Path?X=1'), {
+      scheme: SCHEME_HTTPS,
+      host: 'xn--bcher-kva.example.de.',
+      port: 0,
+      pathQuery: '/Path?X=1',
+      hash: '',
+    });
   });
 });

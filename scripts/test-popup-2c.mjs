@@ -426,7 +426,9 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
   });
 
   api.runtime.sendMessage = async (msg) => {
+    const t = msg && typeof msg === 'object' ? msg.type : 'unknown';
     if (msg && msg.type === 'queryCore' && coreOverride) {
+      pushLog('send:' + t + ':' + coreOverride.mode);
       if (coreOverride.mode === 'hang') {
         await new Promise((r) => coreWaiters.push(r));
         return origSend(msg);
@@ -449,7 +451,13 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
         throw new Error('Receiving end does not exist.');
       }
     }
-    return origSend(msg);
+    const res = await origSend(msg);
+    if (t === 'queryCore') {
+      pushLog('res:qC:' + (res?.coreAvailable ? 'ok:' + (res?.matches?.length ?? 0) : 'na:' + (res?.reason ?? 'none')));
+    } else {
+      pushLog('res:' + t + ':' + (res?.state?.screen ?? (res?.ok ? 'ok' : 'err')));
+    }
+    return res;
   };
 })();
 `;

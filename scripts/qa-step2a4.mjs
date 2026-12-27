@@ -389,6 +389,25 @@ async function growVaultTo12Mb(page) {
 }
 
 
+
+function replaceExtInPlace(extDir, srcDir, { opfsMode = null } = {}) {
+  for (const name of fs.readdirSync(extDir)) {
+    fs.rmSync(path.join(extDir, name), { recursive: true, force: true });
+  }
+  fs.cpSync(srcDir, extDir, { recursive: true });
+  const mPath = path.join(extDir, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  m.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+  if (opfsMode === 'refuse') {
+    const bg = path.join(extDir, 'background.js');
+    fs.writeFileSync(bg, `if (globalThis.navigator?.storage) { Object.defineProperty(globalThis.navigator.storage, 'getDirectory', { configurable: true, value: () => Promise.reject(new DOMException('Injected OPFS refusal', 'SecurityError')) }); }\n` + fs.readFileSync(bg, 'utf8'));
+  } else if (opfsMode === 'hang') {
+    const bg = path.join(extDir, 'background.js');
+    fs.writeFileSync(bg, `if (globalThis.navigator?.storage) { Object.defineProperty(globalThis.navigator.storage, 'getDirectory', { configurable: true, value: () => new Promise(() => {}) }); }\n` + fs.readFileSync(bg, 'utf8'));
+  }
+}
+
 async function triggerNotchkeySeenDamage(page, acct) {
   await fillUntilRefused(page);
   const res = await page.eval(`(async () => {
@@ -779,17 +798,16 @@ async function run() {
       for (const mode of ['refuse', 'hang']) {
         const acct = await mkAcct(`opfs_${mode}`);
         await check(`item5-opfs-existing-${mode}`, async () => {
-          const cleanExt = makeExtCopy(distDir);
-          const faultExt = makeExtCopy(distDir, { opfsMode: mode });
+          const extDir = makeExtCopy(distDir);
           const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-2a4-opfs-${mode}-`));
           let s = null;
           try {
-            s = (await launchBrowserSession('chrome', { extDir: cleanExt, profileDir, headless: true })).session;
+            s = (await launchBrowserSession('chrome', { extDir, profileDir, headless: true })).session;
             let p = await s.openPopup();
             await connectViaUi(p, proxy.url, acct);
             await stopClean(s);
 
-            s.extDir = faultExt;
+            replaceExtInPlace(extDir, distDir, { opfsMode: mode });
             await s.launch();
             p = await s.openPopup();
             await p.wait(`Boolean(document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
@@ -812,8 +830,7 @@ async function run() {
           } finally {
             try { if (s) await s.stop(); } catch {}
             fs.rmSync(profileDir, { recursive: true, force: true });
-            fs.rmSync(cleanExt, { recursive: true, force: true });
-            fs.rmSync(faultExt, { recursive: true, force: true });
+            fs.rmSync(extDir, { recursive: true, force: true });
           }
         });
 
@@ -830,12 +847,11 @@ async function run() {
       const acctA = await mkAcct('i6_a');
       const acctB = await mkAcct('i6_b');
       await check('item6-unfinished-signout-then-account-b', async () => {
-        const extCopyRefuse = makeExtCopy(distDir, { opfsMode: 'refuse-backup-remove' });
-        const extCopyClean = makeExtCopy(distDir);
+        const extDir = makeExtCopy(distDir, { opfsMode: 'refuse-backup-remove' });
         const profileDir = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), 'nk-2a4-i6-'));
         let s = null;
         try {
-          s = (await launchBrowserSession('chrome', { extDir: extCopyRefuse, profileDir, headless: true })).session;
+          s = (await launchBrowserSession('chrome', { extDir, profileDir, headless: true })).session;
           let p = await s.openPopup();
           await connectViaUi(p, proxy.url, acctA);
           // Plant a backup file so refuse-backup-remove forces unfinished sign-out
@@ -851,7 +867,7 @@ async function run() {
           await stopClean(s);
 
           // Restart with clean OPFS so user can finish sign-out
-          s.extDir = extCopyClean;
+          replaceExtInPlace(extDir, distDir);
           await s.launch();
           p = await s.openPopup();
           await p.waitForSelector('#sf', 15000);
@@ -871,8 +887,7 @@ async function run() {
         } finally {
           try { if (s) await s.stop(); } catch {}
           fs.rmSync(profileDir, { recursive: true, force: true });
-          fs.rmSync(extCopyRefuse, { recursive: true, force: true });
-          fs.rmSync(extCopyClean, { recursive: true, force: true });
+          fs.rmSync(extDir, { recursive: true, force: true });
         }
       });
 
@@ -927,12 +942,11 @@ async function run() {
       for (const kind of ['healthy', 'damaged']) {
         const acct = await mkAcct(`upg_${kind}`);
         await check(`item7-upgrade-${kind}`, async () => {
-          const baseExt = makeExtCopy(BASE_DIST);
-          const pr12Ext = makeExtCopy(distDir);
+          const extDir = makeExtCopy(BASE_DIST);
           const profileDir = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-2a4-upg-${kind}-`));
           let s = null;
           try {
-            s = (await launchBrowserSession('chrome', { extDir: baseExt, profileDir, headless: true })).session;
+            s = (await launchBrowserSession('chrome', { extDir, profileDir, headless: true })).session;
             let p = await s.openPopup();
             await connectViaUi(p, proxy.url, acct);
             if (kind === 'damaged') {
@@ -944,7 +958,7 @@ async function run() {
             await stopClean(s);
 
             // Upgrade in place to PR 12 dist on exact same profile
-            s.extDir = pr12Ext;
+            replaceExtInPlace(extDir, distDir);
             await s.launch();
             p = await s.openPopup();
             await p.waitForSelector('#uf', 15000);
@@ -961,8 +975,7 @@ async function run() {
             freeSmallDisk();
             try { if (s) await s.stop(); } catch {}
             fs.rmSync(profileDir, { recursive: true, force: true });
-            fs.rmSync(baseExt, { recursive: true, force: true });
-            fs.rmSync(pr12Ext, { recursive: true, force: true });
+            fs.rmSync(extDir, { recursive: true, force: true });
           }
         });
       }
@@ -979,12 +992,14 @@ async function run() {
         await connectViaUi(popup, proxy.url, acct);
         const unlocks = [], locks = [], syncs = [];
         for (let i = 0; i < 5; i++) {
+          await popup.waitForSelector('.foot [data-act=lock]', 15000);
           const tL = Date.now();
           await lockViaUi(popup);
           locks.push(Date.now() - tL);
           const tU = Date.now();
           await submitUnlock(popup, acct.password);
           await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 50);
+          await popup.waitForSelector('.foot [data-act=sync]', 15000);
           unlocks.push(Date.now() - tU);
           const tS = Date.now();
           await popup.click('.foot [data-act=sync]');

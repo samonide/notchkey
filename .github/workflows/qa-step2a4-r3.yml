@@ -1,0 +1,63 @@
+name: qa step2a4 r3
+
+on:
+  push:
+    branches: [spike/qa-step2a4]
+    paths:
+      - .github/workflows/qa-step2a4-r3.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-step2a4-r3-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qa2a4-r3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [upgrade, perf, opfs-and-unfinished]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 91085c95ce2b36b28487d54d8efa3b9042c00f08
+          path: base-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci && npm run build && (cd base-src && npm ci && npm run build)
+      - name: Start throwaway Vaultwarden 1.38.0
+        run: |
+          docker run -d --name vw-qa -p 18080:80 -v vw-qa-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 -e SIGNUPS_ALLOWED=true -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18080/alive >/dev/null && exit 0; sleep 1; done; exit 1
+      - name: Mount 300 MB tmpfs
+        run: sudo mkdir -p /mnt/small && sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run qa-step2a4 r3 (${{ matrix.group }})
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+          SMALL_DISK: /mnt/small
+          BASE_DIST: ${{ github.workspace }}/base-src/dist/chrome
+          QA_LABEL: '5253dd9-r3'
+        run: node scripts/qa-step2a4.mjs --browser chrome --group ${{ matrix.group }} --report qa-evidence/2a4-r3-${{ matrix.group }}.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: qa-2a4-r3-${{ matrix.group }}
+          path: qa-evidence/
+          retention-days: 7
+      - if: always()
+        run: docker rm -fv vw-qa || true; docker volume rm -f vw-qa-data || true

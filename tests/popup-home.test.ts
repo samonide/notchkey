@@ -444,7 +444,7 @@ describe('race guards, search loading, sync view, and retry helpers', () => {
     assert.equal(shouldShowRetryButton('ready'), false);
   });
 
-  it('P2-1: handleCoreLocked visit guard preserves a fresh unlock but never leaves items on screen when locked', () => {
+  it('handleCoreLocked visit guard preserves a fresh unlock but never leaves items on screen when locked', () => {
     // Fresh unlock completed while getState was in flight -> do not clobber unlocked screen
     assert.deepEqual(
       resolveCoreLockedAction({ visitChanged: true, currentView: 'unlocked', stateScreen: 'unlocked' }),

@@ -1115,7 +1115,7 @@ async function runSuite(browser, mock) {
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("rmp"))'), `${bname} reprompt opened under password`);
   await shotBothThemes(popup, `${bname}-detail-reprompt`);
 
-  // Wrong password -> P2-1: clears #rmp, keeps focus on #rmp and shows error
+  // Wrong password clears #rmp, keeps focus on #rmp, and shows error
   await popup.evalJs(`(() => {
     document.getElementById('rmp').value = 'wrong-master';
     document.getElementById('rf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -1130,12 +1130,12 @@ async function runSuite(browser, mock) {
   })`);
   assert(
     wrongRmpCheck.val === '' && wrongRmpCheck.activeId === 'rmp',
-    `${bname} P2-1 failed: #rmp must clear and keep focus after wrong password (${JSON.stringify(wrongRmpCheck)})`,
+    `${bname}: #rmp must clear and keep focus after wrong password (${JSON.stringify(wrongRmpCheck)})`,
   );
   await shotBothThemes(popup, `${bname}-detail-reprompt-wrong`);
   await sleep(1100);
 
-  // P2-1: typed text survives "notchkey didn’t answer" error on verifyReprompt
+  // Typed text survives "notchkey didn’t answer" error on verifyReprompt
   await popup.evalJs(`(() => {
     const api = globalThis.browser || globalThis.chrome;
     const orig = api.runtime.sendMessage.bind(api.runtime);
@@ -1157,7 +1157,7 @@ async function runSuite(browser, mock) {
   })`);
   assert(
     keepOnFail.val === 'keep-on-timeout' && keepOnFail.activeId === 'rmp',
-    `${bname} P2-1 failed: typed text must survive no-answer error (${JSON.stringify(keepOnFail)})`,
+    `${bname}: typed text must survive no-answer error (${JSON.stringify(keepOnFail)})`,
   );
   await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origVerifyFail; })()');
 

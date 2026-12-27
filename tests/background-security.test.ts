@@ -1818,7 +1818,7 @@ describe('Dead saved session on unlock', () => {
   });
 });
 
-describe('Local reset (P1-3) and sign-out during refresh (P3)', () => {
+describe('Local reset and sign-out during refresh', () => {
   it('resetLocal cancels a running sign-in so it cannot write the account back', async () => {
     const fx = await makeFixture();
     const mock = createMockExt();
@@ -2057,7 +2057,7 @@ describe('Local reset (P1-3) and sign-out during refresh (P3)', () => {
     assert.equal(fresh.state?.screen, 'syncing');
   });
 
-  it('a failed resetLocal counts as an unfinished sign-out and blocks unlock until removed (P2-3)', async () => {
+  it('a failed resetLocal counts as an unfinished sign-out and blocks unlock until removed', async () => {
     const fx = await makeFixture();
     const mock = createMockExt();
     const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
@@ -2304,7 +2304,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     assert.equal(mock.sessionData.has('userKeyB64'), false);
   });
 
-  it('review-6 P1-1, P1-3, P2-1, P2-2: disabled error text, disabled survives manual lock/timeout/restart/full-disk, strict matcher, and late session_ended strips token', async () => {
+  it('disabled error text, disabled survives manual lock/timeout/restart/full-disk, strict matcher, and late session_ended strips token', async () => {
     const fx = await makeFixture();
     const mock = createMockExt();
     let live = true;
@@ -2357,7 +2357,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     await ctrl.handleMessage({ type: 'lock' });
     live = false;
 
-    // P2-1: "Password login is disabled" must NOT be classified as AccountDisabledError
+    // "Password login is disabled" must NOT be classified as AccountDisabledError
     mode = 'pw-login-disabled';
     const pwDisabledRes = await ctrl.handleMessage({
       type: 'unlock',
@@ -2367,7 +2367,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     assert.equal(pwDisabledRes.ok, true, 'Password login is disabled must not lock out via AccountDisabledError');
     await ctrl.handleMessage({ type: 'lock' });
 
-    // P1-1: AccountDisabledError on refresh must have non-empty default message and return state
+    // AccountDisabledError on refresh must have non-empty default message and return state
     mode = 'user-disabled';
     const disRes = await ctrl.handleMessage({
       type: 'unlock',
@@ -2380,7 +2380,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
       assert.equal(disRes.state?.lockReason?.kind, 'disabled', 'must return updated state');
     }
 
-    // P1-3: manual lock (e.g. from second tab) and restart must NOT overwrite disabled
+    // manual lock (e.g. from second tab) and restart must NOT overwrite disabled
     await ctrl.handleMessage({ type: 'lock' });
     assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.lockReason?.kind, 'disabled');
     mock.sessionData.clear();
@@ -2396,7 +2396,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     assert.equal(reEnabled.ok, true);
     await ctrl.handleMessage({ type: 'lock' });
 
-    // P2-2: late session_ended strips encryptedRefreshToken
+    // late session_ended strips encryptedRefreshToken
     live = false;
     mode = 'ended';
     gate = new Promise<void>((r) => {

@@ -706,7 +706,7 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
     if (!deniedField.ok) assert.equal(deniedField.reason, 'view_password_denied');
     assert.equal(JSON.stringify(deniedField).includes('Hidden-Shared-Pin'), false);
 
-    // P1-2: viewPassword: false still allows live 2FA codes because the key never leaves the background.
+    // viewPassword: false still allows live 2FA codes because the key never leaves the background.
     const allowedTotp = (await env.controller.handleItemMessage({
       type: 'getItemTotp',
       itemId: 'shared-hidden',

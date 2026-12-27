@@ -810,8 +810,8 @@ describe('Review-9 #1: lock race across all pause points and all lock paths', ()
     const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x71) };
     const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey.rawKey);
     const origLocalGet = ext.storage.local.get.bind(ext.storage.local);
-    ext.storage.local.get = async (keys?: string | string[] | Record<string, unknown> | null) => {
-      const list = !keys ? ['*'] : typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys);
+    ext.storage.local.get = async (keys?: string | string[] | null) => {
+      const list = !keys ? ['*'] : typeof keys === 'string' ? [keys] : keys;
       if (opts?.onLocalGet) await opts.onLocalGet(list);
       return origLocalGet(keys);
     };

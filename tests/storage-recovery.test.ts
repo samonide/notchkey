@@ -2299,4 +2299,124 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       });
     }
   });
+
+  it('expired time with stuck session key fails getState and sync honestly, and lock does not trust stale preCleared', async () => {
+    const fx = await makeFixture();
+
+    // 1. Expired time with stuck session key: getState and sync must report ok: false (never screen: locked), and alarm sends no stateChanged.
+    {
+      let block = false;
+      let changedMsgs = 0;
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { if (block) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (block) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (block && ('userKeyB64' in items || 'userKeyVersion' in items)) throw new Error('set boom');
+          },
+        },
+      });
+      mock.api.runtime.sendMessage = async (msg: unknown) => {
+        if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+          changedMsgs++;
+        }
+        return undefined as never;
+      };
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        mock.sessionData.set('lockAt', Date.now() - 1000);
+        block = true;
+
+        const st = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(st.ok, false, 'expired getState with stuck key must return ok: false');
+        if (!st.ok) {
+          assert.match(st.error, /close the browser/i);
+          assert.notEqual(st.state?.screen, 'locked');
+          assert.equal((st.state?.items ?? []).length, 0);
+        }
+
+        const sr = await ctrl.handleMessage({ type: 'sync' });
+        assert.equal(sr.ok, false, 'expired sync with stuck key must return ok: false');
+        if (!sr.ok) {
+          assert.match(sr.error, /close the browser/i);
+          assert.notEqual(sr.state?.screen, 'locked');
+          assert.equal((sr.state?.items ?? []).length, 0);
+        }
+
+        changedMsgs = 0;
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(changedMsgs, 0, 'expired alarm with stuck key must not send stateChanged');
+      });
+    }
+
+    // 2. Key written back between lock pre-clear and queued lockWithReasonInQueue must NOT trust stale preCleared.
+    {
+      let holdNextTheme = false;
+      let releaseHold!: () => void;
+      let holdActive!: () => void;
+      const holdP = new Promise<void>((r) => { releaseHold = r; });
+      const holdStarted = new Promise<void>((r) => { holdActive = r; });
+      let block = false;
+
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalSet: async (items) => {
+            if (holdNextTheme && LOCAL_PREFS in items) {
+              holdNextTheme = false;
+              holdActive();
+              await holdP;
+            }
+          },
+          onSessionClear: () => { if (block) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (block) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (block && ('userKeyB64' in items || 'userKeyVersion' in items)) throw new Error('set boom');
+          },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        const savedKey = mock.sessionData.get('userKeyB64');
+        const savedVer = mock.sessionData.get('userKeyVersion');
+
+        holdNextTheme = true;
+        const themeP = ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+        await holdStarted;
+
+        // lock's pre-clear succeeds while themeP holds the queue.
+        const lockP = ctrl.handleMessage({ type: 'lock' });
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(mock.sessionData.has('userKeyB64'), false, 'pre-clear should have cleared key initially');
+
+        // Another queued task writes the key back and session clear now fails.
+        mock.sessionData.set('userKeyB64', savedKey);
+        mock.sessionData.set('userKeyVersion', savedVer);
+        block = true;
+        releaseHold();
+
+        const [, lockRes] = await Promise.all([themeP, lockP]);
+        assert.equal(lockRes.ok, false, 'lock must not trust stale preCleared when queued clear fails');
+        if (!lockRes.ok) {
+          assert.match(lockRes.error, /close the browser/i);
+          assert.notEqual(lockRes.state?.screen, 'locked');
+        }
+      });
+    }
+  });
 });

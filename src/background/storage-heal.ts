@@ -238,9 +238,14 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
   let damaged = false;
   let damagedThisSession = false;
   let opfsDisabledThisSession = false;
-  let opfsWriteFailedThisSession = false;
+  let opfsWriteCooldownUntil = 0;
   let backupChecked = false;
   let healthChecked = false;
+  const OPFS_WRITE_RETRY_COOLDOWN_MS = 1000;
+  const inWriteCooldown = () => Date.now() < opfsWriteCooldownUntil;
+  const tripWriteCooldown = () => {
+    opfsWriteCooldownUntil = Date.now() + OPFS_WRITE_RETRY_COOLDOWN_MS;
+  };
 
   if (!enabled) {
     return {
@@ -292,7 +297,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
 
   async function markClean(gen: number): Promise<void> {
     damaged = false;
-    if (opfsDisabledThisSession || opfsWriteFailedThisSession) return;
+    if (opfsDisabledThisSession || inWriteCooldown()) return;
     try {
       const root = await getRoot();
       await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
@@ -302,14 +307,14 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
         tripTimeout();
         damaged = true;
       } else {
-        opfsWriteFailedThisSession = true;
+        tripWriteCooldown();
       }
       // Non-fatal; missing nk-clean simply triggers a safe heal on a later restart.
     }
   }
 
   async function recordGen(gen: number): Promise<void> {
-    if (opfsDisabledThisSession || opfsWriteFailedThisSession) return;
+    if (opfsDisabledThisSession || inWriteCooldown()) return;
     try {
       const root = await getRoot();
       await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
@@ -326,7 +331,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       if (err instanceof OpfsTimeoutError) {
         tripTimeout();
       } else {
-        opfsWriteFailedThisSession = true;
+        tripWriteCooldown();
       }
       // Non-fatal.
     }
@@ -509,9 +514,11 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     deviceId: string | null;
   }): Promise<boolean> {
     if (!damaged) return true;
-    // Once Chrome refuses a storage.local write, fails an OPFS write, or times out in this session,
-    // skip creating an OPFS backup until restart so nothing hangs or hammers a 0-byte disk.
-    if (damagedThisSession || opfsDisabledThisSession || opfsWriteFailedThisSession) return false;
+    // Once Chrome refuses a storage.local write or times out in this session, skip OPFS backup
+    // until restart. After a non-timeout write failure (such as QuotaExceededError), pause
+    // briefly so back-to-back calls inside one unlock/sync never hammer a full disk, while a
+    // later user action can still heal once space is freed.
+    if (damagedThisSession || opfsDisabledThisSession || inWriteCooldown()) return false;
 
     let root: FileSystemDirectoryHandle;
     try {
@@ -601,8 +608,8 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       if (err instanceof OpfsTimeoutError) {
         tripTimeout();
       } else {
-        // Stop retrying OPFS writes for this session so unlock/sync/lock never hammer a full disk.
-        opfsWriteFailedThisSession = true;
+        // Pause OPFS backup retries briefly so unlock/sync/lock never hammer a full disk.
+        tripWriteCooldown();
         // No room for backup (or OPFS write failed): never clear storage.local.
         await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
       }

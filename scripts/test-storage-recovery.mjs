@@ -612,6 +612,8 @@ async function main() {
         const refused = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
         freeSmallDisk();
         expect(refused?.ok === false, 'expected write refused when disk too small for 12 MB backup');
+        // Wait past the 1 s OPFS write-failure cooldown, simulating the user freeing space and retrying.
+        await sleep(1100);
         // Free space -> heal succeeds -> 5/5 restarts survive!
         const t0 = Date.now();
         const healed = await p.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
@@ -706,31 +708,6 @@ async function main() {
       })();`;
       const traceExtDir = makeExtCopy(distDir, traceBgPrepend);
       try {
-      // Isolated probe: on a damaged 0 B Chrome restart, test each popup/SW storage API separately.
-      const aProbe = await mkAcct('probe0b');
-      await record('chrome-0b-culprit-probe', () => withBrowser(extDir, async ({ session, popup }) => {
-        await connectViaUi(popup, proxy.url, aProbe);
-        await triggerDamagedChrome(popup);
-        await restartSession(session);
-        leaveFreeBytes(0);
-        keepFullTimer ??= setInterval(topUpSmallDisk, 10);
-        const p = await session.openFreshPopup();
-        const probe = async (name, expr) => {
-          const t0 = Date.now();
-          const res = await Promise.race([p.eval(expr), sleep(5000).then(() => 'TIMEOUT')]);
-          log(`PROBE ${name}: ${Date.now() - t0}ms -> ${JSON.stringify(res)}`);
-          return res;
-        };
-        await probe('popup.session.set', `chrome.storage.session.set({ p: 1 }).then(() => 'OK', (e) => 'ERR:' + e?.message)`);
-        await probe('popup.local.get', `chrome.storage.local.get(['stateEpoch']).then(() => 'OK', (e) => 'ERR:' + e?.message)`);
-        await probe('popup.local.set', `chrome.storage.local.set({ p: 'x'.repeat(8192) }).then(() => 'OK', (e) => 'ERR:' + e?.message)`);
-        await probe('popup.opfs.getDir', `navigator.storage.getDirectory().then(() => 'OK', (e) => 'ERR:' + e?.name)`);
-        await probe('popup.opfs.getFileHandle', `navigator.storage.getDirectory().then(r => r.getFileHandle('p.tmp', { create: true })).then(() => 'OK', (e) => 'ERR:' + e?.name)`);
-        await probe('popup.opfs.createWritable', `navigator.storage.getDirectory().then(r => r.getFileHandle('p.tmp', { create: true })).then(fh => fh.createWritable()).then(w => w.abort().then(() => 'OK'), (e) => 'ERR:' + e?.name)`);
-        await probe('popup.opfs.write', `(async () => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('p2.tmp', { create: true }); const w = await fh.createWritable(); await w.write('x'.repeat(8192)); await w.close(); return 'OK'; })().catch(e => 'ERR:' + e?.name)`);
-        freeSmallDisk();
-        return { done: true };
-      }), 120000);
       for (const [freeBytes, useTrace, pinZero] of [[0, true, true], [16 * 1024, true, false]]) {
         const label = `${freeBytes === 0 ? '0b' : '16kb'}${useTrace ? '-trace' : '-plain'}`;
         const aResp = await mkAcct(`resp${freeBytes === 0 ? '0' : '16'}${useTrace ? 't' : 'p'}`);

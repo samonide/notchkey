@@ -71,7 +71,7 @@ export class CoreEngine {
   private constructor(exports: CoreExports, pslBytes: Uint8Array) {
     this.exports = exports;
     const ptr = this.allocAndCopy(pslBytes);
-    const rc = exports.nk_psl_validate(ptr, pslBytes.length);
+    const rc = exports.nk_psl_validate(ptr, pslBytes.length) >>> 0;
     if (rc !== 0) {
       this.wipe();
       throw new Error(`Invalid PSL table (code ${rc})`);
@@ -87,7 +87,7 @@ export class CoreEngine {
     }
     const instance = await WebAssembly.instantiate(compiled, {});
     const exports = instance.exports as unknown as CoreExports;
-    if (typeof exports.nk_version !== 'function' || exports.nk_version() !== 1) {
+    if (typeof exports.nk_version !== 'function' || (exports.nk_version() >>> 0) !== 1) {
       throw new Error('Unexpected WASM core version');
     }
     return new CoreEngine(exports, pslBytes);
@@ -110,7 +110,7 @@ export class CoreEngine {
   private alloc(size: number): number {
     if (!this.exports) throw new Error('CoreEngine is closed');
     const allocSize = Math.max(1, size);
-    const ptr = this.exports.blood_alloc(allocSize, 4);
+    const ptr = this.exports.blood_alloc(allocSize, 4) >>> 0;
     if (ptr === 0) throw new Error(`WASM blood_alloc(${allocSize}, 4) returned null`);
     return ptr;
   }
@@ -143,12 +143,13 @@ export class CoreEngine {
     let hostPtr = 0;
     try {
       hostPtr = this.allocAndCopy(hostBytes);
-      const start = this.exports.nk_psl_registrable_start(
-        this.pslPtr,
-        this.pslLen,
-        hostPtr,
-        hostBytes.length,
-      );
+      const start =
+        this.exports.nk_psl_registrable_start(
+          this.pslPtr,
+          this.pslLen,
+          hostPtr,
+          hostBytes.length,
+        ) >>> 0;
       if (start === 0xffffffff || start >= hostBytes.length) return null;
       const end = host.endsWith('.') ? host.length - 1 : host.length;
       return host.slice(start, end).toLowerCase();
@@ -178,19 +179,20 @@ export class CoreEngine {
     let newIdxLen = 0;
     try {
       itemsPtr = this.allocAndCopy(itemsBuf);
-      const needed = this.exports.nk_index_size(itemsPtr, itemsBuf.length);
+      const needed = this.exports.nk_index_size(itemsPtr, itemsBuf.length) >>> 0;
       if (needed === 0) return false;
 
       newIdxPtr = this.alloc(needed);
       newIdxLen = needed;
-      const written = this.exports.nk_index_build(
-        this.pslPtr,
-        this.pslLen,
-        itemsPtr,
-        itemsBuf.length,
-        newIdxPtr,
-        needed,
-      );
+      const written =
+        this.exports.nk_index_build(
+          this.pslPtr,
+          this.pslLen,
+          itemsPtr,
+          itemsBuf.length,
+          newIdxPtr,
+          needed,
+        ) >>> 0;
       if (written === 0) {
         this.exports.nk_wipe(newIdxPtr, needed);
         this.free(newIdxPtr, needed);
@@ -261,19 +263,20 @@ export class CoreEngine {
       queryPtr = this.allocAndCopy(queryBuf);
       outPtr = this.alloc(outBytes);
 
-      const rc = this.exports.nk_query(
-        this.pslPtr,
-        this.pslLen,
-        this.idxPtr,
-        this.idxLen,
-        pagePtr,
-        pageBuf.length,
-        queryPtr,
-        queryBuf.length,
-        flags,
-        outPtr,
-        outBytes,
-      );
+      const rc =
+        this.exports.nk_query(
+          this.pslPtr,
+          this.pslLen,
+          this.idxPtr,
+          this.idxLen,
+          pagePtr,
+          pageBuf.length,
+          queryPtr,
+          queryBuf.length,
+          flags,
+          outPtr,
+          outBytes,
+        ) >>> 0;
       if (rc !== 0) return null;
 
       const copy = new Uint8Array(outBytes);
@@ -312,7 +315,7 @@ export class CoreEngine {
     let ptr = 0;
     try {
       ptr = this.allocAndCopy(buf);
-      return this.exports.nk_index_size(ptr, buf.length);
+      return this.exports.nk_index_size(ptr, buf.length) >>> 0;
     } finally {
       if (ptr !== 0) this.free(ptr, buf.length);
     }
@@ -327,7 +330,9 @@ export class CoreEngine {
       pPtr = this.allocAndCopy(pslBuf);
       iPtr = this.allocAndCopy(itemsBuf);
       oPtr = this.alloc(outLen);
-      return this.exports.nk_index_build(pPtr, pslBuf.length, iPtr, itemsBuf.length, oPtr, outLen);
+      return (
+        this.exports.nk_index_build(pPtr, pslBuf.length, iPtr, itemsBuf.length, oPtr, outLen) >>> 0
+      );
     } finally {
       if (pPtr !== 0) this.free(pPtr, pslBuf.length);
       if (iPtr !== 0) this.free(iPtr, itemsBuf.length);
@@ -355,18 +360,20 @@ export class CoreEngine {
       gPtr = this.allocAndCopy(pageBuf);
       qPtr = this.allocAndCopy(queryBuf);
       oPtr = this.alloc(outLen);
-      return this.exports.nk_query(
-        pPtr,
-        pslBuf.length,
-        xPtr,
-        idxBuf.length,
-        gPtr,
-        pageBuf.length,
-        qPtr,
-        queryBuf.length,
-        flags,
-        oPtr,
-        outLen,
+      return (
+        this.exports.nk_query(
+          pPtr,
+          pslBuf.length,
+          xPtr,
+          idxBuf.length,
+          gPtr,
+          pageBuf.length,
+          qPtr,
+          queryBuf.length,
+          flags,
+          oPtr,
+          outLen,
+        ) >>> 0
       );
     } finally {
       if (pPtr !== 0) this.free(pPtr, pslBuf.length);

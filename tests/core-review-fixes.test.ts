@@ -20,6 +20,7 @@ import type { CoreItemInput } from '../src/core/wire.js';
 import { bytesToBase64, utf8ToBytes } from '../src/crypto/bytes.js';
 import { cborEncode, sealV2Item, wrapV1KeyWithV2, type CborValue } from '../src/crypto/cose.js';
 import { encryptV1 } from '../src/crypto/enc-v1.js';
+import { deriveMasterKey, stretchMasterKey } from '../src/crypto/kdf.js';
 import { decryptVaultForCore, decryptVaultItems, type RawCipher, type UnwrappedUserKey } from '../src/crypto/vault.js';
 import type { WebExtApi } from '../src/platform/ext.js';
 import { LOCAL_ACCOUNT, LOCAL_SYNC_CACHE } from '../src/platform/storage-keys.js';
@@ -1240,5 +1241,496 @@ describe('Review-9 #5: direct unit tests for parsePageUrl and parseSavedUri', ()
       pathQuery: '/Path?X=1',
       hash: '',
     });
+  });
+});
+
+describe('clearSessionRaw lock-window refusal', () => {
+  function deferred<T = void>() {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  type LockPath =
+    | 'lock-button'
+    | 'sign-out'
+    | 'switch-account'
+    | 'reset'
+    | 'timer'
+    | 'cancel-signin'
+    | 'late-refused-session';
+
+  async function triggerLockPath(
+    pathName: LockPath,
+    controller: ReturnType<typeof createBackgroundController>,
+    ext: WebExtApi,
+  ): Promise<unknown> {
+    switch (pathName) {
+      case 'lock-button':
+        return controller.handleMessage({ type: 'lock' });
+      case 'sign-out':
+        return controller.handleMessage({ type: 'signOut' });
+      case 'switch-account':
+        return controller.handleMessage({ type: 'cancelSignIn', mode: 'connect', signInId: 'si-cw-1' });
+      case 'reset':
+        return controller.handleMessage({ type: 'resetLocal' });
+      case 'timer':
+        await ext.storage.session.set({ lockAt: Date.now() - 1000 });
+        return controller.handleAlarm(ALARM_AUTOLOCK);
+      case 'cancel-signin':
+        return controller.handleMessage({ type: 'cancelSignIn', mode: 'unlock', signInId: 'si-cw-1' });
+      case 'late-refused-session':
+        return controller.handleMessage({ type: 'sync' });
+    }
+  }
+
+  const refusedFetch: typeof fetch = async () =>
+    new Response(JSON.stringify({ error: 'invalid_grant' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  const offlineFetch: typeof fetch = async () => {
+    throw new TypeError('offline');
+  };
+
+  async function setupUnlockable(opts?: {
+    password?: string;
+    networkFetch?: typeof fetch;
+    onLoadAssets?: () => Promise<void>;
+  }) {
+    const { ext, localData, sessionData } = makeFakeExt();
+    const password = opts?.password ?? 'pw-clear-window-123';
+    const kdf = { kdf: 0 as const, iterations: 600000 };
+    const mk = await deriveMasterKey(password, 'u@example.test', kdf);
+    const stretched = await stretchMasterKey(mk);
+    const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x5a) };
+    const wrappedUserKey = await encryptV1(userKey.rawKey, stretched);
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey.rawKey);
+
+    await ext.storage.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: 'https://vw.example.test',
+        email: 'u@example.test',
+        kdf,
+        wrappedUserKey,
+        deviceId: 'dev-clear-window',
+        encryptedRefreshToken: null,
+      },
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: 1000,
+        ciphers: [
+          {
+            id: 'secret-cw-1',
+            type: 1,
+            name: await enc('Bank Login'),
+            login: { username: await enc('alice'), uris: [{ uri: await enc('https://bank.example/login') }] },
+            deletedDate: null,
+          },
+        ],
+      },
+    });
+    await ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: 1,
+      accessToken: 'tok-cw-1',
+      lockAt: Date.now() + 60_000,
+      stayDuration: '4h',
+      signInId: 'si-cw-1',
+    });
+
+    const wasmBytes = fs.readFileSync(WASM_PATH);
+    const pslBytes = new Uint8Array(fs.readFileSync(PSL_BIN_PATH));
+    let assetLoads = 0;
+    const controller = createBackgroundController(ext, opts?.networkFetch ?? refusedFetch, {
+      coreAssetLoader: async () => {
+        assetLoads++;
+        if (opts?.onLoadAssets) await opts.onLoadAssets();
+        return { wasmBytes, pslBytes };
+      },
+    });
+    return {
+      ext,
+      localData,
+      sessionData,
+      controller,
+      password,
+      userKey,
+      getAssetLoads: () => assetLoads,
+    };
+  }
+
+  const allPaths: LockPath[] = [
+    'lock-button',
+    'sign-out',
+    'switch-account',
+    'reset',
+    'timer',
+    'cancel-signin',
+    'late-refused-session',
+  ];
+  const holdsQueuePaths = new Set<LockPath>([
+    'switch-account',
+    'timer',
+    'cancel-signin',
+    'late-refused-session',
+  ]);
+
+  it('refuses queries with locked while session.clear is held open across all 7 lock paths', async () => {
+    if (!requireWasmIfCi()) return;
+    for (const p of allPaths) {
+      const { ext, sessionData, controller, getAssetLoads } = await setupUnlockable();
+      const origClear = ext.storage.session.clear.bind(ext.storage.session);
+      const entered = deferred();
+      const release = deferred();
+      let clearCalls = 0;
+      ext.storage.session.clear = async () => {
+        if (++clearCalls === 1) {
+          entered.resolve();
+          await release.promise;
+        }
+        await origClear();
+      };
+
+      const lockPromise = triggerLockPath(p, controller, ext);
+      await entered.promise;
+
+      // Key is STILL in storage.session because session.clear is paused.
+      assert.ok(sessionData.has('userKeyB64'), `${p}: expected session key still present during paused clear`);
+
+      const qPromise = controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+
+      let q;
+      if (holdsQueuePaths.has(p)) {
+        // Inside-queue lock paths hold enqueueWrite; query is started mid-clear, then released.
+        await new Promise((r) => setTimeout(r, 10));
+        release.resolve();
+        await lockPromise;
+        q = await qPromise;
+      } else {
+        // Outside-queue paths must refuse immediately while session.clear is still paused.
+        q = await qPromise;
+        release.resolve();
+        await lockPromise;
+      }
+      assert.equal(q.coreAvailable, false, `${p}: must refuse while session.clear is in flight`);
+      assert.equal(q.reason, 'locked', `${p}: expected reason='locked', got ${q.reason}`);
+      assert.deepEqual(q.matches, [], `${p}: must return no matches`);
+      assert.equal(getAssetLoads(), 0, `${p}: must not load assets or retry during clear`);
+      assert.equal(controller.coreIndex.hasActiveInstance(), false, `${p}: must leave no live index`);
+    }
+  });
+
+  it('refuses queries with locked while fallback session.remove is held open across all 7 lock paths', async () => {
+    if (!requireWasmIfCi()) return;
+    for (const p of allPaths) {
+      const { ext, sessionData, controller, getAssetLoads } = await setupUnlockable();
+      const origRemove = ext.storage.session.remove.bind(ext.storage.session);
+      const entered = deferred();
+      const release = deferred();
+      let removeCalls = 0;
+      // Make session.clear fail without removing the key so clearSessionRaw enters fallback remove.
+      ext.storage.session.clear = async () => {
+        throw new Error('clear failed');
+      };
+      ext.storage.session.remove = async (keys: string | string[]) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (list.includes('userKeyB64') && ++removeCalls === 1) {
+          entered.resolve();
+          await release.promise;
+        }
+        await origRemove(keys);
+      };
+
+      const lockPromise = triggerLockPath(p, controller, ext);
+      await entered.promise;
+
+      assert.ok(sessionData.has('userKeyB64'), `${p}: expected session key still present during fallback remove`);
+
+      const qPromise = controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+
+      let q;
+      if (holdsQueuePaths.has(p)) {
+        await new Promise((r) => setTimeout(r, 10));
+        release.resolve();
+        await lockPromise;
+        q = await qPromise;
+      } else {
+        q = await qPromise;
+        release.resolve();
+        await lockPromise;
+      }
+      assert.equal(q.coreAvailable, false, `${p}: must refuse while fallback session.remove is in flight`);
+      assert.equal(q.reason, 'locked', `${p}: expected reason='locked', got ${q.reason}`);
+      assert.deepEqual(q.matches, [], `${p}: must return no matches`);
+      assert.equal(getAssetLoads(), 0, `${p}: must not load assets or retry during fallback remove`);
+      assert.equal(controller.coreIndex.hasActiveInstance(), false, `${p}: must leave no live index`);
+    }
+  });
+
+  it('stops an in-flight build via checkValid as soon as clearSessionRaw starts, and re-wipes on throw', async () => {
+    if (!requireWasmIfCi()) return;
+
+    // In-flight build stopped while session.clear is held open
+    {
+      const loadEntered = deferred();
+      const loadRelease = deferred();
+      const { ext, controller } = await setupUnlockable({
+        onLoadAssets: async () => {
+          loadEntered.resolve();
+          await loadRelease.promise;
+        },
+      });
+      const origClear = ext.storage.session.clear.bind(ext.storage.session);
+      const clearEntered = deferred();
+      const clearRelease = deferred();
+      ext.storage.session.clear = async () => {
+        clearEntered.resolve();
+        await clearRelease.promise;
+        await origClear();
+      };
+
+      const qPromise = controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+      await loadEntered.promise;
+
+      const lockPromise = controller.handleMessage({ type: 'lock' });
+      await clearEntered.promise;
+
+      // Release build while session.clear is STILL paused — checkValid must refuse with locked.
+      loadRelease.resolve();
+      const q = await qPromise;
+      assert.equal(q.coreAvailable, false);
+      assert.equal(q.reason, 'locked');
+      assert.deepEqual(q.matches, []);
+      assert.equal(controller.coreIndex.hasActiveInstance(), false);
+
+      clearRelease.resolve();
+      await lockPromise;
+    }
+
+    // Re-wipe on throw inside clearSessionRaw, keep refusing, and do not stick clearingCount
+    {
+      const { ext, sessionData, controller, password } = await setupUnlockable({ networkFetch: offlineFetch });
+      const origClear = ext.storage.session.clear.bind(ext.storage.session);
+      const origRemove = ext.storage.session.remove.bind(ext.storage.session);
+      let wipeCalls = 0;
+      const origWipe = controller.coreIndex.wipeAndInvalidate.bind(controller.coreIndex);
+      controller.coreIndex.wipeAndInvalidate = () => {
+        wipeCalls++;
+        origWipe();
+      };
+      let throwOnce = true;
+      ext.storage.session.clear = async () => {
+        if (throwOnce) throw new Error('clear failed');
+        await origClear();
+      };
+      ext.storage.session.remove = (keys: string | string[]) => {
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('sync boom inside clearSessionRaw');
+        }
+        return origRemove(keys);
+      };
+
+      await controller.handleMessage({ type: 'lock' }).catch(() => {});
+      assert.equal(throwOnce, false, 'sync throw inside clearSessionRaw must have fired');
+      assert.ok(wipeCalls >= 2, `expected wipe before clear and again in finally, got ${wipeCalls}`);
+      assert.ok(sessionData.has('userKeyB64'), 'key still present after thrown clearSessionRaw');
+
+      const qRefused = await controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+      assert.equal(qRefused.coreAvailable, false);
+      assert.equal(qRefused.reason, 'locked');
+
+      // Expire the stuck session so unlock writes a fresh key and clears clearFailed.
+      await ext.storage.session.set({ lockAt: Date.now() - 1000 });
+      const u = await controller.handleMessage({
+        type: 'unlock',
+        masterPassword: password,
+        stayDuration: '4h',
+      });
+      assert.equal(u.ok, true, `unlock after throw failed: ${JSON.stringify(u)}`);
+      const q = await controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+      assert.equal(q.coreAvailable, true, `core should work after unlock, got ${q.reason}`);
+      assert.equal(q.matches[0]?.id, 'secret-cw-1');
+    }
+  });
+
+  it('keeps refusing with locked when session key cannot be removed, until next successful unlock', async () => {
+    if (!requireWasmIfCi()) return;
+    const { ext, sessionData, controller, password } = await setupUnlockable({ networkFetch: offlineFetch });
+    const origClear = ext.storage.session.clear.bind(ext.storage.session);
+    const origRemove = ext.storage.session.remove.bind(ext.storage.session);
+    const origSet = ext.storage.session.set.bind(ext.storage.session);
+    let failRemoval = true;
+
+    ext.storage.session.clear = async () => {
+      if (failRemoval) throw new Error('clear blocked');
+      await origClear();
+    };
+    ext.storage.session.remove = async (keys: string | string[]) => {
+      if (failRemoval) throw new Error('remove blocked');
+      await origRemove(keys);
+    };
+    ext.storage.session.set = async (items: Record<string, unknown>) => {
+      if (failRemoval && 'userKeyB64' in items && items.userKeyB64 === null) {
+        throw new Error('null overwrite blocked');
+      }
+      await origSet(items);
+    };
+
+    const lockRes = await controller.handleMessage({ type: 'lock' });
+    assert.equal(lockRes.ok, false, 'lock must report failure when key cannot be removed');
+    assert.ok(sessionData.has('userKeyB64'), 'key still present after failed clear');
+
+    const qWhileStuck = await controller.handleCoreQuery({
+      type: 'queryCore',
+      pageUrl: 'https://bank.example/login',
+      pageOnly: true,
+    });
+    assert.equal(qWhileStuck.coreAvailable, false, 'must keep refusing after failed clear');
+    assert.equal(qWhileStuck.reason, 'locked', `expected locked, got ${qWhileStuck.reason}`);
+    assert.deepEqual(qWhileStuck.matches, []);
+
+    // Even once storage stops throwing and a subsequent lock succeeds, keep refusing until unlock/sign-in.
+    failRemoval = false;
+    await origClear();
+    await ext.storage.session.set({ lockAt: Date.now() - 1000 });
+    const unlockRes = await controller.handleMessage({
+      type: 'unlock',
+      masterPassword: password,
+      stayDuration: '4h',
+    });
+    assert.equal(unlockRes.ok, true, `unlock failed: ${JSON.stringify(unlockRes)}`);
+
+    const qAfterUnlock = await controller.handleCoreQuery({
+      type: 'queryCore',
+      pageUrl: 'https://bank.example/login',
+      pageOnly: true,
+    });
+    assert.equal(qAfterUnlock.coreAvailable, true, `expected coreAvailable after unlock, got ${qAfterUnlock.reason}`);
+    assert.equal(qAfterUnlock.matches[0]?.id, 'secret-cw-1');
+  });
+
+  it('keeps refusing across overlapping locks until both finish, and handles 50 lock/unlock/query cycles cleanly', async () => {
+    if (!requireWasmIfCi()) return;
+
+      // Overlapping locks: key still visible while lock #2 is paused in session.clear
+    {
+      const { ext, controller, password, userKey } = await setupUnlockable({ networkFetch: offlineFetch });
+      const origClear = ext.storage.session.clear.bind(ext.storage.session);
+      const enter1 = deferred();
+      const enter2 = deferred();
+      const release1 = deferred();
+      const release2 = deferred();
+      let calls = 0;
+
+      ext.storage.session.clear = async () => {
+        const n = ++calls;
+        if (n === 1) {
+          enter1.resolve();
+          await release1.promise;
+          await origClear();
+        } else if (n === 2) {
+          enter2.resolve();
+          await release2.promise;
+          await origClear();
+        } else {
+          await origClear();
+        }
+      };
+
+      const lock1 = controller.handleMessage({ type: 'lock' });
+      await enter1.promise;
+      const lock2 = controller.handleMessage({ type: 'lock' });
+      await enter2.promise;
+
+      release1.resolve();
+      await lock1;
+
+      // Put key back transiently while lock #2 is still in flight; clearingCount must stay > 0 and refuse.
+      await ext.storage.session.set({
+        userKeyB64: bytesToBase64(userKey.rawKey),
+        userKeyVersion: 1,
+        lockAt: Date.now() + 60_000,
+      });
+      const qMid = await controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+      assert.equal(qMid.coreAvailable, false);
+      assert.equal(qMid.reason, 'locked');
+
+      release2.resolve();
+      await lock2;
+
+      const u = await controller.handleMessage({
+        type: 'unlock',
+        masterPassword: password,
+        stayDuration: '4h',
+      });
+      assert.equal(u.ok, true);
+      const qOk = await controller.handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: 'https://bank.example/login',
+        pageOnly: true,
+      });
+      assert.equal(qOk.coreAvailable, true);
+      assert.equal(qOk.matches[0]?.id, 'secret-cw-1');
+    }
+
+    // 50 lock -> unlock -> query cycles
+    {
+      const { controller, password } = await setupUnlockable({ networkFetch: offlineFetch });
+      for (let i = 0; i < 50; i++) {
+        const l = await controller.handleMessage({ type: 'lock' });
+        assert.equal(l.ok, true, `cycle ${i}: lock failed`);
+        const ql = await controller.handleCoreQuery({
+          type: 'queryCore',
+          pageUrl: 'https://bank.example/login',
+          pageOnly: true,
+        });
+        assert.equal(ql.coreAvailable, false, `cycle ${i}: expected locked`);
+        assert.equal(ql.reason, 'locked', `cycle ${i}: expected reason locked`);
+
+        const u = await controller.handleMessage({
+          type: 'unlock',
+          masterPassword: password,
+          stayDuration: '4h',
+        });
+        assert.equal(u.ok, true, `cycle ${i}: unlock failed`);
+        const qu = await controller.handleCoreQuery({
+          type: 'queryCore',
+          pageUrl: 'https://bank.example/login',
+          pageOnly: true,
+        });
+        assert.equal(qu.coreAvailable, true, `cycle ${i}: expected coreAvailable after unlock`);
+        assert.equal(qu.matches[0]?.id, 'secret-cw-1', `cycle ${i}: expected match`);
+      }
+    }
   });
 });

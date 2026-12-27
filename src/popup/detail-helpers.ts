@@ -1,0 +1,76 @@
+// Pure formatting helpers for the login detail screen (popup-only, zero secrets stored).
+import { esc } from './home-helpers.js';
+
+/** Formats 6-, 7-, or 8-digit TOTP codes in groups matching design/js/data.js. */
+export function formatTotpCode(code: string): string {
+  const clean = code.replace(/\s+/g, '');
+  if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  if (clean.length === 7) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  if (clean.length === 8) return `${clean.slice(0, 4)} ${clean.slice(4)}`;
+  return clean;
+}
+
+/**
+ * Renders a revealed password in mono HTML:
+ * - Digits: bold + --digit colour (<b class="d">)
+ * - Symbols: distinct underline + --symbol colour (<span class="s">)
+ * - Letters: regular weight + default ink
+ * - Leading and trailing whitespace: visibly framed (<span class="pw-sp">)
+ * Everything is HTML-escaped.
+ */
+export function renderPasswordHtml(pw: string): string {
+  const chars = Array.from(pw);
+  let firstNonSpace = 0;
+  while (firstNonSpace < chars.length && /\s/.test(chars[firstNonSpace]!)) {
+    firstNonSpace++;
+  }
+  let lastNonSpace = chars.length - 1;
+  while (lastNonSpace >= firstNonSpace && /\s/.test(chars[lastNonSpace]!)) {
+    lastNonSpace--;
+  }
+
+  let out = '';
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i]!;
+    const isEdgeSpace = /\s/.test(ch) && (i < firstNonSpace || i > lastNonSpace);
+    if (isEdgeSpace) {
+      out += `<span class="pw-sp">${esc(ch)}</span>`;
+    } else if (/^[0-9]$/.test(ch)) {
+      out += `<b class="d">${ch}</b>`;
+    } else if (/^[A-Za-z]$/.test(ch) || /\s/.test(ch)) {
+      out += esc(ch);
+    } else {
+      out += `<span class="s">${esc(ch)}</span>`;
+    }
+  }
+  return out;
+}
+
+/** Formats a real ISO revision date from the server ("11 November 2025"), or null if invalid. */
+export function formatRevisionDate(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  const year = d.getUTCFullYear();
+  if (year < 1970 || year > 2100) return null;
+  return d.toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+/** Computes remaining seconds and [0, 1] progress ratio for the TOTP drain bar. */
+export function computeTotpRemaining(
+  validUntil: number,
+  period: number,
+  nowMs: number = Date.now(),
+): { secondsLeft: number; ratio: number } {
+  const periodMs = Math.max(1, period) * 1000;
+  const remMs = Math.max(0, Math.min(periodMs, validUntil - nowMs));
+  const secondsLeft = Math.max(0, Math.ceil(remMs / 1000));
+  const ratio = Math.max(0, Math.min(1, remMs / periodMs));
+  return { secondsLeft, ratio };
+}

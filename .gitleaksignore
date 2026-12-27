@@ -1,2 +1,0 @@
-# Single false-positive test item name in historical commit f5af123 (renamed in follow-up commit).
-f5af12321ddcb80c67865a35c95636666d5e0e18:scripts/test-storage-recovery.mjs:generic-api-key:29

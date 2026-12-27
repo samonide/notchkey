@@ -1,0 +1,478 @@
+name: qa-step2b
+
+on:
+  push:
+    branches:
+      - spike/qa-step2b
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Commit or branch to test
+        required: true
+        default: ea77f981c0d89b946d9e26f2b93b3964ca7a38eb
+        type: string
+      base_ref:
+        description: Base main commit for lock/unlock comparison
+        required: true
+        default: 0c614357dfc0580d1498ddcc5ff1164d15dc8939
+        type: string
+      only_vw:
+        description: Run only Vaultwarden web vault check (skips browser-qa matrix)
+        required: false
+        default: false
+        type: boolean
+      run_replay:
+        description: Also run lock-race replay proof on faulty commit cc56799
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  TARGET_REF: ${{ inputs.target_ref || 'ea77f981c0d89b946d9e26f2b93b3964ca7a38eb' }}
+  BASE_REF: ${{ inputs.base_ref || '0c614357dfc0580d1498ddcc5ff1164d15dc8939' }}
+  REPLAY_REF: cc56799636103fb5d7348af064907b672e768ed3
+
+jobs:
+  repro-and-harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_REF }}
+          path: target-src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE_REF }}
+          path: main-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: target-src/package-lock.json
+      - name: Install dependencies (QA harness, target, main)
+        run: |
+          npm ci
+          (cd target-src && npm ci)
+          (cd main-src && npm ci)
+      - name: Download and verify pinned Blood 0.0.23 toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('target-src/core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('target-src/core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL --max-time 120 -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+      - name: Build core WASM twice in clean directories and compare with packed builds
+        run: |
+          mkdir -p "$RUNNER_TEMP/repro-a" "$RUNNER_TEMP/repro-b"
+          cp target-src/core/*.blood "$RUNNER_TEMP/repro-a/"
+          cp target-src/core/*.blood "$RUNNER_TEMP/repro-b/"
+          (cd "$RUNNER_TEMP/repro-a" && blood build notchkey.core.root --release --cdylib --target wasm32-unknown-unknown -o "$RUNNER_TEMP/raw-a.wasm")
+          (cd "$RUNNER_TEMP/repro-b" && blood build notchkey.core.root --release --cdylib --target wasm32-unknown-unknown -o "$RUNNER_TEMP/raw-b.wasm")
+          node -e "
+            import('node:fs').then(async (fs) => {
+              const crypto = await import('node:crypto');
+              const { enforceMemoryMax, loadToolchain } = await import('./target-src/scripts/build-core.mjs');
+              const tc = loadToolchain();
+              const a = enforceMemoryMax(fs.readFileSync(process.env.RUNNER_TEMP + '/raw-a.wasm'), tc.wasm.maxMemoryPages);
+              const b = enforceMemoryMax(fs.readFileSync(process.env.RUNNER_TEMP + '/raw-b.wasm'), tc.wasm.maxMemoryPages);
+              const shaA = crypto.createHash('sha256').update(a).digest('hex');
+              const shaB = crypto.createHash('sha256').update(b).digest('hex');
+              console.log('Repro build A sha256:', shaA, 'bytes:', a.length);
+              console.log('Repro build B sha256:', shaB, 'bytes:', b.length);
+              fs.appendFileSync(process.env.GITHUB_ENV, 'QA_BUILD_A_SHA=' + shaA + '\nQA_BUILD_B_SHA=' + shaB + '\n');
+              if (Buffer.compare(a, b) !== 0) {
+                console.error('FAIL: independent clean builds differ');
+                process.exit(1);
+              }
+            });
+          "
+          (cd target-src && npm run build)
+          (cd main-src && npm run build)
+      - name: Install independent PSL library in temp dir only
+        run: |
+          mkdir -p "$RUNNER_TEMP/indep-psl"
+          npm --prefix "$RUNNER_TEMP/indep-psl" install --no-save --no-package-lock tldts@6.1.86
+      - name: Run node-side QA harness (repro, PSL, 125k random + tldts, memory leak & wipe proof)
+        id: node_harness
+        continue-on-error: true
+        run: |
+          node scripts/qa/qa-node-harness.mjs \
+            --target target-src \
+            --tldts "$RUNNER_TEMP/indep-psl/node_modules/tldts" \
+            --out "$RUNNER_TEMP/qa-out/node-harness.json"
+      - name: Upload target dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-target-dist
+          path: target-src/dist/
+          retention-days: 7
+      - name: Upload main dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-main-dist
+          path: main-src/dist/
+          retention-days: 7
+      - name: Upload node harness report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-node-report
+          path: ${{ runner.temp }}/qa-out/
+          retention-days: 7
+
+  browser-qa:
+    if: ${{ !inputs.only_vw }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: repro-and-harness
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_REF }}
+          path: target-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: |
+          npm ci
+          (cd target-src && npm ci)
+      - name: Download target and main dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-target-dist
+          path: target-src/dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-main-dist
+          path: main-src/dist/
+      - name: Run full QA suite in packed ${{ matrix.browser }}
+        timeout-minutes: 25
+        run: |
+          node scripts/qa/qa-browsers.mjs \
+            --browser "${{ matrix.browser }}" \
+            --skip-lock-race \
+            --target target-src \
+            --target-dist "target-src/dist/${{ matrix.browser }}" \
+            --main-dist "main-src/dist/${{ matrix.browser }}" \
+            --out "$RUNNER_TEMP/qa-out/browser-${{ matrix.browser }}.json"
+      - name: Print browser QA JSON summary
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/qa-out/browser-${{ matrix.browser }}.json" || true
+      - name: Upload browser QA report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-browser-${{ matrix.browser }}-report
+          path: ${{ runner.temp }}/qa-out/
+          retention-days: 7
+
+  browser-lock-race:
+    if: ${{ !inputs.only_vw }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    needs: repro-and-harness
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_REF }}
+          path: target-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: |
+          npm ci
+          (cd target-src && npm ci)
+      - name: Download target dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-target-dist
+          path: target-src/dist/
+      - name: Run 200-lock race test on target in packed ${{ matrix.browser }}
+        timeout-minutes: 45
+        run: |
+          node scripts/qa/qa-browsers.mjs \
+            --browser "${{ matrix.browser }}" \
+            --only-lock-race \
+            --target target-src \
+            --target-dist "target-src/dist/${{ matrix.browser }}" \
+            --out "$RUNNER_TEMP/qa-out/lock-race-${{ matrix.browser }}.json"
+      - name: Print lock-race JSON summary
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/qa-out/lock-race-${{ matrix.browser }}.json" || true
+      - name: Upload lock-race QA report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-lock-race-${{ matrix.browser }}-report
+          path: ${{ runner.temp }}/qa-out/
+          retention-days: 7
+
+  replay-cc56799-node:
+    if: ${{ !inputs.only_vw && (github.event_name == 'push' || inputs.run_replay) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REPLAY_REF }}
+          path: replay-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: replay-src/package-lock.json
+      - name: Install dependencies
+        run: |
+          npm ci
+          (cd replay-src && npm ci)
+      - name: Download and verify pinned Blood 0.0.23 toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('replay-src/core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('replay-src/core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL --max-time 120 -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+      - name: Build cc56799
+        run: (cd replay-src && npm run build)
+      - name: Run steered lock-race test on cc56799 (expected to catch fault)
+        run: |
+          set +e
+          node scripts/qa/qa-node-harness.mjs \
+            --target replay-src \
+            --only-lock-race \
+            --out "$RUNNER_TEMP/qa-out/replay-cc56799-node.json"
+          RC=$?
+          set -e
+          echo "cc56799 steered lock-race exit code: $RC"
+          cat "$RUNNER_TEMP/qa-out/replay-cc56799-node.json" || true
+          if [ "$RC" -eq 0 ]; then
+            echo "ERROR: steered lock-race test did NOT catch the fault on cc56799!"
+            exit 1
+          fi
+      - name: Upload cc56799 replay dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-replay-cc56799-dist
+          path: replay-src/dist/
+          retention-days: 7
+      - name: Upload cc56799 node replay report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-replay-cc56799-node-report
+          path: ${{ runner.temp }}/qa-out/
+          retention-days: 7
+
+  replay-cc56799-browser:
+    if: ${{ !inputs.only_vw && (github.event_name == 'push' || inputs.run_replay) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    needs: replay-cc56799-node
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REPLAY_REF }}
+          path: replay-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: |
+          npm ci
+          (cd replay-src && npm ci)
+      - name: Download cc56799 replay dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-replay-cc56799-dist
+          path: replay-src/dist/
+      - name: Run 200-lock race test on cc56799 in packed ${{ matrix.browser }}
+        timeout-minutes: 45
+        run: |
+          set +e
+          node scripts/qa/qa-browsers.mjs \
+            --browser "${{ matrix.browser }}" \
+            --only-lock-race \
+            --target replay-src \
+            --target-dist "replay-src/dist/${{ matrix.browser }}" \
+            --out "$RUNNER_TEMP/qa-out/replay-cc56799-${{ matrix.browser }}.json"
+          RC=$?
+          set -e
+          echo "cc56799 browser lock-race (${{ matrix.browser }}) exit code: $RC"
+          cat "$RUNNER_TEMP/qa-out/replay-cc56799-${{ matrix.browser }}.json" || true
+      - name: Upload cc56799 browser replay report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-replay-cc56799-${{ matrix.browser }}-report
+          path: ${{ runner.temp }}/qa-out/
+          retention-days: 7
+
+  vaultwarden-web-checksum:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: repro-and-harness
+    services:
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports:
+          - 8080:80
+        env:
+          DOMAIN: https://localhost:8443
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          SHOW_PASSWORD_HINT: "false"
+          DISABLE_ADMIN_TOKEN: "true"
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+          LOGIN_RATELIMIT_SECONDS: "1"
+          UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000"
+          UNAUTHENTICATED_RATELIMIT_SECONDS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TARGET_REF }}
+          path: target-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: |
+          npm ci
+          (cd target-src && npm ci)
+      - name: Download target dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-target-dist
+          path: target-src/dist/
+      - name: Start HTTPS reverse proxy with throwaway trusted CA for Vaultwarden Web Vault 2026.11.5
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools openssl >/dev/null
+          TLS_DIR="$RUNNER_TEMP/qa-tls"
+          mkdir -p "$TLS_DIR"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout "$TLS_DIR/ca.key" -out "$TLS_DIR/ca.crt" \
+            -subj "/CN=nk-qa-local-ca" >/dev/null 2>&1
+          openssl req -newkey rsa:2048 -nodes \
+            -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.csr" \
+            -subj "/CN=localhost" >/dev/null 2>&1
+          printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" > "$TLS_DIR/ext.cnf"
+          openssl x509 -req -in "$TLS_DIR/server.csr" \
+            -CA "$TLS_DIR/ca.crt" -CAkey "$TLS_DIR/ca.key" -CAcreateserial \
+            -out "$TLS_DIR/server.crt" -days 1 -extfile "$TLS_DIR/ext.cnf" >/dev/null 2>&1
+          sudo cp "$TLS_DIR/ca.crt" /usr/local/share/ca-certificates/nk-qa-local-ca.crt
+          sudo update-ca-certificates >/dev/null
+          mkdir -p "$HOME/.pki/nssdb"
+          certutil -d sql:"$HOME/.pki/nssdb" -N --empty-password || true
+          certutil -d sql:"$HOME/.pki/nssdb" -A -t "C,," -n "nk-qa-local-ca" -i "$TLS_DIR/ca.crt"
+          echo "NODE_EXTRA_CA_CERTS=$TLS_DIR/ca.crt" >> "$GITHUB_ENV"
+          echo "QA_CA_CERT=$TLS_DIR/ca.crt" >> "$GITHUB_ENV"
+          node -e "
+            const https = require('node:https');
+            const http = require('node:http');
+            const fs = require('node:fs');
+            const srv = https.createServer({
+              key: fs.readFileSync('$TLS_DIR/server.key'),
+              cert: fs.readFileSync('$TLS_DIR/server.crt'),
+            }, (req, res) => {
+              const opts = {
+                hostname: '127.0.0.1',
+                port: 8080,
+                path: req.url,
+                method: req.method,
+                headers: { ...req.headers, host: 'localhost:8443', 'x-forwarded-proto': 'https' },
+              };
+              const pr = http.request(opts, (up) => {
+                res.writeHead(up.statusCode || 502, up.headers);
+                up.pipe(res);
+              });
+              pr.on('error', (e) => { res.writeHead(502); res.end(String(e)); });
+              req.pipe(pr);
+            });
+            srv.listen(8443, () => console.log('TLS proxy listening on https://localhost:8443'));
+          " > "$RUNNER_TEMP/tls-proxy.log" 2>&1 &
+          for i in $(seq 1 20); do
+            if curl -fsS https://localhost:8443/alive >/dev/null 2>&1; then
+              echo "HTTPS proxy ready"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          cat "$RUNNER_TEMP/tls-proxy.log" || true
+          exit 1
+      - name: Run real Vaultwarden 1.38.0 web vault uriChecksum test
+        timeout-minutes: 10
+        env:
+          VAULTWARDEN_URL: https://localhost:8443
+        run: |
+          node scripts/qa/qa-vaultwarden-web.mjs \
+            --target target-src \
+            --out "$RUNNER_TEMP/qa-out/vaultwarden-web.json"
+      - name: Print Vaultwarden web QA JSON summary
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/qa-out/vaultwarden-web.json" || true
+      - name: Upload Vaultwarden web QA report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-vw-web-report
+          path: ${{ runner.temp }}/qa-out/
+          retention-days: 7

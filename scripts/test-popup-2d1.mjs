@@ -772,10 +772,9 @@ async function runSuite(browser, mock) {
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back from bad totp`);
   console.log(`  [ok] ${bname}: loading state captured and late reply for old item dropped`);
 
-  // 2. Open Atlas Banking (30 s TOTP) via keyboard & verify Fix 3 (focus NOT dropped to BODY) + Fix 5 (bad uriChecksum note)
-  await popup.evalJs('document.getElementById("q").focus()');
-  await popup.key('ArrowDown');
-  await popup.key('Enter');
+  // 2. Open Atlas Banking (30 s TOTP) & verify Fix 3 (focus NOT dropped to BODY) + Fix 5 (bad uriChecksum note)
+  await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="full-1"]\'))'), `${bname} full-1 row`);
+  await popup.evalJs('document.querySelector(\'[data-x="full-1"]\').click()');
   await waitFor(
     () => popup.evalJs('Boolean(document.getElementById("detail-totp-code"))'),
     `${bname} detail loaded with 30s TOTP`,

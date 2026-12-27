@@ -1232,7 +1232,7 @@ async function loadInitialState(): Promise<void> {
       void triggerInitialSync();
     }
   } else {
-    ui.error = res.error;
+    ui.error = res.errorCode === 'interrupted' ? '' : res.error;
     ui.readFailedCount++;
     ui.view = 'unreadable';
     render();

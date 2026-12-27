@@ -1085,8 +1085,8 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
 
     await popup.evalJs(`
       document.getElementById('srv').value = 'http://vault.example.test';
-      document.getElementById('em').value = 'v2user@example.test';
-      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('em').value = 'v1argon@example.test';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
       document.getElementById('sf').requestSubmit();
     `);
     await waitForSelector(popup.evalJs, '#srve');
@@ -1294,7 +1294,7 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     // Server down -> offline unlock opens cached encrypted vault!
     mock.state.offline = true;
     await popup.evalJs(`
-      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
       document.getElementById('uf').requestSubmit();
     `);
     await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
@@ -2798,7 +2798,8 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
   }
 
   // 3. Failed resetLocal on unreadable screen shows alert with exact message.
-  const brokenCopy = makeHeadlessExtCopy(browserName === 'chrome' ? DIST_CHROME : DIST_FIREFOX, `${browserName}-rf`);
+  const brokenCopy = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-resetfail-${browserName}-`));
+  fs.cpSync(extCopy, brokenCopy, { recursive: true });
   const bgPath = path.join(brokenCopy, 'background.js');
   fs.writeFileSync(
     bgPath,

@@ -41,6 +41,33 @@ interface RuntimeApi {
   id?: string;
 }
 
+export interface TabInfo {
+  id?: number;
+  url?: string;
+  windowId?: number;
+}
+
+export interface TabChangeInfo {
+  url?: string;
+  status?: string;
+}
+
+interface TabsApi {
+  query(info: { active?: boolean; currentWindow?: boolean }): Promise<TabInfo[]>;
+  onUpdated?: {
+    addListener(cb: (tabId: number, changeInfo: TabChangeInfo, tab: TabInfo) => void): void;
+    removeListener?(cb: (tabId: number, changeInfo: TabChangeInfo, tab: TabInfo) => void): void;
+  };
+  onActivated?: {
+    addListener(cb: (activeInfo: { tabId: number; windowId: number }) => void): void;
+    removeListener?(cb: (activeInfo: { tabId: number; windowId: number }) => void): void;
+  };
+  onRemoved?: {
+    addListener(cb: (tabId: number) => void): void;
+    removeListener?(cb: (tabId: number) => void): void;
+  };
+}
+
 export interface WebExtApi {
   storage: {
     local: StorageArea;
@@ -48,6 +75,7 @@ export interface WebExtApi {
   };
   alarms: AlarmsApi;
   permissions: PermissionsApi;
+  tabs?: TabsApi;
   runtime: RuntimeApi;
 }
 

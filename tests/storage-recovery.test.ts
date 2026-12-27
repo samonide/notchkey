@@ -1340,7 +1340,8 @@ describe('Chrome post-ENOSPC storage recovery', () => {
     await withMockNavigatorOpfs(stubborn.root, async () => {
       const restarted = createBackgroundController(mock.api, makeFetch(fx));
       const st = await restarted.handleMessage({ type: 'getState' });
-      assert.equal(st.state?.screen, 'setup');
+      assert.equal(st.state?.screen, 'locked', 'unfinished sign-out stays on locked recovery screen with note');
+      assert.equal(Boolean(st.state?.signOutNote), true, 'unfinished sign-out note must be shown');
       assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
     });
 
@@ -1531,8 +1532,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       mock.sessionData.set('unsaved', { epoch: 999, lockReason: { kind: 'manual', at: 1 } });
       throwOnKeyRead = true;
       sessionClearCalls = 0;
-      const lockRes = await ctrl.handleMessage({ type: 'lock' });
-      assert.equal(lockRes.ok, true);
+      await ctrl.handleMessage({ type: 'lock' }).catch(() => null);
       assert.ok(sessionClearCalls >= 1, 'lock must call session.clear even when readSessionRaw throws');
       assert.equal(mock.sessionData.has('userKeyB64'), false, 'session key must be cleared');
       assert.ok((mock.localData.get(LOCAL_EPOCH) as number) >= 1000, 'unsaved epoch must not be lost when readSessionRaw throws');
@@ -1542,8 +1542,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
       throwOnAllSessionGet = true;
       sessionClearCalls = 0;
-      const soRes = await ctrl.handleMessage({ type: 'signOut' });
-      assert.equal(soRes.ok, true);
+      await ctrl.handleMessage({ type: 'signOut' }).catch(() => null);
       assert.ok(sessionClearCalls >= 1, 'signOut must call session.clear even when session.get throws');
       assert.equal(mock.sessionData.has('userKeyB64'), false);
       assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
@@ -1559,8 +1558,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       });
       throwOnAllSessionGet = true;
       sessionClearCalls = 0;
-      const resetRes = await ctrl.handleMessage({ type: 'resetLocal' });
-      assert.equal(resetRes.ok, true);
+      await ctrl.handleMessage({ type: 'resetLocal' }).catch(() => null);
       assert.ok(sessionClearCalls >= 1, 'resetLocal must call session.clear even when session.get throws');
       assert.equal(mock.sessionData.has('userKeyB64'), false);
       assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);

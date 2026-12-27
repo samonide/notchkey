@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
@@ -16,34 +17,39 @@ if (SCREENSHOT_DIR) fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 const browserIdx = args.indexOf('--browser');
 const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
 
-// Bundle our crypto helpers for the local mock Vaultwarden server
-const helperOut = path.join(ROOT, 'out', 'test-crypto-helper.mjs');
-fs.mkdirSync(path.dirname(helperOut), { recursive: true });
-await esbuild.build({
-  stdin: {
-    contents: `
-      export * from './src/crypto/bytes.ts';
-      export * from './src/crypto/kdf.ts';
-      export * from './src/crypto/enc-v1.ts';
-      export * from './src/crypto/cose.ts';
-    `,
-    resolveDir: ROOT,
-    loader: 'ts',
-  },
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node20',
-  packages: 'external',
-  outfile: helperOut,
-});
-const cryptoHelper = await import(helperOut);
+const IS_MAIN = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+let cryptoHelper = null;
+
+async function loadCryptoHelper() {
+  // Bundle our crypto helpers for the local mock Vaultwarden server
+  const helperOut = path.join(ROOT, 'out', 'test-crypto-helper.mjs');
+  fs.mkdirSync(path.dirname(helperOut), { recursive: true });
+  await esbuild.build({
+    stdin: {
+      contents: `
+        export * from './src/crypto/bytes.ts';
+        export * from './src/crypto/kdf.ts';
+        export * from './src/crypto/enc-v1.ts';
+        export * from './src/crypto/cose.ts';
+      `,
+      resolveDir: ROOT,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    packages: 'external',
+    outfile: helperOut,
+  });
+  cryptoHelper = await import(helperOut);
+}
 
 function assert(cond, msg) {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 }
 
-function sleep(ms) {
+export function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
@@ -55,11 +61,11 @@ function findBrowser(candidates, envVar) {
   return null;
 }
 
-const CHROME_BIN = findBrowser(
+export const CHROME_BIN = findBrowser(
   ['/usr/bin/chromium', '/usr/bin/google-chrome', '/usr/bin/chromium-browser'],
   'CHROME_BIN',
 );
-const FIREFOX_BIN = findBrowser(['/usr/bin/firefox', '/usr/bin/firefox-esr'], 'FIREFOX_BIN');
+export const FIREFOX_BIN = findBrowser(['/usr/bin/firefox', '/usr/bin/firefox-esr'], 'FIREFOX_BIN');
 
 // 1. Verify shipped manifests strictly use optional host permissions
 function checkShippedManifests() {
@@ -582,7 +588,7 @@ async function startMockServer() {
 }
 
 // --- Chromium CDP harness ---
-class CDP {
+export class CDP {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
     this.id = 0;
@@ -812,7 +818,7 @@ async function launchChrome(extDir, userDataDir) {
 }
 
 // --- Firefox WebDriver BiDi harness ---
-class BiDi {
+export class BiDi {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
     this.id = 0;
@@ -1026,7 +1032,7 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
   return { openPopup, openTab, permissionWarnings, stopServiceWorker, stop };
 }
 
-function unwrapBiDiValue(v) {
+export function unwrapBiDiValue(v) {
   if (!v) return undefined;
   if (v.type === 'undefined') return undefined;
   if (v.type === 'null') return null;
@@ -2719,6 +2725,8 @@ async function runSuites(...suites) {
 }
 
 // Main
+if (IS_MAIN) {
+await loadCryptoHelper();
 checkShippedManifests();
 const mock = await startMockServer();
 const chromeExtCopy = makeHeadlessExtCopy(DIST_CHROME, 'chrome');
@@ -2752,4 +2760,5 @@ try {
   mock.other.close();
   fs.rmSync(chromeExtCopy, { recursive: true, force: true });
   fs.rmSync(firefoxExtCopy, { recursive: true, force: true });
+}
 }

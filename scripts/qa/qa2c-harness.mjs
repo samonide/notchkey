@@ -455,15 +455,22 @@ export class ChromeQASession {
     };
   }
 
-  async triggerToolbarPopup(targetTabId = null) {
+  async triggerToolbarPopup(targetPageId = null, targetUrl = null) {
     const popupUrl = 'chrome-extension://' + this.extId + '/popup.html';
-    const before = (await this.cdp.send('Target.getTargets')).targetInfos.map((t) => t.targetId);
+    const allTargets = (await this.cdp.send('Target.getTargets', { filter: [{ type: 'tab' }, { type: 'page' }] })).targetInfos;
+    const before = allTargets.map((t) => t.targetId);
+    // Chrome Extensions.triggerAction requires a 'tab' targetId (not a 'page' targetId).
+    const tabTarget =
+      allTargets.find((t) => t.type === 'tab' && targetUrl && t.url === targetUrl) ||
+      allTargets.find((t) => t.type === 'tab' && t.url && t.url.startsWith('http://localhost')) ||
+      allTargets.find((t) => t.type === 'tab');
+    const actionTargetId = tabTarget?.targetId || targetPageId || undefined;
     let method = 'Extensions.triggerAction';
     let triggerErr = null;
     try {
       await this.cdp.send('Extensions.triggerAction', {
         id: this.extId,
-        targetId: targetTabId || undefined,
+        targetId: actionTargetId,
       });
     } catch (e) {
       triggerErr = e?.message || String(e);

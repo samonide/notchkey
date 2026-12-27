@@ -255,7 +255,10 @@ async function groupSiteSafety(browser, results) {
 
         // Now activate the real localhost tab and trigger real toolbar action
         await tab.activate();
-        const { page: toolbarPopup, method, triggerErr } = await session.triggerToolbarPopup(tab.targetId);
+        const { page: toolbarPopup, method, triggerErr } = await session.triggerToolbarPopup(
+          tab.targetId,
+          siteSrv.localhostUrl('/qa-toolbar'),
+        );
         await sleep(500);
         const diag = await toolbarPopup.eval(`({
           heading: document.querySelector('#site-slot h1')?.textContent || '',
@@ -669,18 +672,20 @@ async function groupLockingPart1(browser, results) {
       const p = await openHookedPopup(session, page, { mockTabs: false, interceptMessages: true });
       await p.waitForSelector('#q');
 
-      // (i) Hold an "unlocked" getState, lock via page, then release the stale "unlocked" getState
-      await p.eval(`(() => {
-        globalThis.__qaMode = 'hold_unlocked_once';
+      // (i) Pre-capture an "unlocked" snapshot; when a real lock broadcasts stateChanged to p,
+      // return that stale "unlocked" snapshot AFTER p has already locked, and prove items NEVER return.
+      await p.eval(`(async () => {
+        const api = globalThis.browser || globalThis.chrome;
+        const staleUnlocked = await api.runtime.sendMessage({ type: 'getState' });
+        globalThis.__qaMode = 'return_stale_unlocked_once';
         globalThis.__qaRelease = null;
         globalThis.__qaFailCount = 0;
-        globalThis.__qaCtrl.msgHandlers.push(async (msg, origSend) => {
+        globalThis.__qaCtrl.msgHandlers.push(async (msg) => {
           if (msg && msg.type === 'getState') {
-            if (globalThis.__qaMode === 'hold_unlocked_once') {
+            if (globalThis.__qaMode === 'return_stale_unlocked_once') {
               globalThis.__qaMode = 'pass';
-              const snap = await origSend(msg);
               await new Promise((r) => { globalThis.__qaRelease = r; });
-              return snap;
+              return staleUnlocked;
             }
             if (globalThis.__qaMode === 'fail_twice') {
               globalThis.__qaFailCount++;
@@ -691,16 +696,18 @@ async function groupLockingPart1(browser, results) {
         });
       })()`);
 
-      // Trigger a stateChanged on p via sync (which broadcasts stateChanged) so p holds the unlocked snapshot
-      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
-      await p.wait(`typeof globalThis.__qaRelease === 'function'`, 8000);
-
-      // Now lock from main page
+      // Lock from main page -> broadcasts real stateChanged -> p starts getState (held with staleUnlocked)
       await page.click('[data-act=lock]');
       await page.waitForSelector('#uf');
-      // Release the old "unlocked" snapshot on p
-      await p.eval(`globalThis.__qaRelease()`);
+      await p.wait(`typeof globalThis.__qaRelease === 'function'`, 8000);
+      // Now click Lock on p (so p transitions to locked & bumps visit) BEFORE releasing staleUnlocked
+      await p.click('[data-act=lock]');
       await p.waitForSelector('#uf', 8000);
+      // Release the stale "unlocked" snapshot -> MUST be discarded and NEVER restore items
+      await p.eval(`globalThis.__qaRelease()`);
+      await sleep(400);
+      const stillLocked = await p.eval(`Boolean(document.getElementById('uf'))`);
+      assert(stillLocked, 'Stale unlocked answer restored unlocked screen after lock!');
       await assertNoVaultLeak(p, VAULT_CANARIES, '7c-stale-unlocked');
 
       // (iii-a) Half-typed password on locked screen: fail getState twice on stateChanged -> MUST NOT replace locked screen or wipe password!
@@ -716,7 +723,7 @@ async function groupLockingPart1(browser, results) {
       assert(lockedPreserved.hasUf && !lockedPreserved.hasUnreadable, 'Unreadable screen replaced locked screen!');
       assert(lockedPreserved.mpVal === 'half-typed-secret', `Half-typed password lost: "${lockedPreserved.mpVal}"`);
 
-      // (ii) Unlock, then fail getState twice on stateChanged -> items MUST go and Try again works
+      // (ii) Unlock, then fail getState twice on real stateChanged (lock from page) -> items MUST go and Try again works
       await p.eval(`globalThis.__qaMode = 'pass';`);
       await unlockViaPopup(page, acctA.password);
       await p.eval(`localStorage.setItem('__qaIntercept', '1'); location.reload();`);
@@ -733,15 +740,18 @@ async function groupLockingPart1(browser, results) {
           return undefined;
         });
       })()`);
-      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
+      // Lock from page broadcasts real stateChanged -> p's 2x getState fails -> unreadable screen with 0 items
+      await page.click('[data-act=lock]');
+      await page.waitForSelector('#uf');
       await p.waitForSelector('[data-act=retryInit]', 8000);
       await assertNoVaultLeak(p, VAULT_CANARIES, '7c-unreadable-cleared');
-      // Restore getState and click Try again
+      // Unlock page, restore getState, click Try again -> recovers to #q
+      await unlockViaPopup(page, acctA.password);
       await p.eval(`globalThis.__qaMode = 'pass';`);
       await p.click('[data-act=retryInit]');
       await p.waitForSelector('#q', 8000);
 
-      // (iii-b) Setup screen & 2FA screen: sign out, enter setup draft, fail getState twice on stateChanged -> MUST NOT be replaced
+      // (iii-b) Setup screen: sign out, enter setup draft, fail getState twice on stateChanged -> MUST NOT be replaced
       await page.click('[data-act=settings]');
       await page.click('[data-act=signOut]');
       await page.waitForSelector('#sf');

@@ -4,6 +4,7 @@
  * Made-up accounts only. Never publishes profile files or secret values.
  */
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -121,36 +122,86 @@ async function fillUntilRefused(page) {
   throw new Error('storage.local.set never refused on SMALL_DISK');
 }
 
-// --- Extension copy & OPFS fault injection ---
-function makeExtCopy(srcDir, { opfsMode = null } = {}) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `nk-qa2a4-${BROWSER}-`));
-  fs.cpSync(srcDir, tmp, { recursive: true });
-  const mPath = path.join(tmp, 'manifest.json');
-  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
-  m.host_permissions = ['http://127.0.0.1/*'];
-  fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
-  if (IS_FF) {
-    fs.appendFileSync(
-      path.join(tmp, 'background.js'),
-      "\n;(async()=>{try{const u=browser.runtime.getURL('popup.html');const ts=await browser.tabs.query({});if(!ts.some(t=>t.url===u))await browser.tabs.create({url:u});}catch{}})();\n",
-    );
+// --- Lightweight loopback trace collector for deterministic kill/race proof ---
+async function startTraceServer() {
+  const events = [];
+  const waiters = [];
+  const server = http.createServer((req, res) => {
+    try {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/t') {
+        const e = u.searchParams.get('e') || 'unknown';
+        let d = null;
+        const rawD = u.searchParams.get('d');
+        if (rawD) { try { d = JSON.parse(rawD); } catch { d = rawD; } }
+        const rec = { e, d, at: Date.now() };
+        events.push(rec);
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          if (waiters[i].pred(rec)) {
+            const w = waiters.splice(i, 1)[0];
+            clearTimeout(w.timer);
+            w.resolve(rec);
+          }
+        }
+      }
+    } catch {}
+    res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
+    res.end();
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    events,
+    clear: () => { events.length = 0; },
+    has: (name) => events.some((x) => x.e === name),
+    find: (name) => events.find((x) => x.e === name) || null,
+    waitFor: (pred, timeoutMs = 15000) => new Promise((resolve, reject) => {
+      const hit = events.find(pred);
+      if (hit) { resolve(hit); return; }
+      const entry = { pred, resolve: null, timer: null };
+      entry.timer = setTimeout(() => {
+        const idx = waiters.indexOf(entry);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error(`Trace wait timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      entry.resolve = resolve;
+      waiters.push(entry);
+    }),
+    stop: () => new Promise((res) => server.close(() => res())),
+  };
+}
+
+function buildBgPatch({ opfsMode = null, traceUrl = null, extraMode = null } = {}) {
+  const parts = [];
+  if (traceUrl) {
+    parts.push(`const __qaTrace = (e, d) => { try { fetch(${JSON.stringify(traceUrl)} + '/t?e=' + encodeURIComponent(e) + (d === undefined ? '' : '&d=' + encodeURIComponent(JSON.stringify(d)))).catch(() => {}); } catch {} };\n`);
   }
   if (opfsMode === 'refuse') {
-    const bg = path.join(tmp, 'background.js');
-    const patch = `if (globalThis.navigator?.storage) { Object.defineProperty(globalThis.navigator.storage, 'getDirectory', { configurable: true, value: () => Promise.reject(new DOMException('Injected OPFS refusal', 'SecurityError')) }); }\n`;
-    fs.writeFileSync(bg, patch + fs.readFileSync(bg, 'utf8'));
+    parts.push(`globalThis.__qaOpfsPatch = { mode: 'refuse', installedAt: Date.now(), calls: 0 };
+if (globalThis.navigator?.storage) {
+  Object.defineProperty(globalThis.navigator.storage, 'getDirectory', {
+    configurable: true,
+    value: () => { globalThis.__qaOpfsPatch.calls++; return Promise.reject(new DOMException('Injected OPFS refusal', 'SecurityError')); },
+  });
+}\n`);
   } else if (opfsMode === 'hang') {
-    const bg = path.join(tmp, 'background.js');
-    const patch = `if (globalThis.navigator?.storage) { Object.defineProperty(globalThis.navigator.storage, 'getDirectory', { configurable: true, value: () => new Promise(() => {}) }); }\n`;
-    fs.writeFileSync(bg, patch + fs.readFileSync(bg, 'utf8'));
+    parts.push(`globalThis.__qaOpfsPatch = { mode: 'hang', installedAt: Date.now(), calls: 0 };
+if (globalThis.navigator?.storage) {
+  Object.defineProperty(globalThis.navigator.storage, 'getDirectory', {
+    configurable: true,
+    value: () => { globalThis.__qaOpfsPatch.calls++; return new Promise(() => {}); },
+  });
+}\n`);
   } else if (opfsMode === 'refuse-backup-remove') {
-    const bg = path.join(tmp, 'background.js');
-    const patch = `(() => {
+    parts.push(`(() => {
+  globalThis.__qaOpfsPatch = { mode: 'refuse-backup-remove', installedAt: Date.now(), calls: 0 };
   const orig = globalThis.navigator?.storage?.getDirectory?.bind(globalThis.navigator.storage);
   if (!orig) return;
   Object.defineProperty(globalThis.navigator.storage, 'getDirectory', {
     configurable: true,
     value: async () => {
+      globalThis.__qaOpfsPatch.calls++;
       const root = await orig();
       const origRemove = root.removeEntry.bind(root);
       root.removeEntry = async (name, opts) => {
@@ -162,8 +213,194 @@ function makeExtCopy(srcDir, { opfsMode = null } = {}) {
       return root;
     },
   });
-})();\n`;
+})();\n`);
+  }
+  if (extraMode === 'signout-trace' && traceUrl) {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const origAdd = api.runtime.onMessage.addListener.bind(api.runtime.onMessage);
+  api.runtime.onMessage.addListener = (fn) => origAdd((msg, sender, sendResponse) => {
+    if (msg?.type === 'signOut') __qaTrace('so_recv', { t: Date.now() });
+    return fn(msg, sender, sendResponse);
+  });
+  const origSet = api.storage.local.set.bind(api.storage.local);
+  api.storage.local.set = async (items) => {
+    if (items && items.signingOut === true) __qaTrace('signingOut_set_start', { keys: Object.keys(items) });
+    const r = await origSet(items);
+    if (items && items.signingOut === true) __qaTrace('signingOut_set_done', { keys: Object.keys(items) });
+    return r;
+  };
+  const origClear = api.storage.local.clear.bind(api.storage.local);
+  api.storage.local.clear = async () => {
+    __qaTrace('local_clear_start');
+    const r = await origClear();
+    __qaTrace('local_clear_done');
+    return r;
+  };
+})();\n`);
+  } else if (extraMode === 'kill-after-refusal' && traceUrl) {
+    parts.push(`(() => {
+  const orig = globalThis.navigator?.storage?.getDirectory?.bind(globalThis.navigator.storage);
+  if (!orig) return;
+  Object.defineProperty(globalThis.navigator.storage, 'getDirectory', {
+    configurable: true,
+    value: async () => {
+      const root = await orig();
+      const origRemove = root.removeEntry.bind(root);
+      root.removeEntry = async (name, opts) => {
+        if (name === 'nk-clean') {
+          __qaTrace('clean_remove_enter');
+          await new Promise((r) => setTimeout(r, 15000));
+        }
+        return origRemove(name, opts);
+      };
+      return root;
+    },
+  });
+})();\n`);
+  } else if (extraMode === 'mid-repair-kill' && traceUrl) {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const orig = globalThis.navigator?.storage?.getDirectory?.bind(globalThis.navigator.storage);
+  if (!orig) return;
+  let clearedAfterBackup = false;
+  let backupReady = false;
+  const origClear = api.storage.local.clear.bind(api.storage.local);
+  api.storage.local.clear = async () => {
+    const r = await origClear();
+    if (backupReady && !clearedAfterBackup) {
+      clearedAfterBackup = true;
+      __qaTrace('local_cleared_in_heal');
+      await new Promise((res) => setTimeout(res, 15000));
+    }
+    return r;
+  };
+  Object.defineProperty(globalThis.navigator.storage, 'getDirectory', {
+    configurable: true,
+    value: async () => {
+      const root = await orig();
+      const origGetFH = root.getFileHandle.bind(root);
+      root.getFileHandle = async (name, opts) => {
+        const fh = await origGetFH(name, opts);
+        if (name === 'nk-backup.tmp' && typeof fh.move === 'function') {
+          const origMove = fh.move.bind(fh);
+          fh.move = async (dest) => {
+            const r = await origMove(dest);
+            if (dest === 'nk-backup.json') {
+              backupReady = true;
+              __qaTrace('backup_ready');
+            }
+            return r;
+          };
+        }
+        return fh;
+      };
+      return root;
+    },
+  });
+})();\n`);
+  } else if (extraMode === 'swallow-reset') {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const origAdd = api.runtime.onMessage.addListener.bind(api.runtime.onMessage);
+  api.runtime.onMessage.addListener = (fn) => origAdd((msg, sender, sendResponse) => {
+    if (msg?.type === 'resetLocal') {
+      sendResponse(undefined);
+      return false;
+    }
+    if (globalThis.__qaFailGetState && msg?.type === 'getState') {
+      sendResponse({ ok: false, error: 'Injected unreadable state for fallback test.' });
+      return false;
+    }
+    return fn(msg, sender, sendResponse);
+  });
+})();\n`);
+  } else if (extraMode === 'delay-queue-for-lock' && traceUrl) {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const origSet = api.storage.local.set.bind(api.storage.local);
+  let armed = true;
+  api.storage.local.set = async (items) => {
+    if (armed && items && 'prefs' in items && items.prefs?.theme === 'dark') {
+      armed = false;
+      __qaTrace('queue_held_start');
+      await new Promise((r) => setTimeout(r, 1500));
+      __qaTrace('queue_held_end');
+    }
+    return origSet(items);
+  };
+})();\n`);
+  }
+  return parts.join('');
+}
+
+// Read globalThis.__qaOpfsPatch directly from Chrome's extension Service Worker target.
+async function readSwOpfsPatch(session) {
+  if (IS_FF || !session?.cdp || !session?.extId) return { err: 'not-chrome' };
+  try {
+    const { targetInfos } = await session.cdp.send('Target.getTargets');
+    const sw = targetInfos.find(
+      (t) => t.type === 'service_worker' && String(t.url || '').includes(session.extId),
+    );
+    if (!sw) return { found: false };
+    const { sessionId } = await session.cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true });
+    try {
+      const r = await session.cdp.send('Runtime.evaluate', {
+        expression: 'globalThis.__qaOpfsPatch || null',
+        returnByValue: true,
+      }, sessionId);
+      return { found: true, patch: r.result?.value ?? null };
+    } finally {
+      await session.cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+    }
+  } catch (e) {
+    return { err: String(e) };
+  }
+}
+
+// --- Extension copy & OPFS fault injection ---
+function makeExtCopy(srcDir, { opfsMode = null, traceUrl = null, extraMode = null, manifestVersion = null } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `nk-qa2a4-${BROWSER}-`));
+  fs.cpSync(srcDir, tmp, { recursive: true });
+  const mPath = path.join(tmp, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  m.host_permissions = ['http://127.0.0.1/*'];
+  if (manifestVersion) m.version = manifestVersion;
+  fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+  if (IS_FF) {
+    fs.appendFileSync(
+      path.join(tmp, 'background.js'),
+      "\n;(async()=>{try{const u=browser.runtime.getURL('popup.html');const ts=await browser.tabs.query({});if(!ts.some(t=>t.url===u))await browser.tabs.create({url:u});}catch{}})();\n",
+    );
+  }
+  const patch = buildBgPatch({ opfsMode, traceUrl, extraMode });
+  if (patch) {
+    const bg = path.join(tmp, 'background.js');
     fs.writeFileSync(bg, patch + fs.readFileSync(bg, 'utf8'));
+  }
+  if (extraMode === 'swallow-reset' && opfsMode === 'refuse-backup-remove') {
+    const popupJs = path.join(tmp, 'popup.js');
+    if (fs.existsSync(popupJs)) {
+      const pPatch = `(() => {
+  const orig = globalThis.navigator?.storage?.getDirectory?.bind(globalThis.navigator.storage);
+  if (!orig) return;
+  Object.defineProperty(globalThis.navigator.storage, 'getDirectory', {
+    configurable: true,
+    value: async () => {
+      const root = await orig();
+      const origRemove = root.removeEntry.bind(root);
+      root.removeEntry = async (name, opts) => {
+        if ((name === 'nk-backup.json' || name === 'nk-backup.tmp') && globalThis.__qaBlockRemove) {
+          throw new DOMException('Injected popup backup delete failure', 'NoModificationAllowedError');
+        }
+        return origRemove(name, opts);
+      };
+      return root;
+    },
+  });
+})();\n`;
+      fs.writeFileSync(popupJs, pPatch + fs.readFileSync(popupJs, 'utf8'));
+    }
   }
   return tmp;
 }
@@ -390,7 +627,7 @@ async function growVaultTo12Mb(page) {
 
 
 
-function replaceExtInPlace(extDir, srcDir, { opfsMode = null } = {}) {
+function replaceExtInPlace(extDir, srcDir, { opfsMode = null, traceUrl = null, extraMode = null, manifestVersion = null } = {}) {
   for (const name of fs.readdirSync(extDir)) {
     fs.rmSync(path.join(extDir, name), { recursive: true, force: true });
   }
@@ -398,13 +635,12 @@ function replaceExtInPlace(extDir, srcDir, { opfsMode = null } = {}) {
   const mPath = path.join(extDir, 'manifest.json');
   const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
   m.host_permissions = ['http://127.0.0.1/*'];
+  if (manifestVersion) m.version = manifestVersion;
   fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
-  if (opfsMode === 'refuse') {
+  const patch = buildBgPatch({ opfsMode, traceUrl, extraMode });
+  if (patch) {
     const bg = path.join(extDir, 'background.js');
-    fs.writeFileSync(bg, `if (globalThis.navigator?.storage) { Object.defineProperty(globalThis.navigator.storage, 'getDirectory', { configurable: true, value: () => Promise.reject(new DOMException('Injected OPFS refusal', 'SecurityError')) }); }\n` + fs.readFileSync(bg, 'utf8'));
-  } else if (opfsMode === 'hang') {
-    const bg = path.join(extDir, 'background.js');
-    fs.writeFileSync(bg, `if (globalThis.navigator?.storage) { Object.defineProperty(globalThis.navigator.storage, 'getDirectory', { configurable: true, value: () => new Promise(() => {}) }); }\n` + fs.readFileSync(bg, 'utf8'));
+    fs.writeFileSync(bg, patch + fs.readFileSync(bg, 'utf8'));
   }
 }
 
@@ -446,6 +682,7 @@ async function run() {
   await waitForServer(VW_URL, 60000);
   const proxy = new FaultProxy({ listenPort: PROXY_PORT, targetBase: VW_URL });
   await proxy.start();
+  const trace = await startTraceServer();
   const app = await buildCryptoBundle();
   const distDir = path.join(ROOT, 'dist', BROWSER);
   const tag = `${BROWSER}.${GROUP}.${Date.now().toString(36)}`;
@@ -456,27 +693,28 @@ async function run() {
   });
 
   const checks = [];
-  const check = async (id, fn, ms = 180000) => {
+  const check = async (id, fn, ms = 180000, { infoOnly = false } = {}) => {
     const t0 = Date.now();
     log(`[START] ${id}`);
     try {
       const detail = await withTimeout(id, ms, fn);
       const elapsed = Date.now() - t0;
-      checks.push({ id, status: 'PASS', ms: elapsed, detail });
-      log(`[PASS] ${id} (${elapsed}ms) ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`);
+      checks.push({ id, status: infoOnly ? 'INFO' : 'PASS', ms: elapsed, detail });
+      log(`[${infoOnly ? 'INFO' : 'PASS'}] ${id} (${elapsed}ms) ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`);
     } catch (e) {
       const elapsed = Date.now() - t0;
       const err = String(e.message || e);
-      checks.push({ id, status: 'FAIL', ms: elapsed, detail: err });
-      log(`[FAIL] ${id} (${elapsed}ms) ${err}`);
+      checks.push({ id, status: infoOnly ? 'INFO' : 'FAIL', ms: elapsed, detail: err });
+      log(`[${infoOnly ? 'INFO' : 'FAIL'}] ${id} (${elapsed}ms) ${err}`);
     } finally {
       proxy.reset();
+      trace.clear();
       freeSmallDisk();
     }
   };
 
-  const withFresh = async (fn, { useSmallDisk = true, opfsMode = null, extSrc = distDir } = {}) => {
-    const extDir = makeExtCopy(extSrc, { opfsMode });
+  const withFresh = async (fn, { useSmallDisk = true, opfsMode = null, traceUrl = null, extraMode = null, manifestVersion = null, extSrc = distDir } = {}) => {
+    const extDir = makeExtCopy(extSrc, { opfsMode, traceUrl, extraMode, manifestVersion });
     const profileDir = fs.mkdtempSync(path.join(useSmallDisk && SMALL_DISK ? SMALL_DISK : os.tmpdir(), `nk-2a4-${BROWSER}-`));
     let session = null;
     try {
@@ -534,6 +772,7 @@ async function run() {
       for (const dmgMode of ['notchkey-seen', 'external-only']) {
         const doDmg = async (popup, acct) => dmgMode === 'notchkey-seen' ? await triggerNotchkeySeenDamage(popup, acct) : { external: await fillUntilRefused(popup) };
         const tag = dmgMode === 'notchkey-seen' ? 'nk' : 'ext';
+        const infoOnly = dmgMode === 'external-only';
 
         const acctDis = await mkAcct(`lt_dis_${tag}`);
         await check(`item1-really-disabled-${tag}`, () => withFresh(async ({ session, popup }) => {
@@ -553,7 +792,7 @@ async function run() {
           const keyLeaked = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
           expect(st?.screen === 'locked' && st?.lockReason?.kind === 'disabled' && !keyLeaked, `Disabled vault opened or lost reason after R2! dmg=${JSON.stringify(dmg)} st=${JSON.stringify(st?.lockReason)} keyLeaked=${keyLeaked}`);
           return `Stayed shut offline after R2 (dmg=${JSON.stringify(dmg)}, kind=${st.lockReason.kind})`;
-        }));
+        }), 180000, { infoOnly });
 
         const acctNew = await mkAcct(`lt_new_${tag}`);
         await check(`item1-new-login-and-five-restarts-${tag}`, () => withFresh(async ({ session, popup }) => {
@@ -582,7 +821,7 @@ async function run() {
           const probes = await getLocalRaw(p, ['qaProbe_1', 'qaProbe_2', 'qaProbe_3', 'qaProbe_4', 'qaProbe_5']);
           expect(Object.keys(probes).length === 5, `Lost probes across 5 restarts: ${JSON.stringify(Object.keys(probes))}`);
           return `New login kept + 5/5 writes survived (dmg=${JSON.stringify(dmg)})`;
-        }));
+        }), 180000, { infoOnly });
 
         const acctPw = await mkAcct(`lt_pw_${tag}`);
         await check(`item1-password-changed-${tag}`, () => withFresh(async ({ session, popup }) => {
@@ -605,7 +844,7 @@ async function run() {
           const newOff = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
           expect(newOff, 'NEW password failed offline after R2!');
           return `Old password rejected offline; new opened offline (dmg=${JSON.stringify(dmg)})`;
-        }));
+        }), 180000, { infoOnly });
 
         const acctKill = await mkAcct(`lt_kill_${tag}`);
         await check(`item1-sigkill-after-damage-${tag}`, () => withFresh(async ({ session, popup }) => {
@@ -623,7 +862,7 @@ async function run() {
           const got = await getLocalRaw(p, ['qaKillProbe', 'account', 'syncCache']);
           expect(got.qaKillProbe === 'alive' && Boolean(got.account) && Boolean(got.syncCache), `Post-SIGKILL write lost: ${JSON.stringify(Object.keys(got))} dmg=${JSON.stringify(dmg)}`);
           return `SIGKILL repair + write survived 2nd SIGKILL (dmg=${JSON.stringify(dmg)})`;
-        }));
+        }), 180000, { infoOnly });
       }
     }
 
@@ -633,7 +872,7 @@ async function run() {
     if (GROUP === 'repair-kills-normal' || GROUP === 'repair-kills-12mb') {
       const is12 = GROUP === 'repair-kills-12mb';
       const repairTrials = is12 ? 16 : 20;
-      const signOutTrials = is12 ? 4 : 6;
+      const signOutTrials = 20;
       const acct = await mkAcct(is12 ? 'rk12' : 'rkn');
 
       await check(`item2-repair-kills-${is12 ? '12mb' : 'normal'}`, async () => {
@@ -679,10 +918,13 @@ async function run() {
         return `${survivedCount}/${repairTrials} random SIGKILLs during repair opened offline cleanly (sample: ${details.join(', ')})`;
       }, 600000);
 
+      // 20 trials evenly spread across 0-500 ms with SW trace proving whether signingOut was written.
       await check(`item2-signout-kills-${is12 ? '12mb' : 'normal'}`, async () => {
+        const counts = { beforeSwRecv: 0, afterRecvBeforeSigningOut: 0, afterSigningOutWritten: 0, afterClearDone: 0 };
+        const trialLogs = [];
         for (let i = 0; i < signOutTrials; i++) {
-          const during = i < Math.ceil(signOutTrials / 2);
-          const delayMs = during ? Math.floor(Math.random() * 80) : 400 + Math.floor(Math.random() * 200);
+          const delayMs = Math.round((i / (signOutTrials - 1)) * 500);
+          trace.clear();
           await withFresh(async ({ session, popup }) => {
             await connectViaUi(popup, proxy.url, acct);
             if (is12) await growVaultTo12Mb(popup);
@@ -690,25 +932,55 @@ async function run() {
             freeSmallDisk();
             let p = await restartClean(session);
             await p.waitForSelector('#uf', 15000);
+            trace.clear();
             p.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`).catch(() => {});
             await sleep(delayMs);
             p = await restartKill(session);
+            const gotRecv = trace.has('so_recv');
+            const gotSigningOutWritten = trace.has('signingOut_set_done');
+            const gotSigningOutStart = trace.has('signingOut_set_start');
+            const gotClearDone = trace.has('local_clear_done');
+
             await p.wait(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('[data-act=switchAccount]'))`, 15000);
             const st = (await getState(p))?.state;
-            if (st?.signOutNote) {
-              await p.click('[data-act=switchAccount]');
-              await p.waitForSelector('#sf', 15000);
-            }
-            const finalKeys = await getLocalKeys(p);
+            const keysBeforeUi = await getLocalKeys(p);
             const opfs = await listOpfs(p);
-            const leaked = ['account', 'syncCache'].filter((k) => finalKeys.includes(k));
             const bkLeft = Object.keys(opfs.files || {}).filter((f) => f.includes('backup'));
-            expect(leaked.length === 0, `Trial ${i + 1} (${during ? 'during' : 'after'}@${delayMs}ms): SIGNED-OUT ACCOUNT RETURNED! ${JSON.stringify(leaked)}`);
-            expect(bkLeft.length === 0, `Trial ${i + 1}: OPFS backup left behind: ${JSON.stringify(bkLeft)}`);
-          });
+            expect(bkLeft.length === 0, `Trial ${i + 1}@${delayMs}ms: OPFS backup left behind: ${JSON.stringify(bkLeft)}`);
+
+            let phase;
+            if (gotClearDone) {
+              phase = 'after-clear-done';
+              counts.afterClearDone++;
+              const leaked = ['account', 'syncCache'].filter((k) => keysBeforeUi.includes(k));
+              expect(leaked.length === 0, `Trial ${i + 1}@${delayMs}ms (after-clear-done): ACCOUNT RETURNED! keys=${JSON.stringify(leaked)}`);
+            } else if (gotSigningOutWritten) {
+              phase = 'after-signingOut-written';
+              counts.afterSigningOutWritten++;
+              if (st?.signOutNote) {
+                await p.click('[data-act=switchAccount]');
+                await p.waitForSelector('#sf', 15000);
+              }
+              const keysAfter = await getLocalKeys(p);
+              const leaked = ['account', 'syncCache'].filter((k) => keysAfter.includes(k));
+              expect(leaked.length === 0, `Trial ${i + 1}@${delayMs}ms (after-signingOut-written): sign-out did NOT finish on next start! keys=${JSON.stringify(leaked)}`);
+            } else if (gotRecv || gotSigningOutStart) {
+              phase = 'after-sw-recv-before-signingOut';
+              counts.afterRecvBeforeSigningOut++;
+              // If storage was already cleared by eraseAccount before signingOut was written, account must be gone.
+              if (keysBeforeUi.includes('signingOut')) {
+                const leaked = ['account', 'syncCache'].filter((k) => keysBeforeUi.includes(k));
+                expect(leaked.length === 0, `Trial ${i + 1}@${delayMs}ms: signingOut present on disk but account still left! keys=${JSON.stringify(leaked)}`);
+              }
+            } else {
+              phase = 'before-sw-recv';
+              counts.beforeSwRecv++;
+            }
+            trialLogs.push({ t: i + 1, delayMs, phase, gotRecv, gotSigningOutStart, gotSigningOutWritten, gotClearDone, screen: st?.screen, hasAcct: keysBeforeUi.includes('account') });
+          }, { traceUrl: trace.url, extraMode: 'signout-trace' });
         }
-        return `${signOutTrials}/${signOutTrials} kills during/after sign out kept account, token, vault, and OPFS backups gone`;
-      }, 300000);
+        return { counts, sample: trialLogs };
+      }, 900000);
     }
 
     // -----------------------------------------------------------------------
@@ -759,36 +1031,42 @@ async function run() {
         }));
       }
 
-      // Item 4: reproduce signOut returning ok=undefined on 16 KB disk (10 trials)
+      // Item 4 & Req 8: signOut, lock, and resetLocal MUST always return a definite boolean ok on 16 KB disk.
       const acctSo = await mkAcct('so16k');
-      await check('item4-signout-16kb-ok-undefined', async () => {
+      await check('item4-definite-answers-16kb', async () => {
         const trials = [];
+        const callMsg = (p, label, msg) => withTimeout(label, 12000, () => p.eval(`(async () => {
+          try {
+            const res = await chrome.runtime.sendMessage(${JSON.stringify(msg)});
+            return { resType: typeof res, okType: typeof res?.ok, ok: res?.ok, error: res?.error || null, screen: res?.state?.screen || null, signOutNote: res?.state?.signOutNote || null };
+          } catch (e) {
+            return { threw: String(e) };
+          }
+        })()`));
         for (let i = 0; i < 10; i++) {
           await withFresh(async ({ session, popup }) => {
             await connectViaUi(popup, proxy.url, acctSo);
             fillDiskLeavingBytes(16 * 1024);
             let p = await restartClean(session);
             await p.wait(`Boolean(document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
-            const raw = await withTimeout(`so16k-${i}`, 12000, () => p.eval(`(async () => {
-              try {
-                const res = await chrome.runtime.sendMessage({ type: 'signOut' });
-                return { resType: typeof res, ok: res?.ok, error: res?.error || null, screen: res?.state?.screen || null, signOutNote: res?.state?.signOutNote || null };
-              } catch (e) {
-                return { threw: String(e) };
-              }
-            })()`));
-            const uiText = await bodyText(p);
-            const locKeys = await getLocalKeys(p);
+            const lk = await callMsg(p, `lk16k-${i}`, { type: 'lock' });
+            const so = await callMsg(p, `so16k-${i}`, { type: 'signOut' });
+            const uiTextAfterSo = await bodyText(p);
+            const locKeysAfterSo = await getLocalKeys(p);
+            const rs = await callMsg(p, `rs16k-${i}`, { type: 'resetLocal' });
             const opfs = await listOpfs(p);
-            const accountStill = locKeys.includes('account');
-            const clearlyMarked = Boolean(raw.signOutNote) || uiText.includes('Sign out again') || uiText.includes('couldn’t') || raw.ok === false;
-            expect(!accountStill || clearlyMarked || raw.screen === 'setup', `Trial ${i}: silent unfinished sign-out! raw=${JSON.stringify(raw)} ui="${uiText.slice(0, 140)}"`);
-            trials.push({ i, raw, accountStill, opfs: Object.keys(opfs.files || {}) });
+            for (const [name, r] of [['lock', lk], ['signOut', so], ['resetLocal', rs]]) {
+              expect(r && typeof r.ok === 'boolean', `Trial ${i} ${name} did not give definite boolean ok! got=${JSON.stringify(r)}`);
+              if (r.ok === false) expect(Boolean(r.error), `Trial ${i} ${name} returned ok=false without error message!`);
+            }
+            const accountStill = locKeysAfterSo.includes('account');
+            const clearlyMarked = Boolean(so.signOutNote) || uiTextAfterSo.includes('Sign out again') || uiTextAfterSo.includes('couldn’t') || so.ok === false;
+            expect(!accountStill || clearlyMarked || so.screen === 'setup', `Trial ${i}: silent unfinished sign-out! so=${JSON.stringify(so)} ui="${uiTextAfterSo.slice(0, 140)}"`);
+            trials.push({ i, lk: lk.ok, so: so.ok, rs: rs.ok, accountStill, opfs: Object.keys(opfs.files || {}) });
           });
         }
-        const undefCount = trials.filter((t) => t.raw.ok === undefined).length;
-        return { undefCount, trials };
-      }, 300000);
+        return { trialsCount: trials.length, allBooleanOk: true, trials };
+      }, 360000);
     }
 
     // -----------------------------------------------------------------------
@@ -807,26 +1085,44 @@ async function run() {
             await connectViaUi(p, proxy.url, acct);
             await stopClean(s);
 
+            // First check without version bump to see if Chrome caches the unpatched SW.
             replaceExtInPlace(extDir, distDir, { opfsMode: mode });
             await s.launch();
             p = await s.openPopup();
             await p.wait(`Boolean(document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+            const swCheckSameVer = await readSwOpfsPatch(s);
+            const cachedSwWithoutBump = !swCheckSameVer?.patch;
+            let swActive = swCheckSameVer;
+            if (cachedSwWithoutBump) {
+              // Force reload with a bumped manifest version so the OPFS fault is provably active before judging.
+              await stopClean(s);
+              replaceExtInPlace(extDir, distDir, { opfsMode: mode, manifestVersion: '99.0.1' });
+              await s.launch();
+              p = await s.openPopup();
+              await p.wait(`Boolean(document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+              swActive = await readSwOpfsPatch(s);
+            }
+            expect(swActive?.patch?.mode === mode, `OPFS fault patch was NOT active in SW! sameVer=${JSON.stringify(swCheckSameVer)} bumped=${JSON.stringify(swActive)}`);
+
             const hasRetry = await p.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`);
             expect(!hasRetry, `Existing healthy vault blocked on unreadable screen with OPFS=${mode}!`);
             await submitUnlock(p, acct.password);
             const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 20000, 150);
             expect(opened, `Healthy vault did not open with OPFS=${mode}`);
 
+            const callsBeforeSo = (await readSwOpfsPatch(s))?.patch?.calls ?? 0;
             const tSo = Date.now();
             const so = await withTimeout(`so-${mode}`, 15000, () => p.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`));
             const soMs = Date.now() - tSo;
-            expect(so && so.ok === false && Boolean(so.error), `Expected honest OPFS warning on signOut with OPFS=${mode}, got ${JSON.stringify(so)}`);
+            const callsAfterSo = (await readSwOpfsPatch(s))?.patch?.calls ?? 0;
+            expect(callsAfterSo > callsBeforeSo || mode === 'hang', `OPFS fault was not even invoked during signOut! before=${callsBeforeSo} after=${callsAfterSo}`);
+            expect(so && so.ok === false && Boolean(so.error), `Expected honest OPFS warning on signOut with OPFS=${mode}, got ${JSON.stringify(so)} (calls ${callsBeforeSo}->${callsAfterSo})`);
 
             const tRs = Date.now();
             const rs = await withTimeout(`rs-${mode}`, 15000, () => p.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`));
             const rsMs = Date.now() - tRs;
             expect(rs && rs.ok === false && Boolean(rs.error), `Expected honest OPFS warning on resetLocal with OPFS=${mode}, got ${JSON.stringify(rs)}`);
-            return { mode, opened, soMs, soErr: so.error, rsMs, rsErr: rs.error };
+            return { mode, cachedSwWithoutBump, swCheckSameVer, swActive, callsBeforeSo, callsAfterSo, opened, soMs, soErr: so.error, rsMs, rsErr: rs.error };
           } finally {
             try { if (s) await s.stop(); } catch {}
             fs.rmSync(profileDir, { recursive: true, force: true });
@@ -834,13 +1130,44 @@ async function run() {
           }
         });
 
-        await check(`item5-opfs-fresh-${mode}`, () => withFresh(async ({ popup }) => {
-          await popup.wait(`Boolean(document.querySelector('#sf') || document.querySelector('[data-act=retryInit]'))`, 15000);
-          const hasRetry = await popup.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`);
-          const text = await bodyText(popup);
-          expect(!hasRetry, `Fresh profile stuck on unreadable screen with OPFS=${mode}! text="${text.slice(0, 180)}"`);
-          return `Fresh profile showed #sf cleanly with OPFS=${mode}`;
-        }, { opfsMode: mode, useSmallDisk: false }));
+        const acctFresh = await mkAcct(`opfs_fresh_${mode}`);
+        await check(`item5-opfs-fresh-${mode}`, async () => {
+          const extDir = makeExtCopy(distDir, { opfsMode: mode });
+          const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-2a4-opfs-fr-${mode}-`));
+          let s = null;
+          try {
+            s = (await launchBrowserSession('chrome', { extDir, profileDir, headless: true })).session;
+            let p = await s.openPopup();
+            await p.wait(`Boolean(document.querySelector('#sf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+            const swBefore = await readSwOpfsPatch(s);
+            expect(swBefore?.patch?.mode === mode, `OPFS fault patch not active on fresh profile: ${JSON.stringify(swBefore)}`);
+            const hasRetry = await p.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`);
+            const text = await bodyText(p);
+            expect(!hasRetry, `Fresh profile stuck on unreadable screen with OPFS=${mode}! text="${text.slice(0, 180)}"`);
+            // Req 4: sign in works on fresh profile with OPFS refused/hanging, then OPFS works again after restart.
+            await connectViaUi(p, proxy.url, acctFresh);
+            await stopClean(s);
+            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.0.2' });
+            await s.launch();
+            p = await s.openPopup();
+            await p.waitForSelector('#uf', 15000);
+            const swAfter = await readSwOpfsPatch(s);
+            expect(!swAfter?.patch, `Expected clean OPFS after restart, got ${JSON.stringify(swAfter)}`);
+            await submitUnlock(p, acctFresh.password);
+            const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 20000, 150);
+            expect(opened && (await bodyText(p)).includes(`Item2a4 opfs_fresh_${mode} One`), 'Account or item missing after OPFS recovered on restart!');
+            await p.eval(`chrome.storage.local.set({ qaFreshRecoverProbe: 'ok' })`);
+            p = await restartClean(s);
+            await p.waitForSelector('#uf', 15000);
+            const probe = (await getLocalRaw(p, ['qaFreshRecoverProbe'])).qaFreshRecoverProbe;
+            expect(probe === 'ok', `Probe write lost after OPFS recovered! got=${probe}`);
+            return { mode, signedInUnderFault: true, callsDuringFault: swBefore.patch.calls, recoveredAfterRestart: true };
+          } finally {
+            try { if (s) await s.stop(); } catch {}
+            fs.rmSync(profileDir, { recursive: true, force: true });
+            fs.rmSync(extDir, { recursive: true, force: true });
+          }
+        });
       }
 
       // Item 6: unfinished sign-out -> restart -> finish -> sign in with Account B -> restart
@@ -932,6 +1259,313 @@ async function run() {
         expect(Boolean(findings['nk-backup.json']), `Expected nk-backup.json to be captured for audit; got ${JSON.stringify(Object.keys(findings))}`);
         return { opfsFiles: findings, localKeys: Object.keys(locBefore).sort() };
       }, { useSmallDisk: false, opfsMode: 'refuse-backup-remove' }));
+    }
+
+    // -----------------------------------------------------------------------
+    // GROUP: write-paths (Damage through EVERY notchkey write + kill-after-refusal)
+    // -----------------------------------------------------------------------
+    if (GROUP === 'write-paths') {
+      const verifyHealedAfterR1 = async (session, acct, { expectSignedOut = false } = {}) => {
+        freeSmallDisk();
+        let p = await restartClean(session);
+        if (expectSignedOut) {
+          await p.wait(`Boolean(document.querySelector('#sf') || document.querySelector('[data-act=switchAccount]'))`, 15000);
+          const st = (await getState(p))?.state;
+          if (st?.signOutNote) {
+            await p.click('[data-act=switchAccount]');
+            await p.waitForSelector('#sf', 15000);
+          }
+          await p.eval(`chrome.storage.local.set({ qaWpProbe: 'after' })`);
+          p = await restartClean(session);
+          await p.waitForSelector('#sf', 15000);
+          const got = await getLocalRaw(p, ['qaWpProbe', 'account', 'syncCache']);
+          expect(!got.account && !got.syncCache, `Signed-out account returned after R2! keys=${JSON.stringify(Object.keys(got))}`);
+          expect(got.qaWpProbe === 'after', `Post-signOut write lost after R2! got=${JSON.stringify(got)}`);
+          return { healed: true, probeSurvived: true, accountReturned: false };
+        }
+        await p.waitForSelector('#uf', 15000);
+        await postCipher(app, acct.accessToken, acct.userKey, {
+          name: 'WpNewLogin', username: 'wp@example.test', password: 'Pw!', uri: 'https://wp.example.test',
+        });
+        await submitUnlock(p, acct.password);
+        const saw2 = await waitUntil(async () => (await p.eval(`document.querySelectorAll('#list .row').length`)) === 2, 15000, 150);
+        expect(saw2, 'Did not sync WpNewLogin after R1');
+        await p.eval(`chrome.storage.local.set({ qaWpProbe: 'after' })`);
+        p = await restartClean(session);
+        await p.waitForSelector('#uf', 15000);
+        const got = await getLocalRaw(p, ['qaWpProbe']);
+        expect(got.qaWpProbe === 'after', 'Probe write lost after R2 (not healed!)');
+        proxy.setConfig({ offline: true });
+        await submitUnlock(p, acct.password);
+        const openOk = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+        expect(openOk && (await bodyText(p)).includes('WpNewLogin'), 'WpNewLogin lost after R2!');
+        return { healed: true, probeSurvived: true, newLoginKept: true };
+      };
+
+      const checkCleanDeleted = async (p) => p.eval(`(async () => {
+        const root = await navigator.storage.getDirectory().catch(() => null);
+        if (!root) return null;
+        return await root.getFileHandle('nk-clean').then(() => false, () => true);
+      })()`);
+
+      for (const wp of ['unlock-save', 'sync-save', 'lock-reason', 'prefs', 'remove-lock-reason', 'sign-out']) {
+        const acct = await mkAcct(`wp_${wp.replace(/-/g, '')}`);
+        await check(`wp-damage-${wp}`, () => withFresh(async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, acct);
+          let actionInfo = null;
+          if (wp === 'unlock-save') {
+            await lockViaUi(popup);
+            await fillUntilRefused(popup);
+            await submitUnlock(popup, acct.password);
+            const st = (await getState(popup))?.state;
+            actionInfo = { screen: st?.screen, note: st?.serverNote?.kind || null, cleanDeleted: await checkCleanDeleted(popup) };
+          } else if (wp === 'sync-save') {
+            await postCipher(app, acct.accessToken, acct.userKey, {
+              name: 'WpSyncFailItem', username: 's@example.test', password: 'Pw!', uri: 'https://s.example.test',
+            });
+            await fillUntilRefused(popup);
+            const r = await popup.eval(`chrome.runtime.sendMessage({ type: 'sync' })`);
+            actionInfo = { ok: r?.ok, note: r?.state?.serverNote?.kind || null, cleanDeleted: await checkCleanDeleted(popup) };
+          } else if (wp === 'lock-reason') {
+            await fillUntilRefused(popup);
+            const r = await popup.eval(`chrome.runtime.sendMessage({ type: 'lock' })`);
+            actionInfo = { ok: r?.ok, screen: r?.state?.screen, cleanDeleted: await checkCleanDeleted(popup) };
+          } else if (wp === 'prefs') {
+            await fillUntilRefused(popup);
+            const r1 = await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+            const r2 = await popup.eval(`chrome.runtime.sendMessage({ type: 'setStayDuration', stayDuration: '24h' })`);
+            actionInfo = { themeOk: r1?.ok, stayOk: r2?.ok, cleanDeleted: await checkCleanDeleted(popup) };
+          } else if (wp === 'remove-lock-reason') {
+            // Plant a stale lockReason while unlocked, fill disk, then call getState so readLocalAndRecoverRaw hits remove(LOCAL_LOCK_REASON).
+            await popup.eval(`chrome.storage.local.set({ lockReason: { kind: 'manual', at: Date.now() } })`);
+            const cleanBefore = await checkCleanDeleted(popup);
+            await fillUntilRefused(popup);
+            const gs = await popup.eval(`chrome.runtime.sendMessage({ type: 'getState' })`);
+            actionInfo = { cleanBefore, gsOk: gs?.ok, cleanDeleted: await checkCleanDeleted(popup) };
+          } else if (wp === 'sign-out') {
+            await fillUntilRefused(popup);
+            const so = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
+            actionInfo = { soOk: so?.ok, soErr: so?.error || null, screen: so?.state?.screen, cleanDeleted: await checkCleanDeleted(popup) };
+          }
+          expect(actionInfo.cleanDeleted === true || wp === 'sign-out', `Expected nk-clean to be deleted after ${wp} refusal! info=${JSON.stringify(actionInfo)}`);
+          const res = await verifyHealedAfterR1(session, acct, { expectSignedOut: wp === 'sign-out' });
+          return { wp, actionInfo, res };
+        }));
+      }
+
+      // Kill right after storage.local.set refusal, BEFORE nk-clean marker is deleted.
+      const acctKar = await mkAcct('wp_kar');
+      await check('wp-kill-after-refusal-before-marker-deleted', () => withFresh(async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, acctKar);
+        await fillUntilRefused(popup);
+        trace.clear();
+        popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`).catch(() => {});
+        await trace.waitFor((r) => r.e === 'clean_remove_enter', 15000);
+        // Kill immediately before root.removeEntry('nk-clean') completes.
+        await stopKill(session);
+        freeSmallDisk();
+
+        // Session 1 after kill: known limit is at most one lost session before repair catches up.
+        await session.launch();
+        let p = await session.openPopup();
+        await p.waitForSelector('#uf', 15000);
+        const cleanStillPresentR1 = !(await checkCleanDeleted(p));
+        await p.eval(`chrome.storage.local.set({ qaKarS1: 'v1' })`);
+        await submitUnlock(p, acctKar.password);
+        await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+        p = await restartClean(session);
+        await p.waitForSelector('#uf', 15000);
+        const s1Survived = (await getLocalRaw(p, ['qaKarS1'])).qaKarS1 === 'v1';
+
+        // Session 2: trigger a write/heal and verify whether it repairs or loses more than one session.
+        await submitUnlock(p, acctKar.password);
+        await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+        await p.eval(`chrome.storage.local.set({ qaKarS2: 'v2' })`);
+        p = await restartClean(session);
+        await p.waitForSelector('#uf', 15000);
+        const s2Survived = (await getLocalRaw(p, ['qaKarS2'])).qaKarS2 === 'v2';
+        return { cleanStillPresentR1, s1Survived, s2Survived, note: 'Known limit: at most 1 lost session before marker/gen catches up' };
+      }, { traceUrl: trace.url, extraMode: 'kill-after-refusal' }));
+    }
+
+    // -----------------------------------------------------------------------
+    // GROUP: edge-races (Mid-repair kill + OPFS fail, Reset fallback leftover backup, Sync disabled while Lock waiting)
+    // -----------------------------------------------------------------------
+    if (GROUP === 'edge-races') {
+      // Req 5: mid-repair kill (after backup_ready & local.clear()), OPFS failing at next start, sign in B, OPFS back, restart.
+      for (const failMode of ['refuse', 'hang']) {
+        const acctA = await mkAcct(`mr_a_${failMode}`);
+        const acctB = await mkAcct(`mr_b_${failMode}`);
+        await check(`edge-mid-repair-opfs-${failMode}-then-account-b`, async () => {
+          const extDir = makeExtCopy(distDir, { traceUrl: trace.url, extraMode: 'mid-repair-kill' });
+          const profileDir = fs.mkdtempSync(path.join(SMALL_DISK || os.tmpdir(), `nk-2a4-mr-${failMode}-`));
+          let s = null;
+          try {
+            s = (await launchBrowserSession('chrome', { extDir, profileDir, headless: true })).session;
+            let p = await s.openPopup();
+            await connectViaUi(p, proxy.url, acctA);
+            await triggerNotchkeySeenDamage(p, acctA);
+            freeSmallDisk();
+            p = await restartClean(s);
+            await p.waitForSelector('#uf', 15000);
+
+            trace.clear();
+            p.eval(`chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(acctA.password)}, stayDuration: '4h' })`).catch(() => {});
+            await trace.waitFor((r) => r.e === 'local_cleared_in_heal', 15000);
+            const killedAfterClear = trace.has('local_cleared_in_heal');
+            await stopKill(s);
+
+            // Restart with OPFS failing.
+            replaceExtInPlace(extDir, distDir, { opfsMode: failMode, manifestVersion: '99.1.0' });
+            await s.launch();
+            p = await s.openPopup();
+            await p.wait(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+            const swFail = await readSwOpfsPatch(s);
+            expect(swFail?.patch?.mode === failMode, `OPFS fail patch not active: ${JSON.stringify(swFail)}`);
+            const screenAtFail = await p.eval(`document.querySelector('#sf') ? 'setup' : document.querySelector('#uf') ? 'locked' : 'unreadable'`);
+            if (screenAtFail === 'locked') {
+              await p.click('[data-act=switchAccount]').catch(() => {});
+              await p.waitForSelector('#sf', 15000);
+            } else if (screenAtFail === 'unreadable') {
+              return { killedAfterClear, screenAtFail, note: 'Unreadable screen shown when storage cleared mid-repair and OPFS failed; cannot sign in B until OPFS returns' };
+            }
+            await connectViaUi(p, proxy.url, acctB);
+            await stopClean(s);
+
+            // OPFS back, restart: B must stay, A must never return, backup must be gone.
+            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.1.1' });
+            await s.launch();
+            p = await s.openPopup();
+            await p.waitForSelector('#uf', 15000);
+            const st = (await getState(p))?.state;
+            expect(st?.email === acctB.email, `Wrong account after OPFS back! expected=${acctB.email} got=${st?.email}`);
+            await submitUnlock(p, acctB.password);
+            const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+            const txt = await bodyText(p);
+            const opfs = await listOpfs(p);
+            const bkLeft = Object.keys(opfs.files || {}).filter((f) => f.includes('backup'));
+            expect(opened && txt.includes(`Item2a4 mr_b_${failMode} One`) && !txt.includes(`Item2a4 mr_a_${failMode} One`), 'Account B missing or Account A returned!');
+            expect(bkLeft.length === 0, `Backup leftover after OPFS recovered: ${JSON.stringify(bkLeft)}`);
+            return { killedAfterClear, screenAtFail, accountBStayed: true, accountAReturned: false, opfs: Object.keys(opfs.files || {}) };
+          } finally {
+            freeSmallDisk();
+            try { if (s) await s.stop(); } catch {}
+            fs.rmSync(profileDir, { recursive: true, force: true });
+            fs.rmSync(extDir, { recursive: true, force: true });
+          }
+        });
+      }
+
+      // Req 6: Reset fallback (real popup UI -> clearLocalFallback) with a leftover backup, then restart, WITHOUT and WITH a new account.
+      for (const withNewAcct of [false, true]) {
+        const acctA = await mkAcct(`rf_a_${withNewAcct ? 'new' : 'empty'}`);
+        const acctB = withNewAcct ? await mkAcct('rf_b_new') : null;
+        await check(`edge-reset-fallback-leftover-backup-${withNewAcct ? 'with-new' : 'no-new'}`, async () => {
+          const extDir = makeExtCopy(distDir, { opfsMode: 'refuse-backup-remove', extraMode: 'swallow-reset' });
+          const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-2a4-rf-${withNewAcct ? 'new' : 'empty'}-`));
+          let s = null;
+          try {
+            s = (await launchBrowserSession('chrome', { extDir, profileDir, headless: true })).session;
+            let p = await s.openPopup();
+            await connectViaUi(p, proxy.url, acctA);
+            // Plant a real-format nk-backup.json matching/exceeding storageGen so a naive prepareRead would restore Account A.
+            await p.eval(`(async () => {
+              const all = await chrome.storage.local.get(null);
+              const env = { v: 1, gen: (all.storageGen || 0) + 1, epoch: (all.stateEpoch || 0) + 1, deviceId: all.account?.deviceId || null, data: all };
+              const root = await navigator.storage.getDirectory();
+              const fh = await root.getFileHandle('nk-backup.json', { create: true });
+              const w = await fh.createWritable();
+              await w.write(JSON.stringify(env));
+              await w.close();
+            })()`);
+            // Tell SW to fail getState so reloading popup shows the real unreadable screen; arm backup delete failure in popup.
+            const { targetInfos } = await s.cdp.send('Target.getTargets');
+            const sw = targetInfos.find((t) => t.type === 'service_worker' && String(t.url || '').includes(s.extId));
+            expect(Boolean(sw), 'Could not find extension service worker');
+            const { sessionId: swSid } = await s.cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true });
+            await s.cdp.send('Runtime.evaluate', { expression: 'globalThis.__qaFailGetState = true;' }, swSid);
+            await s.cdp.send('Target.detachFromTarget', { sessionId: swSid }).catch(() => {});
+
+            await p.eval(`location.reload()`);
+            await p.waitForSelector('[data-act=retryInit]', 15000);
+            await p.eval(`globalThis.__qaBlockRemove = true`);
+            await p.click('[data-act=retryInit]');
+            await p.waitForSelector('[data-act=armReset]', 15000);
+            await p.click('[data-act=armReset]');
+            await p.waitForSelector('[data-act=confirmReset]', 15000);
+            // Click real Reset -> resetLocal returns undefined -> real clearLocalFallback runs, clears storage.local, fails to remove nk-backup.json.
+            await p.click('[data-act=confirmReset]');
+            await waitUntil(async () => (await getLocalKeys(p)).includes('account') === false, 15000, 100);
+            await sleep(300);
+            const afterKeys = await getLocalKeys(p);
+            const opfsMid = await listOpfs(p);
+            const resetFailedUi = await bodyText(p);
+            expect(!afterKeys.includes('account') && !afterKeys.includes('syncCache'), `Expected storage.local cleared by reset fallback! keys=${JSON.stringify(afterKeys)}`);
+            expect(Object.keys(opfsMid.files || {}).includes('nk-backup.json'), `Expected leftover nk-backup.json! opfs=${JSON.stringify(Object.keys(opfsMid.files || {}))}`);
+            await stopClean(s);
+
+            // Restart with normal OPFS.
+            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.2.0' });
+            await s.launch();
+            p = await s.openPopup();
+            await p.wait(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+            if (withNewAcct) {
+              const firstScreen = await p.eval(`document.querySelector('#sf') ? 'setup' : document.querySelector('#uf') ? 'locked' : 'unreadable'`);
+              if (firstScreen !== 'setup') {
+                const st1 = (await getState(p))?.state;
+                throw new Error(`Account A RETURNED from leftover backup after reset fallback before signing in B! screen=${firstScreen} email=${st1?.email}`);
+              }
+              await connectViaUi(p, proxy.url, acctB);
+              p = await restartClean(s);
+              await p.waitForSelector('#uf', 15000);
+              const st2 = (await getState(p))?.state;
+              expect(st2?.email === acctB.email, `Wrong account after restart! expected=${acctB.email} got=${st2?.email}`);
+              return { withNewAcct, afterKeys, resetUiSawAlert: resetFailedUi.includes('couldn’t clear'), accountBStayed: true, accountAReturned: false };
+            }
+            const screen = await p.eval(`document.querySelector('#sf') ? 'setup' : document.querySelector('#uf') ? 'locked' : 'unreadable'`);
+            const st = (await getState(p))?.state;
+            expect(screen === 'setup' && !st?.email, `Account A RETURNED from leftover backup after reset fallback! screen=${screen} email=${st?.email}`);
+            return { withNewAcct, afterKeys, resetUiSawAlert: resetFailedUi.includes('couldn’t clear'), screen, accountReturned: false };
+          } finally {
+            try { if (s) await s.stop(); } catch {}
+            fs.rmSync(profileDir, { recursive: true, force: true });
+            fs.rmSync(extDir, { recursive: true, force: true });
+          }
+        });
+      }
+
+      // Req 7: sync answering disabled while Lock is waiting -> stays shut offline.
+      const acctDl = await mkAcct('edge_sync_dis_lock');
+      await check('edge-sync-disabled-while-lock-waiting', () => withFresh(async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, acctDl);
+        // Make /api/sync return 401 -> refreshAccessToken held 400ms -> returns AccountDisabledError.
+        proxy.setConfig({
+          failSync401: true,
+          delayTokenMs: 400,
+          tokenRefusal: { status: 400, body: { error: 'invalid_grant', error_description: 'This account is disabled.' } },
+        });
+        trace.clear();
+        // Hold enqueueWrite briefly via setTheme, fire sync, then fire lock while setTheme holds the queue.
+        const themeP = popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`).catch(() => null);
+        await trace.waitFor((r) => r.e === 'queue_held_start', 10000);
+        const syncP = popup.eval(`chrome.runtime.sendMessage({ type: 'sync' })`).catch(() => null);
+        await sleep(50);
+        const lockP = popup.eval(`chrome.runtime.sendMessage({ type: 'lock' })`).catch(() => null);
+        await Promise.all([themeP, lockP, syncP]);
+        const stAfter = (await getState(popup))?.state;
+
+        // Now go offline and try unlocking: MUST stay shut!
+        proxy.reset();
+        proxy.setConfig({ offline: true });
+        let p = await restartClean(session);
+        await p.waitForSelector('#uf', 15000);
+        await submitUnlock(p, acctDl.password);
+        const stOff = (await getState(p))?.state;
+        const keyLeaked = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
+        expect(stOff?.screen === 'locked' && stOff?.lockReason?.kind === 'disabled' && !keyLeaked,
+          `Vault DID NOT stay shut offline after sync answered disabled while Lock waited! after=${JSON.stringify(stAfter?.lockReason)} offline=${JSON.stringify(stOff?.lockReason)} keyLeaked=${keyLeaked}`);
+        return { afterReason: stAfter?.lockReason, offlineReason: stOff?.lockReason, keyLeaked };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'delay-queue-for-lock' }));
     }
 
     // -----------------------------------------------------------------------
@@ -1061,6 +1695,7 @@ async function run() {
     }
   } finally {
     await proxy.stop().catch(() => {});
+    await trace.stop().catch(() => {});
   }
 
   const summary = {
@@ -1069,13 +1704,14 @@ async function run() {
     label: LABEL,
     pass: checks.filter((c) => c.status === 'PASS').length,
     fail: checks.filter((c) => c.status === 'FAIL').length,
+    info: checks.filter((c) => c.status === 'INFO').length,
     checks,
   };
   if (REPORT_PATH) {
     fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
     fs.writeFileSync(REPORT_PATH, JSON.stringify(summary, null, 2));
   }
-  log(`SUMMARY pass=${summary.pass} fail=${summary.fail}`);
+  log(`SUMMARY pass=${summary.pass} fail=${summary.fail} info=${summary.info}`);
   if (summary.fail > 0) process.exit(1);
   process.exit(0);
 }

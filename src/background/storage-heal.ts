@@ -467,18 +467,19 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     root: FileSystemDirectoryHandle,
     localEpoch: number,
     markEpoch: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (localEpoch < markEpoch) {
       try {
         await ext.storage.local.set({ [LOCAL_EPOCH]: markEpoch });
       } catch {
         await markDamaged();
         // Keep the mark until an epoch >= markEpoch is saved; keep the new account usable.
-        return;
+        return false;
       }
     }
     await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
     backupChecked = true;
+    return true;
   }
 
   async function clearBackupsChecked(): Promise<OpfsClearStatus> {
@@ -642,9 +643,16 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       return completeAccount ? 'ok' : 'error';
     }
 
+    // Backup with a different deviceId than a deviceId-scoped sign-out mark belongs to a newer sign-in.
+    const isBackupOfDifferentAccount =
+      markState === 'valid' &&
+      markDeviceId !== null &&
+      env.deviceId !== null &&
+      env.deviceId !== markDeviceId;
+
     // Valid sign-out mark newer than the backup: never restore, only delete.
     // If storage already holds a new sign-in (different deviceId), keep it, bump epoch, and clean up.
-    if (markState === 'valid' && env.epoch < markEpoch) {
+    if (markState === 'valid' && env.epoch < markEpoch && !isBackupOfDifferentAccount) {
       const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, { onTimeout: tripTimeout });
       if (isDifferentAccount) {
         if (removed) {
@@ -690,11 +698,14 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
             onTimeout: tripTimeout,
           });
           if (removed) {
-            if (markState === 'valid' && localEpoch >= markEpoch) {
+            let clean = true;
+            if (isBackupOfDifferentAccount) {
+              clean = await preserveNewAccountAndCleanMark(root, localEpoch, markEpoch);
+            } else if (markState === 'valid' && localEpoch >= markEpoch) {
               await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
             }
             backupChecked = true;
-            await markClean(env.gen);
+            if (clean) await markClean(env.gen);
           }
           return 'ok';
         }
@@ -720,11 +731,14 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       if (!removed) {
         return 'error';
       }
-      if (markState === 'valid' && env.epoch >= markEpoch) {
+      let clean = true;
+      if (isBackupOfDifferentAccount) {
+        clean = await preserveNewAccountAndCleanMark(root, env.epoch, markEpoch);
+      } else if (markState === 'valid' && env.epoch >= markEpoch) {
         await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
       }
       backupChecked = true;
-      await markClean(env.gen);
+      if (clean) await markClean(env.gen);
       return 'ok';
     } catch {
       // Keep nk-backup.json intact so a later start retries once there is room.

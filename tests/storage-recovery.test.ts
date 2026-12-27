@@ -3758,4 +3758,96 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       });
     }
   });
+
+  it('interrupted repair of new account with low epoch (< markEpoch) restores new account and never old account', async () => {
+    const fx1 = await makeFixture(TEST_EMAIL);
+    const otherEmail = 'third-user@example.test';
+    const fx2 = await makeFixture(otherEmail);
+
+    let blockBackupDel = true;
+    let opfsOff = false;
+    const opfs = createMockOpfs({
+      onRemove: (name) => {
+        if (blockBackupDel && name === 'nk-backup.json') throw new Error('busy');
+      },
+    });
+    const mock = createMockExt({ origin: 'chrome' });
+
+    await withMockNavigatorGetDirectory(async () => {
+      if (opfsOff) throw new Error('OPFS unavailable');
+      return opfs.root;
+    }, async () => {
+      // 1. Old account (dev-1) at epoch 5 with undeletable backup; sign-out writes mark { epoch: 6, deviceId: dev-1 }.
+      const ctrl1 = createBackgroundController(mock.api, makeFetch(fx1));
+      await ctrl1.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      const acct1 = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+      mock.localData.set(LOCAL_EPOCH, 5);
+      opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 5 }));
+      const so = await ctrl1.handleMessage({ type: 'signOut' });
+      assert.equal(so.ok, false);
+      mock.localData.clear();
+      mock.sessionData.clear();
+
+      // 2. OPFS off during sign-in -> new account (dev-2) signed in with epoch 1.
+      opfsOff = true;
+      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx2));
+      const conn2 = await ctrl2.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: otherEmail,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(conn2.ok, true);
+      const acct2 = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+      assert.notEqual(acct2.deviceId, acct1.deviceId);
+      assert.equal(mock.localData.get(LOCAL_EPOCH), 1);
+
+      // 3. OPFS returns, old backup delete still fails (so epoch stays 1 and mark stays).
+      opfsOff = false;
+      mock.sessionData.clear();
+      const ctrl3 = createBackgroundController(mock.api, makeFetch(fx2));
+      const st3 = await ctrl3.handleMessage({ type: 'getState' });
+      assert.equal(st3.state?.screen, 'locked');
+      assert.equal(mock.localData.get(LOCAL_EPOCH), 1, 'epoch stayed 1 because old backup could not be deleted');
+      assert.equal(opfs.files.has('nk-signing-out'), true);
+
+      // 4. Repair of new account (dev-2) writes backup with low epoch 1 and is killed right after clear().
+      const newSnap = Object.fromEntries(mock.localData);
+      const newGen = (mock.localData.get(LOCAL_STORAGE_GEN) as number) || 1;
+      opfs.files.set('nk-backup.json', makeEnvelope(newSnap, { gen: newGen, epoch: 1, deviceId: acct2.deviceId }));
+      mock.localData.clear();
+      mock.sessionData.clear();
+      blockBackupDel = false;
+
+      // 5. Fresh start: backup has different deviceId (dev-2 !== dev-1) -> MUST restore new account,
+      // raise saved epoch >= 6, and remove nk-signing-out.
+      const ctrl4 = createBackgroundController(mock.api, makeFetch(fx2));
+      const st4 = await ctrl4.handleMessage({ type: 'getState' });
+      assert.equal(st4.ok, true, 'interrupted repair of new account with low epoch must restore');
+      assert.equal(st4.state?.screen, 'locked');
+      assert.equal((mock.localData.get(LOCAL_ACCOUNT) as StoredAccount | undefined)?.deviceId, acct2.deviceId);
+      assert.ok((mock.localData.get(LOCAL_EPOCH) as number) >= 6, 'restored new account epoch must be raised >= mark epoch');
+      assert.equal(opfs.files.has('nk-backup.json'), false);
+      assert.equal(opfs.files.has('nk-signing-out'), false);
+
+      // 6. Control: backup with same deviceId (dev-1) or null deviceId at low epoch 1 < 6 is NEVER restored.
+      for (const badDeviceId of [acct1.deviceId, null] as const) {
+        opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 6, deviceId: acct1.deviceId }));
+        opfs.files.set('nk-backup.json', makeEnvelope(newSnap, { gen: 1, epoch: 1, deviceId: badDeviceId }));
+        mock.localData.clear();
+        mock.sessionData.clear();
+        const ctrlBad = createBackgroundController(mock.api, makeFetch(fx1));
+        const stBad = await ctrlBad.handleMessage({ type: 'getState' });
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `backup with deviceId=${badDeviceId} must not restore`);
+        assert.equal(stBad.state?.screen, 'setup');
+      }
+    });
+  });
 });

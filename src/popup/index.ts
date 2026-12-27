@@ -409,6 +409,7 @@ function renderSyncing(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
+  ${renderSaveError(st)}
   ${
     st.syncing
       ? `<div class="scroll under">
@@ -950,9 +951,13 @@ app.addEventListener('click', (e) => {
     void send({ type: 'lock' }).then((res) => {
       if (res.ok) {
         ui.error = '';
+        ui.saveError = '';
         ui.reveal = false;
         applySnapshot(res.state);
         render();
+      } else {
+        ui.saveError = res.error;
+        render('[data-act=lock]');
       }
     });
     return;
@@ -1012,15 +1017,23 @@ app.addEventListener('click', (e) => {
     leaveScreen();
     void send({ type: 'signOut' }).then((res) => {
       if (!res.ok) {
-        // The data could not be removed. The Locked screen says so.
-        ui.error = '';
-        if (res.state) applySnapshot(res.state);
-        render('[data-act=switchAccount]');
+        if (res.state) {
+          // The data could not be removed. The Locked screen says so.
+          ui.error = '';
+          ui.saveError = '';
+          applySnapshot(res.state);
+          render('[data-act=switchAccount]');
+        } else {
+          ui.error = res.error;
+          ui.saveError = res.error;
+          render(act === 'signOut' ? '[data-act=signOut]' : '[data-act=switchAccount]');
+        }
       } else {
         ui.pending2fa = null;
         ui.pendingWeak = null;
         ui.error = '';
         ui.errorField = '';
+        ui.saveError = '';
         ui.reveal = false;
         ui.setupDraft = { serverUrl: '', email: '', stayDuration: '12h' };
         applySnapshot(res.state);
@@ -1174,10 +1187,12 @@ async function handleLocalReset(): Promise<void> {
     // Background did not answer at all: clear directly and bump stateEpoch so a later wakeup cannot restore data.
     try {
       await clearLocalFallback(ext);
+      ui.error = '';
       ui.resetArmed = false;
       ui.resetFailed = false;
       await loadInitialState();
     } catch {
+      ui.error = '';
       ui.busy = false;
       ui.resetArmed = false;
       ui.resetFailed = true;
@@ -1187,6 +1202,7 @@ async function handleLocalReset(): Promise<void> {
   }
   ui.busy = false;
   if (res.ok) {
+    ui.error = '';
     ui.readFailedCount = 0;
     ui.resetArmed = false;
     ui.resetFailed = false;
@@ -1206,6 +1222,7 @@ async function loadInitialState(): Promise<void> {
   const res = await send({ type: 'getState' });
   ui.busy = false;
   if (res.ok) {
+    ui.error = '';
     ui.readFailedCount = 0;
     ui.resetArmed = false;
     ui.resetFailed = false;

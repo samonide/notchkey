@@ -384,8 +384,16 @@ export function createBackgroundController(
       if (nulled) opOk = true;
       gone = await checkSessionKeyGone();
     }
-    await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
-    return gone === null ? opOk : gone;
+    const cleared = gone === null ? opOk : gone;
+    if (cleared) {
+      await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
+    } else {
+      // Retry in ~1 minute instead of clearing the timer while the session key is still present.
+      try {
+        await ext.alarms.create(ALARM_AUTOLOCK, { when: Date.now() + 60_000 });
+      } catch {}
+    }
+    return cleared;
   }
 
   async function readLocalAndRecoverRaw(sessionUserKey: UnwrappedUserKey | null): Promise<{
@@ -964,10 +972,10 @@ export function createBackgroundController(
             ...cur.account,
             encryptedRefreshToken: null,
           };
-          await lockWithReasonInQueue({ kind: reasonKind, at: Date.now() });
+          const cleared = await lockWithReasonInQueue({ kind: reasonKind, at: Date.now() });
           // The server refuses this token already, so keeping it costs nothing.
           await saveLocal({ [LOCAL_ACCOUNT]: stripped }).catch(() => {});
-          return true;
+          return cleared;
         });
         return ended ? 'session_ended' : 'aborted';
       }
@@ -1527,16 +1535,14 @@ export function createBackgroundController(
               if (!sameSession) return;
               if (err instanceof AccountDisabledError) {
                 lastSyncOffline = false;
-                await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
-                changed = true;
+                changed = await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
               } else if (err instanceof SessionEndedError) {
                 lastSyncOffline = false;
-                await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+                changed = await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
                 // Strip dead refresh token best-effort after locking.
                 await saveLocal({
                   [LOCAL_ACCOUNT]: { ...cur.account, encryptedRefreshToken: null },
                 }).catch(() => {});
-                changed = true;
               } else if (err instanceof ServerError) {
                 lastSyncOffline = false;
                 await ext.storage.session.set({ [SESSION_NOTE]: noteFor(err) });
@@ -1594,7 +1600,8 @@ export function createBackgroundController(
         storedLockReason: loc.lockReason,
       });
       if (resolved.expiredNow && resolved.lockReason) {
-        await lockWithReasonInQueue(resolved.lockReason);
+        const cleared = await lockWithReasonInQueue(resolved.lockReason);
+        if (!cleared) return { run: false as const, error: SESSION_CLEAR_ERROR };
         return { run: false as const, snapshot: await buildSnapshotInQueue() };
       }
       if (!loc.account || resolved.state !== 'unlocked' || !session.userKey) {
@@ -1610,7 +1617,8 @@ export function createBackgroundController(
     });
 
     if (!prep.run) {
-      return { ok: true, state: prep.snapshot };
+      if ('error' in prep && prep.error) return { ok: false, error: prep.error };
+      return { ok: true, state: prep.snapshot! };
     }
 
     const status = await performSync(prep.account, prep.userKey, prep.accessToken, prep.epoch);
@@ -1772,8 +1780,8 @@ export function createBackgroundController(
         storedLockReason: loc.lockReason,
       });
       if (resolved.expiredNow && resolved.lockReason) {
-        await lockWithReasonInQueue(resolved.lockReason);
-        notifyStateChanged();
+        const cleared = await lockWithReasonInQueue(resolved.lockReason);
+        if (cleared) notifyStateChanged();
       }
     });
   }

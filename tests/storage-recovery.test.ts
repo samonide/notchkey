@@ -3100,4 +3100,86 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       assert.equal(notifications[0]?.accountAtNotify, undefined, 'account must be cleared before stateChanged');
     });
   });
+
+  it('proves getState after failed-backup signOut has an empty clear->set gap, restores signingOut, and never loops stateChanged', async () => {
+    const fx = await makeFixture();
+    let failBackupDelete = false;
+    let armPauseOnClear = false;
+    let pauseNextSet = false;
+    let releaseSet!: () => void;
+    let keysDuringGap: string[] | null = null;
+    let stateChangedCount = 0;
+
+    const opfs = createMockOpfs({
+      onRemove: async (name) => {
+        if (failBackupDelete && name === 'nk-backup.json') {
+          throw new Error('injected delete failure');
+        }
+      },
+    });
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onLocalClear: () => {
+          if (armPauseOnClear) {
+            armPauseOnClear = false;
+            pauseNextSet = true;
+          }
+        },
+        onLocalSet: async () => {
+          if (pauseNextSet) {
+            pauseNextSet = false;
+            keysDuringGap = [...mock.localData.keys()];
+            await new Promise<void>((r) => { releaseSet = r; });
+          }
+        },
+      },
+    });
+    mock.api.runtime.sendMessage = async (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+        stateChangedCount++;
+      }
+      return undefined as never;
+    };
+
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      const conn = await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(conn.ok, true);
+
+      // Put a backup file that can never be deleted, then sign out.
+      opfs.files.set('nk-backup.json', JSON.stringify({ v: 1, gen: 1, data: {} }));
+      failBackupDelete = true;
+      stateChangedCount = 0;
+      const so = await ctrl.handleMessage({ type: 'signOut' });
+      assert.equal(so.ok, false);
+      assert.equal(stateChangedCount, 1, 'signOut announces stateChanged once');
+      assert.equal(mock.localData.get('signingOut'), true);
+
+      // Simulate the popup's follow-up getState triggered by stateChanged, pausing between clear() and set().
+      armPauseOnClear = true;
+      const getStateP = ctrl.handleMessage({ type: 'getState' });
+      const deadline = Date.now() + 2000;
+      while (keysDuringGap === null && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.deepEqual(keysDuringGap, [], 'storage.local is empty between eraseAccount clear() and set()');
+
+      // Release set(): signingOut is restored, account/syncCache stay gone, and stateChanged does NOT loop.
+      releaseSet();
+      const st = await getStateP;
+      assert.equal(st.ok, true);
+      if (st.ok) assert.equal(Boolean(st.state.signOutNote), true);
+      assert.equal(mock.localData.get('account'), undefined);
+      assert.equal(mock.localData.get('syncCache'), undefined);
+      assert.equal(mock.localData.get('signingOut'), true);
+      assert.equal(stateChangedCount, 1, 'follow-up getState with undeletable backup must not loop stateChanged');
+    });
+  });
 });

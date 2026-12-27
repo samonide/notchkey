@@ -6,6 +6,7 @@ import { decryptVaultItems, type RawCipher, type UnwrappedUserKey } from '../src
 import {
   activeLetterAt,
   buildVirtualEntries,
+  BusyGate,
   esc,
   fetchStateWithRetry,
   findEntryByItemIndex,
@@ -18,6 +19,7 @@ import {
   hostEnd,
   itemTypeLabel,
   LETTERS_FROM,
+  mayShowVaultItems,
   PendingSearchEnter,
   queryCoreWithRetry,
   readActiveTab,
@@ -507,5 +509,30 @@ describe('race guards, search loading, sync view, and retry helpers', () => {
     });
     assert.equal(calls, 2);
     assert.equal(fail, null);
+  });
+
+  it('BusyGate prevents abandoned requests from clearing a newer request busy state, and mayShowVaultItems gates safe-error fallback', () => {
+    const gate = new BusyGate();
+    const t1 = gate.start();
+    assert.equal(gate.busy, true);
+    gate.reset();
+    assert.equal(gate.busy, false);
+    const t2 = gate.start();
+    assert.equal(gate.busy, true);
+    // Abandoned request t1 finishes -> must NOT clear t2's busy state!
+    assert.equal(gate.finish(t1), false);
+    assert.equal(gate.busy, true);
+    // Active request t2 finishes -> clears busy.
+    assert.equal(gate.finish(t2), true);
+    assert.equal(gate.busy, false);
+
+    assert.equal(mayShowVaultItems('unlocked', 'unlocked', 0), true);
+    assert.equal(mayShowVaultItems('item', 'unlocked', 0), true);
+    assert.equal(mayShowVaultItems('settings', 'unlocked', 0), true);
+    assert.equal(mayShowVaultItems('locked', 'locked', 1), true);
+    assert.equal(mayShowVaultItems('locked', 'locked', 0), false);
+    assert.equal(mayShowVaultItems('setup', 'setup', 0), false);
+    assert.equal(mayShowVaultItems('2fa', 'locked', 0), false);
+    assert.equal(mayShowVaultItems('weak', 'setup', 0), false);
   });
 });

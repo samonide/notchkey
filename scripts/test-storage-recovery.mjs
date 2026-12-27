@@ -814,15 +814,25 @@ async function main() {
       const faultExtDel = makeExtCopy(distDir, faultBgBackupDel);
       try {
         const aDel = await mkAcct('bakdel');
-        await record('chrome-injected-backup-delete-fails-on-signout', () => withBrowser(faultExtDel, async ({ session, popup }) => {
-          await connectViaUi(popup, proxy.url, aDel);
-          await popup.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); })(${JSON.stringify(await popup.eval(makeEnvExpr()))})`);
-          const so = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
-          const left = await getLocalRaw(popup, ['account', 'syncCache', 'signingOut']);
-          expect(so?.ok === false && Boolean(so?.state?.signOutNote), `signOut should fail when backup delete fails: ${JSON.stringify(so?.ok)}`);
-          expect(!left.account && !left.syncCache && left.signingOut === true, `expected storage cleared and signingOut kept: ${JSON.stringify(Object.keys(left))}`);
-          return { signOutOk: so.ok, hasSignOutNote: Boolean(so.state.signOutNote), storageCleared: !left.account && !left.syncCache };
-        }));
+        await record('chrome-injected-backup-delete-fails-on-signout', async () => {
+          const RUNS = 20;
+          for (let run = 0; run < RUNS; run++) {
+            await withBrowser(faultExtDel, async ({ popup }) => {
+              await connectViaUi(popup, proxy.url, aDel);
+              await popup.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); })(${JSON.stringify(await popup.eval(makeEnvExpr()))})`);
+              const so = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
+              expect(so?.ok === false && Boolean(so?.state?.signOutNote), `run ${run + 1}/${RUNS}: signOut should fail when backup delete fails: ${JSON.stringify(so?.ok)}`);
+              let left = {};
+              const settled = await waitUntil(async () => {
+                left = await getLocalRaw(popup, ['account', 'syncCache', 'signingOut']);
+                expect(!left.account && !left.syncCache, `run ${run + 1}/${RUNS}: account or syncCache reappeared: ${JSON.stringify(Object.keys(left))}`);
+                return left.signingOut === true;
+              }, 3000, 25);
+              expect(settled && !left.account && !left.syncCache && left.signingOut === true, `run ${run + 1}/${RUNS}: expected storage cleared and signingOut kept: ${JSON.stringify(Object.keys(left))}`);
+            });
+          }
+          return { runs: RUNS, passed: RUNS };
+        }, 120000);
       } finally {
         try { fs.rmSync(faultExtDel, { recursive: true, force: true }); } catch {}
       }

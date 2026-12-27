@@ -18,6 +18,7 @@ import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../ty
 import {
   activeLetterAt,
   buildVirtualEntries,
+  BusyGate,
   esc,
   fetchStateWithRetry,
   findEntryByItemIndex,
@@ -28,6 +29,7 @@ import {
   highlightMatches,
   hostEnd,
   itemTypeLabel,
+  mayShowVaultItems,
   PendingSearchEnter,
   queryCoreWithRetry,
   readActiveTab,
@@ -132,6 +134,7 @@ let scrollRaf = 0;
 
 // Goes up whenever the user leaves a screen or state moves between open and locked.
 let visit = 0;
+const busyGate = new BusyGate();
 let pendingStateChanged = false;
 let stateRefreshInFlight = false;
 
@@ -142,7 +145,20 @@ function flushPendingStateChanged(): void {
   }
 }
 
-function finishBusy(): void {
+function startBusy(): number {
+  const token = busyGate.start();
+  ui.busy = true;
+  return token;
+}
+
+function clearBusyForRender(token: number): void {
+  if (busyGate.isOwner(token)) {
+    ui.busy = false;
+  }
+}
+
+function finishBusy(token: number): void {
+  if (!busyGate.finish(token)) return;
   ui.busy = false;
   flushPendingStateChanged();
 }
@@ -234,6 +250,7 @@ function renderSaveError(st: PopupStateSnapshot): string {
 
 function leaveScreen(): void {
   visit++;
+  busyGate.reset();
   ui.busy = false;
   ui.statusMsg = '';
   ui.saveError = '';
@@ -1704,7 +1721,7 @@ async function handleSetupSubmit(): Promise<void> {
   }
 
   const started = visit;
-  ui.busy = true;
+  const busyTok = startBusy();
   render(null);
   const busyMp = document.getElementById('mp') as HTMLInputElement | null;
   if (busyMp) busyMp.value = masterPassword;
@@ -1717,7 +1734,7 @@ async function handleSetupSubmit(): Promise<void> {
       stayDuration,
     });
     if (started !== visit) return;
-    ui.busy = false;
+    clearBusyForRender(busyTok);
 
     if (res.ok) {
       ui.pending2fa = null;
@@ -1775,7 +1792,7 @@ async function handleSetupSubmit(): Promise<void> {
       if (nextMp) nextMp.value = masterPassword;
     }
   } finally {
-    finishBusy();
+    finishBusy(busyTok);
   }
 }
 
@@ -1788,7 +1805,7 @@ async function handleUnlockSubmit(): Promise<void> {
   ui.error = '';
   ui.errorField = '';
   const started = visit;
-  ui.busy = true;
+  const busyTok = startBusy();
   render(null);
   try {
     const res = await send({
@@ -1797,7 +1814,7 @@ async function handleUnlockSubmit(): Promise<void> {
       stayDuration,
     });
     if (started !== visit) return;
-    ui.busy = false;
+    clearBusyForRender(busyTok);
 
     if (res.ok) {
       ui.pending2fa = null;
@@ -1841,7 +1858,7 @@ async function handleUnlockSubmit(): Promise<void> {
       if (nextMp) nextMp.value = masterPassword;
     }
   } finally {
-    finishBusy();
+    finishBusy(busyTok);
   }
 }
 
@@ -1858,7 +1875,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
   }
 
   const started = visit;
-  ui.busy = true;
+  const busyTok = startBusy();
   ui.error = '';
   render(null);
   try {
@@ -1881,7 +1898,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
           });
 
     if (started !== visit) return;
-    ui.busy = false;
+    clearBusyForRender(busyTok);
 
     if (res.ok) {
       ui.pending2fa = null;
@@ -1916,7 +1933,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
     ui.errorField = res.errorCode === 'auth' ? 'totp' : '';
     render('#totp');
   } finally {
-    finishBusy();
+    finishBusy(busyTok);
   }
 }
 
@@ -2171,7 +2188,7 @@ async function continueFromWeak(): Promise<void> {
   const pending = ui.pendingWeak;
   if (!pending || ui.busy) return;
   const started = visit;
-  ui.busy = true;
+  const busyTok = startBusy();
   render(null);
   try {
     const res = await send({
@@ -2183,7 +2200,7 @@ async function continueFromWeak(): Promise<void> {
       acceptedWeakKdf: pending.kdf,
     });
     if (started !== visit) return;
-    ui.busy = false;
+    clearBusyForRender(busyTok);
 
     if (res.ok) {
       ui.pendingWeak = null;
@@ -2237,7 +2254,7 @@ async function continueFromWeak(): Promise<void> {
       if (nextMp) nextMp.value = savedPw;
     }
   } finally {
-    finishBusy();
+    finishBusy(busyTok);
   }
 }
 
@@ -2374,7 +2391,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
 });
 
 async function handleLocalReset(): Promise<void> {
-  ui.busy = true;
+  const busyTok = startBusy();
   render(null);
   try {
     const res = await trySend({ type: 'resetLocal' });
@@ -2385,18 +2402,18 @@ async function handleLocalReset(): Promise<void> {
         ui.error = '';
         ui.resetArmed = false;
         ui.resetFailed = false;
-        ui.busy = false;
+        clearBusyForRender(busyTok);
         await loadInitialState();
       } catch {
         ui.error = '';
-        ui.busy = false;
+        clearBusyForRender(busyTok);
         ui.resetArmed = false;
         ui.resetFailed = true;
         render('[data-act=retryInit]');
       }
       return;
     }
-    ui.busy = false;
+    clearBusyForRender(busyTok);
     if (res.ok) {
       ui.error = '';
       ui.readFailedCount = 0;
@@ -2411,16 +2428,16 @@ async function handleLocalReset(): Promise<void> {
       render('[data-act=retryInit]');
     }
   } finally {
-    finishBusy();
+    finishBusy(busyTok);
   }
 }
 
 async function loadInitialState(): Promise<void> {
-  ui.busy = true;
+  const busyTok = startBusy();
   if (ui.view === 'unreadable') render(null);
   try {
     const res = await send({ type: 'getState' });
-    ui.busy = false;
+    clearBusyForRender(busyTok);
     if (res.ok) {
       ui.error = '';
       ui.readFailedCount = 0;
@@ -2438,7 +2455,7 @@ async function loadInitialState(): Promise<void> {
       render();
     }
   } finally {
-    finishBusy();
+    finishBusy(busyTok);
   }
 }
 
@@ -2514,13 +2531,17 @@ async function handleStateChanged(): Promise<void> {
     return;
   }
   stateRefreshInFlight = true;
+  const started = visit;
   try {
     const res = await fetchStateWithRetry(() => trySend({ type: 'getState' }));
-    if (ui.busy) {
+    if (ui.busy || started !== visit) {
       pendingStateChanged = true;
       return;
     }
     if (!res?.ok) {
+      if (!mayShowVaultItems(ui.view, ui.state?.screen, ui.state?.items.length ?? 0)) {
+        return;
+      }
       clearHomeMemory();
       if (ui.state) {
         ui.state = { ...ui.state, items: [] };

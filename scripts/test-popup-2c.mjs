@@ -457,6 +457,11 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
   let syncReplyWaiters = [];
   let holdNextUnlockReply = false;
   let unlockReplyWaiters = [];
+  let holdNextConnectReply = false;
+  let connectReplyWaiters = [];
+  let holdNextGetStateReply = false;
+  let staleGetStateReply = null;
+  let getStateReplyWaiters = [];
   let coreWaiters = [];
   let holdQueryUrl = null;
   let queryWaiters = [];
@@ -544,6 +549,29 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
     releaseUnlockReplies() {
       const w = unlockReplyWaiters;
       unlockReplyWaiters = [];
+      for (const r of w) r();
+    },
+    holdNextConnectReply() {
+      holdNextConnectReply = true;
+    },
+    heldConnectCount() {
+      return connectReplyWaiters.length;
+    },
+    releaseConnectReplies() {
+      const w = connectReplyWaiters;
+      connectReplyWaiters = [];
+      for (const r of w) r();
+    },
+    holdNextGetStateReply(staleReply = null) {
+      holdNextGetStateReply = true;
+      staleGetStateReply = staleReply;
+    },
+    heldGetStateCount() {
+      return getStateReplyWaiters.length;
+    },
+    releaseGetStateReplies() {
+      const w = getStateReplyWaiters;
+      getStateReplyWaiters = [];
       for (const r of w) r();
     },
     releaseCoreWaiters() {
@@ -638,6 +666,19 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
       holdNextUnlockReply = false;
       pushLog('holdUnlockReply');
       await new Promise((r) => unlockReplyWaiters.push(r));
+    }
+    if (t === 'connect' && holdNextConnectReply) {
+      holdNextConnectReply = false;
+      pushLog('holdConnectReply');
+      await new Promise((r) => connectReplyWaiters.push(r));
+    }
+    if (t === 'getState' && holdNextGetStateReply) {
+      holdNextGetStateReply = false;
+      const overrideRes = staleGetStateReply;
+      staleGetStateReply = null;
+      pushLog('holdGetStateReply');
+      await new Promise((r) => getStateReplyWaiters.push(r));
+      if (overrideRes) return overrideRes;
     }
     if (globalThis.__nk2cPerf) {
       const rtMs = Math.round((performance.now() - perfT0) * 10) / 10;
@@ -2108,6 +2149,82 @@ async function runPopup2cSuite(browserName, servers) {
       `${browserName}: stale unlocked sync reply resurrected items after lock!`,
     );
     console.log(`  [ok] ${browserName}: stale unlocked sync reply after lock ignored (items never return)`);
+
+    // Fault 3b: Double getState failure on locked screen must NOT overwrite half-typed password with unreadable screen.
+    await popup.evalJs(`(() => {
+      const mp = document.getElementById('mp');
+      mp.value = 'half-typed-pw';
+    })()`);
+    await popup.evalJs(`globalThis.__nk2c.setGetStateFailCount(2)`);
+    await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'lock' })`);
+    await sleep(200);
+    const lockedPreserved = await popup.evalJs(`({
+      hasUf: Boolean(document.getElementById('uf')),
+      hasRetry: Boolean(document.querySelector('[data-act="retryInit"]')),
+      mpVal: document.getElementById('mp')?.value ?? '',
+    })`);
+    assert(
+      lockedPreserved.hasUf && !lockedPreserved.hasRetry && lockedPreserved.mpVal === 'half-typed-pw',
+      `${browserName}: 3b double getState failure overwrote locked screen / password: ${JSON.stringify(lockedPreserved)}`,
+    );
+    console.log(`  [ok] ${browserName}: 3b double getState failure on locked screen keeps half-typed password`);
+
+    // Fault 3a: Stale "unlocked" getState inside handleStateChanged arriving after a lock must be dropped and re-read.
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Popup-2c-Password!', stayDuration: '12h' });
+    })()`);
+    await popup.close();
+    popup = await inst.openPopupAsTab();
+    await waitForSelector(popup.evalJs, '#q');
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      const unlockedSnap = await api.runtime.sendMessage({ type: 'getState' });
+      globalThis.__nk2c.holdNextGetStateReply(unlockedSnap);
+      await api.runtime.sendMessage({ type: 'lock' });
+    })()`);
+    await waitFor(popup.evalJs, `globalThis.__nk2c.heldGetStateCount() === 1`, 'handleStateChanged getState held');
+    // Move popup to locked via UI (bumping visit) while handleStateChanged still awaits the stale unlocked reply.
+    await popup.evalJs(`document.querySelector('[data-act="lock"]').click()`);
+    await waitForSelector(popup.evalJs, '#uf');
+    await popup.evalJs(`globalThis.__nk2c.releaseGetStateReplies()`);
+    await sleep(150);
+    assert(
+      await popup.evalJs(`Boolean(document.getElementById('uf')) && document.querySelectorAll('[data-item-id]').length === 0 && !document.body.innerText.includes('Digital Portal')`),
+      `${browserName}: fault 3a — stale unlocked getState in handleStateChanged resurrected items after lock!`,
+    );
+    console.log(`  [ok] ${browserName}: fault 3a stale unlocked getState in handleStateChanged dropped and re-read`);
+
+    // Fault 2: Abandoned busy request must NOT clear ui.busy of a newer request.
+    await popup.evalJs(`globalThis.__nk2c.holdNextUnlockReply()`);
+    await popup.evalJs(`(() => {
+      const mp = document.getElementById('mp');
+      mp.value = 'Wrong-Password-1!';
+      document.getElementById('uf').requestSubmit();
+    })()`);
+    await waitFor(popup.evalJs, `globalThis.__nk2c.heldUnlockCount() === 1`, 'abandoned unlock held');
+    // Back out to setup while unlock #1 is still in flight, then start connect #2.
+    await popup.evalJs(`document.querySelector('[data-act="switchAccount"]').click()`);
+    await waitForSelector(popup.evalJs, '#sf');
+    await popup.evalJs(`globalThis.__nk2c.holdNextConnectReply()`);
+    await popup.evalJs(`(() => {
+      document.getElementById('srv').value = ${JSON.stringify(servers.vwUrl)};
+      document.getElementById('em').value = 'popup2c@example.test';
+      document.getElementById('mp').value = 'Popup-2c-Password!';
+      document.getElementById('sf').requestSubmit();
+    })()`);
+    await waitFor(popup.evalJs, `globalThis.__nk2c.heldConnectCount() === 1`, 'new connect held while busy');
+    assert(await popup.evalJs(`Boolean(document.querySelector('#sf button[type="submit"]')?.disabled)`), `${browserName}: connect submit should be disabled while busy`);
+    // Now release abandoned unlock #1: connect #2's submit button MUST stay disabled (busy)!
+    await popup.evalJs(`globalThis.__nk2c.releaseUnlockReplies()`);
+    await sleep(100);
+    assert(
+      await popup.evalJs(`Boolean(document.querySelector('#sf button[type="submit"]')?.disabled)`),
+      `${browserName}: fault 2 — abandoned unlock cleared ui.busy while newer connect was still running!`,
+    );
+    await popup.evalJs(`globalThis.__nk2c.releaseConnectReplies()`);
+    await waitForSelector(popup.evalJs, '#q');
+    console.log(`  [ok] ${browserName}: fault 2 abandoned request does not clear newer request ui.busy`);
 
     // Favourites empty screenshot (separate account)
     await popup.evalJs(`(async () => {

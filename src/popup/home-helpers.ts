@@ -339,6 +339,46 @@ export async function fetchStateWithRetry(
   return getState();
 }
 
+export class BusyGate {
+  private token = 0;
+  busy = false;
+
+  start(): number {
+    this.token++;
+    this.busy = true;
+    return this.token;
+  }
+
+  isOwner(token: number): boolean {
+    return token === this.token;
+  }
+
+  finish(token: number): boolean {
+    if (token !== this.token) return false;
+    this.busy = false;
+    return true;
+  }
+
+  reset(): void {
+    this.token++;
+    this.busy = false;
+  }
+}
+
+export function mayShowVaultItems(
+  view: string,
+  stateScreen: string | undefined,
+  itemCount: number,
+): boolean {
+  return (
+    view === 'unlocked' ||
+    view === 'item' ||
+    view === 'settings' ||
+    stateScreen === 'unlocked' ||
+    itemCount > 0
+  );
+}
+
 export type SiteViewState =
   | { kind: 'not_site' }
   | { kind: 'loading'; host: string }

@@ -3,6 +3,7 @@
  * Made-up accounts only. Never publishes profile files or secret values.
  */
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -19,6 +20,7 @@ const arg = (k, d) => {
 };
 const MODE = arg('--mode', 'chrome');
 const IS_FIREFOX = MODE === 'firefox';
+const KILL_ITERS = Number.parseInt(arg('--kill-iters', '20'), 10) || 20;
 const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
 const SMALL_DISK = process.env.SMALL_DISK || '';
 const OLD_DIST = process.env.OLD_DIST || '';
@@ -355,6 +357,95 @@ async function main() {
   };
 
   try {
+    if (MODE === 'chrome-signout-kill' || MODE === 'chrome-reset-kill') {
+      const action = MODE === 'chrome-signout-kill' ? 'signOut' : 'resetLocal';
+      let resolveHit = null;
+      const killServer = http.createServer((req, res) => {
+        if (req.url === '/hit' && resolveHit) {
+          const fn = resolveHit;
+          resolveHit = null;
+          fn();
+        }
+        res.writeHead(200);
+        res.end('ok');
+      });
+      await new Promise((r) => killServer.listen(0, '127.0.0.1', r));
+      const killPort = killServer.address().port;
+      const faultBgKill = `
+(() => {
+  let blockDel = false;
+  let killAfterClear = false;
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === '__qaArmKill') {
+      blockDel = true;
+      killAfterClear = true;
+      sendResponse({ ok: true });
+      return true;
+    }
+  });
+  const origDir = navigator.storage.getDirectory.bind(navigator.storage);
+  navigator.storage.getDirectory = async () => {
+    const r = await origDir();
+    const origRm = r.removeEntry.bind(r);
+    r.removeEntry = async (name) => {
+      if (blockDel && name === 'nk-backup.json') throw new Error('injected delete failure');
+      return origRm(name);
+    };
+    return r;
+  };
+  const origClear = chrome.storage.local.clear.bind(chrome.storage.local);
+  chrome.storage.local.clear = async () => {
+    await origClear();
+    if (killAfterClear) {
+      killAfterClear = false;
+      await fetch('http://127.0.0.1:${killPort}/hit').catch(() => {});
+      await new Promise(() => {});
+    }
+  };
+})();`;
+      const faultExtKill = makeExtCopy(distDir, faultBgKill);
+      try {
+        const aKill = await mkAcct(action.toLowerCase());
+        await record(`chrome-${action.toLowerCase()}-kill-${KILL_ITERS}x`, () => withBrowser(faultExtKill, async ({ session, popup }) => {
+          let p = popup;
+          let completed = 0;
+          for (let i = 1; i <= KILL_ITERS; i++) {
+            if (i > 1) p = await session.openFreshPopup();
+            await connectViaUi(p, proxy.url, aKill);
+            const envJson = await p.eval(makeEnvExpr());
+            await p.eval(`(async (e) => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('nk-backup.json', { create: true }); const w = await fh.createWritable(); await w.write(e); await w.close(); })(${JSON.stringify(envJson)})`);
+            const armed = await p.eval(`chrome.runtime.sendMessage({ type: '__qaArmKill' })`);
+            expect(armed?.ok === true, `iter ${i}: failed to arm kill hook`);
+            const hitPromise = new Promise((res, rej) => {
+              const t = setTimeout(() => rej(new Error(`iter ${i}: clear() kill hook never fired`)), 15000);
+              resolveHit = () => {
+                clearTimeout(t);
+                res();
+              };
+            });
+            void p.eval(`chrome.runtime.sendMessage({ type: ${JSON.stringify(action)} })`).catch(() => null);
+            await hitPromise;
+            await restartSession(session, true);
+            const after = await session.openFreshPopup();
+            await after.waitForSelector('#sf', 15000);
+            const st = (await getState(after))?.state;
+            const left = await getLocalRaw(after, ['account', 'syncCache', 'signingOut', 'stateEpoch']);
+            const opfsLeft = await listOpfs(after);
+            expect(!left.account && !left.syncCache, `iter ${i}: account returned after kill: keys=${Object.keys(left)}`);
+            expect(st?.screen === 'setup', `iter ${i}: expected setup after kill, got ${st?.screen}`);
+            expect(!opfsLeft.includes('nk-backup.json') && !opfsLeft.includes('nk-signing-out'), `iter ${i}: leftover OPFS files: ${opfsLeft}`);
+            expect(typeof left.stateEpoch === 'number' && left.stateEpoch > 0, `iter ${i}: missing stateEpoch after kill`);
+            completed++;
+            if (i % 5 === 0 || i === KILL_ITERS) log(`${action} kill progress: ${i}/${KILL_ITERS}`);
+          }
+          return { action, iterations: completed };
+        }), 600000);
+      } finally {
+        await new Promise((r) => killServer.close(r));
+        try { fs.rmSync(faultExtKill, { recursive: true, force: true }); } catch {}
+      }
+    } else {
+
     // 1. Core proof table (Chrome damaged, Firefox normal)
     const a1 = await mkAcct('signout');
     await record('p2-signout', () => withBrowser(extDir, async ({ session, popup }) => {
@@ -990,6 +1081,7 @@ async function main() {
           try { fs.rmSync(upgDirD, { recursive: true, force: true }); } catch {}
         }
       }
+    }
     }
   } finally {
     await proxy.stop().catch(() => {});

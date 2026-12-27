@@ -4,6 +4,7 @@ import type { WebExtApi } from './ext.js';
 // and the popup reset fallback.
 export const OPFS_CLEAN_FILE = 'nk-clean';
 export const OPFS_GEN_FILE = 'nk-gen';
+export const OPFS_SIGNING_OUT_FILE = 'nk-signing-out';
 export const OPFS_BACKUP_TMP = 'nk-backup.tmp';
 export const OPFS_BACKUP_FILE = 'nk-backup.json';
 export const OPFS_BACKUP_FILES = [OPFS_BACKUP_TMP, OPFS_BACKUP_FILE] as const;
@@ -170,4 +171,227 @@ export async function clearOpfsFilesChecked(
     if (!removed) allGone = false;
   }
   return allGone ? 'ok' : 'leftover';
+}
+
+type AbortableWritable = FileSystemWritableFileStream & { abort?: () => Promise<void> };
+
+export interface SigningOutMark {
+  epoch: number;
+  deviceIds: string[];
+  unknown: boolean;
+}
+
+export type StorageAccountHint =
+  | { status: 'absent' }
+  | { status: 'present'; deviceId: string | null }
+  | { status: 'error' };
+
+function isPlainObj(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function parseSigningOutMark(raw: string): SigningOutMark | null {
+  try {
+    const parsed: unknown = JSON.parse(raw.trim());
+    if (!isPlainObj(parsed)) return null;
+    const epoch = parsed.epoch;
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch <= 0) return null;
+    const rawIds = parsed.deviceIds;
+    if (!Array.isArray(rawIds)) return null;
+    const seen = new Set<string>();
+    const deviceIds: string[] = [];
+    for (const id of rawIds) {
+      if (typeof id !== 'string' || !id) return null;
+      if (!seen.has(id)) {
+        seen.add(id);
+        deviceIds.push(id);
+      }
+    }
+    if (typeof parsed.unknown !== 'boolean') return null;
+    return { epoch, deviceIds, unknown: parsed.unknown };
+  } catch {
+    return null;
+  }
+}
+
+async function readOpfsTextWithRoot(
+  root: FileSystemDirectoryHandle,
+  name: string,
+  timeoutMs: number,
+  onTimeout?: () => void,
+): Promise<{ ok: true; text: string | null } | { ok: false; exists: boolean }> {
+  let fh: FileSystemFileHandle;
+  try {
+    fh = await withOpfsTimeout(root.getFileHandle(name), OPFS_SHORT_TIMEOUT_MS, `getFileHandle:${name}`);
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      onTimeout?.();
+      return { ok: false, exists: false };
+    }
+    if (isNotFoundError(err)) return { ok: true, text: null };
+    return { ok: false, exists: false };
+  }
+  try {
+    const f = await withOpfsTimeout(fh.getFile(), timeoutMs, `getFile:${name}`);
+    const text = await withOpfsTimeout(f.text(), timeoutMs, `readText:${name}`);
+    return { ok: true, text };
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) onTimeout?.();
+    return { ok: false, exists: true };
+  }
+}
+
+function parseBackupDeviceId(raw: string): { ok: true; deviceId: string } | { ok: false } {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObj(parsed) || parsed.v !== 1) return { ok: false };
+    if (typeof parsed.deviceId === 'string' && parsed.deviceId) {
+      return { ok: true, deviceId: parsed.deviceId };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Shared builder/merger for nk-signing-out used by both background and popup reset fallback.
+ * Reads any existing mark and leftover backup with bounded timeouts, merges epoch/deviceIds/unknown,
+ * and writes nk-signing-out best-effort without ever throwing or blocking clear().
+ */
+export async function mergeAndWriteSigningOutMark(opts: {
+  epoch: number;
+  inMemory?: { epoch: number; deviceIds: readonly string[]; unknown: boolean };
+  storageAccount: StorageAccountHint;
+  skipOpfs?: boolean;
+  onTimeout?: () => void;
+}): Promise<SigningOutMark> {
+  const seen = new Set<string>();
+  const deviceIds: string[] = [];
+  const addId = (id: string | null | undefined) => {
+    if (typeof id === 'string' && id && !seen.has(id)) {
+      seen.add(id);
+      deviceIds.push(id);
+    }
+  };
+
+  let epoch = Math.max(opts.epoch, opts.inMemory?.epoch ?? 0);
+  let unknown = opts.inMemory?.unknown === true;
+  if (opts.inMemory) {
+    for (const id of opts.inMemory.deviceIds) addId(id);
+  }
+  if (opts.storageAccount.status === 'error') {
+    unknown = true;
+  } else if (opts.storageAccount.status === 'present') {
+    if (opts.storageAccount.deviceId) addId(opts.storageAccount.deviceId);
+    else unknown = true;
+  }
+
+  if (opts.skipOpfs) {
+    return { epoch, deviceIds, unknown };
+  }
+
+  let root: FileSystemDirectoryHandle;
+  try {
+    root = await withOpfsTimeout(
+      navigator.storage.getDirectory(),
+      OPFS_SHORT_TIMEOUT_MS,
+      'getDirectory',
+    );
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) opts.onTimeout?.();
+    return { epoch, deviceIds, unknown: true };
+  }
+
+  let timedOut = false;
+  const noteTimeout = () => {
+    timedOut = true;
+    opts.onTimeout?.();
+  };
+
+  // 1. Merge any existing nk-signing-out mark on disk.
+  const markRead = await readOpfsTextWithRoot(
+    root,
+    OPFS_SIGNING_OUT_FILE,
+    OPFS_SHORT_TIMEOUT_MS,
+    noteTimeout,
+  );
+  if (!markRead.ok) {
+    unknown = true;
+  } else if (markRead.text !== null) {
+    const existing = parseSigningOutMark(markRead.text);
+    if (!existing) {
+      unknown = true;
+    } else {
+      if (existing.epoch > epoch) epoch = existing.epoch;
+      if (existing.unknown) unknown = true;
+      for (const id of existing.deviceIds) addId(id);
+    }
+  }
+
+  // 2. Include readable leftover nk-backup.json deviceId; unreadable/unusable backup sets unknown.
+  if (!timedOut) {
+    const bakRead = await readOpfsTextWithRoot(
+      root,
+      OPFS_BACKUP_FILE,
+      OPFS_BACKUP_TIMEOUT_MS,
+      noteTimeout,
+    );
+    if (!bakRead.ok) {
+      unknown = true;
+    } else if (bakRead.text !== null) {
+      const parsedBak = parseBackupDeviceId(bakRead.text);
+      if (parsedBak.ok) addId(parsedBak.deviceId);
+      else unknown = true;
+    }
+  } else {
+    unknown = true;
+  }
+
+  const merged: SigningOutMark = { epoch, deviceIds, unknown };
+  if (timedOut) return merged;
+
+  // 3. Write merged mark with bounded timeout; never throw or block clear().
+  let w: AbortableWritable | null = null;
+  try {
+    const fh = await withOpfsTimeout(
+      root.getFileHandle(OPFS_SIGNING_OUT_FILE, { create: true }),
+      OPFS_SHORT_TIMEOUT_MS,
+      `getFileHandle:${OPFS_SIGNING_OUT_FILE}`,
+    );
+    w = (await withOpfsTimeout(
+      fh.createWritable(),
+      OPFS_SHORT_TIMEOUT_MS,
+      `createWritable:${OPFS_SIGNING_OUT_FILE}`,
+      (lateW) => {
+        const aw = lateW as AbortableWritable;
+        if (typeof aw.abort === 'function') void aw.abort().catch(() => {});
+      },
+    )) as AbortableWritable;
+    const abortLate = () => {
+      if (w && typeof w.abort === 'function') void w.abort().catch(() => {});
+    };
+    await withOpfsTimeout(
+      w.write(JSON.stringify(merged)),
+      OPFS_SHORT_TIMEOUT_MS,
+      `write:${OPFS_SIGNING_OUT_FILE}`,
+      abortLate,
+    );
+    await withOpfsTimeout(
+      w.close(),
+      OPFS_SHORT_TIMEOUT_MS,
+      `close:${OPFS_SIGNING_OUT_FILE}`,
+      abortLate,
+    );
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      opts.onTimeout?.();
+      if (w && typeof w.abort === 'function') void w.abort().catch(() => {});
+    } else if (w && typeof w.abort === 'function') {
+      await withOpfsTimeout(w.abort(), OPFS_SHORT_TIMEOUT_MS, `abort:${OPFS_SIGNING_OUT_FILE}`).catch(
+        () => {},
+      );
+    }
+  }
+  return merged;
 }

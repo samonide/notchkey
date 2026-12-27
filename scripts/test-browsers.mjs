@@ -2719,7 +2719,8 @@ async function runRecoveryScreenSuite(browserName, launchFn, extCopy) {
 
 async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock) {
   const MSG = 'Could not lock the open session. Close the browser to clear it.';
-  const inst = await launchFn(extCopy);
+  const profile1 = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-sc1-${browserName}-`));
+  const inst = await launchFn(extCopy, profile1);
   try {
     const popup = await inst.openPopup();
     const click = (act) => popup.evalJs(`document.querySelector('[data-act="${act}"]')?.click()`);
@@ -2795,6 +2796,7 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
     console.log(`  [ok] ${browserName}: failed lock & signOut show alert and clear on second click`);
   } finally {
     await inst.stop().catch(() => {});
+    fs.rmSync(profile1, { recursive: true, force: true });
   }
 
   // 3. Failed resetLocal on unreadable screen shows alert with exact message.
@@ -2820,7 +2822,8 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 `,
   );
-  const inst2 = await launchFn(brokenCopy);
+  const profile2 = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-sc2-${browserName}-`));
+  const inst2 = await launchFn(brokenCopy, profile2);
   try {
     const p2 = await inst2.openPopup();
     await waitForSelector(p2.evalJs, '[data-act="retryInit"]');
@@ -2836,6 +2839,7 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   } finally {
     await inst2.stop().catch(() => {});
     fs.rmSync(brokenCopy, { recursive: true, force: true });
+    fs.rmSync(profile2, { recursive: true, force: true });
   }
 }
 

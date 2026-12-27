@@ -43,7 +43,7 @@ jobs:
         env:
           VAULTWARDEN_URL: http://127.0.0.1:18080
           SMALL_DISK: /mnt/small
-          QA_LABEL: '5253dd9'
+          QA_LABEL: '0b630bd'
         run: node scripts/qa-step2a4.mjs --browser chrome --group ${{ matrix.group }} --report qa-evidence/2a4-chrome-${{ matrix.group }}.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -91,7 +91,7 @@ jobs:
           VAULTWARDEN_URL: http://127.0.0.1:18080
           SMALL_DISK: /mnt/small
           BASE_DIST: ${{ github.workspace }}/base-src/dist/chrome
-          QA_LABEL: '5253dd9'
+          QA_LABEL: '0b630bd'
         run: node scripts/qa-step2a4.mjs --browser chrome --group ${{ matrix.group }} --report qa-evidence/2a4-chrome-${{ matrix.group }}.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -126,7 +126,7 @@ jobs:
       - name: Run qa-step2a4 (firefox)
         env:
           VAULTWARDEN_URL: http://127.0.0.1:18080
-          QA_LABEL: '5253dd9'
+          QA_LABEL: '0b630bd'
         run: node scripts/qa-step2a4.mjs --browser firefox --group firefox --report qa-evidence/2a4-firefox.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -216,7 +216,7 @@ jobs:
         env:
           VAULTWARDEN_URL: http://127.0.0.1:18080
           SMALL_DISK: /mnt/small
-          QA_LABEL: '5253dd9'
+          QA_LABEL: '0b630bd'
         run: node scripts/qa-step2a3.mjs --browser ${{ matrix.browser }} --group ${{ matrix.group }} --report qa-evidence/2a3-${{ matrix.browser }}-${{ matrix.group }}.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

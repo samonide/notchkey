@@ -871,7 +871,7 @@ async function run() {
     // -----------------------------------------------------------------------
     if (GROUP === 'repair-kills-normal' || GROUP === 'repair-kills-12mb') {
       const is12 = GROUP === 'repair-kills-12mb';
-      const repairTrials = is12 ? 16 : 20;
+      const repairTrials = 20;
       const signOutTrials = 20;
       const acct = await mkAcct(is12 ? 'rk12' : 'rkn');
 

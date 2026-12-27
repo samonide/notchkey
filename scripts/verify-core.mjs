@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildCore, CORE_DIR, loadToolchain } from './build-core.mjs';
+import { buildPslBinary } from './build-psl.mjs';
 
 function copyBloodSources(destDir) {
   fs.mkdirSync(destDir, { recursive: true });
@@ -36,8 +37,19 @@ try {
   }
 
   const tc = loadToolchain();
+  const pslOutA = path.join(tmpBase, 'out-a', 'psl.bin');
+  const pslOutB = path.join(tmpBase, 'out-b', 'psl.bin');
+  const pslA = buildPslBinary({ outPath: pslOutA });
+  const pslB = buildPslBinary({ outPath: pslOutB });
+  if (Buffer.compare(fs.readFileSync(pslOutA), fs.readFileSync(pslOutB)) !== 0) {
+    console.error('PSL binary build is not reproducible!');
+    process.exit(1);
+  }
   console.log(
     `[ok] Reproducible Blood ${tc.blood.version} WASM build verified: ${infoA.bytes} bytes (limit ${tc.wasm.maxBytes}), 0 imports, ${infoA.exports.length} exact exports, memory ${infoA.memory.initial}..${infoA.memory.maximum} pages, sha256 ${infoA.sha256}`,
+  );
+  console.log(
+    `[ok] Reproducible PSL binary verified: ${pslA.count} rules, ${pslA.bytes} bytes, sha256 ${pslA.sha256}`,
   );
 } finally {
   fs.rmSync(tmpBase, { recursive: true, force: true });

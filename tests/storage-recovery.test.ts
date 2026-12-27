@@ -1206,4 +1206,98 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       },
     );
   });
+
+  it('aborts writable stream before removing tmp and stops retrying heal after QuotaExceededError in same session', async () => {
+    const fx = await makeFixture();
+    const events: string[] = [];
+    let tmpCreateWritableCalls = 0;
+    let removeCallsDuringSignOut = 0;
+    let inSignOut = false;
+    const files = new Map<string, string>();
+    const notFound = (name: string) => Object.assign(new Error(`Missing ${name}`), { name: 'NotFoundError' });
+    const root = {
+      kind: 'directory' as const,
+      name: '',
+      async getFileHandle(name: string, opts?: { create?: boolean }) {
+        if (!files.has(name)) {
+          if (opts?.create) files.set(name, '');
+          else throw notFound(name);
+        }
+        return {
+          kind: 'file' as const,
+          name,
+          async getFile() {
+            if (!files.has(name)) throw notFound(name);
+            return new File([files.get(name)!], name);
+          },
+          async createWritable() {
+            if (name === 'nk-backup.tmp') {
+              tmpCreateWritableCalls += 1;
+              events.push('createWritable:tmp');
+            }
+            return {
+              async write() {
+                if (name === 'nk-backup.tmp') {
+                  events.push('write:tmp');
+                  throw Object.assign(new Error('QuotaExceededError'), { name: 'QuotaExceededError' });
+                }
+              },
+              async close() {},
+              async abort() {
+                if (name === 'nk-backup.tmp') events.push('abort:tmp');
+              },
+            } as unknown as FileSystemWritableFileStream;
+          },
+          async move() {},
+          async isSameEntry() { return false; },
+        };
+      },
+      async removeEntry(name: string) {
+        if (inSignOut && name === 'nk-backup.tmp') removeCallsDuringSignOut += 1;
+        if (name === 'nk-backup.tmp') events.push('remove:tmp');
+        if (!files.has(name)) throw notFound(name);
+        files.delete(name);
+      },
+      entries() { return files.keys(); },
+    } as unknown as FileSystemDirectoryHandle;
+
+    const mock = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const seed = createBackgroundController(mock.api, makeFetch(fx));
+      await seed.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+    });
+    // Simulate restart with nk-clean missing (damaged) and nk-gen present.
+    mock.sessionData.clear();
+    files.set('nk-gen', '1');
+
+    await withMockNavigatorOpfs(root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      const r1 = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      assert.equal(r1.ok, false);
+      const healEvents = events.slice(events.indexOf('createWritable:tmp'));
+      const abortIdx = healEvents.indexOf('abort:tmp');
+      const removeIdx = healEvents.indexOf('remove:tmp');
+      assert.ok(abortIdx >= 0, `expected abort:tmp before remove:tmp, got ${JSON.stringify(healEvents)}`);
+      assert.ok(removeIdx < 0 || abortIdx < removeIdx, `abort:tmp must happen before remove:tmp: ${JSON.stringify(healEvents)}`);
+      assert.equal(tmpCreateWritableCalls, 1);
+
+      // Subsequent writes in the same session must not hammer createWritable('nk-backup.tmp') again.
+      const r2 = await ctrl.handleMessage({ type: 'setTheme', theme: 'light' });
+      assert.equal(r2.ok, false);
+      assert.equal(tmpCreateWritableCalls, 1, 'must not retry heal backup write after QuotaExceededError in same session');
+
+      // signOut must still check/clear OPFS backups and clear storage.local cleanly.
+      inSignOut = true;
+      const so = await ctrl.handleMessage({ type: 'signOut' });
+      assert.equal(so.ok, true);
+      assert.equal(removeCallsDuringSignOut, 1, 'signOut must still run clearBackupsChecked');
+      assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+    });
+  });
 });

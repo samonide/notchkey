@@ -1,0 +1,263 @@
+name: qa-step2a5
+
+on:
+  push:
+    branches:
+      - spike/qa-step2a5
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-main-vs-fix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dbd17b048e9e7ea76583ca1e0ebd627a9ef887ce
+          path: main-src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0d42e7c0f0d45f05da7c1b972654cedb782211bf
+          path: fix-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fix-src/package-lock.json
+      - name: Prove new unit tests FAIL on main dbd17b0
+        run: |
+          cp fix-src/tests/storage-recovery.test.ts main-src/tests/storage-recovery.test.ts
+          cd main-src && npm ci
+          if npm test; then
+            echo "ERROR: new unit tests unexpectedly passed on main"
+            exit 1
+          else
+            echo "CONFIRMED: new unit tests FAIL on main dbd17b0"
+          fi
+      - name: Prove typecheck, full unit suite, and build PASS on fix 0d42e7c
+        run: |
+          cd fix-src && npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+  ext-repro:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: fix-16k-s1
+            ref: 0d42e7c0f0d45f05da7c1b972654cedb782211bf
+            trials: 20
+            free_bytes: "16384"
+          - label: fix-16k-s2
+            ref: 0d42e7c0f0d45f05da7c1b972654cedb782211bf
+            trials: 20
+            free_bytes: "16384"
+          - label: fix-16k-s3
+            ref: 0d42e7c0f0d45f05da7c1b972654cedb782211bf
+            trials: 20
+            free_bytes: "16384"
+          - label: main-16k
+            ref: dbd17b048e9e7ea76583ca1e0ebd627a9ef887ce
+            trials: 20
+            free_bytes: "16384"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          path: target-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install harness deps and build target commit
+        run: |
+          npm ci
+          (cd target-src && npm ci && npm run build)
+      - name: Start throwaway Vaultwarden 1.38.0
+        run: |
+          docker run -d --name vw-rw \
+            -p 18080:80 \
+            -v vw-rw-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-rw || true
+          exit 1
+      - name: Mount small 300 MB tmpfs at /mnt/small
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run trials (${{ matrix.label }})
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+          SMALL_DISK: /mnt/small
+        run: |
+          node scripts/qa/repro-healed-write.mjs \
+            --mode ext \
+            --label ${{ matrix.label }} \
+            --dist "$GITHUB_WORKSPACE/target-src/dist/chrome" \
+            --trials ${{ matrix.trials }} \
+            --free-bytes "${{ matrix.free_bytes }}" \
+            --report "qa-evidence/repro-${{ matrix.label }}.json"
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-step2a5-${{ matrix.label }}
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden
+        if: always()
+        run: |
+          docker rm -fv vw-rw || true
+          docker volume rm -f vw-rw-data || true
+
+  kill-new-steps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0d42e7c0f0d45f05da7c1b972654cedb782211bf
+          path: fix-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install harness deps and build fix
+        run: |
+          npm ci
+          (cd fix-src && npm ci && npm run build)
+      - name: Start throwaway Vaultwarden 1.38.0
+        run: |
+          docker run -d --name vw-kn \
+            -p 18080:80 \
+            -v vw-kn-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-kn || true
+          exit 1
+      - name: Run kill-at-new-steps proof on fix 0d42e7c
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+        run: |
+          node scripts/qa/test-kill-new-steps.mjs \
+            --dist "$GITHUB_WORKSPACE/fix-src/dist/chrome" \
+            --report qa-evidence/kill-new-steps.json
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-step2a5-kill-new-steps
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden
+        if: always()
+        run: |
+          docker rm -fv vw-kn || true
+          docker volume rm -f vw-kn-data || true
+
+  firefox-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0d42e7c0f0d45f05da7c1b972654cedb782211bf
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install & build 0d42e7c
+        run: |
+          npm ci
+          npm run build
+      - name: Start throwaway Vaultwarden 1.38.0
+        run: |
+          docker run -d --name vw-ff \
+            -p 18080:80 \
+            -v vw-ff-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-ff || true
+          exit 1
+      - name: Mount small 300 MB tmpfs at /mnt/small
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run Firefox storage recovery proof on 0d42e7c
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+          SMALL_DISK: /mnt/small
+        run: |
+          node scripts/test-storage-recovery.mjs \
+            --mode firefox \
+            --report qa-evidence/recovery-firefox.json
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-step2a5-firefox-recovery
+          path: qa-evidence/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden
+        if: always()
+        run: |
+          docker rm -fv vw-ff || true
+          docker volume rm -f vw-ff-data || true

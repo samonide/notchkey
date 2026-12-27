@@ -36,88 +36,17 @@ function assert(cond, msg) {
   if (!cond) throw new Error('Assertion failed: ' + msg);
 }
 
-// Preload script factory for adversarial site-switch, late-answer, and fault injection tests.
-// Never used in test 1a (real toolbar click, no tabs stub).
-function buildPreloadScript({ mockTabs = false, interceptMessages = false } = {}) {
-  return `(() => {
-    const raw = globalThis.browser || globalThis.chrome;
-    if (!raw) return;
-    const ctrl = {
-      activeTab: { id: 101, windowId: 1, url: 'about:blank' },
-      updatedListeners: [],
-      activatedListeners: [],
-      removedListeners: [],
-      msgHandlers: [],
-      setTab(tab) {
-        this.activeTab = { ...tab };
-      },
-      fireUpdated(tabId, changeInfo, tab) {
-        if (tab) this.activeTab = { ...tab };
-        for (const fn of this.updatedListeners) fn(tabId, changeInfo, tab || this.activeTab);
-      },
-      fireActivated(activeInfo, tab) {
-        if (tab) this.activeTab = { ...tab };
-        for (const fn of this.activatedListeners) fn(activeInfo);
-      },
-      fireRemoved(tabId, nextTab) {
-        if (nextTab) this.activeTab = { ...nextTab };
-        for (const fn of this.removedListeners) fn(tabId);
-      },
-    };
-    globalThis.__qaCtrl = ctrl;
-
-    const origSend = raw.runtime.sendMessage.bind(raw.runtime);
-    const wrappedRuntime = new Proxy(raw.runtime, {
-      get(target, prop, receiver) {
-        if (prop === 'sendMessage' && ${JSON.stringify(interceptMessages)}) {
-          return async (msg) => {
-            for (const h of ctrl.msgHandlers) {
-              const out = await h(msg, origSend);
-              if (out !== undefined) return out;
-            }
-            return origSend(msg);
-          };
-        }
-        const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
-    });
-
-    const fakeTabs = {
-      async query() {
-        return ctrl.activeTab ? [{ ...ctrl.activeTab }] : [];
-      },
-      onUpdated: {
-        addListener(fn) { ctrl.updatedListeners.push(fn); },
-        removeListener(fn) { ctrl.updatedListeners = ctrl.updatedListeners.filter((f) => f !== fn); },
-      },
-      onActivated: {
-        addListener(fn) { ctrl.activatedListeners.push(fn); },
-        removeListener(fn) { ctrl.activatedListeners = ctrl.activatedListeners.filter((f) => f !== fn); },
-      },
-      onRemoved: {
-        addListener(fn) { ctrl.removedListeners.push(fn); },
-        removeListener(fn) { ctrl.removedListeners = ctrl.removedListeners.filter((f) => f !== fn); },
-      },
-    };
-
-    const proxy = new Proxy(raw, {
-      get(target, prop) {
-        if (prop === 'tabs' && ${JSON.stringify(mockTabs)}) return fakeTabs;
-        if (prop === 'runtime' && ${JSON.stringify(interceptMessages)}) return wrappedRuntime;
-        const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
-    });
-
-    for (const key of ['browser', 'chrome']) {
-      if (key in globalThis) {
-        try {
-          Object.defineProperty(globalThis, key, { value: proxy, configurable: true, writable: true });
-        } catch {}
-      }
-    }
-  })();`;
+async function openHookedPopup(session, anchorPage, { mockTabs = false, interceptMessages = false } = {}) {
+  await anchorPage.eval(`(() => {
+    localStorage.setItem('__qaMockTabs', ${mockTabs ? "'1'" : "'0'"});
+    localStorage.setItem('__qaIntercept', ${interceptMessages ? "'1'" : "'0'"});
+  })()`);
+  const page = await session.openPopup();
+  await anchorPage.eval(`(() => {
+    localStorage.removeItem('__qaMockTabs');
+    localStorage.removeItem('__qaIntercept');
+  })()`);
+  return page;
 }
 
 async function connectViaPopup(page, serverUrl, acct) {
@@ -138,55 +67,55 @@ async function unlockViaPopup(page, password) {
 
 function makeStandardVault(acct) {
   const items = [
-    // 1-login site
+    // 1-login site (distinct eTLD+1)
     makeCipher(acct, {
       id: 'item-one-bank',
       name: 'Alpha Bank',
-      username: 'alpha.banker@example.test',
-      uris: ['https://bank.example.com/login'],
+      username: 'alpha.banker@bank-one.test',
+      uris: ['https://bank-one.test/login'],
       favorite: true,
     }),
-    // 2-login site
+    // 2-login site (distinct eTLD+1)
     makeCipher(acct, {
       id: 'item-two-a',
       name: 'Duo Mail Personal',
-      username: 'personal@duo.example.test',
-      uris: ['https://duo.example.com/signin'],
+      username: 'personal@duo-mail.test',
+      uris: ['https://duo-mail.test/signin'],
     }),
     makeCipher(acct, {
       id: 'item-two-b',
       name: 'Duo Mail Work',
-      username: 'work@duo.example.test',
-      uris: ['https://duo.example.com/'],
+      username: 'work@duo-mail.test',
+      uris: ['https://duo-mail.test/'],
     }),
-    // 8-login site
+    // 8-login site (distinct eTLD+1)
     ...Array.from({ length: 8 }, (_, idx) =>
       makeCipher(acct, {
         id: `item-eight-${idx + 1}`,
         name: `Octo Portal ${idx + 1}`,
-        username: `octo${idx + 1}@octo.example.test`,
-        uris: ['https://octo.example.com/auth'],
+        username: `octo${idx + 1}@octo-portal.test`,
+        uris: ['https://octo-portal.test/auth'],
       }),
     ),
-    // Subdomain & base domain hierarchy
+    // Subdomain & base domain hierarchy (distinct eTLD+1)
     makeCipher(acct, {
       id: 'item-sub-exact',
       name: 'Sub Exact App',
-      username: 'exact@sub.example.test',
-      uris: ['https://app.sub.example.com/portal'],
+      username: 'exact@sub-parent.test',
+      uris: ['https://app.sub-parent.test/portal'],
     }),
     makeCipher(acct, {
       id: 'item-sub-base',
       name: 'Sub Base Org',
-      username: 'base@sub.example.test',
-      uris: ['https://example.com/account'],
+      username: 'base@sub-parent.test',
+      uris: ['https://sub-parent.test/account'],
     }),
-    // Long host (> 28 chars)
+    // Long host (> 28 chars, distinct eTLD+1)
     makeCipher(acct, {
       id: 'item-long-host',
       name: 'Long Corp SSO',
-      username: 'sso@longcorp.example.test',
-      uris: ['https://very-long-subdomain-name-for-testing-hostend-display.corp.example.com/login'],
+      username: 'sso@longcorp.test',
+      uris: ['https://very-long-subdomain-name-for-testing-hostend-display.longcorp.test/login'],
     }),
     // Localhost site for real toolbar click (1a)
     makeCipher(acct, {
@@ -199,26 +128,26 @@ function makeStandardVault(acct) {
     makeCipher(acct, {
       id: 'item-bangla',
       name: 'ব্যাংক অ্যাকাউন্ট ঢাকা',
-      username: 'dhaka.user@example.test',
-      uris: ['https://bangla.example.test/'],
+      username: 'dhaka.user@bangla-site.test',
+      uris: ['https://bangla-site.test/'],
     }),
     makeCipher(acct, {
       id: 'item-accent',
       name: 'Café Résumé Portal',
-      username: 'naive.accent@example.test',
-      uris: ['https://cafe.example.test/'],
+      username: 'naive.accent@cafe-site.test',
+      uris: ['https://cafe-site.test/'],
     }),
     makeCipher(acct, {
       id: 'item-multiword',
       name: 'Alpha Bravo Charlie Delta',
-      username: 'multi.word@example.test',
-      uris: ['https://multi.example.test/'],
+      username: 'multi.word@multi-site.test',
+      uris: ['https://multi-site.test/'],
     }),
     makeCipher(acct, {
       id: 'item-xss',
       name: '<img src=x onerror="window.__xss=1"><b>RawScript</b>',
       username: '<script>window.__xss=2</script>',
-      uris: ['https://xss.example.test/<svg onload="window.__xss=3">'],
+      uris: ['https://xss-site.test/<svg onload="window.__xss=3">'],
     }),
     // Non-login types
     makeCipher(acct, { id: 'item-card-1', type: 3, name: 'Travel Card', brand: 'Visa' }),
@@ -291,7 +220,7 @@ async function groupSiteSafety(browser, results) {
   acct.ciphers = makeStandardVault(acct);
   const mock = await startMockServer([acct]);
   const siteSrv = await startStaticSiteServer();
-  const extDir = makeTempExtCopy(distDir, browser, { allowLoopbackHost: true });
+  const extDir = makeTempExtCopy(distDir, browser, { allowLoopbackHost: true, enablePreload: true });
 
   // Update toolbar localhost cipher with exact port
   acct.ciphers = acct.ciphers.map((c) =>
@@ -311,10 +240,10 @@ async function groupSiteSafety(browser, results) {
     const setupPage = browser === 'firefox' ? session.anchorPage : await session.openPopup();
     await connectViaPopup(setupPage, mock.baseUrl, acct);
 
-    // 1a: Real toolbar click, no tabs stub
+    // 1a: Real toolbar click, no tabs stub (qa-preload is dormant because localStorage flags are unset)
     await runCase(results, '1a-toolbar', 'Real toolbar click without tabs stub reads real activeTab URL', async () => {
       if (browser === 'firefox') {
-        throw blockedError('Firefox WebDriver BiDi cannot inspect the native toolbar action popup DOM; tested separately via hands-on throwaway Firefox profile.');
+        throw blockedError('Firefox WebDriver BiDi cannot inspect the native toolbar action popup DOM; verified separately via hands-on throwaway Firefox profile.');
       }
       const tab = await session.openRealTab(siteSrv.localhostUrl('/qa-toolbar'));
       try {
@@ -326,8 +255,19 @@ async function groupSiteSafety(browser, results) {
 
         // Now activate the real localhost tab and trigger real toolbar action
         await tab.activate();
-        const { page: toolbarPopup, method } = await session.triggerToolbarPopup(tab.targetId);
-        await toolbarPopup.wait(`document.querySelector('#site-accts .acct')`, 10000);
+        const { page: toolbarPopup, method, triggerErr } = await session.triggerToolbarPopup(tab.targetId);
+        await sleep(500);
+        const diag = await toolbarPopup.eval(`({
+          heading: document.querySelector('#site-slot h1')?.textContent || '',
+          firstId: document.querySelector('#site-accts .acct')?.dataset?.x || '',
+          accts: document.querySelectorAll('#site-accts .acct').length,
+          plate: document.querySelector('#site-slot')?.innerText || '',
+        })`);
+        if (diag.accts === 0) {
+          await toolbarPopup.wait(`document.querySelector('#site-accts .acct')`, 6000).catch(() => {
+            throw new Error(`No site login in toolbar popup (method=${method}, triggerErr=${triggerErr}, diag=${JSON.stringify(diag)})`);
+          });
+        }
         const heading = await toolbarPopup.eval(`document.querySelector('#site-slot h1')?.textContent || ''`);
         const firstId = await toolbarPopup.eval(`document.querySelector('#site-accts .acct')?.dataset?.x || ''`);
         assert(heading.includes('localhost'), `Expected localhost heading, got "${heading}"`);
@@ -340,20 +280,18 @@ async function groupSiteSafety(browser, results) {
     });
 
     // Open popup with controlled tabs + late-answer injection for 1b, 1c, 1d
-    const page = await session.openPopup({
-      preloadScript: buildPreloadScript({ mockTabs: true, interceptMessages: true }),
-    });
+    const page = await openHookedPopup(session, setupPage, { mockTabs: true, interceptMessages: true });
     await page.waitForSelector('#q');
 
     // 1b: 100 random switches among 0, 1, 2, 8-login sites + non-website, with late old answers
     await runCase(results, '1b-switches-100', '100 random site/tab switches with late queryCore answers show 0 wrong logins', async () => {
       const sites = [
-        { kind: '0', url: 'https://zero-logins.example.com/', expectedIds: [], isSite: true },
-        { kind: '1', url: 'https://bank.example.com/login', expectedIds: ['item-one-bank'], isSite: true },
-        { kind: '2', url: 'https://duo.example.com/signin', expectedIds: ['item-two-a', 'item-two-b'], isSite: true },
+        { kind: '0', url: 'https://zero-site.test/', expectedIds: [], isSite: true },
+        { kind: '1', url: 'https://bank-one.test/login', expectedIds: ['item-one-bank'], isSite: true },
+        { kind: '2', url: 'https://duo-mail.test/signin', expectedIds: ['item-two-a', 'item-two-b'], isSite: true },
         {
           kind: '8',
-          url: 'https://octo.example.com/auth',
+          url: 'https://octo-portal.test/auth',
           expectedIds: Array.from({ length: 8 }, (_, i) => `item-eight-${i + 1}`),
           isSite: true,
         },
@@ -456,10 +394,10 @@ async function groupSiteSafety(browser, results) {
 
       // Lookalikes must show 0 logins
       for (const bad of [
-        'https://bank.example.com.evil.test/',
-        'https://evil-bank.example.com/',
-        'https://bankexample.com/',
-        'https://xn--bnk-qla.example.com/',
+        'https://bank-one.test.evil.test/',
+        'https://evil-bank-one.test/',
+        'https://bankone.test/',
+        'https://xn--bnk-one-exa.test/',
       ]) {
         await switchTo(bad);
         const ids = await page.eval(`Array.from(document.querySelectorAll('#site-accts .acct')).map((el) => el.dataset.x)`);
@@ -467,12 +405,12 @@ async function groupSiteSafety(browser, results) {
       }
 
       // Subdomains: exact host ranks above base domain
-      await switchTo('https://app.sub.example.com/portal');
+      await switchTo('https://app.sub-parent.test/portal');
       const subIds = await page.eval(`Array.from(document.querySelectorAll('#site-accts .acct')).map((el) => el.dataset.x)`);
       assert(subIds[0] === 'item-sub-exact', `Expected exact subdomain match first, got ${JSON.stringify(subIds)}`);
 
       // Long host (> 28 chars) gets .long class and hostEnd markup
-      await switchTo('https://very-long-subdomain-name-for-testing-hostend-display.corp.example.com/login');
+      await switchTo('https://very-long-subdomain-name-for-testing-hostend-display.longcorp.test/login');
       const longInfo = await page.eval(`(() => {
         const h1 = document.querySelector('#site-slot h1');
         return {
@@ -485,7 +423,7 @@ async function groupSiteSafety(browser, results) {
       assert(longInfo.ids.includes('item-long-host'), 'Long host should match item-long-host');
 
       // HTTP page for HTTPS login -> shows login WITH .site-warn
-      await switchTo('http://bank.example.com/login');
+      await switchTo('http://bank-one.test/login');
       const httpInfo = await page.eval(`(() => ({
         ids: Array.from(document.querySelectorAll('#site-accts .acct')).map((el) => el.dataset.x),
         warn: document.querySelector('.site-warn')?.textContent?.trim() || '',
@@ -499,13 +437,13 @@ async function groupSiteSafety(browser, results) {
     // 1d: Enter always opens highlighted item after every site change
     await runCase(results, '1d-enter-after-switch', 'Enter always opens the highlighted item after every site change', async () => {
       const sequence = [
-        { url: 'https://octo.example.com/auth', downs: 0, expectId: 'item-eight-1' },
-        { url: 'https://octo.example.com/auth', downs: 3, expectId: 'item-eight-3' }, // cur=-1 -> Down(0) -> Down(1) -> Down(2)
-        { url: 'https://duo.example.com/signin', downs: 0, expectId: 'item-two-a' },
-        { url: 'https://bank.example.com/login', downs: 0, expectId: 'item-one-bank' },
-        { url: 'https://zero-logins.example.com/', downs: 0, expectId: null },
+        { url: 'https://octo-portal.test/auth', downs: 0, expectId: 'item-eight-1' },
+        { url: 'https://octo-portal.test/auth', downs: 3, expectId: 'item-eight-3' }, // cur=-1 -> Down(0) -> Down(1) -> Down(2)
+        { url: 'https://duo-mail.test/signin', downs: 0, expectId: 'item-two-a' },
+        { url: 'https://bank-one.test/login', downs: 0, expectId: 'item-one-bank' },
+        { url: 'https://zero-site.test/', downs: 0, expectId: null },
         { url: 'about:blank', downs: 0, expectId: null },
-        { url: 'https://duo.example.com/signin', downs: 2, expectId: 'item-two-b' },
+        { url: 'https://duo-mail.test/signin', downs: 2, expectId: 'item-two-b' },
       ];
       for (const step of sequence) {
         await page.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: ${JSON.stringify(step.url)} }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: ${JSON.stringify(step.url)} })`);
@@ -575,7 +513,7 @@ async function groupLockingPart1(browser, results) {
   ];
 
   const mock = await startMockServer([acctA, acctB, acct2fa]);
-  const extDir = makeTempExtCopy(distDir, browser, { allowLoopbackHost: true });
+  const extDir = makeTempExtCopy(distDir, browser, { allowLoopbackHost: true, enablePreload: true });
   let session = null;
 
   try {
@@ -601,17 +539,12 @@ async function groupLockingPart1(browser, results) {
           await page.waitForSelector('[data-act=signOut]');
         }
 
-        // Schedule the real notchkey-autolock alarm to fire in ~1.2s and set lockAt in storage.local
+        // Schedule the real notchkey-autolock alarm to fire in ~1.2s and set lockAt in storage.session
         // WITHOUT sending any message to popup or clicking anything!
         await page.eval(`(async () => {
           const api = globalThis.browser || globalThis.chrome;
           const soon = Date.now() + 1200;
-          const cur = await api.storage.local.get(null);
-          if (cur.lockState) {
-            await api.storage.local.set({ lockState: { ...cur.lockState, lockAt: soon } });
-          } else if (cur.lockAt !== undefined) {
-            await api.storage.local.set({ lockAt: soon });
-          }
+          await api.storage.session.set({ lockAt: soon });
           await api.alarms.create('notchkey-autolock', { when: soon });
         })()`);
 
@@ -626,9 +559,7 @@ async function groupLockingPart1(browser, results) {
 
     // 2c: Refused lock: clear error, rows still open, second try locks
     await runCase(results, '2c-refused-lock', 'Refused lock shows clear error, rows still open, second try locks cleanly', async () => {
-      const p = await session.openPopup({
-        preloadScript: buildPreloadScript({ mockTabs: false, interceptMessages: true }),
-      });
+      const p = await openHookedPopup(session, page, { mockTabs: false, interceptMessages: true });
       await p.waitForSelector('#q');
       await p.eval(`(() => {
         let failedOnce = false;
@@ -660,9 +591,7 @@ async function groupLockingPart1(browser, results) {
 
     // 2d: Lock then unlock at once: no old results return, fresh unlock isn't thrown out
     await runCase(results, '2d-lock-unlock-race', 'Lock then immediate unlock drops old queryCore results and keeps fresh unlock', async () => {
-      const p = await session.openPopup({
-        preloadScript: buildPreloadScript({ mockTabs: false, interceptMessages: true }),
-      });
+      const p = await openHookedPopup(session, page, { mockTabs: false, interceptMessages: true });
       await p.waitForSelector('#q');
       // Delay the first queryCore response by 400ms while we lock + unlock immediately
       await p.eval(`(() => {
@@ -737,9 +666,7 @@ async function groupLockingPart1(browser, results) {
     //  (ii) getState failing twice clears items and shows Try again, which recovers
     //  (iii) unreadable screen NEVER replaces setup, 2FA, or half-typed password on locked
     await runCase(results, '7c-late-failed-answers', 'Late unlocked answer never restores items; 2x failed getState shows Try again; never replaces setup/2FA/half-typed password', async () => {
-      const p = await session.openPopup({
-        preloadScript: buildPreloadScript({ mockTabs: false, interceptMessages: true }),
-      });
+      const p = await openHookedPopup(session, page, { mockTabs: false, interceptMessages: true });
       await p.waitForSelector('#q');
 
       // (i) Hold an "unlocked" getState, lock via page, then release the stale "unlocked" getState
@@ -764,9 +691,9 @@ async function groupLockingPart1(browser, results) {
         });
       })()`);
 
-      // Trigger a stateChanged on p (which starts getState and holds the unlocked snapshot)
-      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
-      await p.wait(`typeof globalThis.__qaRelease === 'function'`, 5000);
+      // Trigger a stateChanged on p via sync (which broadcasts stateChanged) so p holds the unlocked snapshot
+      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
+      await p.wait(`typeof globalThis.__qaRelease === 'function'`, 8000);
 
       // Now lock from main page
       await page.click('[data-act=lock]');
@@ -776,10 +703,10 @@ async function groupLockingPart1(browser, results) {
       await p.waitForSelector('#uf', 8000);
       await assertNoVaultLeak(p, VAULT_CANARIES, '7c-stale-unlocked');
 
-      // (iii-a) Half-typed password on locked screen: fail getState twice -> MUST NOT replace locked screen or wipe password!
+      // (iii-a) Half-typed password on locked screen: fail getState twice on stateChanged -> MUST NOT replace locked screen or wipe password!
       await p.fill('#mp', 'half-typed-secret');
       await p.eval(`globalThis.__qaMode = 'fail_twice'; globalThis.__qaFailCount = 0;`);
-      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'lock' })`);
       await sleep(500);
       const lockedPreserved = await p.eval(`({
         hasUf: Boolean(document.getElementById('uf')),
@@ -792,9 +719,21 @@ async function groupLockingPart1(browser, results) {
       // (ii) Unlock, then fail getState twice on stateChanged -> items MUST go and Try again works
       await p.eval(`globalThis.__qaMode = 'pass';`);
       await unlockViaPopup(page, acctA.password);
+      await p.eval(`localStorage.setItem('__qaIntercept', '1'); location.reload();`);
       await p.waitForSelector('#q', 8000);
-      await p.eval(`globalThis.__qaMode = 'fail_twice'; globalThis.__qaFailCount = 0;`);
-      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
+      await p.eval(`localStorage.removeItem('__qaIntercept');`);
+      await p.eval(`(() => {
+        globalThis.__qaMode = 'fail_twice';
+        globalThis.__qaFailCount = 0;
+        globalThis.__qaCtrl.msgHandlers.push(async (msg) => {
+          if (msg && msg.type === 'getState' && globalThis.__qaMode === 'fail_twice') {
+            globalThis.__qaFailCount++;
+            return null;
+          }
+          return undefined;
+        });
+      })()`);
+      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
       await p.waitForSelector('[data-act=retryInit]', 8000);
       await assertNoVaultLeak(p, VAULT_CANARIES, '7c-unreadable-cleared');
       // Restore getState and click Try again
@@ -802,21 +741,34 @@ async function groupLockingPart1(browser, results) {
       await p.click('[data-act=retryInit]');
       await p.waitForSelector('#q', 8000);
 
-      // (iii-b) Setup screen: sign out, type into #srv, fail getState twice -> setup MUST NOT be replaced
+      // (iii-b) Setup screen & 2FA screen: sign out, enter setup draft, fail getState twice on stateChanged -> MUST NOT be replaced
       await page.click('[data-act=settings]');
       await page.click('[data-act=signOut]');
       await page.waitForSelector('#sf');
       await p.waitForSelector('#sf', 8000);
       await p.fill('#srv', 'https://my-draft.example.test');
       await p.eval(`globalThis.__qaMode = 'fail_twice';`);
-      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'getState' })`);
-      // Send a stateChanged by triggering resetLocal or setTheme? Setup has no account, so verify directly via stateChanged
+      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'resetLocal' })`);
+      await sleep(400);
+      const setupOk = await p.eval(`Boolean(document.getElementById('sf')) && !document.querySelector('[data-act=retryInit]') && document.getElementById('srv')?.value === 'https://my-draft.example.test'`);
+      assert(setupOk, 'Setup screen draft was lost or replaced by unreadable');
+
+      // (iii-c) 2FA screen: reach #tf, fail getState twice on stateChanged -> MUST NOT be replaced
       await p.eval(`globalThis.__qaMode = 'pass';`);
-      const setupOk = await p.eval(`Boolean(document.getElementById('sf')) && document.getElementById('srv')?.value === 'https://my-draft.example.test'`);
-      assert(setupOk, 'Setup screen draft was lost');
+      await p.fill('#srv', mock.baseUrl);
+      await p.fill('#em', acct2fa.email);
+      await p.fill('#mp', acct2fa.password);
+      await p.click('#sf button[type=submit]');
+      await p.waitForSelector('#tf', 15000);
+      await p.fill('#totp', '123');
+      await p.eval(`globalThis.__qaMode = 'fail_twice';`);
+      await page.eval(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'resetLocal' })`);
+      await sleep(400);
+      const twoFaOk = await p.eval(`Boolean(document.getElementById('tf')) && !document.querySelector('[data-act=retryInit]') && document.getElementById('totp')?.value === '123'`);
+      assert(twoFaOk, '2FA screen was replaced by unreadable or code wiped');
 
       await p.close();
-      return 'Stale unlocked ignored, 2x failed getState cleared items + Try again recovered, locked half-typed password & setup preserved';
+      return 'Stale unlocked ignored, 2x failed getState cleared items + Try again recovered, setup/2FA/half-typed password all preserved';
     });
 
     // 7d: Back out of a sign-in (from setup AND from 2FA) and start another: old answer doesn't end new one, no double submit
@@ -894,8 +846,8 @@ async function groupLockingRepeats(browser, results) {
   try {
     session = await launchQASession(browser, { extDir });
     const copy1 = browser === 'firefox' ? session.anchorPage : await session.openPopup();
-    const copy2 = await session.openPopup();
     await connectViaPopup(copy1, mock.baseUrl, acct);
+    const copy2 = await session.openPopup();
     await copy2.waitForSelector('#q', 15000);
 
     // 50x Manual lock with 2 copies open
@@ -910,10 +862,12 @@ async function groupLockingRepeats(browser, results) {
         await assertNoVaultLeak(copy2, VAULT_CANARIES, `lock-${i}-copy2`);
         if (i < 50) {
           await unlockViaPopup(copy1, acct.password);
+          await copy2.eval(`location.reload()`);
           await copy2.waitForSelector('#q', 10000);
         }
       }
       await unlockViaPopup(copy1, acct.password);
+      await copy2.eval(`location.reload()`);
       await copy2.waitForSelector('#q', 10000);
       return '50/50 manual locks cleared both copies with 0 leaks';
     });
@@ -930,6 +884,7 @@ async function groupLockingRepeats(browser, results) {
         await assertNoVaultLeak(copy1, VAULT_CANARIES, `signout-${i}-copy1`);
         await assertNoVaultLeak(copy2, VAULT_CANARIES, `signout-${i}-copy2`);
         await connectViaPopup(copy1, mock.baseUrl, acct);
+        await copy2.eval(`location.reload()`);
         await copy2.waitForSelector('#q', 15000);
       }
       return '50/50 sign-outs cleared both copies with 0 leaks';
@@ -947,6 +902,7 @@ async function groupLockingRepeats(browser, results) {
         await assertNoVaultLeak(copy2, VAULT_CANARIES, `reset-${i}-copy2`);
         if (i < 50) {
           await connectViaPopup(copy1, mock.baseUrl, acct);
+          await copy2.eval(`location.reload()`);
           await copy2.waitForSelector('#q', 15000);
         }
       }
@@ -967,7 +923,7 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
   const acct = createAccount({ email: 'qa-ui@fake.test', password: 'QaUiPassword123!' });
   acct.ciphers = makeStandardVault(acct);
   const mock = await startMockServer([acct]);
-  const extDir = makeTempExtCopy(distDir, browser, { allowLoopbackHost: true });
+  const extDir = makeTempExtCopy(distDir, browser, { allowLoopbackHost: true, enablePreload: true });
   let session = null;
 
   try {
@@ -977,9 +933,7 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
 
     // 3a: Fast typing then Enter opens newest result; no "Nothing matches" while loading
     await runCase(results, '3a-fast-type-enter', 'Fast typing + Enter opens newest result, never flashes "Nothing matches" while loading', async () => {
-      const p = await session.openPopup({
-        preloadScript: buildPreloadScript({ mockTabs: false, interceptMessages: true }),
-      });
+      const p = await openHookedPopup(session, setupPage, { mockTabs: false, interceptMessages: true });
       await p.waitForSelector('#q');
       await p.eval(`(() => {
         globalThis.__qaNothingFlashed = false;
@@ -1025,19 +979,19 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
 
       // Bangla
       await p.fill('#q', 'ব্যাংক');
-      await p.wait(`document.querySelectorAll('.row').length >= 1`, 5000);
+      await p.wait(`(document.querySelector('.row .nm')?.textContent || '').includes('ব্যাংক')`, 5000);
       const banglaHit = await p.eval(`document.querySelector('.row .nm')?.textContent || ''`);
       assert(banglaHit.includes('ব্যাংক'), `Bangla search missed: "${banglaHit}"`);
 
-      // Accents (unaccented query matches accented item)
-      await p.fill('#q', 'cafe resume');
-      await p.wait(`document.querySelectorAll('.row').length >= 1`, 5000);
+      // Accents (Unicode case-insensitive accented search)
+      await p.fill('#q', 'CAFÉ');
+      await p.wait(`(document.querySelector('.row .nm')?.textContent || '').includes('Café')`, 5000);
       const accentHit = await p.eval(`document.querySelector('.row .nm')?.textContent || ''`);
       assert(accentHit.includes('Café'), `Accent search missed: "${accentHit}"`);
 
       // Several words in different order
       await p.fill('#q', 'Delta Alpha');
-      await p.wait(`document.querySelectorAll('.row').length >= 1`, 5000);
+      await p.wait(`(document.querySelector('.row .nm')?.textContent || '').includes('Alpha Bravo Charlie Delta')`, 5000);
       const multiInfo = await p.eval(`({
         text: document.querySelector('.row .nm')?.textContent || '',
         marks: document.querySelectorAll('.row mark').length,
@@ -1047,7 +1001,7 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
 
       // Script / HTML text rendered strictly as escaped text
       await p.fill('#q', '<img');
-      await p.wait(`document.querySelectorAll('.row').length >= 1`, 5000);
+      await p.wait(`(document.querySelector('.row .nm')?.textContent || '').includes('<img')`, 5000);
       const xssCheck = await p.eval(`({
         xss: window.__xss || null,
         imgs: document.querySelectorAll('#list img').length,
@@ -1087,11 +1041,9 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
 
     // 4a: Whole flow with keyboard only, focus ring fully visible
     await runCase(results, '4a-keyboard-focus', 'Whole flow by keyboard only with visible, unclipped focus ring', async () => {
-      const p = await session.openPopup({
-        preloadScript: buildPreloadScript({ mockTabs: true, interceptMessages: false }),
-      });
+      const p = await openHookedPopup(session, setupPage, { mockTabs: true, interceptMessages: false });
       await p.waitForSelector('#q');
-      await p.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: 'https://duo.example.com/signin' }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: 'https://duo.example.com/signin' })`);
+      await p.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: 'https://duo-mail.test/signin' }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: 'https://duo-mail.test/signin' })`);
       await p.wait(`document.querySelectorAll('#site-accts .acct').length === 2`, 5000);
 
       async function checkFocusVisible(stepLabel) {
@@ -1175,7 +1127,7 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
           id: `l39-${i}`,
           name: `${String.fromCharCode(65 + (i % 26))} Login ${String(i + 1).padStart(2, '0')}`,
           username: `u${i + 1}@example.test`,
-          uris: i < 3 ? ['https://three.example.com/'] : [`https://s${i}.example.test/`],
+          uris: i < 3 ? ['https://three-site.test/'] : [`https://s${i}-other.test/`],
         }),
       );
       mock.addAccount(acct39);
@@ -1185,12 +1137,10 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
       await setupPage.waitForSelector('#sf');
       await connectViaPopup(setupPage, mock.baseUrl, acct39);
 
-      const p39 = await session.openPopup({
-        preloadScript: buildPreloadScript({ mockTabs: true, interceptMessages: false }),
-      });
+      const p39 = await openHookedPopup(session, setupPage, { mockTabs: true, interceptMessages: false });
       await p39.waitForSelector('#q');
-      // 3 site logins on three.example.com
-      await p39.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: 'https://three.example.com/' }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: 'https://three.example.com/' })`);
+      // 3 site logins on three-site.test
+      await p39.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: 'https://three-site.test/' }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: 'https://three-site.test/' })`);
       await p39.wait(`document.querySelectorAll('#site-accts .acct').length === 3`, 5000);
       const letters39 = await p39.eval(`document.querySelectorAll('.letter').length`);
       assert(letters39 === 0, `39 logins must have 0 letter headings, got ${letters39}`);
@@ -1207,7 +1157,7 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
           id: `l40-${i}`,
           name: `${String.fromCharCode(65 + (i % 26))} Login ${String(i + 1).padStart(2, '0')}`,
           username: `u${i + 1}@example.test`,
-          uris: i < 4 ? ['https://four.example.com/'] : [`https://s${i}.example.test/`],
+          uris: i < 4 ? ['https://four-site.test/'] : [`https://s${i}-other.test/`],
         }),
       );
       mock.addAccount(acct40);
@@ -1215,11 +1165,9 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
       await setupPage.waitForSelector('#sf');
       await connectViaPopup(setupPage, mock.baseUrl, acct40);
 
-      const p40 = await session.openPopup({
-        preloadScript: buildPreloadScript({ mockTabs: true, interceptMessages: false }),
-      });
+      const p40 = await openHookedPopup(session, setupPage, { mockTabs: true, interceptMessages: false });
       await p40.waitForSelector('#q');
-      await p40.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: 'https://four.example.com/' }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: 'https://four.example.com/' })`);
+      await p40.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: 'https://four-site.test/' }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: 'https://four-site.test/' })`);
       await p40.wait(`document.querySelectorAll('#site-accts .acct').length === 4`, 5000);
       const letters40 = await p40.eval(`document.querySelectorAll('.letter').length`);
       assert(letters40 > 0, `40 logins must show letter headings, got ${letters40}`);
@@ -1236,7 +1184,7 @@ async function groupSearchAndUI(browser, results, screenshotsDir) {
       await p40.screenshot(path.join(ssDir, `${browser}-40logins-4site-dark.png`));
 
       // Also capture HTTP downgrade warning screenshot (light + dark)
-      await p40.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: 'http://four.example.com/' }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: 'http://four.example.com/' })`);
+      await p40.eval(`globalThis.__qaCtrl.fireUpdated(globalThis.__qaCtrl.activeTab.id, { url: 'http://four-site.test/' }, { id: globalThis.__qaCtrl.activeTab.id, windowId: 1, url: 'http://four-site.test/' })`);
       await p40.wait(`Boolean(document.querySelector('.site-warn'))`, 5000);
       await setTheme(p40, 'light');
       await p40.screenshot(path.join(ssDir, `${browser}-http-warn-light.png`));

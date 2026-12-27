@@ -42,7 +42,11 @@ const BIDI_KEYS = {
   Shift: '\uE008',
 };
 
-export function makeTempExtCopy(srcDir, target, { allowLoopbackHost = true, autoOpenFirefoxPopup = true } = {}) {
+export function makeTempExtCopy(
+  srcDir,
+  target,
+  { allowLoopbackHost = true, autoOpenFirefoxPopup = true, enablePreload = false } = {},
+) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `qa2c-ext-${target}-`));
   fs.cpSync(srcDir, tmpDir, { recursive: true });
   const mPath = path.join(tmpDir, 'manifest.json');
@@ -58,6 +62,95 @@ export function makeTempExtCopy(srcDir, target, { allowLoopbackHost = true, auto
     const bg = fs.readFileSync(bgPath, 'utf8');
     const hook = `\n;(() => { const b = globalThis.browser || globalThis.chrome; if (b && b.tabs && b.runtime) { b.tabs.query({}).then((ts) => { const u = b.runtime.getURL('popup.html'); if (!ts.some((t) => t.url === u)) b.tabs.create({ url: u }); }).catch(() => {}); } })();\n`;
     fs.writeFileSync(bgPath, bg + hook);
+  }
+  if (enablePreload) {
+    // Dormant test-only preload script injected only into disposable temp copy (never dist/).
+    // Activates mockTabs / sendMessage interception only when localStorage flags are set.
+    const preloadJs = `(() => {
+      const raw = globalThis.browser || globalThis.chrome;
+      if (!raw) return;
+      let mockTabs = false;
+      let interceptMessages = false;
+      try {
+        mockTabs = localStorage.getItem('__qaMockTabs') === '1';
+        interceptMessages = localStorage.getItem('__qaIntercept') === '1';
+      } catch {}
+      const ctrl = {
+        activeTab: { id: 101, windowId: 1, url: 'about:blank' },
+        updatedListeners: [],
+        activatedListeners: [],
+        removedListeners: [],
+        msgHandlers: [],
+        setTab(tab) { this.activeTab = { ...tab }; },
+        fireUpdated(tabId, changeInfo, tab) {
+          if (tab) this.activeTab = { ...tab };
+          for (const fn of this.updatedListeners) fn(tabId, changeInfo, tab || this.activeTab);
+        },
+        fireActivated(activeInfo, tab) {
+          if (tab) this.activeTab = { ...tab };
+          for (const fn of this.activatedListeners) fn(activeInfo);
+        },
+        fireRemoved(tabId, nextTab) {
+          if (nextTab) this.activeTab = { ...nextTab };
+          for (const fn of this.removedListeners) fn(tabId);
+        },
+      };
+      globalThis.__qaCtrl = ctrl;
+      if (!mockTabs && !interceptMessages) return;
+      const origSend = raw.runtime.sendMessage.bind(raw.runtime);
+      const wrappedRuntime = new Proxy(raw.runtime, {
+        get(target, prop) {
+          if (prop === 'sendMessage' && interceptMessages) {
+            return async (msg) => {
+              for (const h of ctrl.msgHandlers) {
+                const out = await h(msg, origSend);
+                if (out !== undefined) return out;
+              }
+              return origSend(msg);
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      const fakeTabs = {
+        async query() { return ctrl.activeTab ? [{ ...ctrl.activeTab }] : []; },
+        onUpdated: {
+          addListener(fn) { ctrl.updatedListeners.push(fn); },
+          removeListener(fn) { ctrl.updatedListeners = ctrl.updatedListeners.filter((f) => f !== fn); },
+        },
+        onActivated: {
+          addListener(fn) { ctrl.activatedListeners.push(fn); },
+          removeListener(fn) { ctrl.activatedListeners = ctrl.activatedListeners.filter((f) => f !== fn); },
+        },
+        onRemoved: {
+          addListener(fn) { ctrl.removedListeners.push(fn); },
+          removeListener(fn) { ctrl.removedListeners = ctrl.removedListeners.filter((f) => f !== fn); },
+        },
+      };
+      const proxy = new Proxy(raw, {
+        get(target, prop) {
+          if (prop === 'tabs' && mockTabs) return fakeTabs;
+          if (prop === 'runtime' && interceptMessages) return wrappedRuntime;
+          const v = Reflect.get(target, prop, target);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      for (const key of ['browser', 'chrome']) {
+        if (key in globalThis) {
+          try {
+            Object.defineProperty(globalThis, key, { value: proxy, configurable: true, writable: true });
+          } catch {}
+        }
+      }
+    })();\n`;
+    fs.writeFileSync(path.join(tmpDir, 'qa-preload.js'), preloadJs);
+    const htmlPath = path.join(tmpDir, 'popup.html');
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    fs.writeFileSync(
+      htmlPath,
+      html.replace('<script type="module" src="popup.js"></script>', '<script src="qa-preload.js"></script>\n  <script type="module" src="popup.js"></script>'),
+    );
   }
   return tmpDir;
 }
@@ -366,12 +459,14 @@ export class ChromeQASession {
     const popupUrl = 'chrome-extension://' + this.extId + '/popup.html';
     const before = (await this.cdp.send('Target.getTargets')).targetInfos.map((t) => t.targetId);
     let method = 'Extensions.triggerAction';
+    let triggerErr = null;
     try {
       await this.cdp.send('Extensions.triggerAction', {
         id: this.extId,
         targetId: targetTabId || undefined,
       });
-    } catch {
+    } catch (e) {
+      triggerErr = e?.message || String(e);
       method = 'chrome.action.openPopup';
       await this.evalInServiceWorker('chrome.action.openPopup()');
     }
@@ -381,11 +476,11 @@ export class ChromeQASession {
       found = targetInfos.find((t) => t.url === popupUrl && !before.includes(t.targetId));
       if (!found) await sleep(100);
     }
-    if (!found) throw new Error('Toolbar popup target did not appear via ' + method);
+    if (!found) throw new Error(`Toolbar popup target did not appear via ${method} (triggerErr=${triggerErr})`);
     const page = await this.attachTargetAsPage(found.targetId, { resize: false });
     await page.waitForSelector('#app');
     await page.wait('(document.getElementById("app")?.innerHTML||"").length > 20');
-    return { page, method };
+    return { page, method, triggerErr };
   }
 
   async stop() {

@@ -1,0 +1,380 @@
+import { parsePageUrl } from '../core/url-parts.js';
+import type { BgCoreRequest, BgCoreResponse, CoreMatchResultItem } from '../types/messages.js';
+import type { VaultItemSummary } from '../types/vault.js';
+
+export type HomeTab = 'logins' | 'fav' | 'cards' | 'notes' | 'other';
+
+export const ROW_HEIGHT = 48;
+export const LETTER_HEIGHT = 28;
+
+export function esc(s: string): string {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function hostEnd(h: string): string {
+  const p = h.split('.');
+  const t = p.splice(-2).join('.');
+  return `<span class="he"><span class="trunc">${esc(p.join('.'))}</span><span>${p.length ? '.' : ''}${esc(t)}</span></span>`;
+}
+
+export function itemTypeLabel(type: number): string {
+  if (type === 1) return 'Login';
+  if (type === 2) return 'Secure note';
+  if (type === 3) return 'Card';
+  if (type === 4) return 'Identity';
+  if (type === 5) return 'SSH key';
+  return 'Item';
+}
+
+export function splitSearchWords(query: string): string[] {
+  const trimmed = query.normalize('NFC').trim();
+  if (!trimmed) return [];
+  const seen = new Set<string>();
+  const words: string[] = [];
+  for (const raw of trimmed.split(/\s+/)) {
+    const w = raw.toLowerCase();
+    if (!w || seen.has(w)) continue;
+    seen.add(w);
+    words.push(w);
+  }
+  return words;
+}
+
+/**
+ * Escapes `text` and wraps all case-insensitive occurrences of every word in `query`
+ * with `<mark>...</mark>`. Output is strictly escaped text plus `<mark>` tags.
+ */
+export function highlightMatches(text: string, query: string): string {
+  const src = String(text).normalize('NFC');
+  const words = splitSearchWords(query);
+  if (!src || words.length === 0) return esc(src);
+
+  // Build lowercased text with UTF-16 code-unit mapping back to `src`.
+  let lower = '';
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+  for (let i = 0; i < src.length; ) {
+    const cp = src.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    const next = i + ch.length;
+    const lc = ch.toLowerCase();
+    lower += lc;
+    for (let k = 0; k < lc.length; k++) {
+      origStarts.push(i);
+      origEnds.push(next);
+    }
+    i = next;
+  }
+
+  const ranges: Array<[number, number]> = [];
+  for (const word of words) {
+    let from = 0;
+    while (from <= lower.length - word.length) {
+      const idx = lower.indexOf(word, from);
+      if (idx < 0) break;
+      const start = origStarts[idx]!;
+      const end = origEnds[idx + word.length - 1]!;
+      ranges.push([start, end]);
+      from = idx + word.length;
+    }
+  }
+
+  if (ranges.length === 0) return esc(src);
+
+  ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [ranges[0]!];
+  for (let i = 1; i < ranges.length; i++) {
+    const cur = ranges[i]!;
+    const prev = merged[merged.length - 1]!;
+    if (cur[0] <= prev[1]) {
+      if (cur[1] > prev[1]) prev[1] = cur[1];
+    } else {
+      merged.push(cur);
+    }
+  }
+
+  let out = '';
+  let pos = 0;
+  for (const [start, end] of merged) {
+    if (start > pos) out += esc(src.slice(pos, start));
+    out += '<mark>' + esc(src.slice(start, end)) + '</mark>';
+    pos = end;
+  }
+  if (pos < src.length) out += esc(src.slice(pos));
+  return out;
+}
+
+/**
+ * Monotonic sequence tracker so older async responses can never overwrite newer ones.
+ */
+export class RequestTracker {
+  private seq = 0;
+
+  next(): number {
+    return ++this.seq;
+  }
+
+  isLatest(id: number): boolean {
+    return id === this.seq;
+  }
+
+  invalidate(): void {
+    this.seq++;
+  }
+}
+
+export type CoreQueryState =
+  | { status: 'ready'; totalMatched: number; matches: CoreMatchResultItem[] }
+  | { status: 'locked' }
+  | { status: 'stale' }
+  | { status: 'failed' };
+
+/**
+ * Sends `queryCore` to the background.
+ * - Background interrupted (`null`): retries once (read-only query).
+ * - Core `stale`: retries once.
+ * - Core `locked` or `failed`: returns immediately without retrying.
+ */
+export async function queryCoreWithRetry(
+  sendFn: (req: BgCoreRequest) => Promise<BgCoreResponse | null>,
+  req: BgCoreRequest,
+  isCancelled?: () => boolean,
+): Promise<CoreQueryState> {
+  let retriedInterrupted = false;
+  let retriedStale = false;
+
+  for (;;) {
+    if (isCancelled?.()) return { status: 'stale' };
+    const res = await sendFn(req);
+    if (isCancelled?.()) return { status: 'stale' };
+
+    if (!res) {
+      if (!retriedInterrupted) {
+        retriedInterrupted = true;
+        continue;
+      }
+      return { status: 'failed' };
+    }
+
+    if (res.coreAvailable) {
+      return {
+        status: 'ready',
+        totalMatched: res.totalMatched,
+        matches: res.matches,
+      };
+    }
+
+    if (res.reason === 'locked') {
+      return { status: 'locked' };
+    }
+
+    if (res.reason === 'stale') {
+      if (!retriedStale) {
+        retriedStale = true;
+        continue;
+      }
+      return { status: 'stale' };
+    }
+
+    return { status: 'failed' };
+  }
+}
+
+export type SiteCoreStatus = 'idle' | 'loading' | 'ready' | 'stale' | 'failed';
+
+export type SiteViewState =
+  | { kind: 'not_site' }
+  | { kind: 'loading'; host: string }
+  | { kind: 'stale'; host: string }
+  | { kind: 'failed'; host: string }
+  | { kind: 'empty'; host: string }
+  | { kind: 'matches'; host: string; matches: CoreMatchResultItem[]; hasHttpDowngrade: boolean };
+
+export function parseCurrentWebsite(url: string | null | undefined): string | null {
+  const parsed = parsePageUrl(url);
+  return parsed ? parsed.host : null;
+}
+
+export function resolveSiteViewState(
+  pageUrl: string | null | undefined,
+  coreStatus: SiteCoreStatus,
+  matches: CoreMatchResultItem[],
+): SiteViewState {
+  const host = parseCurrentWebsite(pageUrl);
+  if (!host) return { kind: 'not_site' };
+  if (coreStatus === 'idle' || coreStatus === 'loading') return { kind: 'loading', host };
+  if (coreStatus === 'stale') return { kind: 'stale', host };
+  if (coreStatus === 'failed') return { kind: 'failed', host };
+  if (matches.length === 0) return { kind: 'empty', host };
+  return {
+    kind: 'matches',
+    host,
+    matches,
+    hasHttpDowngrade: matches.some((m) => m.httpDowngrade),
+  };
+}
+
+export interface TabGroups {
+  logins: VaultItemSummary[];
+  fav: VaultItemSummary[];
+  cards: VaultItemSummary[];
+  notes: VaultItemSummary[];
+  other: VaultItemSummary[];
+}
+
+export function groupItemsByTab(items: VaultItemSummary[]): TabGroups {
+  const logins: VaultItemSummary[] = [];
+  const fav: VaultItemSummary[] = [];
+  const cards: VaultItemSummary[] = [];
+  const notes: VaultItemSummary[] = [];
+  const other: VaultItemSummary[] = [];
+
+  for (const item of items) {
+    if (item.favorite) fav.push(item);
+    if (item.type === 1) logins.push(item);
+    else if (item.type === 2) notes.push(item);
+    else if (item.type === 3) cards.push(item);
+    else other.push(item);
+  }
+  return { logins, fav, cards, notes, other };
+}
+
+export function headingLetter(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return '#';
+  const cp = trimmed.codePointAt(0);
+  if (cp === undefined) return '#';
+  return String.fromCodePoint(cp).toUpperCase();
+}
+
+export type VirtualEntry =
+  | { kind: 'letter'; letter: string; y: number; h: number }
+  | { kind: 'row'; item: VaultItemSummary; index: number; letter: string; y: number; h: number };
+
+export function buildVirtualEntries(
+  items: VaultItemSummary[],
+  showLetters: boolean,
+): { entries: VirtualEntry[]; totalHeight: number } {
+  const entries: VirtualEntry[] = [];
+  let y = 0;
+  let lastLetter = '';
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    const letter = showLetters ? headingLetter(item.name) : '';
+    if (showLetters && letter !== lastLetter) {
+      lastLetter = letter;
+      entries.push({ kind: 'letter', letter, y, h: LETTER_HEIGHT });
+      y += LETTER_HEIGHT;
+    }
+    entries.push({ kind: 'row', item, index: i, letter, y, h: ROW_HEIGHT });
+    y += ROW_HEIGHT;
+  }
+
+  return { entries, totalHeight: y };
+}
+
+export function findVisibleSlice(
+  entries: VirtualEntry[],
+  scrollTop: number,
+  viewportHeight: number,
+  overscan = 4,
+): { start: number; end: number } {
+  const n = entries.length;
+  if (n === 0) return { start: 0, end: 0 };
+
+  // Binary search for first entry whose bottom > scrollTop
+  let lo = 0;
+  let hi = n - 1;
+  let first = n;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const e = entries[mid]!;
+    if (e.y + e.h > scrollTop) {
+      first = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (first >= n) first = n - 1;
+
+  const limitY = scrollTop + Math.max(viewportHeight, ROW_HEIGHT);
+  let last = first;
+  while (last < n && entries[last]!.y < limitY) {
+    last++;
+  }
+
+  return {
+    start: Math.max(0, first - overscan),
+    end: Math.min(n, last + overscan),
+  };
+}
+
+export function activeLetterAt(entries: VirtualEntry[], scrollTop: number): string {
+  if (entries.length === 0) return '';
+  let lo = 0;
+  let hi = entries.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (entries[mid]!.y <= scrollTop) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return entries[best]!.letter;
+}
+
+export function findEntryByItemIndex(
+  entries: VirtualEntry[],
+  itemIndex: number,
+): Extract<VirtualEntry, { kind: 'row' }> | null {
+  if (itemIndex < 0) return null;
+  // Entries are ordered monotonically by item index (plus interleaved letter rows).
+  let lo = 0;
+  let hi = entries.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    let e = entries[mid]!;
+    if (e.kind === 'letter') {
+      if (mid + 1 < entries.length) e = entries[mid + 1]!;
+      else break;
+    }
+    if (e.kind !== 'row') break;
+    if (e.index === itemIndex) return e;
+    if (e.index < itemIndex) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return null;
+}
+
+export function formatItemSubtitle(item: VaultItemSummary, query: string): string {
+  if (item.error) return item.error;
+  const words = splitSearchWords(query);
+  if (words.length > 0 && item.host) {
+    const nameLower = item.name.normalize('NFC').toLowerCase();
+    const userLower = item.username.normalize('NFC').toLowerCase();
+    const hostLower = item.host.normalize('NFC').toLowerCase();
+    const hostMatched = words.some(
+      (w) => hostLower.includes(w) && !nameLower.includes(w) && !userLower.includes(w),
+    );
+    if (hostMatched) return item.host;
+  }
+  return item.username || item.host || itemTypeLabel(item.type);
+}
+
+export function formatSearchResultCount(count: number, query: string): string {
+  const trimmed = query.trim();
+  if (!trimmed) return '';
+  if (count === 0) return `Nothing matches ${trimmed}`;
+  if (count === 1) return '1 result';
+  return `${count.toLocaleString('en')} results`;
+}

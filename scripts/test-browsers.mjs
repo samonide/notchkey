@@ -3022,36 +3022,58 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
         document.getElementById('mp').value = ${JSON.stringify(c.password)};
         document.getElementById('sf').requestSubmit();
       `);
-      // Wait for syncCache to be populated (sign-in + sync complete)
+      // Wait for sign-in + sync + initial unlocked UI render to settle completely before stopping background
       let cacheInfo = { items: 0, bytes: 0 };
-      for (const end = Date.now() + 90_000; Date.now() < end; await sleep(100)) {
-        cacheInfo = JSON.parse(
-          await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then((r) =>
-            JSON.stringify({
-              items: r.syncCache?.ciphers?.length ?? 0,
-              bytes: r.syncCache ? JSON.stringify(r.syncCache).length : 0,
-            }))`),
-        );
-        if (cacheInfo.items > 0) break;
+      for (const end = Date.now() + 90_000; Date.now() < end; await sleep(150)) {
+        const ready = await popup.evalJs(`(async () => {
+          const hasList = Boolean(document.querySelector('#list [data-item-id]'));
+          const r = await (globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache');
+          return {
+            hasList,
+            items: r.syncCache?.ciphers?.length ?? 0,
+            bytes: r.syncCache ? JSON.stringify(r.syncCache).length : 0,
+          };
+        })()`);
+        if (ready?.hasList && ready.items > 0) {
+          cacheInfo = { items: ready.items, bytes: ready.bytes };
+          break;
+        }
       }
       assert(cacheInfo.items > 0, `${browserName} perf (${c.label}): syncCache never populated`);
+      await sleep(300);
 
-      // Stop background worker so the next queryCore is truly cold (storage read + decrypt + WASM build)
+      // Stop background worker so the next queryCore is truly cold (wake + storage read + decrypt + WASM build)
       if (inst.stopServiceWorker) {
-        const stopped = await inst.stopServiceWorker();
+        let stopped = false;
+        for (let attempt = 0; attempt < 4 && !stopped; attempt++) {
+          stopped = await inst.stopServiceWorker();
+          if (!stopped) await sleep(500);
+        }
         assert(stopped, `${browserName} perf (${c.label}): could not stop background worker`);
       }
       await sleep(300);
 
       const timings = await popup.evalJs(`(async () => {
         const api = globalThis.browser ?? globalThis.chrome;
-        const t0 = performance.now();
-        const coldRes = await api.runtime.sendMessage({
-          type: 'queryCore',
-          pageUrl: ${JSON.stringify(c.pageUrl)},
-          pageOnly: true,
-        });
-        const coldMs = performance.now() - t0;
+        const sendCold = async () => {
+          const t0 = performance.now();
+          let coldRes;
+          for (let tries = 0; tries < 3; tries++) {
+            try {
+              coldRes = await api.runtime.sendMessage({
+                type: 'queryCore',
+                pageUrl: ${JSON.stringify(c.pageUrl)},
+                pageOnly: true,
+              });
+              break;
+            } catch (err) {
+              if (tries === 2 || !String(err).includes('Receiving end does not exist')) throw err;
+              await new Promise((r) => setTimeout(r, 100));
+            }
+          }
+          return { coldRes, coldMs: performance.now() - t0 };
+        };
+        const { coldRes, coldMs } = await sendCold();
 
         const warmSiteSamples = [];
         for (let i = 0; i < 5; i++) {

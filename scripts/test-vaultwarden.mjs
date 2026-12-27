@@ -910,7 +910,12 @@ const suffix = Date.now();
   const { rawUserKey } = await registerAccount({ email, password, kdf, v2: false });
   const mk = await app.deriveMasterKey(password, email, kdf);
   const hash = await app.hashMasterPassword(mk, password);
-  const tok = await app.requestPasswordToken(VW_URL, email, hash, crypto.randomUUID());
+  const tok = await app.requestPasswordToken({
+    serverUrl: VW_URL,
+    email,
+    passwordHash: hash,
+    deviceId: crypto.randomUUID(),
+  });
   const enc = (s) => app.encryptV1(app.utf8ToBytes(s), rawUserKey);
   const sha256B64 = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('base64');
 

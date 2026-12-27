@@ -766,7 +766,10 @@ async function runSuite(browser, mock) {
   );
   await mock.resetCiphers();
   await popup.evalJs('document.querySelector("[data-act=sync]").click()');
-  await sleep(300);
+  await waitFor(
+    () => popup.evalJs('!document.querySelector(".spin")'),
+    `${bname} sync after reset finished`,
+  );
 
   // 8. Esc goes back to home and wipes secrets
   await popup.key('Escape');
@@ -778,7 +781,11 @@ async function runSuite(browser, mock) {
   );
 
   // 9. Reprompt flow on Cloud Root
-  await popup.evalJs('document.querySelector("[data-x=reprompt-1]").click()');
+  await waitFor(
+    () => popup.evalJs('Boolean(document.querySelector(\'[data-x="reprompt-1"]\'))'),
+    `${bname} reprompt-1 row visible`,
+  );
+  await popup.evalJs('document.querySelector(\'[data-x="reprompt-1"]\').click()');
   await waitFor(
     () => popup.evalJs('document.querySelector("h1")?.textContent === "Cloud Root"'),
     `${bname} reprompt item opened`,
@@ -835,7 +842,11 @@ async function runSuite(browser, mock) {
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} re-unlocked`, 20000);
 
   // Bad TOTP item
-  await popup.evalJs('document.querySelector("[data-x=bad-totp-1]").click()');
+  await waitFor(
+    () => popup.evalJs('Boolean(document.querySelector(\'[data-x="bad-totp-1"]\'))'),
+    `${bname} bad-totp-1 row visible`,
+  );
+  await popup.evalJs('document.querySelector(\'[data-x="bad-totp-1"]\').click()');
   await waitFor(
     () => popup.evalJs('document.body.textContent.includes("This 2FA key can’t be used here")'),
     `${bname} bad totp message`,
@@ -849,7 +860,11 @@ async function runSuite(browser, mock) {
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back from bad totp`);
 
   // Shared viewPassword: false item
-  await popup.evalJs('document.querySelector("[data-x=shared-noview-1]").click()');
+  await waitFor(
+    () => popup.evalJs('Boolean(document.querySelector(\'[data-x="shared-noview-1"]\'))'),
+    `${bname} shared-noview-1 row visible`,
+  );
+  await popup.evalJs('document.querySelector(\'[data-x="shared-noview-1"]\').click()');
   await waitFor(
     () => popup.evalJs('document.body.textContent.includes("doesn’t let you see the password")'),
     `${bname} viewPassword false message`,

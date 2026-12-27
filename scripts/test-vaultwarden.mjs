@@ -1063,9 +1063,9 @@ for (const v2 of [false, true]) {
   });
   assert(postRes.ok, `POST /api/ciphers (${label} 2d1) failed: ${postRes.status}`);
 
-  const ext = makeFakeExt();
+  const { fakeExt } = makeFakeExt();
   let netCalls = 0;
-  const ctrl = app.createBackgroundController(ext, async (...a) => {
+  const ctrl = app.createBackgroundController(fakeExt, async (...a) => {
     netCalls++;
     return fetch(...a);
   });

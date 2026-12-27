@@ -3022,24 +3022,37 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
         document.getElementById('mp').value = ${JSON.stringify(c.password)};
         document.getElementById('sf').requestSubmit();
       `);
-      // Wait for sign-in + sync + initial unlocked UI render to settle completely before stopping background
-      let cacheInfo = { items: 0, bytes: 0 };
+      // Wait for saved cache (syncStamp) and unlocked session state without repeatedly
+      // serializing the full syncCache or waiting on Step 1's unvirtualized 10,000-row DOM list.
+      const setupT0 = Date.now();
+      let readyState = { hasStamp: false, hasKey: false };
       for (const end = Date.now() + 90_000; Date.now() < end; await sleep(150)) {
-        const ready = await popup.evalJs(`(async () => {
-          const hasList = Boolean(document.querySelector('#list [data-item-id]'));
-          const r = await (globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache');
+        readyState = await popup.evalJs(`(async () => {
+          const api = globalThis.browser ?? globalThis.chrome;
+          const [loc, sess] = await Promise.all([
+            api.storage.local.get('syncStamp'),
+            api.storage.session.get('userKeyB64'),
+          ]);
           return {
-            hasList,
-            items: r.syncCache?.ciphers?.length ?? 0,
-            bytes: r.syncCache ? JSON.stringify(r.syncCache).length : 0,
+            hasStamp: typeof loc.syncStamp === 'string' && loc.syncStamp.length > 0,
+            hasKey: typeof sess.userKeyB64 === 'string' && sess.userKeyB64.length > 0,
           };
         })()`);
-        if (ready?.hasList && ready.items > 0) {
-          cacheInfo = { items: ready.items, bytes: ready.bytes };
-          break;
-        }
+        if (readyState?.hasStamp && readyState?.hasKey) break;
       }
-      assert(cacheInfo.items > 0, `${browserName} perf (${c.label}): syncCache never populated`);
+      const setupMs = Date.now() - setupT0;
+      assert(
+        readyState?.hasStamp && readyState?.hasKey,
+        `${browserName} perf (${c.label}): timed out after ${setupMs}ms waiting for saved cache + unlocked state (${JSON.stringify(readyState)})`,
+      );
+      const cacheInfo = JSON.parse(
+        await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then((r) =>
+          JSON.stringify({
+            items: r.syncCache?.ciphers?.length ?? 0,
+            bytes: r.syncCache ? JSON.stringify(r.syncCache).length : 0,
+          }))`),
+      );
+      assert(cacheInfo.items > 0, `${browserName} perf (${c.label}): syncCache empty after syncStamp set`);
       await sleep(300);
 
       // Stop background worker so the next queryCore is truly cold (wake + storage read + decrypt + WASM build)
@@ -3117,7 +3130,7 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
       assert(timings?.coldOk === true, `${browserName} perf (${c.label}): cold query failed`);
       const mb = (cacheInfo.bytes / (1024 * 1024)).toFixed(2);
       console.log(
-        `  [perf] ${browserName} | ${c.label} (${cacheInfo.items} items, ${mb} MiB cache): cold=${timings.coldMs}ms, warm_site=${timings.warmSiteMedianMs}ms, warm_search=${timings.warmSearchMedianMs}ms`,
+        `  [perf] ${browserName} | ${c.label} (${cacheInfo.items} items, ${mb} MiB cache, setup=${setupMs}ms): cold=${timings.coldMs}ms, warm_site=${timings.warmSiteMedianMs}ms, warm_search=${timings.warmSearchMedianMs}ms`,
       );
       await popup.close();
     } finally {

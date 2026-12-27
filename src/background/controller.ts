@@ -1748,11 +1748,14 @@ export function createBackgroundController(
 
     for (let attempt = 0; attempt <= MAX_STALE_RETRIES; attempt++) {
       let snapshot:
-        | { status: 'ok'; sessionGen: number; syncKey: string; userKey: UnwrappedUserKey }
+        | { status: 'ok'; sessionGen: number; lockWipeGen: number; syncKey: string; userKey: UnwrappedUserKey }
         | { status: 'locked' }
         | { status: 'failed' };
       try {
         snapshot = await enqueueWrite(async () => {
+          // Capture lockWipeGen BEFORE readSessionRaw so a lock clearing session outside
+          // the queue after the key read is always caught.
+          const startLockWipeGen = coreIndex.getLockWipeGen();
           const session = await readSessionRaw();
           const loc = await readLocalOrLockExpired(session, { skipSyncCache: true });
           const resolved = resolveSessionStatus({
@@ -1766,13 +1769,18 @@ export function createBackgroundController(
             await lockWithReasonInQueue(resolved.lockReason);
             return { status: 'locked' as const };
           }
-          if (resolved.state !== 'unlocked' || !session.userKey) {
+          if (
+            resolved.state !== 'unlocked' ||
+            !session.userKey ||
+            coreIndex.getLockWipeGen() !== startLockWipeGen
+          ) {
             return { status: 'locked' as const };
           }
           const syncKey = `${syncStampSeq}:${loc.syncStamp ?? 'unstamped'}`;
           return {
             status: 'ok' as const,
             sessionGen,
+            lockWipeGen: startLockWipeGen,
             syncKey,
             userKey: session.userKey,
           };
@@ -1793,6 +1801,7 @@ export function createBackgroundController(
 
       const out = await coreIndex.query({
         sessionGen: snapshot.sessionGen,
+        expectedLockWipeGen: snapshot.lockWipeGen,
         syncKey: snapshot.syncKey,
         loadCiphers: async () => {
           const raw = await ext.storage.local.get(LOCAL_SYNC_CACHE);

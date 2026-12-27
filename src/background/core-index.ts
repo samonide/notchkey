@@ -123,6 +123,11 @@ export class BackgroundCoreIndex {
     this.dropEngine();
   }
 
+  /** Current lock-wipe generation counter (captured inside enqueueWrite before reading session). */
+  getLockWipeGen(): number {
+    return this.lockWipeGen;
+  }
+
   /** True if the in-memory index is alive and built for this exact session & sync snapshot. */
   isCurrentFor(sessionGen: number, syncKey: string): boolean {
     return (
@@ -146,12 +151,13 @@ export class BackgroundCoreIndex {
 
   private startBuild(params: {
     sessionGen: number;
+    expectedLockWipeGen: number;
     syncKey: string;
     loadCiphers: () => Promise<RawCipher[] | null>;
     userKey: UnwrappedUserKey;
     isSessionValid: () => boolean;
   }): Promise<BuildStatus> {
-    const startLockWipeGen = this.lockWipeGen;
+    const startLockWipeGen = params.expectedLockWipeGen;
     const startSyncGen = this.syncGen;
 
     const checkValid = (): 'ok' | 'locked' | 'stale' => {
@@ -256,6 +262,7 @@ export class BackgroundCoreIndex {
 
   async query(params: {
     sessionGen: number;
+    expectedLockWipeGen: number;
     syncKey: string;
     loadCiphers: () => Promise<RawCipher[] | null>;
     userKey: UnwrappedUserKey;
@@ -264,7 +271,7 @@ export class BackgroundCoreIndex {
     searchQuery: string;
     options?: CoreQueryOptions;
   }): Promise<CoreQueryOutput> {
-    const startLockWipeGen = this.lockWipeGen;
+    const startLockWipeGen = params.expectedLockWipeGen;
     const startSyncGen = this.syncGen;
 
     const checkValid = (): 'ok' | 'locked' | 'stale' => {
@@ -272,6 +279,11 @@ export class BackgroundCoreIndex {
       if (this.syncGen !== startSyncGen) return 'stale';
       return 'ok';
     };
+
+    const vStart = checkValid();
+    if (vStart !== 'ok') {
+      return { coreAvailable: false, reason: vStart, totalMatched: 0, matches: [] };
+    }
 
     if (!this.isCurrentFor(params.sessionGen, params.syncKey)) {
       let buildPromise: Promise<BuildStatus>;
@@ -286,6 +298,7 @@ export class BackgroundCoreIndex {
       } else {
         buildPromise = this.startBuild({
           sessionGen: params.sessionGen,
+          expectedLockWipeGen: startLockWipeGen,
           syncKey: params.syncKey,
           loadCiphers: params.loadCiphers,
           userKey: params.userKey,
@@ -312,7 +325,9 @@ export class BackgroundCoreIndex {
     const res = eng.query(params.pageUrl, params.searchQuery, params.options);
     if (!res) {
       if (!eng.isAlive()) {
-        this.wipeAndInvalidate();
+        // Drop and wipe the trapped instance without bumping lockWipeGen so a trap
+        // is reported as 'failed' rather than 'locked'.
+        this.dropEngine();
       }
       const vTrap = checkValid();
       return {

@@ -168,12 +168,31 @@ async function readText(
   }
 }
 
+async function abortWritableBounded(
+  w: AbortableWritable,
+  label: string,
+  onTimeout: () => void,
+): Promise<boolean> {
+  if (typeof w.abort !== 'function') return true;
+  try {
+    await withOpfsTimeout(w.abort(), OPFS_SHORT_TIMEOUT_MS, `abort:${label}`);
+    return true;
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      onTimeout();
+      return false;
+    }
+    return true;
+  }
+}
+
 async function writeTextBounded(
   root: FileSystemDirectoryHandle,
   name: string,
   text: string,
   dataTimeoutMs: number,
   onLateArtifact?: () => void,
+  onTimeout?: () => void,
 ): Promise<void> {
   const fh = await withOpfsTimeout(
     root.getFileHandle(name, { create: true }),
@@ -202,6 +221,9 @@ async function writeTextBounded(
   } catch (err) {
     if (err instanceof OpfsTimeoutError) {
       void w.abort?.().catch(() => {});
+      onTimeout?.();
+    } else {
+      await abortWritableBounded(w, name, () => onTimeout?.());
     }
     throw err;
   }
@@ -216,6 +238,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
   let damaged = false;
   let damagedThisSession = false;
   let opfsDisabledThisSession = false;
+  let opfsWriteFailedThisSession = false;
   let backupChecked = false;
   let healthChecked = false;
 
@@ -269,37 +292,41 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
 
   async function markClean(gen: number): Promise<void> {
     damaged = false;
-    if (opfsDisabledThisSession) return;
+    if (opfsDisabledThisSession || opfsWriteFailedThisSession) return;
     try {
       const root = await getRoot();
-      await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS);
-      await writeTextBounded(root, OPFS_CLEAN_FILE, '1', OPFS_SHORT_TIMEOUT_MS);
+      await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
+      await writeTextBounded(root, OPFS_CLEAN_FILE, '1', OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
     } catch (err) {
       if (err instanceof OpfsTimeoutError) {
         tripTimeout();
         damaged = true;
+      } else {
+        opfsWriteFailedThisSession = true;
       }
       // Non-fatal; missing nk-clean simply triggers a safe heal on a later restart.
     }
   }
 
   async function recordGen(gen: number): Promise<void> {
-    if (opfsDisabledThisSession) return;
+    if (opfsDisabledThisSession || opfsWriteFailedThisSession) return;
     try {
       const root = await getRoot();
-      await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS);
+      await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
       if (!damaged) {
         const hasClean = await opfsFileExists(root, OPFS_CLEAN_FILE).catch((err) => {
           if (err instanceof OpfsTimeoutError) throw err;
           return true;
         });
         if (!hasClean) {
-          await writeTextBounded(root, OPFS_CLEAN_FILE, '1', OPFS_SHORT_TIMEOUT_MS);
+          await writeTextBounded(root, OPFS_CLEAN_FILE, '1', OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
         }
       }
     } catch (err) {
       if (err instanceof OpfsTimeoutError) {
         tripTimeout();
+      } else {
+        opfsWriteFailedThisSession = true;
       }
       // Non-fatal.
     }
@@ -482,9 +509,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     deviceId: string | null;
   }): Promise<boolean> {
     if (!damaged) return true;
-    // Once Chrome refuses a storage.local write or an OPFS call times out in this session,
-    // skip creating an OPFS backup until restart so nothing hangs on a 0-byte disk.
-    if (damagedThisSession || opfsDisabledThisSession) return false;
+    // Once Chrome refuses a storage.local write, fails an OPFS write, or times out in this session,
+    // skip creating an OPFS backup until restart so nothing hangs or hammers a 0-byte disk.
+    if (damagedThisSession || opfsDisabledThisSession || opfsWriteFailedThisSession) return false;
 
     let root: FileSystemDirectoryHandle;
     try {
@@ -539,6 +566,13 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       } catch (err) {
         if (err instanceof OpfsTimeoutError) {
           void w.abort?.().catch(() => {});
+          throw err;
+        }
+        // Abort the writable stream BEFORE removing nk-backup.tmp; deleting an open OPFS
+        // writable stream on a 0-byte disk can deadlock Chrome's service worker.
+        const abortedCleanly = await abortWritableBounded(w, 'tmp', tripTimeout);
+        if (!abortedCleanly) {
+          throw new OpfsTimeoutError('abort:tmp', OPFS_SHORT_TIMEOUT_MS);
         }
         throw err;
       }
@@ -556,6 +590,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
           serialized,
           OPFS_BACKUP_TIMEOUT_MS,
           dropLateBackup,
+          tripTimeout,
         );
         if (!(await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout }))) {
           return false;
@@ -566,6 +601,8 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       if (err instanceof OpfsTimeoutError) {
         tripTimeout();
       } else {
+        // Stop retrying OPFS writes for this session so unlock/sync/lock never hammer a full disk.
+        opfsWriteFailedThisSession = true;
         // No room for backup (or OPFS write failed): never clear storage.local.
         await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
       }

@@ -526,7 +526,14 @@ export function createBackgroundController(
 
     // R2 crash recovery: finish a sign-out that the browser stopped or refused before.
     if (signingOut) {
-      const res = await eraseAccount(epoch, prefs);
+      const acct = raw[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined;
+      const acctDeviceId =
+        typeof acct?.deviceId === 'string' && acct.deviceId
+          ? acct.deviceId
+          : healer.enabled
+            ? healer.getSigningOutDeviceId()
+            : null;
+      const res = await eraseAccount(epoch, prefs, acctDeviceId);
       if (res === 'ok') {
         return { account: null, syncCache: null, syncStamp: null, prefs, lockReason: null, epoch, signingOut: false };
       }
@@ -650,6 +657,7 @@ export function createBackgroundController(
   async function eraseAccount(
     epoch: number,
     prefs: StoredPrefs,
+    deviceId: string | null = null,
   ): Promise<'ok' | 'storage' | 'backup' | 'opfs'> {
     const isGone = async () => {
       const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
@@ -659,7 +667,7 @@ export function createBackgroundController(
     await writeSigningOutMark(epoch);
     const backupStatus = await healer.clearBackupsChecked();
     if (backupStatus !== 'ok' && healer.enabled) {
-      await healer.markSigningOut(epoch);
+      await healer.markSigningOut(epoch, deviceId ?? healer.getSigningOutDeviceId());
     }
     await ext.storage.local.clear().catch(async () => {
       if (healer.enabled) await healer.markDamaged();
@@ -736,12 +744,19 @@ export function createBackgroundController(
       cleared = await clearSessionRaw();
     }
     const raw = await ext.storage.local
-      .get([LOCAL_PREFS, LOCAL_EPOCH, ...(healer.enabled ? [LOCAL_STORAGE_GEN] : [])])
+      .get([LOCAL_ACCOUNT, LOCAL_PREFS, LOCAL_EPOCH, ...(healer.enabled ? [LOCAL_STORAGE_GEN] : [])])
       .catch(() => ({} as Record<string, unknown>));
     if (healer.enabled) {
       const savedGen = typeof raw[LOCAL_STORAGE_GEN] === 'number' ? raw[LOCAL_STORAGE_GEN] : 0;
       storageGen = Math.max(storageGen, savedGen);
     }
+    const acct = raw[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined;
+    const deviceId =
+      typeof acct?.deviceId === 'string' && acct.deviceId
+        ? acct.deviceId
+        : healer.enabled
+          ? healer.getSigningOutDeviceId()
+          : null;
     const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',
@@ -754,7 +769,7 @@ export function createBackgroundController(
     lastSyncOffline = false;
     keyRotationWarning = false;
     const prevReloaded = await readReloadAttempted();
-    const res = await eraseAccount(epoch, prefs);
+    const res = await eraseAccount(epoch, prefs, deviceId);
     if (res !== 'ok') await markUnfinishedSignOut(epoch, res);
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
@@ -806,10 +821,16 @@ export function createBackgroundController(
     keyRotationWarning = false;
 
     const prevReloaded = await readReloadAttempted();
+    const acctRaw = await ext.storage.local
+      .get(LOCAL_ACCOUNT)
+      .then((r) => r[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined)
+      .catch(() => undefined);
+    const resetDeviceId =
+      typeof acctRaw?.deviceId === 'string' && acctRaw.deviceId ? acctRaw.deviceId : null;
     await writeSigningOutMark(nextEpoch);
     const backupStatus = await healer.clearBackupsChecked();
     if (backupStatus !== 'ok' && healer.enabled) {
-      await healer.markSigningOut(nextEpoch);
+      await healer.markSigningOut(nextEpoch, resetDeviceId);
     }
     let storageGone = false;
     try {

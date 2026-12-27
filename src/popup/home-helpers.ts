@@ -1,5 +1,10 @@
 import { parsePageUrl } from '../core/url-parts.js';
-import type { BgCoreRequest, BgCoreResponse, CoreMatchResultItem } from '../types/messages.js';
+import type {
+  BgCoreRequest,
+  BgCoreResponse,
+  BgResponse,
+  CoreMatchResultItem,
+} from '../types/messages.js';
 import type { VaultItemSummary } from '../types/vault.js';
 
 export type HomeTab = 'logins' | 'fav' | 'cards' | 'notes' | 'other';
@@ -314,6 +319,24 @@ export function resolveCoreLockedAction(params: {
     return { kind: 'apply', screen: stateScreen };
   }
   return { kind: 'failClosed' };
+}
+
+export function shouldBumpVisitOnScreenChange(
+  prevScreen: string | undefined,
+  nextScreen: string,
+): boolean {
+  if (!prevScreen || prevScreen === nextScreen) return false;
+  const wasOpen = prevScreen === 'unlocked' || prevScreen === 'syncing';
+  const isOpen = nextScreen === 'unlocked' || nextScreen === 'syncing';
+  return wasOpen !== isOpen;
+}
+
+export async function fetchStateWithRetry(
+  getState: () => Promise<BgResponse | null>,
+): Promise<BgResponse | null> {
+  const first = await getState();
+  if (first?.ok) return first;
+  return getState();
 }
 
 export type SiteViewState =

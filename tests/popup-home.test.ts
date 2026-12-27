@@ -7,6 +7,7 @@ import {
   activeLetterAt,
   buildVirtualEntries,
   esc,
+  fetchStateWithRetry,
   findEntryByItemIndex,
   findVisibleSlice,
   formatItemSubtitle,
@@ -25,6 +26,7 @@ import {
   resolveSearchListItems,
   resolveSearchListState,
   resolveSiteViewState,
+  shouldBumpVisitOnScreenChange,
   shouldKeepViewOnSync,
   shouldShowRetryButton,
 } from '../src/popup/home-helpers.js';
@@ -478,5 +480,32 @@ describe('race guards, search loading, sync view, and retry helpers', () => {
       resolveCoreLockedAction({ visitChanged: false, currentView: 'unlocked', stateScreen: null }),
       { kind: 'failClosed' },
     );
+  });
+
+  it('bumps visit on open<->locked transitions and retries failed getState once', async () => {
+    assert.equal(shouldBumpVisitOnScreenChange('unlocked', 'locked'), true);
+    assert.equal(shouldBumpVisitOnScreenChange('locked', 'unlocked'), true);
+    assert.equal(shouldBumpVisitOnScreenChange('syncing', 'locked'), true);
+    assert.equal(shouldBumpVisitOnScreenChange('unlocked', 'setup'), true);
+    assert.equal(shouldBumpVisitOnScreenChange('unlocked', 'unlocked'), false);
+    assert.equal(shouldBumpVisitOnScreenChange('locked', 'locked'), false);
+    assert.equal(shouldBumpVisitOnScreenChange('locked', 'setup'), false);
+    assert.equal(shouldBumpVisitOnScreenChange(undefined, 'unlocked'), false);
+
+    let calls = 0;
+    const ok = await fetchStateWithRetry(async () => {
+      calls++;
+      return calls === 1 ? null : ({ ok: true, state: { screen: 'locked' } } as never);
+    });
+    assert.equal(calls, 2);
+    assert.equal(ok?.ok, true);
+
+    calls = 0;
+    const fail = await fetchStateWithRetry(async () => {
+      calls++;
+      return null;
+    });
+    assert.equal(calls, 2);
+    assert.equal(fail, null);
   });
 });

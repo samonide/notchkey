@@ -452,6 +452,11 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
   let coreOverride = null; // null | { mode: 'hang' | 'stale' | 'failed' | 'locked' | 'dropOnce' | 'holdSearch' }
   let droppedOnce = false;
   let lockFailOnce = false;
+  let getStateFailCount = 0;
+  let holdNextSyncReply = false;
+  let syncReplyWaiters = [];
+  let holdNextUnlockReply = false;
+  let unlockReplyWaiters = [];
   let coreWaiters = [];
   let holdQueryUrl = null;
   let queryWaiters = [];
@@ -516,6 +521,31 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
     setLockFailOnce(v) {
       lockFailOnce = Boolean(v);
     },
+    setGetStateFailCount(n) {
+      getStateFailCount = Number(n) || 0;
+    },
+    holdNextSyncReply() {
+      holdNextSyncReply = true;
+    },
+    heldSyncCount() {
+      return syncReplyWaiters.length;
+    },
+    releaseSyncReplies() {
+      const w = syncReplyWaiters;
+      syncReplyWaiters = [];
+      for (const r of w) r();
+    },
+    holdNextUnlockReply() {
+      holdNextUnlockReply = true;
+    },
+    heldUnlockCount() {
+      return unlockReplyWaiters.length;
+    },
+    releaseUnlockReplies() {
+      const w = unlockReplyWaiters;
+      unlockReplyWaiters = [];
+      for (const r of w) r();
+    },
     releaseCoreWaiters() {
       const w = coreWaiters;
       coreWaiters = [];
@@ -566,6 +596,11 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
       pushLog('send:lock:failOnce');
       return { ok: false, error: 'Could not lock the open session. Close the browser to lock it.' };
     }
+    if (msg && msg.type === 'getState' && getStateFailCount > 0) {
+      getStateFailCount--;
+      pushLog('send:getState:failLeft=' + getStateFailCount);
+      throw new Error('Receiving end does not exist.');
+    }
     if (t === 'queryCore') {
       pushLog('send:qC:' + (msg.pageUrl ?? 'null').slice(0, 24) + '|q=' + (msg.query ?? '') + '|po=' + Boolean(msg.pageOnly));
     }
@@ -594,6 +629,16 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
       }
     }
     const res = await origSend(msg);
+    if (t === 'sync' && holdNextSyncReply) {
+      holdNextSyncReply = false;
+      pushLog('holdSyncReply');
+      await new Promise((r) => syncReplyWaiters.push(r));
+    }
+    if (t === 'unlock' && holdNextUnlockReply) {
+      holdNextUnlockReply = false;
+      pushLog('holdUnlockReply');
+      await new Promise((r) => unlockReplyWaiters.push(r));
+    }
     if (globalThis.__nk2cPerf) {
       const rtMs = Math.round((performance.now() - perfT0) * 10) / 10;
       if (t === 'getState' && res?.ok && Array.isArray(res.state?.items)) {
@@ -1973,6 +2018,96 @@ async function runPopup2cSuite(browserName, servers) {
     assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0);
     assert(!(await popup.evalJs(`document.body.innerText.includes('loading-lock')`)));
     console.log(`  [ok] ${browserName}: 2a real auto-lock alarm during loading search clears vault data`);
+
+    // Lock-gap 1a: Lock announced while popup is ui.busy (unlock reply held in flight).
+    await popup.evalJs(`globalThis.__nk2c.holdNextUnlockReply()`);
+    await popup.evalJs(`(() => {
+      const mp = document.getElementById('mp');
+      mp.value = 'Popup-2c-Password!';
+      document.getElementById('uf').requestSubmit();
+    })()`);
+    await waitFor(popup.evalJs, `globalThis.__nk2c.heldUnlockCount() === 1`, 'unlock reply held while busy');
+    // Background locks while popup is still busy, firing stateChanged.
+    await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'lock' })`);
+    await sleep(80);
+    // Release the stale unlocked reply: popup must re-read state once busy ends and land on #uf.
+    await popup.evalJs(`globalThis.__nk2c.releaseUnlockReplies()`);
+    await waitForSelector(popup.evalJs, '#uf');
+    await sleep(120);
+    assert(await popup.evalJs(`Boolean(document.getElementById('uf')) && document.querySelectorAll('[data-item-id]').length === 0`), `${browserName}: lock announced while busy left items on screen`);
+    console.log(`  [ok] ${browserName}: lock announced while busy re-reads state and clears items`);
+
+    // Lock-gap 1b: getState fails once after a lock -> retries once -> locks cleanly.
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Popup-2c-Password!', stayDuration: '12h' });
+    })()`);
+    await popup.close();
+    popup = await inst.openPopupAsTab();
+    await waitForSelector(popup.evalJs, '#q');
+    await popup.evalJs(`globalThis.__nk2c.setGetStateFailCount(1)`);
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.storage.session.set({ lockAt: Date.now() - 1000 });
+      await api.alarms.create('notchkey-autolock', { when: Date.now() + 50 });
+    })()`);
+    await waitForSelector(popup.evalJs, '#uf');
+    assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0);
+    console.log(`  [ok] ${browserName}: getState failing once after lock retries and locks`);
+
+    // Lock-gap 1c: getState fails twice after a lock -> clears items, shows safe Try again screen without claiming locked.
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Popup-2c-Password!', stayDuration: '12h' });
+    })()`);
+    await popup.close();
+    popup = await inst.openPopupAsTab();
+    await waitForSelector(popup.evalJs, '#q');
+    await popup.evalJs(`globalThis.__nk2c.setGetStateFailCount(2)`);
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.storage.session.set({ lockAt: Date.now() - 1000 });
+      await api.alarms.create('notchkey-autolock', { when: Date.now() + 50 });
+    })()`);
+    await waitForSelector(popup.evalJs, '[data-act="retryInit"]');
+    const safeCheck = await popup.evalJs(`({
+      items: document.querySelectorAll('[data-item-id]').length,
+      hasUf: Boolean(document.getElementById('uf')),
+      text: document.body.innerText,
+    })`);
+    assert(
+      safeCheck.items === 0 && !safeCheck.hasUf && !/\bLocked\b/i.test(safeCheck.text),
+      `${browserName}: double getState failure must clear items and avoid claiming locked: ${JSON.stringify(safeCheck)}`,
+    );
+    // Clicking Try again recovers to the real locked screen.
+    await popup.evalJs(`document.querySelector('[data-act="retryInit"]').click()`);
+    await waitForSelector(popup.evalJs, '#uf');
+    console.log(`  [ok] ${browserName}: getState failing twice clears items, shows safe Try again screen, recovers on retry`);
+
+    // Lock-gap 2: Old "unlocked" sync reply arriving after a lock must NOT bring items back.
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Popup-2c-Password!', stayDuration: '12h' });
+    })()`);
+    await popup.close();
+    popup = await inst.openPopupAsTab();
+    await waitForSelector(popup.evalJs, '#q');
+    await popup.evalJs(`globalThis.__nk2c.holdNextSyncReply()`);
+    await popup.evalJs(`document.querySelector('[data-act="sync"]').click()`);
+    await waitFor(popup.evalJs, `globalThis.__nk2c.heldSyncCount() === 1`, 'sync reply held');
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      await api.storage.session.set({ lockAt: Date.now() - 1000 });
+      await api.alarms.create('notchkey-autolock', { when: Date.now() + 50 });
+    })()`);
+    await waitForSelector(popup.evalJs, '#uf');
+    await popup.evalJs(`globalThis.__nk2c.releaseSyncReplies()`);
+    await sleep(150);
+    assert(
+      await popup.evalJs(`Boolean(document.getElementById('uf')) && document.querySelectorAll('[data-item-id]').length === 0 && !document.body.innerText.includes('Digital Portal')`),
+      `${browserName}: stale unlocked sync reply resurrected items after lock!`,
+    );
+    console.log(`  [ok] ${browserName}: stale unlocked sync reply after lock ignored (items never return)`);
 
     // Favourites empty screenshot (separate account)
     await popup.evalJs(`(async () => {

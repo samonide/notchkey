@@ -19,6 +19,7 @@ import {
   activeLetterAt,
   buildVirtualEntries,
   esc,
+  fetchStateWithRetry,
   findEntryByItemIndex,
   findVisibleSlice,
   formatItemSubtitle,
@@ -35,6 +36,7 @@ import {
   resolveSearchListItems,
   resolveSearchListState,
   resolveSiteViewState,
+  shouldBumpVisitOnScreenChange,
   shouldKeepViewOnSync,
   shouldShowRetryButton,
   type HomeTab,
@@ -128,8 +130,22 @@ const pendingSearchEnter = new PendingSearchEnter();
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 let scrollRaf = 0;
 
-// Goes up whenever the user leaves a screen. A reply to something started before that is ignored.
+// Goes up whenever the user leaves a screen or state moves between open and locked.
 let visit = 0;
+let pendingStateChanged = false;
+let stateRefreshInFlight = false;
+
+function flushPendingStateChanged(): void {
+  if (!ui.busy && pendingStateChanged) {
+    pendingStateChanged = false;
+    void handleStateChanged();
+  }
+}
+
+function finishBusy(): void {
+  ui.busy = false;
+  flushPendingStateChanged();
+}
 
 // The sign-in this page started last. Another notchkey tab has its own.
 let signInId = '';
@@ -222,6 +238,7 @@ function leaveScreen(): void {
   ui.statusMsg = '';
   ui.saveError = '';
   if (statusTimer) clearTimeout(statusTimer);
+  flushPendingStateChanged();
 }
 
 /** For leaving a sign-in screen: the background must not finish what the user backed out of. */
@@ -1602,7 +1619,11 @@ function returnToHome(): void {
 }
 
 function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
-  const wasUnlocked = ui.state?.screen === 'unlocked';
+  const prevScreen = ui.state?.screen;
+  const wasUnlocked = prevScreen === 'unlocked';
+  if (shouldBumpVisitOnScreenChange(prevScreen, st.screen)) {
+    visit++;
+  }
   ui.state = st;
   ui.unlockStay = st.stayDuration;
   applyTheme(st.theme);
@@ -1687,71 +1708,74 @@ async function handleSetupSubmit(): Promise<void> {
   render(null);
   const busyMp = document.getElementById('mp') as HTMLInputElement | null;
   if (busyMp) busyMp.value = masterPassword;
+  try {
+    const res = await send({
+      type: 'connect',
+      serverUrl: normalizedUrl,
+      email,
+      masterPassword,
+      stayDuration,
+    });
+    if (started !== visit) return;
+    ui.busy = false;
 
-  const res = await send({
-    type: 'connect',
-    serverUrl: normalizedUrl,
-    email,
-    masterPassword,
-    stayDuration,
-  });
-  if (started !== visit) return;
-  ui.busy = false;
-
-  if (res.ok) {
-    ui.pending2fa = null;
-    ui.pendingWeak = null;
-    ui.reveal = false;
-    applySnapshot(res.state);
-    render();
-    if (res.state.screen === 'syncing') {
-      void triggerInitialSync();
+    if (res.ok) {
+      ui.pending2fa = null;
+      ui.pendingWeak = null;
+      ui.reveal = false;
+      applySnapshot(res.state);
+      render();
+      if (res.state.screen === 'syncing') {
+        void triggerInitialSync();
+      }
+      return;
     }
-    return;
-  }
 
-  if (res.errorCode === 'weak_kdf' && res.weakKdf) {
-    ui.pendingWeak = {
-      serverUrl: normalizedUrl,
-      email,
-      masterPassword,
-      stayDuration,
-      kdf: res.weakKdf,
-    };
-    ui.view = 'weak';
-    ui.error = '';
-    ui.errorField = '';
-    render('[data-act=weakback]');
-    return;
-  }
+    if (res.errorCode === 'weak_kdf' && res.weakKdf) {
+      ui.pendingWeak = {
+        serverUrl: normalizedUrl,
+        email,
+        masterPassword,
+        stayDuration,
+        kdf: res.weakKdf,
+      };
+      ui.view = 'weak';
+      ui.error = '';
+      ui.errorField = '';
+      render('[data-act=weakback]');
+      return;
+    }
 
-  if (res.errorCode === '2fa_required') {
-    ui.pending2fa = {
-      mode: 'connect',
-      serverUrl: normalizedUrl,
-      email,
-      masterPassword,
-      stayDuration,
-    };
-    ui.view = '2fa';
-    ui.error = '';
-    ui.errorField = '';
-    render('#totp');
-    return;
-  }
+    if (res.errorCode === '2fa_required') {
+      ui.pending2fa = {
+        mode: 'connect',
+        serverUrl: normalizedUrl,
+        email,
+        masterPassword,
+        stayDuration,
+      };
+      ui.view = '2fa';
+      ui.error = '';
+      ui.errorField = '';
+      render('#totp');
+      return;
+    }
 
-  ui.error = res.error;
-  ui.errorField =
-    res.errorCode === 'invalid_url' || res.errorCode === 'network'
-      ? 'srv'
-      : res.errorCode === 'auth'
-        ? 'mp'
-        : '';
-  render(ui.errorField === 'srv' ? '#srv' : '#mp');
-  // D4: keep master password in the field on non-auth setup errors (field only, never storage).
-  if (res.errorCode !== 'auth') {
-    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
-    if (nextMp) nextMp.value = masterPassword;
+    ui.error = res.error;
+    ui.errorField =
+      res.errorCode === 'invalid_url' || res.errorCode === 'network'
+        ? 'srv'
+        : res.errorCode === 'auth'
+          ? 'mp'
+          : '';
+    render(ui.errorField === 'srv' ? '#srv' : '#mp');
+    // D4: keep master password in the field on non-auth setup errors (field only, never storage).
+    if (res.errorCode !== 'auth') {
+      const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+      if (nextMp) nextMp.value = masterPassword;
+    }
+  } finally {
+    finishBusy();
   }
 }
 
@@ -1766,55 +1790,58 @@ async function handleUnlockSubmit(): Promise<void> {
   const started = visit;
   ui.busy = true;
   render(null);
-
-  const res = await send({
-    type: 'unlock',
-    masterPassword,
-    stayDuration,
-  });
-  if (started !== visit) return;
-  ui.busy = false;
-
-  if (res.ok) {
-    ui.pending2fa = null;
-    ui.reveal = false;
-    applySnapshot(res.state);
-    render();
-    if (res.state.screen === 'syncing') {
-      void triggerInitialSync();
-    }
-    return;
-  }
-
-  if (res.errorCode === '2fa_required' && ui.state) {
-    ui.pending2fa = {
-      mode: 'unlock',
-      serverUrl: ui.state.serverUrl || '',
-      email: ui.state.email || '',
+  try {
+    const res = await send({
+      type: 'unlock',
       masterPassword,
       stayDuration,
-    };
-    ui.view = '2fa';
-    ui.error = '';
-    ui.errorField = '';
-    render('#totp');
-    return;
-  }
+    });
+    if (started !== visit) return;
+    ui.busy = false;
 
-  if (res.state) applySnapshot(res.state);
-  // D8: when session ended during unlock, the Locked plate already explains it; do not repeat or turn field red.
-  if (res.errorCode === 'session_ended') {
-    ui.error = '';
-    ui.errorField = '';
-  } else {
-    ui.error = res.error;
-    ui.errorField = res.errorCode === 'auth' ? 'mp' : '';
-  }
-  render('#mp');
-  // Keep the password in the field (nowhere else) when it wasn't the problem.
-  if (ui.view === 'locked' && res.errorCode !== 'auth' && res.errorCode !== 'session_ended') {
-    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
-    if (nextMp) nextMp.value = masterPassword;
+    if (res.ok) {
+      ui.pending2fa = null;
+      ui.reveal = false;
+      applySnapshot(res.state);
+      render();
+      if (res.state.screen === 'syncing') {
+        void triggerInitialSync();
+      }
+      return;
+    }
+
+    if (res.errorCode === '2fa_required' && ui.state) {
+      ui.pending2fa = {
+        mode: 'unlock',
+        serverUrl: ui.state.serverUrl || '',
+        email: ui.state.email || '',
+        masterPassword,
+        stayDuration,
+      };
+      ui.view = '2fa';
+      ui.error = '';
+      ui.errorField = '';
+      render('#totp');
+      return;
+    }
+
+    if (res.state) applySnapshot(res.state);
+    // D8: when session ended during unlock, the Locked plate already explains it; do not repeat or turn field red.
+    if (res.errorCode === 'session_ended') {
+      ui.error = '';
+      ui.errorField = '';
+    } else {
+      ui.error = res.error;
+      ui.errorField = res.errorCode === 'auth' ? 'mp' : '';
+    }
+    render('#mp');
+    // Keep the password in the field (nowhere else) when it wasn't the problem.
+    if (ui.view === 'locked' && res.errorCode !== 'auth' && res.errorCode !== 'session_ended') {
+      const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+      if (nextMp) nextMp.value = masterPassword;
+    }
+  } finally {
+    finishBusy();
   }
 }
 
@@ -1834,60 +1861,63 @@ async function handleTwoFactorSubmit(): Promise<void> {
   ui.busy = true;
   ui.error = '';
   render(null);
+  try {
+    const res =
+      pending.mode === 'connect'
+        ? await send({
+            type: 'connect',
+            serverUrl: pending.serverUrl,
+            email: pending.email,
+            masterPassword: pending.masterPassword,
+            stayDuration: pending.stayDuration,
+            twoFactorCode: code,
+            acceptedWeakKdf: pending.acceptedWeakKdf,
+          })
+        : await send({
+            type: 'unlock',
+            masterPassword: pending.masterPassword,
+            stayDuration: pending.stayDuration,
+            twoFactorCode: code,
+          });
 
-  const res =
-    pending.mode === 'connect'
-      ? await send({
-          type: 'connect',
-          serverUrl: pending.serverUrl,
-          email: pending.email,
-          masterPassword: pending.masterPassword,
-          stayDuration: pending.stayDuration,
-          twoFactorCode: code,
-          acceptedWeakKdf: pending.acceptedWeakKdf,
-        })
-      : await send({
-          type: 'unlock',
-          masterPassword: pending.masterPassword,
-          stayDuration: pending.stayDuration,
-          twoFactorCode: code,
-        });
+    if (started !== visit) return;
+    ui.busy = false;
 
-  if (started !== visit) return;
-  ui.busy = false;
-
-  if (res.ok) {
-    ui.pending2fa = null;
-    ui.pendingWeak = null;
-    ui.reveal = false;
-    applySnapshot(res.state);
-    render();
-    if (res.state.screen === 'syncing') {
-      void triggerInitialSync();
+    if (res.ok) {
+      ui.pending2fa = null;
+      ui.pendingWeak = null;
+      ui.reveal = false;
+      applySnapshot(res.state);
+      render();
+      if (res.state.screen === 'syncing') {
+        void triggerInitialSync();
+      }
+      return;
     }
-    return;
-  }
 
-  // R8: if server KDF weakened during 2FA, switch to the weaker protection screen.
-  if (res.errorCode === 'weak_kdf' && res.weakKdf) {
-    ui.pendingWeak = {
-      serverUrl: pending.serverUrl,
-      email: pending.email,
-      masterPassword: pending.masterPassword,
-      stayDuration: pending.stayDuration,
-      kdf: res.weakKdf,
-    };
-    ui.pending2fa = null;
-    ui.view = 'weak';
-    ui.error = '';
-    ui.errorField = '';
-    render('[data-act=weakback]');
-    return;
-  }
+    // R8: if server KDF weakened during 2FA, switch to the weaker protection screen.
+    if (res.errorCode === 'weak_kdf' && res.weakKdf) {
+      ui.pendingWeak = {
+        serverUrl: pending.serverUrl,
+        email: pending.email,
+        masterPassword: pending.masterPassword,
+        stayDuration: pending.stayDuration,
+        kdf: res.weakKdf,
+      };
+      ui.pending2fa = null;
+      ui.view = 'weak';
+      ui.error = '';
+      ui.errorField = '';
+      render('[data-act=weakback]');
+      return;
+    }
 
-  ui.error = res.error;
-  ui.errorField = res.errorCode === 'auth' ? 'totp' : '';
-  render('#totp');
+    ui.error = res.error;
+    ui.errorField = res.errorCode === 'auth' ? 'totp' : '';
+    render('#totp');
+  } finally {
+    finishBusy();
+  }
 }
 
 app.addEventListener('submit', (e) => {
@@ -2143,68 +2173,71 @@ async function continueFromWeak(): Promise<void> {
   const started = visit;
   ui.busy = true;
   render(null);
-
-  const res = await send({
-    type: 'connect',
-    serverUrl: pending.serverUrl,
-    email: pending.email,
-    masterPassword: pending.masterPassword,
-    stayDuration: pending.stayDuration,
-    acceptedWeakKdf: pending.kdf,
-  });
-  if (started !== visit) return;
-  ui.busy = false;
-
-  if (res.ok) {
-    ui.pendingWeak = null;
-    ui.pending2fa = null;
-    ui.reveal = false;
-    applySnapshot(res.state);
-    render();
-    if (res.state.screen === 'syncing') {
-      void triggerInitialSync();
-    }
-    return;
-  }
-
-  if (res.errorCode === 'weak_kdf' && res.weakKdf) {
-    ui.pendingWeak = { ...pending, kdf: res.weakKdf };
-    ui.view = 'weak';
-    render('[data-act=weakback]');
-    return;
-  }
-
-  if (res.errorCode === '2fa_required') {
-    ui.pending2fa = {
-      mode: 'connect',
+  try {
+    const res = await send({
+      type: 'connect',
       serverUrl: pending.serverUrl,
       email: pending.email,
       masterPassword: pending.masterPassword,
       stayDuration: pending.stayDuration,
       acceptedWeakKdf: pending.kdf,
-    };
-    ui.pendingWeak = null;
-    ui.view = '2fa';
-    ui.error = '';
-    ui.errorField = '';
-    render('#totp');
-    return;
-  }
+    });
+    if (started !== visit) return;
+    ui.busy = false;
 
-  const savedPw = pending.masterPassword;
-  ui.pendingWeak = null;
-  ui.view = 'setup';
-  ui.error = res.error;
-  ui.errorField =
-    res.errorCode === 'invalid_url' || res.errorCode === 'network'
-      ? 'srv'
-      : res.errorCode === 'auth'
-        ? 'mp'
-        : '';
-  render(ui.errorField === 'srv' ? '#srv' : '#mp');
-  if (res.errorCode !== 'auth') {
-    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
-    if (nextMp) nextMp.value = savedPw;
+    if (res.ok) {
+      ui.pendingWeak = null;
+      ui.pending2fa = null;
+      ui.reveal = false;
+      applySnapshot(res.state);
+      render();
+      if (res.state.screen === 'syncing') {
+        void triggerInitialSync();
+      }
+      return;
+    }
+
+    if (res.errorCode === 'weak_kdf' && res.weakKdf) {
+      ui.pendingWeak = { ...pending, kdf: res.weakKdf };
+      ui.view = 'weak';
+      render('[data-act=weakback]');
+      return;
+    }
+
+    if (res.errorCode === '2fa_required') {
+      ui.pending2fa = {
+        mode: 'connect',
+        serverUrl: pending.serverUrl,
+        email: pending.email,
+        masterPassword: pending.masterPassword,
+        stayDuration: pending.stayDuration,
+        acceptedWeakKdf: pending.kdf,
+      };
+      ui.pendingWeak = null;
+      ui.view = '2fa';
+      ui.error = '';
+      ui.errorField = '';
+      render('#totp');
+      return;
+    }
+
+    const savedPw = pending.masterPassword;
+    ui.pendingWeak = null;
+    ui.view = 'setup';
+    ui.error = res.error;
+    ui.errorField =
+      res.errorCode === 'invalid_url' || res.errorCode === 'network'
+        ? 'srv'
+        : res.errorCode === 'auth'
+          ? 'mp'
+          : '';
+    render(ui.errorField === 'srv' ? '#srv' : '#mp');
+    if (res.errorCode !== 'auth') {
+      const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+      if (nextMp) nextMp.value = savedPw;
+    }
+  } finally {
+    finishBusy();
   }
 }
 
@@ -2343,60 +2376,69 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
 async function handleLocalReset(): Promise<void> {
   ui.busy = true;
   render(null);
-  const res = await trySend({ type: 'resetLocal' });
-  if (res === null) {
-    // Background did not answer at all: clear directly and bump stateEpoch so a later wakeup cannot restore data.
-    try {
-      await clearLocalFallback(ext);
+  try {
+    const res = await trySend({ type: 'resetLocal' });
+    if (res === null) {
+      // Background did not answer at all: clear directly and bump stateEpoch so a later wakeup cannot restore data.
+      try {
+        await clearLocalFallback(ext);
+        ui.error = '';
+        ui.resetArmed = false;
+        ui.resetFailed = false;
+        ui.busy = false;
+        await loadInitialState();
+      } catch {
+        ui.error = '';
+        ui.busy = false;
+        ui.resetArmed = false;
+        ui.resetFailed = true;
+        render('[data-act=retryInit]');
+      }
+      return;
+    }
+    ui.busy = false;
+    if (res.ok) {
       ui.error = '';
+      ui.readFailedCount = 0;
       ui.resetArmed = false;
       ui.resetFailed = false;
-      await loadInitialState();
-    } catch {
-      ui.error = '';
-      ui.busy = false;
+      applySnapshot(res.state);
+      render();
+    } else {
+      ui.error = res.error;
       ui.resetArmed = false;
       ui.resetFailed = true;
       render('[data-act=retryInit]');
     }
-    return;
-  }
-  ui.busy = false;
-  if (res.ok) {
-    ui.error = '';
-    ui.readFailedCount = 0;
-    ui.resetArmed = false;
-    ui.resetFailed = false;
-    applySnapshot(res.state);
-    render();
-  } else {
-    ui.error = res.error;
-    ui.resetArmed = false;
-    ui.resetFailed = true;
-    render('[data-act=retryInit]');
+  } finally {
+    finishBusy();
   }
 }
 
 async function loadInitialState(): Promise<void> {
   ui.busy = true;
   if (ui.view === 'unreadable') render(null);
-  const res = await send({ type: 'getState' });
-  ui.busy = false;
-  if (res.ok) {
-    ui.error = '';
-    ui.readFailedCount = 0;
-    ui.resetArmed = false;
-    ui.resetFailed = false;
-    applySnapshot(res.state);
-    render();
-    if (res.state.screen === 'syncing') {
-      void triggerInitialSync();
+  try {
+    const res = await send({ type: 'getState' });
+    ui.busy = false;
+    if (res.ok) {
+      ui.error = '';
+      ui.readFailedCount = 0;
+      ui.resetArmed = false;
+      ui.resetFailed = false;
+      applySnapshot(res.state);
+      render();
+      if (res.state.screen === 'syncing') {
+        void triggerInitialSync();
+      }
+    } else {
+      ui.error = res.errorCode === 'interrupted' ? '' : res.error;
+      ui.readFailedCount++;
+      ui.view = 'unreadable';
+      render();
     }
-  } else {
-    ui.error = res.errorCode === 'interrupted' ? '' : res.error;
-    ui.readFailedCount++;
-    ui.view = 'unreadable';
-    render();
+  } finally {
+    finishBusy();
   }
 }
 
@@ -2466,6 +2508,64 @@ function handleTabRemoved(tabId: number): void {
   void refreshCurrentTab();
 }
 
+async function handleStateChanged(): Promise<void> {
+  if (ui.busy || stateRefreshInFlight) {
+    pendingStateChanged = true;
+    return;
+  }
+  stateRefreshInFlight = true;
+  try {
+    const res = await fetchStateWithRetry(() => trySend({ type: 'getState' }));
+    if (ui.busy) {
+      pendingStateChanged = true;
+      return;
+    }
+    if (!res?.ok) {
+      clearHomeMemory();
+      if (ui.state) {
+        ui.state = { ...ui.state, items: [] };
+      }
+      visit++;
+      ui.error =
+        res && !res.ok && res.error
+          ? res.error
+          : 'notchkey couldn’t check your vault right now. Try again.';
+      ui.readFailedCount = Math.max(ui.readFailedCount, 1);
+      ui.view = 'unreadable';
+      render();
+      return;
+    }
+    const prevScreen = ui.state?.screen;
+    if (res.state.screen !== prevScreen || ui.view === 'unreadable') {
+      ui.error = '';
+      ui.errorField = '';
+      ui.saveError = '';
+      ui.readFailedCount = 0;
+      applySnapshot(res.state);
+      render();
+    } else if (ui.view === 'unlocked' && ui.homeMounted) {
+      // Sync finished or state updated while user is on home: keep search text, focus, tab, and scroll intact.
+      applySnapshot(res.state, true);
+      updateSearchInputChrome();
+      updateHomeNotes();
+      updateHomeTabs();
+      updateHomeFooter();
+      if (isSearching()) {
+        void runSearchQuery(ui.query.trim(), false);
+      } else {
+        void querySiteMatches();
+        updateHomeList();
+      }
+    } else if (ui.view === 'item') {
+      applySnapshot(res.state, true);
+      render(null);
+    }
+  } finally {
+    stateRefreshInFlight = false;
+    flushPendingStateChanged();
+  }
+}
+
 async function init(): Promise<void> {
   applyTheme(null);
   ext.tabs?.onActivated?.addListener(handleTabActivated);
@@ -2475,34 +2575,8 @@ async function init(): Promise<void> {
   ext.runtime.onMessage?.addListener((msg, sender) => {
     // Only accept stateChanged from our own extension background, never from a tab.
     if (sender.id !== ext.runtime.id || sender.tab) return;
-    if ((msg as { type?: string } | null)?.type !== 'stateChanged' || ui.busy) return;
-    void trySend({ type: 'getState' }).then((res) => {
-      if (!res?.ok || ui.busy) return;
-      const prevScreen = ui.state?.screen;
-      if (res.state.screen !== prevScreen) {
-        ui.error = '';
-        ui.errorField = '';
-        ui.saveError = '';
-        applySnapshot(res.state);
-        render();
-      } else if (ui.view === 'unlocked' && ui.homeMounted) {
-        // Sync finished or state updated while user is on home: keep search text, focus, tab, and scroll intact.
-        applySnapshot(res.state, true);
-        updateSearchInputChrome();
-        updateHomeNotes();
-        updateHomeTabs();
-        updateHomeFooter();
-        if (isSearching()) {
-          void runSearchQuery(ui.query.trim(), false);
-        } else {
-          void querySiteMatches();
-          updateHomeList();
-        }
-      } else if (ui.view === 'item') {
-        applySnapshot(res.state, true);
-        render(null);
-      }
-    });
+    if ((msg as { type?: string } | null)?.type !== 'stateChanged') return;
+    void handleStateChanged();
   });
   await loadInitialState();
 }

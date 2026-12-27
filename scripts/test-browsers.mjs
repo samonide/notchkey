@@ -1068,7 +1068,7 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
 
   async function stopServiceWorker() {
     // Wait past extensions.background.idle.timeout so the MV3 event page suspends.
-    await sleep(FIREFOX_IDLE_MS + 600);
+    await sleep(idleMs + 600);
     return true;
   }
 
@@ -3012,6 +3012,8 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
 
   for (const c of cases) {
     const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-perf-${browserName}-`));
+    let phase = 'launch';
+    const caseT0 = Date.now();
     const inst = await launchFn(extCopy, profileDir);
     try {
       const popup = await inst.openPopup();
@@ -3019,26 +3021,34 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
       // Connect directly via runtime message so we measure true sign-in + sync completion
       // without drawing Step 1's unvirtualized 10,000-row DOM list or racing stopServiceWorker()
       // against an in-flight handleConnect snapshot build.
+      phase = 'connect/sync';
       const setupT0 = Date.now();
       const connRes = await popup.evalJs(`(async () => {
         const api = globalThis.browser ?? globalThis.chrome;
-        let r = await api.runtime.sendMessage({
-          type: 'connect',
-          serverUrl: ${JSON.stringify(mock.url)},
-          email: ${JSON.stringify(c.email)},
-          masterPassword: ${JSON.stringify(c.password)},
-          stayDuration: '4h',
-        });
-        if (r?.ok && r.state?.screen === 'syncing') {
-          r = await api.runtime.sendMessage({ type: 'sync' });
+        let phase = 'connect';
+        try {
+          let r = await api.runtime.sendMessage({
+            type: 'connect',
+            serverUrl: ${JSON.stringify(mock.url)},
+            email: ${JSON.stringify(c.email)},
+            masterPassword: ${JSON.stringify(c.password)},
+            stayDuration: '4h',
+          });
+          if (r?.ok && r.state?.screen === 'syncing') {
+            phase = 'sync';
+            r = await api.runtime.sendMessage({ type: 'sync' });
+          }
+          return { ok: Boolean(r?.ok), screen: r?.state?.screen ?? null, error: r?.error ?? null, phase };
+        } catch (err) {
+          return { ok: false, screen: null, error: String(err), phase, threw: true };
         }
-        return { ok: Boolean(r?.ok), screen: r?.state?.screen ?? null, error: r?.error ?? null };
       })()`);
       const setupMs = Date.now() - setupT0;
       assert(
         connRes?.ok && connRes.screen === 'unlocked',
-        `${browserName} perf (${c.label}): connect/sync failed after ${setupMs}ms: ${JSON.stringify(connRes)}`,
+        `${browserName} perf (${c.label}) [phase=${connRes?.phase ?? phase}, setup=${setupMs}ms, total=${Date.now() - caseT0}ms]: connect/sync failed: ${JSON.stringify(connRes)}`,
       );
+      phase = 'read-syncCache';
       const cacheInfo = JSON.parse(
         await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then((r) =>
           JSON.stringify({
@@ -3050,6 +3060,7 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
       await sleep(300);
 
       // Stop background worker so the next queryCore is truly cold (wake + storage read + decrypt + WASM build)
+      phase = 'stopServiceWorker';
       if (inst.stopServiceWorker) {
         let stopped = false;
         for (let attempt = 0; attempt < 4 && !stopped; attempt++) {
@@ -3060,73 +3071,89 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
       }
       await sleep(300);
 
+      phase = 'query';
       const timings = await popup.evalJs(`(async () => {
         const api = globalThis.browser ?? globalThis.chrome;
-        const sendCold = async () => {
-          const t0 = performance.now();
-          let coldRes;
-          for (let tries = 0; tries < 10; tries++) {
-            try {
-              coldRes = await api.runtime.sendMessage({
-                type: 'queryCore',
-                pageUrl: ${JSON.stringify(c.pageUrl)},
-                pageOnly: true,
-              });
-              break;
-            } catch (err) {
-              if (tries === 9 || !String(err).includes('Receiving end does not exist')) throw err;
-              await new Promise((r) => setTimeout(r, 100));
+        let qPhase = 'cold';
+        let coldTries = 0;
+        try {
+          const sendCold = async () => {
+            const t0 = performance.now();
+            let coldRes;
+            for (let tries = 0; tries < 10; tries++) {
+              coldTries = tries + 1;
+              try {
+                coldRes = await api.runtime.sendMessage({
+                  type: 'queryCore',
+                  pageUrl: ${JSON.stringify(c.pageUrl)},
+                  pageOnly: true,
+                });
+                break;
+              } catch (err) {
+                if (tries === 9 || !String(err).includes('Receiving end does not exist')) throw err;
+                await new Promise((r) => setTimeout(r, 100));
+              }
+            }
+            return { coldRes, coldMs: performance.now() - t0 };
+          };
+          const { coldRes, coldMs } = await sendCold();
+
+          qPhase = 'warm_site';
+          const warmSiteSamples = [];
+          for (let i = 0; i < 5; i++) {
+            const s0 = performance.now();
+            const r = await api.runtime.sendMessage({
+              type: 'queryCore',
+              pageUrl: ${JSON.stringify(c.pageUrl)},
+              pageOnly: true,
+            });
+            warmSiteSamples.push(performance.now() - s0);
+            if (!r?.coreAvailable || r.matches?.[0]?.id !== ${JSON.stringify(c.expectedId)}) {
+              return { error: 'warm site mismatch: ' + JSON.stringify(r), qPhase, coldTries };
             }
           }
-          return { coldRes, coldMs: performance.now() - t0 };
-        };
-        const { coldRes, coldMs } = await sendCold();
 
-        const warmSiteSamples = [];
-        for (let i = 0; i < 5; i++) {
-          const s0 = performance.now();
-          const r = await api.runtime.sendMessage({
-            type: 'queryCore',
-            pageUrl: ${JSON.stringify(c.pageUrl)},
-            pageOnly: true,
-          });
-          warmSiteSamples.push(performance.now() - s0);
-          if (!r?.coreAvailable || r.matches?.[0]?.id !== ${JSON.stringify(c.expectedId)}) {
-            return { error: 'warm site mismatch: ' + JSON.stringify(r) };
+          qPhase = 'warm_search';
+          const warmSearchSamples = [];
+          for (let i = 0; i < 5; i++) {
+            const s0 = performance.now();
+            const r = await api.runtime.sendMessage({
+              type: 'queryCore',
+              query: ${JSON.stringify(c.query)},
+              limit: 50,
+            });
+            warmSearchSamples.push(performance.now() - s0);
+            if (!r?.coreAvailable || r.matches?.[0]?.id !== ${JSON.stringify(c.expectedId)}) {
+              return { error: 'warm search mismatch: ' + JSON.stringify(r), qPhase, coldTries };
+            }
           }
-        }
 
-        const warmSearchSamples = [];
-        for (let i = 0; i < 5; i++) {
-          const s0 = performance.now();
-          const r = await api.runtime.sendMessage({
-            type: 'queryCore',
-            query: ${JSON.stringify(c.query)},
-            limit: 50,
-          });
-          warmSearchSamples.push(performance.now() - s0);
-          if (!r?.coreAvailable || r.matches?.[0]?.id !== ${JSON.stringify(c.expectedId)}) {
-            return { error: 'warm search mismatch: ' + JSON.stringify(r) };
-          }
+          warmSiteSamples.sort((a, b) => a - b);
+          warmSearchSamples.sort((a, b) => a - b);
+          return {
+            coldOk: coldRes?.coreAvailable === true && coldRes.matches?.[0]?.id === ${JSON.stringify(c.expectedId)},
+            coldMs: Math.round(coldMs * 10) / 10,
+            coldTries,
+            warmSiteMedianMs: Math.round(warmSiteSamples[2] * 10) / 10,
+            warmSearchMedianMs: Math.round(warmSearchSamples[2] * 10) / 10,
+          };
+        } catch (err) {
+          return { error: String(err), qPhase, coldTries };
         }
-
-        warmSiteSamples.sort((a, b) => a - b);
-        warmSearchSamples.sort((a, b) => a - b);
-        return {
-          coldOk: coldRes?.coreAvailable === true && coldRes.matches?.[0]?.id === ${JSON.stringify(c.expectedId)},
-          coldMs: Math.round(coldMs * 10) / 10,
-          warmSiteMedianMs: Math.round(warmSiteSamples[2] * 10) / 10,
-          warmSearchMedianMs: Math.round(warmSearchSamples[2] * 10) / 10,
-        };
       })()`);
 
-      assert(!timings?.error, `${browserName} perf (${c.label}): ${timings?.error}`);
+      assert(
+        !timings?.error,
+        `${browserName} perf (${c.label}) [phase=${timings?.qPhase ?? phase}, coldTries=${timings?.coldTries}, total=${Date.now() - caseT0}ms]: ${timings?.error}`,
+      );
       assert(timings?.coldOk === true, `${browserName} perf (${c.label}): cold query failed`);
       const mb = (cacheInfo.bytes / (1024 * 1024)).toFixed(2);
       console.log(
-        `  [perf] ${browserName} | ${c.label} (${cacheInfo.items} items, ${mb} MiB cache, setup=${setupMs}ms): cold=${timings.coldMs}ms, warm_site=${timings.warmSiteMedianMs}ms, warm_search=${timings.warmSearchMedianMs}ms`,
+        `  [perf] ${browserName} | ${c.label} (${cacheInfo.items} items, ${mb} MiB cache, setup=${setupMs}ms, coldTries=${timings.coldTries}): cold=${timings.coldMs}ms, warm_site=${timings.warmSiteMedianMs}ms, warm_search=${timings.warmSearchMedianMs}ms`,
       );
       await popup.close();
+    } catch (err) {
+      throw new Error(`${browserName} perf (${c.label}) failed at phase=${phase} after ${Date.now() - caseT0}ms: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       await inst.stop().catch(() => {});
       fs.rmSync(profileDir, { recursive: true, force: true });

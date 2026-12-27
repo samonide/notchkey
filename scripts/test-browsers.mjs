@@ -2802,26 +2802,22 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
   // 3. Failed resetLocal on unreadable screen shows alert with exact message.
   const brokenCopy = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-resetfail-${browserName}-`));
   fs.cpSync(extCopy, brokenCopy, { recursive: true });
-  const bgPath = path.join(brokenCopy, 'background.js');
-  fs.writeFileSync(
-    bgPath,
-    `let failReset = true;
-const api = globalThis.browser || globalThis.chrome;
-api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg && msg.type === 'resetLocal') {
-    if (failReset) {
-      failReset = false;
-      sendResponse({ ok: false, error: ${JSON.stringify(MSG)} });
-      return true;
-    }
-    sendResponse({ ok: true, state: { screen: 'setup', serverUrl: null, serverHost: null, email: null, stayDuration: '12h', lockAt: null, lockReason: null, syncedAt: null, offline: false, syncing: false, theme: null, items: [] } });
-    return true;
-  }
-  sendResponse(undefined);
-  return true;
-});
-`,
-  );
+  const popupJsPath = path.join(brokenCopy, 'popup.js');
+  const patch = `(() => {
+    const a = globalThis.browser ?? globalThis.chrome;
+    const o = a.runtime.sendMessage.bind(a.runtime);
+    let getN = 4;
+    let failReset = true;
+    a.runtime.sendMessage = (m) => {
+      if (m?.type === 'getState' && getN-- > 0) return Promise.resolve(undefined);
+      if (m?.type === 'resetLocal' && failReset) {
+        failReset = false;
+        return Promise.resolve({ ok: false, error: ${JSON.stringify(MSG)} });
+      }
+      return o(m);
+    };
+  })();\n`;
+  fs.writeFileSync(popupJsPath, patch + fs.readFileSync(popupJsPath, 'utf8'));
   const profile2 = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-sc2-${browserName}-`));
   const inst2 = await launchFn(brokenCopy, profile2);
   try {

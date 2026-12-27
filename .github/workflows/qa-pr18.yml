@@ -1,0 +1,137 @@
+name: qa-pr18
+
+on:
+  push:
+    branches:
+      - spike/qa-pr18
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-pr18-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify pinned target commit has zero product diff
+        run: |
+          PINNED=a2980bf73e4d5ea40c5aba138c42edaba42e8296
+          echo "HEAD=$(git rev-parse HEAD)"
+          echo "PINNED=$PINNED"
+          git merge-base --is-ancestor "$PINNED" HEAD
+          DIFF=$(git diff "$PINNED" -- src/ core/ design/ docs/ package.json package-lock.json scripts/build.mjs scripts/build-core.mjs scripts/build-psl.mjs)
+          if [ -n "$DIFF" ]; then
+            echo "ERROR: product files differ from pinned commit $PINNED"
+            exit 1
+          fi
+          echo "Verified: product files match $PINNED byte-for-byte."
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+      - name: Build extensions and record build hashes
+        run: |
+          node scripts/build-core.mjs && node scripts/build-psl.mjs && npm run build
+          sha256sum dist/chrome/manifest.json dist/chrome/background.js dist/chrome/popup.js dist/chrome/notchkey_core.wasm dist/chrome/psl.bin \
+                    dist/firefox/manifest.json dist/firefox/background.js dist/firefox/popup.js dist/firefox/notchkey_core.wasm dist/firefox/psl.bin
+      - name: Upload built extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-qa-pr18
+          path: dist/
+          retention-days: 7
+
+  qa-browsers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chrome
+            group: crash-signout-reset
+          - browser: chrome
+            group: reset-twice-and-chain
+          - browser: chrome
+            group: popup-emergency-reset
+          - browser: chrome
+            group: normal-and-2c
+          - browser: firefox
+            group: normal-and-2c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-qa-pr18
+          path: dist/
+      - name: Start throwaway Vaultwarden 1.38.0
+        run: |
+          docker run -d --name vw-qa18 \
+            -p 18080:80 \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-qa18 || true
+          exit 1
+      - name: Run QA (${{ matrix.browser }} / ${{ matrix.group }})
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+        run: |
+          timeout 780 node scripts/qa-pr18.mjs \
+            --browser "${{ matrix.browser }}" \
+            --group "${{ matrix.group }}" \
+            --out "qa-out/${{ matrix.browser }}-${{ matrix.group }}.json"
+      - name: Upload QA results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr18-${{ matrix.browser }}-${{ matrix.group }}
+          path: qa-out/
+          retention-days: 7
+      - name: Remove throwaway Vaultwarden
+        if: always()
+        run: docker rm -fv vw-qa18 || true

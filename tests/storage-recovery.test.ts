@@ -2792,4 +2792,189 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       }
     }
   });
+
+  it('recordGen write failure and cooldown keep saves working, remove nk-clean, and never recreate it until repair', async () => {
+    const fx = await makeFixture();
+    let failGenWrite = false;
+    let failCleanRemoveOnce = false;
+    const opfs = createMockOpfs({
+      onWrite: async (name) => {
+        if (failGenWrite && name === 'nk-gen') {
+          throw Object.assign(new Error('disk full'), { name: 'QuotaExceededError' });
+        }
+      },
+      onRemove: async (name) => {
+        if (failCleanRemoveOnce && name === 'nk-clean') {
+          failCleanRemoveOnce = false;
+          throw new Error('transient remove error');
+        }
+      },
+    });
+    const mock = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(opfs.files.has('nk-clean'), true);
+
+      // 1. nk-gen write fails and nk-clean removal fails once -> save still succeeds, suspect kept.
+      failGenWrite = true;
+      failCleanRemoveOnce = true;
+      const w1 = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      assert.equal(w1.ok, true, 'saveLocal must not refuse saves after OPFS nk-gen error');
+      assert.equal(opfs.files.has('nk-clean'), true, 'nk-clean stayed after transient remove failure');
+
+      // 2. Cooldown skip on immediate next write -> retries removing nk-clean and still saves.
+      failGenWrite = false;
+      const w2 = await ctrl.handleMessage({ type: 'setTheme', theme: 'light' });
+      assert.equal(w2.ok, true, 'saveLocal must still succeed during OPFS write cooldown');
+      assert.equal(opfs.files.has('nk-clean'), false, 'cooldown skip must retry removing nk-clean');
+
+      // 3. Wait past the 1 s cooldown; next nk-gen write succeeds, must NOT recreate nk-clean.
+      await new Promise((r) => setTimeout(r, 1100));
+      const w3 = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      assert.equal(w3.ok, true);
+      assert.equal(opfs.files.has('nk-clean'), false, 'recordGen must not recreate nk-clean while suspect');
+
+      // 4. Stopped background part in between (new controller sharing OPFS + local, fresh session) heals before first write.
+      mock.sessionData.clear();
+      const c2 = createBackgroundController(mock.api, makeFetch(fx));
+      await c2.handleMessage({ type: 'getState' });
+      const clearsBefore = mock.calls.clear;
+      const w4 = await c2.handleMessage({ type: 'setTheme', theme: 'light' });
+      assert.equal(w4.ok, true);
+      assert.equal(mock.calls.clear, clearsBefore + 1, 'next start must repair before first write');
+      assert.equal(opfs.files.has('nk-clean'), true, 'completed repair must recreate nk-clean');
+    });
+  });
+
+  it('recordGen failure followed directly by restart heals on first write without extra writes', async () => {
+    const fx = await makeFixture();
+    let failGenWrite = false;
+    const opfs = createMockOpfs({
+      onWrite: async (name) => {
+        if (failGenWrite && name === 'nk-gen') {
+          throw Object.assign(new Error('disk full'), { name: 'QuotaExceededError' });
+        }
+      },
+    });
+    const mock = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      failGenWrite = true;
+      const wr = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+      assert.equal(wr.ok, true);
+      assert.equal(opfs.files.has('nk-clean'), false, 'nk-gen failure must remove nk-clean immediately');
+
+      // Restart with free space: first write heals storage.local via clear().
+      failGenWrite = false;
+      mock.sessionData.clear();
+      const c2 = createBackgroundController(mock.api, makeFetch(fx));
+      await c2.handleMessage({ type: 'getState' });
+      const clearsBefore = mock.calls.clear;
+      const after = await c2.handleMessage({ type: 'setTheme', theme: 'light' });
+      assert.equal(after.ok, true);
+      assert.equal(mock.calls.clear, clearsBefore + 1);
+      assert.equal(opfs.files.has('nk-clean'), true);
+    });
+  });
+
+  it('markClean write error and cooldown remove nk-clean without marking damaged; completed markClean clears suspect', async () => {
+    let failGenWrite = false;
+    let failCleanRemoveOnce = false;
+    const opfs = createMockOpfs({
+      onWrite: async (name) => {
+        if (failGenWrite && (name === 'nk-gen' || name === 'nk-clean')) {
+          throw Object.assign(new Error('disk full'), { name: 'QuotaExceededError' });
+        }
+      },
+      onRemove: async (name) => {
+        if (failCleanRemoveOnce && name === 'nk-clean') {
+          failCleanRemoveOnce = false;
+          throw new Error('transient remove error');
+        }
+      },
+    });
+    const mock = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const healer = createStorageHealer(mock.api);
+      await healer.markClean(1);
+      assert.equal(opfs.files.has('nk-clean'), true);
+
+      // 1. markClean write error removes nk-clean, leaves damaged=false, and triggers cooldown.
+      failGenWrite = true;
+      await healer.markClean(2);
+      assert.equal(healer.isDamaged(), false, 'markClean write error must not mark session damaged');
+      assert.equal(opfs.files.has('nk-clean'), false, 'markClean write error must remove nk-clean');
+
+      // 2. markClean skipped by cooldown retries removing nk-clean if it was still present, leaves damaged=false.
+      opfs.files.set('nk-clean', '1');
+      failGenWrite = false;
+      failCleanRemoveOnce = true;
+      await healer.markClean(3);
+      assert.equal(healer.isDamaged(), false);
+      assert.equal(opfs.files.has('nk-clean'), true, 'transient remove error keeps nk-clean until retry');
+      await healer.markClean(4);
+      assert.equal(healer.isDamaged(), false);
+      assert.equal(opfs.files.has('nk-clean'), false, 'cooldown skip in markClean must retry removing nk-clean');
+
+      // 3. After cooldown, recordGen succeeds without recreating nk-clean while suspect is set.
+      await new Promise((r) => setTimeout(r, 1100));
+      await healer.recordGen(5);
+      assert.equal(opfs.files.get('nk-gen'), '5');
+      assert.equal(opfs.files.has('nk-clean'), false, 'recordGen must not recreate nk-clean after markClean failure');
+
+      // 4. Completed markClean clears suspect and recreates nk-clean; subsequent recordGen keeps it clean.
+      await healer.markClean(6);
+      assert.equal(healer.isDamaged(), false);
+      assert.equal(opfs.files.has('nk-clean'), true, 'completed markClean must recreate nk-clean');
+      opfs.files.delete('nk-clean');
+      await healer.recordGen(7);
+      assert.equal(opfs.files.has('nk-clean'), true, 'suspect must be cleared after completed markClean');
+    });
+  });
+
+  it('recordGen timeout stops touching OPFS for the rest of the session (does not attempt removeEntry)', { timeout: 10000 }, async () => {
+    let opsAfterTimeout = 0;
+    let blockGen = false;
+    let timedOut = false;
+    const opfs = createMockOpfs({
+      onWrite: async (name) => {
+        if (blockGen && name === 'nk-gen') {
+          await new Promise<void>(() => {});
+        }
+      },
+      onRemove: async () => {
+        if (timedOut) opsAfterTimeout++;
+      },
+      onGetFileHandle: async () => {
+        if (timedOut) opsAfterTimeout++;
+      },
+    });
+    const mock = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const healer = createStorageHealer(mock.api);
+      await healer.markClean(1);
+      assert.equal(opfs.files.has('nk-clean'), true);
+      blockGen = true;
+      await healer.recordGen(2);
+      timedOut = true;
+      await healer.recordGen(3);
+      await healer.markClean(4);
+      assert.equal(opsAfterTimeout, 0, 'no OPFS calls may run after an OPFS timeout in the same session');
+      assert.equal(opfs.files.has('nk-clean'), true, 'timeout must not touch OPFS to remove nk-clean');
+    });
+  });
 });

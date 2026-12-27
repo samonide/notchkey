@@ -787,8 +787,11 @@ async function runSuite(browser, mock) {
   );
   await popup.evalJs('document.querySelector(\'[data-x="reprompt-1"]\').click()');
   await waitFor(
-    () => popup.evalJs('document.querySelector("h1")?.textContent === "Cloud Root"'),
-    `${bname} reprompt item opened`,
+    () =>
+      popup.evalJs(
+        'document.querySelector("h1")?.textContent === "Cloud Root" && Boolean(document.querySelector("[data-act=togglePassword]"))',
+      ),
+    `${bname} reprompt item loaded`,
   );
   await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("rmp"))'), `${bname} reprompt prompt opened`);

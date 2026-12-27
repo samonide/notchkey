@@ -1069,14 +1069,17 @@ for (const v2 of [false, true]) {
     netCalls++;
     return fetch(...a);
   });
-  const conn = await ctrl.handleMessage({
+  let conn = await ctrl.handleMessage({
     type: 'connect',
     serverUrl: VW_URL,
     email,
     masterPassword: password,
     stayDuration: '12h',
   });
-  assert(conn.ok && conn.state.screen === 'unlocked', `${label} connect failed`);
+  if (conn.ok && conn.state.screen === 'syncing') {
+    conn = await ctrl.handleMessage({ type: 'sync' });
+  }
+  assert(conn.ok && conn.state.screen === 'unlocked', `${label} connect failed: ${JSON.stringify(conn)}`);
   assert(conn.state.items.length === 1, `${label} expected 1 item`);
   const itemId = conn.state.items[0].id;
 

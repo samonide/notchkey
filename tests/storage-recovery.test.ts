@@ -1746,4 +1746,242 @@ describe('Chrome post-ENOSPC storage recovery', () => {
     }
     void fx;
   });
+
+  it('empty storage with OPFS refused or hanging shows setup, allows sign-in, and ignores old backup when OPFS returns', { timeout: 15000 }, async () => {
+    const fxA = await makeFixture();
+    const mockSeed = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const cA = createBackgroundController(mockSeed.api, makeFetch(fxA));
+      await cA.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+    });
+    const oldBackupA = makeEnvelope(Object.fromEntries(mockSeed.localData), {
+      gen: 3,
+      epoch: 5,
+      deviceId: 'old-device-a',
+    });
+
+    // 1. Fresh empty profile with getDirectory always rejecting: must show setup (not error screen).
+    const mock = createMockExt({ origin: 'chrome' });
+    let dirCalls = 0;
+    await withMockNavigatorGetDirectory(
+      async () => {
+        dirCalls++;
+        throw new Error('SecurityError: OPFS denied');
+      },
+      async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fxA));
+        const st = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(st.ok, true);
+        assert.equal(st.state?.screen, 'setup', 'empty storage with OPFS refused must show setup');
+        assert.ok(dirCalls >= 2, `expected OPFS retry on empty storage, got ${dirCalls} call(s)`);
+
+        // User signs in to new account B while OPFS is still failing.
+        const conn = await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        assert.equal(conn.ok, true, 'sign-in must succeed even when OPFS is refused');
+      },
+    );
+
+    const acctB = { ...(mock.localData.get(LOCAL_ACCOUNT) as StoredAccount), email: 'newb@example.test', deviceId: 'new-device-b' };
+    mock.localData.set(LOCAL_ACCOUNT, acctB);
+    mock.sessionData.clear();
+
+    // 2. OPFS comes back with old backup from account A -> account B stays, old backup deleted.
+    const opfsBack = createMockOpfs();
+    opfsBack.files.set('nk-backup.json', oldBackupA);
+    await withMockNavigatorOpfs(opfsBack.root, async () => {
+      const restarted = createBackgroundController(mock.api, makeFetch(fxA));
+      const st = await restarted.handleMessage({ type: 'getState' });
+      assert.equal(st.ok, true);
+      assert.equal((mock.localData.get(LOCAL_ACCOUNT) as StoredAccount)?.deviceId, 'new-device-b');
+      assert.equal(opfsBack.files.has('nk-backup.json'), false, 'old backup must be deleted once OPFS returns');
+    });
+
+    // 3. Fresh empty profile with getDirectory hanging: must time out and show setup.
+    const mockHang = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorGetDirectory(
+      () => new Promise<FileSystemDirectoryHandle>(() => {}),
+      async () => {
+        const ctrl = createBackgroundController(mockHang.api, makeFetch(fxA));
+        const st = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(st.ok, true);
+        assert.equal(st.state?.screen, 'setup', 'empty storage with hanging OPFS must show setup');
+      },
+    );
+  });
+
+  it('signOut and resetLocal write signingOut before OPFS/storage cleanup so kill mid-erase finishes on restart', async () => {
+    const fx = await makeFixture();
+    for (const action of ['signOut', 'resetLocal'] as const) {
+      const events: string[] = [];
+      let simulateRefusedMark = false;
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          events.push(`opfs.remove:${name}`);
+        },
+      });
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalSet: (items) => {
+            if (items[LOCAL_SIGNING_OUT] === true) {
+              events.push('local.set:signingOut');
+              if (simulateRefusedMark) throw new Error('QuotaExceededError');
+            }
+          },
+          onLocalClear: () => {
+            events.push('local.clear');
+          },
+        },
+      });
+
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData)));
+        events.length = 0;
+
+        const res = await ctrl.handleMessage({ type: action });
+        assert.equal(res.ok, true);
+        const markIdx = events.indexOf('local.set:signingOut');
+        const opfsIdx = events.findIndex((e) => e.startsWith('opfs.remove:'));
+        const clearIdx = events.indexOf('local.clear');
+        assert.ok(markIdx >= 0, `${action}: must write signingOut before cleanup (${JSON.stringify(events)})`);
+        assert.ok(opfsIdx < 0 || markIdx < opfsIdx, `${action}: signingOut must precede OPFS delete (${JSON.stringify(events)})`);
+        assert.ok(clearIdx >= 0 && markIdx < clearIdx, `${action}: signingOut must precede storage clear (${JSON.stringify(events)})`);
+
+        // A refused signingOut mark must not stop or fail the rest of sign-out / reset.
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData)));
+        simulateRefusedMark = true;
+        const res2 = await ctrl.handleMessage({ type: action });
+        assert.equal(res2.ok, true, `${action}: refused signingOut mark must not block cleanup`);
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+        assert.equal(opfs.files.has('nk-backup.json'), false);
+      });
+    }
+  });
+
+  it('refused remove of stale lockReason during unlock marks storage damaged (removes nk-clean)', async () => {
+    const fx = await makeFixture();
+    let disabled = false;
+    let failLockReasonRemove = false;
+    const base = makeFetch(fx);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (disabled && url.endsWith('/identity/connect/token')) {
+        return new Response(JSON.stringify({ message: 'This user has been disabled' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return base(input, init);
+    };
+    const opfs = createMockOpfs();
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onLocalRemove: (keys) => {
+          const list = Array.isArray(keys) ? keys : [keys];
+          if (failLockReasonRemove && list.includes('lockReason')) {
+            failLockReasonRemove = false; // fail ONLY the unlock remove() itself, not buildSnapshot's retry
+            throw new Error('QuotaExceededError: remove refused');
+          }
+        },
+      },
+    });
+
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const ctrl = createBackgroundController(mock.api, fetchImpl);
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      await ctrl.handleMessage({ type: 'lock' });
+
+      // Disable -> refused -> lockReason='disabled' on disk.
+      disabled = true;
+      await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+      assert.equal(opfs.files.has('nk-clean'), true, 'nk-clean should exist before refused remove');
+
+      // Re-enable -> remove(LOCAL_LOCK_REASON) throws while set() succeeds.
+      disabled = false;
+      failLockReasonRemove = true;
+      const opened = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+      assert.equal(opened.ok, true);
+      assert.equal(opfs.files.has('nk-clean'), false, 'refused remove(LOCAL_LOCK_REASON) during unlock must call markDamaged()');
+    });
+  });
+
+  it('lock, signOut, and resetLocal always return a definite answer even when session.get throws', async () => {
+    const fx = await makeFixture();
+    let throwSessionGet = false;
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onSessionGet: () => {
+          if (throwSessionGet) throw new Error('session read boom');
+        },
+      },
+    });
+
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+
+      throwSessionGet = true;
+      const lockRes = await ctrl.handleMessage({ type: 'lock' });
+      assert.equal(lockRes.ok, true, 'lock must return a definite ok answer when snapshot fails');
+      assert.equal(lockRes.state?.screen, 'locked');
+
+      const soRes = await ctrl.handleMessage({ type: 'signOut' });
+      assert.equal(typeof soRes.ok, 'boolean', 'signOut must return a definite answer');
+      assert.ok(soRes.state, 'signOut must include a state snapshot');
+
+      throwSessionGet = false;
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      throwSessionGet = true;
+      const resetRes = await ctrl.handleMessage({ type: 'resetLocal' });
+      assert.equal(typeof resetRes.ok, 'boolean', 'resetLocal must return a definite answer');
+      assert.ok(resetRes.state, 'resetLocal must include a state snapshot');
+    });
+  });
 });

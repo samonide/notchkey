@@ -1,4 +1,4 @@
-/// notchkey WebAssembly core (Stage B: PSL, site matching, binary index, bounds safety).
+/// notchkey WebAssembly core (PSL, site matching, multi-word search, binary index, bounds safety).
 namespace notchkey.core
 
 // ---------------------------------------------------------------------------
@@ -848,6 +848,158 @@ priv fn validate_index(idx: [u8]) -> bool {
     true
 }
 
+@inline
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@inline
+priv fn is_word_sep(b: u8) -> bool {
+    b == 32u8
+        || b == 45u8 // '-'
+        || b == 95u8 // '_'
+        || b == 46u8 // '.'
+        || b == 47u8 // '/'
+        || b == 40u8 // '('
+        || b == 91u8 // '['
+        || b == 58u8 // ':'
+}
+
+/// Checks if `hay[h0..h1)` contains `needle[n0..n1)` (exact byte match; both already lowercased).
+priv fn contains_bytes(hay: [u8], h0: u64, h1: u64, needle: [u8], n0: u64, n1: u64) -> bool {
+    let nlen: u64 = n1 - n0
+    if nlen == 0u64 { return true }
+    if h1 < h0 || (h1 - h0) < nlen { return false }
+    let first: u8 = needle[n0]
+    let limit: u64 = h1 - nlen + 1u64
+    let i: u64 = h0
+    while i < limit {
+        if hay[i] == first {
+            let k: u64 = 1u64
+            while k < nlen && hay[i + k] == needle[n0 + k] {
+                k += 1u64
+            }
+            if k == nlen { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Scores a single query word `q[w0..w1)` against an item's name, username, and URI hosts.
+/// Tiers:
+///   5 = name start
+///   4 = word start inside name (after space, '-', '_', '.', '/', '(', '[', ':')
+///   3 = inside name
+///   2 = username
+///   1 = any parsed URI host
+///   0 = no match
+priv fn score_word_on_item(
+    idx: [u8],
+    name0: u64,
+    name1: u64,
+    user0: u64,
+    user1: u64,
+    uris_off: u64,
+    uri_start: u64,
+    uri_cnt: u64,
+    q: [u8],
+    w0: u64,
+    w1: u64,
+) -> u32 {
+    let wlen: u64 = w1 - w0
+    if wlen == 0u64 { return 5u32 }
+
+    // Check name: start (5), word start (4), or inside (3)
+    if name1 >= name0 && (name1 - name0) >= wlen {
+        if starts_with_bytes(idx, name0, name1, q, w0, w1) {
+            return 5u32
+        }
+        let first: u8 = q[w0]
+        let limit: u64 = name1 - wlen + 1u64
+        let found_inside: bool = false
+        let i: u64 = name0 + 1u64
+        while i < limit {
+            if idx[i] == first {
+                let k: u64 = 1u64
+                while k < wlen && idx[i + k] == q[w0 + k] {
+                    k += 1u64
+                }
+                if k == wlen {
+                    if is_word_sep(idx[i - 1u64]) {
+                        return 4u32
+                    }
+                    found_inside = true
+                }
+            }
+            i += 1u64
+        }
+        if found_inside { return 3u32 }
+    }
+
+    // Check username (2)
+    if contains_bytes(idx, user0, user1, q, w0, w1) {
+        return 2u32
+    }
+
+    // Check URI hosts (1)
+    let u: u64 = 0u64
+    while u < uri_cnt {
+        let uoff: u64 = uris_off + (uri_start + u) * 32u64
+        let hoff: u64 = read_u32_le(idx, uoff + 4u64).to_u64()
+        let hlen: u64 = read_u32_le(idx, uoff + 8u64).to_u64()
+        if hlen >= wlen && contains_bytes(idx, hoff, hoff + hlen, q, w0, w1) {
+            return 1u32
+        }
+        u += 1u64
+    }
+
+    0u32
+}
+
+/// Evaluates all query words (AND semantics) on an item.
+/// Returns `min_tier * 1000 + sum_tiers` if all words match, or 0 if any word fails.
+priv fn score_query_on_item(
+    idx: [u8],
+    roff: u64,
+    uris_off: u64,
+    q: [u8],
+    word_starts: [u64; 16],
+    word_ends: [u64; 16],
+    word_cnt: u64,
+) -> u32 {
+    let name0: u64 = read_u32_le(idx, roff + 8u64).to_u64()
+    let name1: u64 = name0 + read_u32_le(idx, roff + 12u64).to_u64()
+    let user0: u64 = read_u32_le(idx, roff + 16u64).to_u64()
+    let user1: u64 = user0 + read_u32_le(idx, roff + 20u64).to_u64()
+    let uri_start: u64 = read_u32_le(idx, roff + 24u64).to_u64()
+    let uri_cnt: u64 = read_u32_le(idx, roff + 28u64).to_u64()
+
+    let min_tier: u32 = 99u32
+    let sum_tiers: u32 = 0u32
+    let w: u64 = 0u64
+    while w < word_cnt {
+        let t: u32 = score_word_on_item(
+            idx,
+            name0,
+            name1,
+            user0,
+            user1,
+            uris_off,
+            uri_start,
+            uri_cnt,
+            q,
+            word_starts[w],
+            word_ends[w],
+        )
+        if t == 0u32 { return 0u32 }
+        if t < min_tier { min_tier = t }
+        sum_tiers += t
+        w += 1u64
+    }
+    min_tier * 1000u32 + sum_tiers
+}
+
 /// Queries the prepared index.
 /// Flags:
 ///   bit 0 (1): page_first (put page matches first)
@@ -872,6 +1024,32 @@ pub fn nk_query(
     let item_count: u64 = read_u32_le(idx, 8u64).to_u64()
     let items_off: u64 = read_u32_le(idx, 16u64).to_u64()
     let uris_off: u64 = read_u32_le(idx, 20u64).to_u64()
+
+    // Cap & ASCII-lowercase query (UTF-8 safe truncation at 256 bytes) and split into up to 16 words
+    let q_cap: u64 = if query.len <= 256u64 { query.len } else { 256u64 }
+    while q_cap > 0u64 && q_cap < query.len && (query[q_cap] & 0xC0u8) == 0x80u8 {
+        q_cap -= 1u64
+    }
+    let q_lc: [u8; 256] = [0u8; 256]
+    let qi: u64 = 0u64
+    while qi < q_cap {
+        q_lc[qi] = ascii_lower(query[qi])
+        qi += 1u64
+    }
+    let word_starts: [u64; 16] = [0u64; 16]
+    let word_ends: [u64; 16] = [0u64; 16]
+    let word_cnt: u64 = 0u64
+    let qp: u64 = 0u64
+    while qp < q_cap && word_cnt < 16u64 {
+        while qp < q_cap && is_ascii_space(q_lc[qp]) { qp += 1u64 }
+        if qp >= q_cap { break }
+        let ws: u64 = qp
+        while qp < q_cap && !is_ascii_space(q_lc[qp]) { qp += 1u64 }
+        word_starts[word_cnt] = ws
+        word_ends[word_cnt] = qp
+        word_cnt += 1u64
+    }
+    let has_query: bool = word_cnt > 0u64
 
     // Parse optional page record
     let has_page: bool = page.len > 0u64
@@ -926,17 +1104,14 @@ pub fn nk_query(
     let page_first: bool = (flags & 1u32) != 0u32 || page_only
     let max_out: u64 = (out_results.len - 8u64) / 12u64
 
-    // Collect matches bucketed by strength (3, 2, 1, 0).
-    // Since index records are already in (name_lc ASC, id ASC) order,
-    // bucketed output preserves exact tie-breaking in O(N).
-    let b3_id: Vec<u32> = Vec.with_capacity<u32>(16u64)
-    let b3_fl: Vec<u32> = Vec.with_capacity<u32>(16u64)
-    let b2_id: Vec<u32> = Vec.with_capacity<u32>(16u64)
-    let b2_fl: Vec<u32> = Vec.with_capacity<u32>(16u64)
-    let b1_id: Vec<u32> = Vec.with_capacity<u32>(16u64)
-    let b1_fl: Vec<u32> = Vec.with_capacity<u32>(16u64)
-    let b0_id: Vec<u32> = Vec.with_capacity<u32>(16u64)
-    let b0_fl: Vec<u32> = Vec.with_capacity<u32>(16u64)
+    // Collect matching items in rec_idx order (already sorted by name_lc ASC, id ASC).
+    // Combine sort key into u32: (effective_strength << 24) | search_score.
+    // Because records are scanned in rec_idx ASC order, a stable sort on sort_key DESC
+    // gives exact (site_strength DESC, search_score DESC, name_lc ASC, id ASC) ordering.
+    let m_id: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let m_meta: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let m_score: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let m_key: Vec<u32> = Vec.with_capacity<u32>(64u64)
 
     let r: u64 = 0u64
     while r < item_count {
@@ -975,68 +1150,97 @@ pub fn nk_query(
             continue
         }
 
-        if page_first {
-            if strength == 3u32 {
-                b3_id.push(id)
-                b3_fl.push(rflags)
-            } else if strength == 2u32 {
-                b2_id.push(id)
-                b2_fl.push(rflags)
-            } else if strength == 1u32 {
-                b1_id.push(id)
-                b1_fl.push(rflags)
-            } else {
-                b0_id.push(id)
-                b0_fl.push(rflags)
+        let s_score: u32 = 0u32
+        if has_query {
+            s_score = score_query_on_item(idx, roff, uris_off, q_lc, word_starts, word_ends, word_cnt)
+            if s_score == 0u32 {
+                r += 1u64
+                continue
             }
-        } else {
-            b0_id.push(id)
-            b0_fl.push(rflags | (strength << 8u32))
         }
+
+        let eff_str: u32 = if page_first { strength } else { 0u32 }
+        let sort_key: u32 = (eff_str << 24u32) | (s_score & 0x00FF_FFFFu32)
+        m_id.push(id)
+        m_meta.push(strength | ((rflags & 0xFFu32) << 8u32))
+        m_score.push(s_score)
+        m_key.push(sort_key)
         r += 1u64
     }
 
-    let total_matched: u64 = b3_id.len() + b2_id.len() + b1_id.len() + b0_id.len()
-    let written: u64 = 0u64
+    let total_matched: u64 = m_id.len()
+    let written: u64 = if total_matched < max_out { total_matched } else { max_out }
 
-    // Write buckets in strength order: 3, 2, 1, 0
-    for k in 0u64..b3_id.len() {
-        if written >= max_out { break }
-        let o: u64 = 8u64 + written * 12u64
-        write_u32_le(mut out_results, o, b3_id[k])
-        write_u32_le(mut out_results, o + 4u64, 3u32 | ((b3_fl[k] & 0xFFu32) << 8u32))
-        write_u32_le(mut out_results, o + 8u64, 0u32)
-        written += 1u64
-    }
-    for k in 0u64..b2_id.len() {
-        if written >= max_out { break }
-        let o: u64 = 8u64 + written * 12u64
-        write_u32_le(mut out_results, o, b2_id[k])
-        write_u32_le(mut out_results, o + 4u64, 2u32 | ((b2_fl[k] & 0xFFu32) << 8u32))
-        write_u32_le(mut out_results, o + 8u64, 0u32)
-        written += 1u64
-    }
-    for k in 0u64..b1_id.len() {
-        if written >= max_out { break }
-        let o: u64 = 8u64 + written * 12u64
-        write_u32_le(mut out_results, o, b1_id[k])
-        write_u32_le(mut out_results, o + 4u64, 1u32 | ((b1_fl[k] & 0xFFu32) << 8u32))
-        write_u32_le(mut out_results, o + 8u64, 0u32)
-        written += 1u64
-    }
-    for k in 0u64..b0_id.len() {
-        if written >= max_out { break }
-        let o: u64 = 8u64 + written * 12u64
-        write_u32_le(mut out_results, o, b0_id[k])
-        if page_first {
-            write_u32_le(mut out_results, o + 4u64, (b0_fl[k] & 0xFFu32) << 8u32)
-        } else {
-            let st: u32 = (b0_fl[k] >> 8u32) & 0xFFu32
-            let fl: u32 = b0_fl[k] & 0xFFu32
-            write_u32_le(mut out_results, o + 4u64, st | (fl << 8u32))
+    // Fast path: empty search and not page_first -> already in exact (name_lc ASC, id ASC) order!
+    if !has_query && !page_first {
+        for k in 0u64..written {
+            let o: u64 = 8u64 + k * 12u64
+            write_u32_le(mut out_results, o, m_id[k])
+            write_u32_le(mut out_results, o + 4u64, m_meta[k])
+            write_u32_le(mut out_results, o + 8u64, m_score[k])
         }
-        write_u32_le(mut out_results, o + 8u64, 0u32)
-        written += 1u64
+        write_u32_le(mut out_results, 0u64, total_matched.to_u32())
+        write_u32_le(mut out_results, 4u64, written.to_u32())
+        return 0u32
+    }
+
+    // Stable iterative O(N log N) merge sort by m_key DESC (ties keep original rec_idx ASC order)
+    if total_matched > 1u64 {
+        let order: Vec<u32> = Vec.with_capacity<u32>(total_matched)
+        let tmp: Vec<u32> = Vec.with_capacity<u32>(total_matched)
+        for i in 0u64..total_matched {
+            order.push(i.to_u32())
+            tmp.push(0u32)
+        }
+        let width: u64 = 1u64
+        while width < total_matched {
+            let left: u64 = 0u64
+            while left < total_matched {
+                let mid: u64 = if left + width < total_matched { left + width } else { total_matched }
+                let right: u64 = if left + width * 2u64 < total_matched { left + width * 2u64 } else { total_matched }
+                let a: u64 = left
+                let b: u64 = mid
+                let dst: u64 = left
+                while a < mid && b < right {
+                    // >= preserves stability (smaller rec_idx wins ties!)
+                    if m_key[order[a].to_u64()] >= m_key[order[b].to_u64()] {
+                        tmp[dst] = order[a]
+                        a += 1u64
+                    } else {
+                        tmp[dst] = order[b]
+                        b += 1u64
+                    }
+                    dst += 1u64
+                }
+                while a < mid {
+                    tmp[dst] = order[a]
+                    a += 1u64
+                    dst += 1u64
+                }
+                while b < right {
+                    tmp[dst] = order[b]
+                    b += 1u64
+                    dst += 1u64
+                }
+                left += width * 2u64
+            }
+            for cp in 0u64..total_matched {
+                order[cp] = tmp[cp]
+            }
+            width *= 2u64
+        }
+
+        for k in 0u64..written {
+            let idx_m: u64 = order[k].to_u64()
+            let o: u64 = 8u64 + k * 12u64
+            write_u32_le(mut out_results, o, m_id[idx_m])
+            write_u32_le(mut out_results, o + 4u64, m_meta[idx_m])
+            write_u32_le(mut out_results, o + 8u64, m_score[idx_m])
+        }
+    } else if written == 1u64 {
+        write_u32_le(mut out_results, 8u64, m_id[0])
+        write_u32_le(mut out_results, 12u64, m_meta[0])
+        write_u32_le(mut out_results, 16u64, m_score[0])
     }
 
     write_u32_le(mut out_results, 0u64, total_matched.to_u32())

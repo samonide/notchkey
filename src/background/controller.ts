@@ -44,9 +44,21 @@ import {
   LOCAL_STORAGE_GEN,
   LOCAL_SYNC_CACHE,
 } from '../platform/storage-keys.js';
+import {
+  BackgroundCoreIndex,
+  createExtensionAssetLoader,
+  type CoreAssetLoader,
+} from './core-index.js';
 import { createStorageHealer } from './storage-heal.js';
 import type { WebExtApi } from '../platform/ext.js';
-import type { BgRequest, BgResponse, PopupStateSnapshot, ServerNote } from '../types/messages.js';
+import type {
+  BgCoreRequest,
+  BgCoreResponse,
+  BgRequest,
+  BgResponse,
+  PopupStateSnapshot,
+  ServerNote,
+} from '../types/messages.js';
 import type {
   LockReason,
   StayDuration,
@@ -117,10 +129,13 @@ function noteFor(err: unknown): ServerNote {
 export function createBackgroundController(
   ext: WebExtApi,
   networkFetch: typeof fetch = fetch,
-  opts?: { fastCheckMs?: number },
+  opts?: { fastCheckMs?: number; coreAssetLoader?: CoreAssetLoader },
 ) {
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
   const healer = createStorageHealer(ext);
+  const coreIndex = new BackgroundCoreIndex(
+    opts?.coreAssetLoader ?? createExtensionAssetLoader(ext),
+  );
   let storageGen = 0;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = () => {
@@ -370,6 +385,8 @@ export function createBackgroundController(
 
   // Always returns whether the session key was cleared; falls back once to remove and null-overwrite.
   async function clearSessionRaw(): Promise<boolean> {
+    // Wipe in-memory Blood WASM index immediately; never throws or delays lock.
+    coreIndex.wipeAndInvalidate();
     let opOk = false;
     try {
       await ext.storage.session.clear();
@@ -1002,6 +1019,7 @@ export function createBackgroundController(
           ciphers: Array.isArray(syncData.ciphers) ? syncData.ciphers : [],
         };
         await saveLocal({ [LOCAL_SYNC_CACHE]: cache });
+        coreIndex.invalidateIndex();
         lastSyncOffline = false;
         await ext.storage.session.remove(SESSION_NOTE);
         return true;
@@ -1708,6 +1726,52 @@ export function createBackgroundController(
     }
   }
 
+  async function handleCoreQuery(req: BgCoreRequest): Promise<BgCoreResponse> {
+    const snapshot = await enqueueWrite(async () => {
+      const session = await readSessionRaw();
+      const loc = await readLocalOrLockExpired(session);
+      const resolved = resolveSessionStatus({
+        hasAccount: Boolean(loc.account),
+        hasSessionKey: Boolean(session.userKey),
+        lockAt: session.lockAt,
+        stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+        storedLockReason: loc.lockReason,
+      });
+      if (resolved.expiredNow && resolved.lockReason) {
+        await lockWithReasonInQueue(resolved.lockReason);
+        return null;
+      }
+      if (resolved.state !== 'unlocked' || !session.userKey || !loc.syncCache?.ciphers) {
+        return null;
+      }
+      return {
+        sessionGen,
+        syncedAt: loc.syncCache.syncedAt,
+        ciphers: loc.syncCache.ciphers as RawCipher[],
+        userKey: session.userKey,
+      };
+    }).catch(() => null);
+
+    if (!snapshot) {
+      return { ok: true, coreAvailable: false, totalMatched: 0, matches: [] };
+    }
+    const out = await coreIndex.query({
+      sessionGen: snapshot.sessionGen,
+      syncedAt: snapshot.syncedAt,
+      ciphers: snapshot.ciphers,
+      userKey: snapshot.userKey,
+      isStillValid: () => sessionGen === snapshot.sessionGen,
+      pageUrl: req.pageUrl ?? null,
+      searchQuery: req.query ?? '',
+      options: {
+        pageFirst: req.pageFirst,
+        pageOnly: req.pageOnly,
+        limit: req.limit,
+      },
+    });
+    return { ok: true, ...out };
+  }
+
   async function handleMessage(req: BgRequest): Promise<BgResponse> {
     switch (req.type) {
       case 'getState':
@@ -1874,5 +1938,12 @@ export function createBackgroundController(
     });
   }
 
-  return { ensureTrustedSessionAccess, clearReloadMark, handleMessage, handleAlarm };
+  return {
+    ensureTrustedSessionAccess,
+    clearReloadMark,
+    handleMessage,
+    handleCoreQuery,
+    handleAlarm,
+    coreIndex,
+  };
 }

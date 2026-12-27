@@ -209,33 +209,108 @@ function compareUtf8Bytes(a: string, b: string): number {
   return Buffer.compare(ba, bb);
 }
 
-export function refQueryMatchingOnly(
+const WORD_SEPS = new Set([' ', '-', '_', '.', '/', '(', '[', ':']);
+
+function truncateUtf8(str: string, maxBytes: number): string {
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= maxBytes) return str;
+  let end = maxBytes;
+  while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString('utf8');
+}
+
+function refScoreWord(
+  nameNorm: string,
+  userNorm: string,
+  hosts: string[],
+  word: string,
+): number {
+  if (!word) return 5;
+  if (nameNorm.startsWith(word)) return 5;
+  let idx = nameNorm.indexOf(word, 1);
+  if (idx !== -1) {
+    while (idx !== -1) {
+      const prevChar = nameNorm[idx - 1];
+      if (prevChar !== undefined && WORD_SEPS.has(prevChar)) return 4;
+      idx = nameNorm.indexOf(word, idx + 1);
+    }
+    return 3;
+  }
+  if (userNorm.includes(word)) return 2;
+  for (const h of hosts) {
+    if (h.includes(word)) return 1;
+  }
+  return 0;
+}
+
+function refScoreQuery(
+  nameNorm: string,
+  userNorm: string,
+  hosts: string[],
+  words: string[],
+): number {
+  let minTier = 99;
+  let sumTiers = 0;
+  for (const w of words) {
+    const t = refScoreWord(nameNorm, userNorm, hosts, w);
+    if (t === 0) return 0;
+    if (t < minTier) minTier = t;
+    sumTiers += t;
+  }
+  return minTier * 1000 + sumTiers;
+}
+
+export function refQuery(
   psl: RefPsl,
   items: RefItem[],
   pageUrl: string | null,
+  searchQuery = '',
   opts: { pageFirst?: boolean; pageOnly?: boolean; limit?: number } = {},
 ): RefResultRow[] {
   const page = parsePageUrl(pageUrl);
   const pageOnly = Boolean(opts.pageOnly);
   const pageFirst = Boolean(opts.pageFirst) || pageOnly;
 
+  const normQuery = truncateUtf8(searchQuery.normalize('NFC').toLowerCase(), 256);
+  const words = normQuery
+    .split(/[ \t\n\r]+/)
+    .filter((w) => w.length > 0)
+    .slice(0, 16);
+  const hasQuery = words.length > 0;
+
   const rows: Array<RefResultRow & { nameNorm: string }> = [];
   for (const item of items) {
     const ev = refEvaluateItemForPage(psl, item, page);
     if (pageOnly && ev.siteStrength === STRENGTH_NONE) continue;
+
+    const nameNorm = item.name.normalize('NFC').toLowerCase();
+    const userNorm = item.username.normalize('NFC').toLowerCase();
+    const hosts = item.uris
+      .map((u) => parseSavedUri(u.uri)?.host ?? '')
+      .filter((h) => h.length > 0);
+
+    let searchScore = 0;
+    if (hasQuery) {
+      searchScore = refScoreQuery(nameNorm, userNorm, hosts, words);
+      if (searchScore === 0) continue;
+    }
+
     rows.push({
       numericId: item.numericId,
       siteStrength: ev.siteStrength,
       httpDowngrade: ev.httpDowngrade,
       unsupportedRegex: ev.unsupportedRegex,
-      searchScore: 0,
-      nameNorm: item.name.normalize('NFC').toLowerCase(),
+      searchScore,
+      nameNorm,
     });
   }
 
   rows.sort((a, b) => {
     if (pageFirst && a.siteStrength !== b.siteStrength) {
       return b.siteStrength - a.siteStrength;
+    }
+    if (a.searchScore !== b.searchScore) {
+      return b.searchScore - a.searchScore;
     }
     const nameCmp = compareUtf8Bytes(a.nameNorm, b.nameNorm);
     if (nameCmp !== 0) return nameCmp;
@@ -244,4 +319,13 @@ export function refQueryMatchingOnly(
 
   const limited = opts.limit !== undefined ? rows.slice(0, opts.limit) : rows;
   return limited.map(({ nameNorm: _n, ...rest }) => rest);
+}
+
+export function refQueryMatchingOnly(
+  psl: RefPsl,
+  items: RefItem[],
+  pageUrl: string | null,
+  opts: { pageFirst?: boolean; pageOnly?: boolean; limit?: number } = {},
+): RefResultRow[] {
+  return refQuery(psl, items, pageUrl, '', opts);
 }

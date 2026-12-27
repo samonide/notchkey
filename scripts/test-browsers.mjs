@@ -77,7 +77,14 @@ function checkShippedManifests() {
   assert(cm.optional_host_permissions.includes('http://[::1]/*'), 'Chrome must allow http://[::1]/*');
   assert(Array.isArray(fm.optional_permissions), 'Firefox must use optional_permissions');
   assert(fm.optional_permissions.includes('http://[::1]/*'), 'Firefox must allow http://[::1]/*');
-  console.log('  [ok] Shipped manifests use per-server optional host permissions');
+  const expectedCsp = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';";
+  assert(cm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Chrome CSP: ${cm.content_security_policy?.extension_pages}`);
+  assert(fm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Firefox CSP: ${fm.content_security_policy?.extension_pages}`);
+  assert(!cm.web_accessible_resources, 'Chrome manifest must not expose WASM via web_accessible_resources');
+  assert(!fm.web_accessible_resources, 'Firefox manifest must not expose WASM via web_accessible_resources');
+  assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);
+  assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
+  console.log('  [ok] Shipped manifests use per-server optional host permissions, wasm-unsafe-eval CSP only, and no web_accessible_resources');
 }
 
 // Create a disposable test copy of dist/<target> with http://127.0.0.1/* pre-granted
@@ -1356,6 +1363,31 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     const argonText = await popup.evalJs('document.getElementById("list").textContent');
     assert(argonText.includes('Argon Mail'), `Missing decrypted V1 Argon2id item; got: ${argonText}`);
     console.log(`  [ok] ${browserName}: V1 + Argon2id account connects, syncs, and decrypts`);
+
+    // 10b. Blood WebAssembly core loads and answers in real packed extension
+    const coreCheck = await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      const siteOk = await api.runtime.sendMessage({
+        type: 'queryCore',
+        pageUrl: 'https://app.mail.example/inbox',
+        pageOnly: true,
+      });
+      const hostile = await api.runtime.sendMessage({
+        type: 'queryCore',
+        pageUrl: 'https://mail.example.evil.test/',
+        pageOnly: true,
+      });
+      const search = await api.runtime.sendMessage({
+        type: 'queryCore',
+        query: 'argon',
+      });
+      return { siteOk, hostile, search };
+    })()`);
+    assert(coreCheck?.siteOk?.coreAvailable === true, `${browserName}: Blood WASM core unavailable: ${JSON.stringify(coreCheck)}`);
+    assert(coreCheck.siteOk.matches?.length === 1 && coreCheck.siteOk.matches[0].id === 'argon-item-1', `${browserName}: unexpected site match: ${JSON.stringify(coreCheck.siteOk)}`);
+    assert(coreCheck.hostile?.coreAvailable === true && coreCheck.hostile.matches?.length === 0, `${browserName}: hostile URL matched: ${JSON.stringify(coreCheck.hostile)}`);
+    assert(coreCheck.search?.coreAvailable === true && coreCheck.search.matches?.[0]?.id === 'argon-item-1', `${browserName}: unexpected search match: ${JSON.stringify(coreCheck.search)}`);
+    console.log(`  [ok] ${browserName}: Blood WebAssembly core loads and answers site match + search`);
 
     // 11. H3 race test: slow sync + signOut mid-sync + background stop/wake must not restore account/vault
     mock.state.syncDelayMs = 900;

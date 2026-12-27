@@ -330,6 +330,28 @@ if (globalThis.navigator?.storage) {
     return origSet(items);
   };
 })();\n`);
+  } else if (extraMode === 'fail-session-clear') {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  globalThis.__qaFailSessionClear = false;
+  const origClear = api.storage.session.clear.bind(api.storage.session);
+  const origRemove = api.storage.session.remove.bind(api.storage.session);
+  const origSet = api.storage.session.set.bind(api.storage.session);
+  api.storage.session.clear = async () => {
+    if (globalThis.__qaFailSessionClear) throw new Error('Injected session.clear failure');
+    return origClear();
+  };
+  api.storage.session.remove = async (k) => {
+    if (globalThis.__qaFailSessionClear) throw new Error('Injected session.remove failure');
+    return origRemove(k);
+  };
+  api.storage.session.set = async (v) => {
+    if (globalThis.__qaFailSessionClear && v && ('userKeyB64' in v || 'userKeyVersion' in v || 'accessToken' in v)) {
+      throw new Error('Injected session.set failure');
+    }
+    return origSet(v);
+  };
+})();\n`);
   }
   return parts.join('');
 }
@@ -541,7 +563,7 @@ async function createOneAccount(app, { email, password, items = [] }) {
       userAsymmetricKeys: { publicKey: app.bytesToBase64(pubSpki), encryptedPrivateKey },
     }),
   });
-  expect(reg.ok, `register/finish failed: ${reg.status}`);
+  expect(reg.ok, `register/finish failed: ${reg.status} ${String(reg.text || '').slice(0, 160)}`);
   const tok = await app.requestPasswordToken({ serverUrl: VW_URL, email, passwordHash: masterPasswordHash, deviceId: crypto.randomUUID() });
   const userKey = { version: 1, rawKey: rawUserKey };
   for (const item of items) await postCipher(app, tok.accessToken, userKey, item);
@@ -1164,7 +1186,12 @@ async function run() {
             expect(!swAfter?.patch, `Expected clean OPFS after restart, got ${JSON.stringify(swAfter)}`);
             await submitUnlock(p, acctFresh.password);
             const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 20000, 150);
-            expect(opened && (await bodyText(p)).includes(`Item2a4 opfs_fresh_${mode} One`), 'Account or item missing after OPFS recovered on restart!');
+            const sawItem = opened && await waitUntil(async () => (await bodyText(p)).includes(`Item2a4 opfs_fresh_${mode} One`), 15000, 150);
+            if (!sawItem) {
+              const diagSt = (await getState(p))?.state;
+              const diagTxt = (await bodyText(p)).slice(0, 200);
+              throw new Error(`Account or item missing after OPFS recovered on restart! opened=${opened} screen=${diagSt?.screen} items=${diagSt?.items?.length} txt="${diagTxt}"`);
+            }
             await p.eval(`chrome.storage.local.set({ qaFreshRecoverProbe: 'ok' })`);
             p = await restartClean(s);
             await p.waitForSelector('#uf', 15000);
@@ -1549,8 +1576,8 @@ async function run() {
       }
 
       // Req 7: sync answering disabled while Lock is waiting -> stays shut offline (both orders).
-      for (const order of ['disabled-before-lock', 'disabled-after-lock']) {
-        const acctDl = await mkAcct(`edge_sync_dis_${order.replace(/-/g, '')}`);
+      for (const [order, shortTag] of [['disabled-before-lock', 'esd_b'], ['disabled-after-lock', 'esd_a']]) {
+        const acctDl = await mkAcct(shortTag);
         await check(`edge-sync-disabled-while-lock-waiting-${order}`, () => withFresh(async ({ session, popup }) => {
           await connectViaUi(popup, proxy.url, acctDl);
           const delayTokenMs = order === 'disabled-before-lock' ? 500 : 1900;
@@ -1584,6 +1611,57 @@ async function run() {
           return { order, delayTokenMs, afterReason: stAfter?.lockReason, offlineReason: stOff?.lockReason, keyLeaked };
         }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'delay-queue-for-lock' }));
       }
+
+      // Session-clear verification (cbbb48b+): normal ops show no error/delay; failing session clear shows "Could not lock", never #uf.
+      const acctScNorm = await mkAcct('sc_ok');
+      await check('edge-session-clear-normal-ops', () => withFresh(async ({ popup }) => {
+        await connectViaUi(popup, proxy.url, acctScNorm);
+        const tL = Date.now();
+        await lockViaUi(popup);
+        const lockMs = Date.now() - tL;
+        expect(!(await bodyText(popup)).includes('Could not lock'), 'Unexpected Could not lock on normal lock!');
+        await submitUnlock(popup, acctScNorm.password);
+        await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 100);
+        // Normal sign out
+        const tS = Date.now();
+        const so = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
+        const signOutMs = Date.now() - tS;
+        expect(so?.ok === true && !so?.error, `Normal signOut failed: ${JSON.stringify(so)}`);
+        // Normal reset
+        const tR = Date.now();
+        const rs = await popup.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`);
+        const resetMs = Date.now() - tR;
+        expect(rs?.ok === true && !rs?.error, `Normal resetLocal failed: ${JSON.stringify(rs)}`);
+        expect(lockMs < 3000 && signOutMs < 3000 && resetMs < 3000, `Unexpected delay: lock=${lockMs}ms so=${signOutMs}ms rs=${resetMs}ms`);
+        return { lockMs, signOutMs, resetMs };
+      }, { useSmallDisk: false }));
+
+      const acctScFail = await mkAcct('sc_fail');
+      await check('edge-session-clear-fail-shows-could-not-lock', () => withFresh(async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, acctScFail);
+        const { targetInfos } = await session.cdp.send('Target.getTargets');
+        const sw = targetInfos.find((t) => t.type === 'service_worker' && String(t.url || '').includes(session.extId));
+        expect(Boolean(sw), 'Could not find extension SW');
+        const { sessionId: swSid } = await session.cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true });
+        await session.cdp.send('Runtime.evaluate', { expression: 'globalThis.__qaFailSessionClear = true;' }, swSid);
+
+        // Lock via UI: MUST show "Could not lock", NEVER switch to #uf locked screen!
+        await popup.click('.foot [data-act=lock]');
+        await sleep(300);
+        const lockUiText = await bodyText(popup);
+        const lockHasUf = await popup.eval(`Boolean(document.querySelector('#uf'))`);
+        const lockMsg = await popup.eval(`chrome.runtime.sendMessage({ type: 'lock' })`);
+        const soMsg = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
+        const rsMsg = await popup.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`);
+        await session.cdp.send('Runtime.evaluate', { expression: 'globalThis.__qaFailSessionClear = false;' }, swSid);
+        await session.cdp.send('Target.detachFromTarget', { sessionId: swSid }).catch(() => {});
+
+        expect(lockMsg?.ok === false && String(lockMsg?.error || '').includes('Could not lock'), `lock did not report Could not lock: ${JSON.stringify(lockMsg)}`);
+        expect(soMsg?.ok === false && String(soMsg?.error || '').includes('Could not lock'), `signOut did not report Could not lock: ${JSON.stringify(soMsg)}`);
+        expect(rsMsg?.ok === false && String(rsMsg?.error || '').includes('Could not lock'), `resetLocal did not report Could not lock: ${JSON.stringify(rsMsg)}`);
+        expect(!lockHasUf && lockUiText.includes('Could not lock'), `UI showed locked screen or hid Could not lock! hasUf=${lockHasUf} text="${lockUiText.slice(0, 200)}"`);
+        return { lockHasUf, lockUiSawCouldNotLock: lockUiText.includes('Could not lock'), lockErr: lockMsg.error, soErr: soMsg.error, rsErr: rsMsg.error };
+      }, { useSmallDisk: false, extraMode: 'fail-session-clear' }));
     }
 
     // -----------------------------------------------------------------------

@@ -183,6 +183,9 @@ const PASSWORD_AUTOHIDE_MS = 30_000;
 
 const detailState = {
   visitSeq: 0,
+  detailReloadSeq: 0,
+  secretSeq: 0,
+  totpSeq: 0,
   itemId: null as string | null,
   status: 'idle' as 'idle' | 'loading' | 'ready' | 'error',
   errorKind: '' as
@@ -246,6 +249,7 @@ function stopAllFieldHideTimers(): void {
 }
 
 function stopTotpTimers(): void {
+  detailState.totpSeq++;
   if (totpTurnTimer !== null) {
     clearTimeout(totpTurnTimer);
     totpTurnTimer = null;
@@ -257,6 +261,7 @@ function stopTotpTimers(): void {
 }
 
 function hideRevealedSecretsOnly(): void {
+  detailState.secretSeq++;
   stopPasswordHideTimer();
   stopAllFieldHideTimers();
   detailState.shownPassword = null;
@@ -270,6 +275,7 @@ function hideRevealedSecretsOnly(): void {
 function clearDetailMemory(opts?: { notifyBackground?: boolean }): void {
   const prevItemId = detailState.itemId;
   detailState.visitSeq++;
+  detailState.detailReloadSeq++;
   hideRevealedSecretsOnly();
   stopTotpTimers();
   detailState.itemId = null;
@@ -1255,6 +1261,30 @@ function updateHomeView(opts?: { resetScroll?: boolean; restoreScroll?: number }
   updateActiveDescendant();
 }
 
+function renderRepromptForm(): string {
+  const bad = Boolean(detailState.repromptError);
+  return `<form class="detail-reprompt" id="rf">
+        <div>
+          <label class="lab" for="rmp">Master password</label>
+          <div class="box ${bad ? 'bad' : ''}">
+            <input id="rmp" type="${detailState.repromptReveal ? 'text' : 'password'}" autocomplete="off" ${bad ? 'aria-invalid="true" aria-describedby="rmpe"' : ''} ${detailState.repromptBusy ? 'disabled' : ''}>
+            <button type="button" class="ib" data-act="toggleRepromptReveal" aria-label="${detailState.repromptReveal ? 'Hide' : 'Show'}" title="${detailState.repromptReveal ? 'Hide' : 'Show'}">${icon(detailState.repromptReveal ? 'eye-off' : 'eye')}</button>
+          </div>
+          ${bad ? `<p class="hint bad" id="rmpe" role="alert">${icon('alert-triangle', 15)}${esc(detailState.repromptError)}</p>` : '<p class="hint">This login asks for it before showing anything secret.</p>'}
+        </div>
+        <div class="btns">
+          <button type="submit" class="btn solid" ${detailState.repromptBusy ? 'disabled' : ''}>${detailState.repromptBusy ? 'Checking…' : 'Continue'}</button>
+          <button type="button" class="btn bare" data-act="cancelReprompt" ${detailState.repromptBusy ? 'disabled' : ''}>Cancel</button>
+        </div>
+      </form>`;
+}
+
+function promptAfter(kind: 'password' | 'totp' | 'field', index = -1): string {
+  const p = detailState.repromptPending;
+  if (!detailState.repromptOpen || !p || p.kind !== kind) return '';
+  return p.kind === 'field' && p.index !== index ? '' : renderRepromptForm();
+}
+
 function renderLoginDetailBody(detail: LoginItemDetail): string {
   const parts: string[] = [];
 
@@ -1275,7 +1305,8 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
       const label = shown ? 'Hide password' : 'Show password';
       const btn = `<button type="button" class="ib" data-act="togglePassword" aria-label="${label}" title="${label}" aria-pressed="${shown}" ${detailState.passwordLoading ? 'disabled' : ''}>${icon(shown ? 'eye-off' : 'eye')}</button>`;
       parts.push(
-        `<div class="f"><div class="b"><div class="k">Password</div><div class="val pw mono ${shown ? '' : 'dots'}" id="detail-pw-val">${pwHtml}</div>${detailState.passwordError ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(detailState.passwordError)}</p>` : ''}</div>${btn}</div>`,
+        `<div class="f"><div class="b"><div class="k">Password</div><div class="val pw mono ${shown ? '' : 'dots'}" id="detail-pw-val">${pwHtml}</div>${shown && /^\s|\s$/.test(detailState.shownPassword!) ? '<p class="hint">Each box is a space.</p>' : ''}${detailState.passwordError ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(detailState.passwordError)}</p>` : ''}</div>${btn}</div>`,
+        promptAfter('password'),
       );
     }
   }
@@ -1283,11 +1314,12 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
   if (detail.hasTotp) {
     if (detailState.totpStatus === 'locked_reprompt') {
       parts.push(
-        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="val mono dots">••• •••</div></div><button type="button" class="ib" data-act="unlockTotp" aria-label="Show 2FA code" title="Show 2FA code">${icon('eye')}</button></div>`,
+        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="val mono dots">••••••</div></div><button type="button" class="ib" data-act="unlockTotp" aria-label="Show 2FA code" title="Show 2FA code">${icon('eye')}</button></div>`,
+        promptAfter('totp'),
       );
     } else if (detailState.totpStatus === 'loading' || detailState.totpStatus === 'idle') {
       parts.push(
-        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="detail-totp-err">Generating code…</div></div></div>`,
+        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="code detail-wait" role="status"><span>Getting the code…</span></div><div class="drain"></div></div></div>`,
       );
     } else if (detailState.totpStatus === 'ok' && detailState.totpCode !== null) {
       const { secondsLeft, ratio } = computeTotpRemaining(
@@ -1308,29 +1340,9 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
     }
   }
 
-  if (detailState.repromptOpen) {
-    const bad = Boolean(detailState.repromptError);
-    parts.push(
-      `<form class="detail-reprompt" id="rf">
-        <div>
-          <label class="lab" for="rmp">Master password</label>
-          <div class="box ${bad ? 'bad' : ''}">
-            <input id="rmp" type="${detailState.repromptReveal ? 'text' : 'password'}" autocomplete="off" ${bad ? 'aria-invalid="true" aria-describedby="rmpe"' : ''} ${detailState.repromptBusy ? 'disabled' : ''}>
-            <button type="button" class="ib" data-act="toggleRepromptReveal" aria-label="${detailState.repromptReveal ? 'Hide' : 'Show'}" title="${detailState.repromptReveal ? 'Hide' : 'Show'}">${icon(detailState.repromptReveal ? 'eye-off' : 'eye')}</button>
-          </div>
-          ${bad ? `<p class="hint bad" id="rmpe" role="alert">${icon('alert-triangle', 15)}${esc(detailState.repromptError)}</p>` : '<p class="hint">Confirm your master password to view this protected item.</p>'}
-        </div>
-        <div class="btns">
-          <button type="submit" class="btn solid" ${detailState.repromptBusy ? 'disabled' : ''}>${detailState.repromptBusy ? 'Checking…' : 'Continue'}</button>
-          <button type="button" class="btn bare" data-act="cancelReprompt" ${detailState.repromptBusy ? 'disabled' : ''}>Cancel</button>
-        </div>
-      </form>`,
-    );
-  }
-
   if (detail.hasPasskey) {
     parts.push(
-      `<div class="detail-passkey">${icon('key', 16)}<span>This login has a passkey. notchkey can’t use passkeys yet.</span></div>`,
+      `<div class="f"><div class="b"><div class="k">Passkey</div><div class="detail-totp-err">Saved here, but notchkey can’t use passkeys yet.</div></div></div>`,
     );
   }
 
@@ -1340,7 +1352,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
     const rows = detail.uris
       .map(
         (u) =>
-          `<div class="detail-uri-row"><span class="detail-uri-text" dir="auto">${esc(u.uri)}</span>${u.missingHttps ? '<span class="detail-http-tag">No HTTPS</span>' : ''}</div>`,
+          `<div class="detail-uri-row"><span class="detail-uri-text" dir="auto">${esc(u.uri)}</span>${u.missingHttps ? '<span class="detail-http-tag">Not secure</span>' : ''}</div>`,
       )
       .join('');
     const omittedNote =
@@ -1380,6 +1392,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
       const valHtml = shown ? renderPasswordHtml(shownVal) : '••••••••••••';
       secondaryParts.push(
         `<div class="f"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="val pw mono ${shown ? '' : 'dots'}">${valHtml}</div>${errMsg ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(errMsg)}</p>` : ''}</div><button type="button" class="ib" data-act="toggleField" data-x="${field.index}" aria-label="${esc(toggleLabel)}" title="${esc(toggleLabel)}" aria-pressed="${shown}" ${detailState.loadingFieldIndex === field.index ? 'disabled' : ''}>${icon(shown ? 'eye-off' : 'eye')}</button></div>`,
+        promptAfter('field', field.index),
       );
     } else if (field.type === 'unknown') {
       secondaryParts.push(
@@ -1403,6 +1416,9 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
     parts.push('<div class="rule"></div>');
   }
   parts.push(...secondaryParts);
+  if (parts.length === 0) {
+    parts.push('<p class="item-note">Nothing else is saved in this login.</p>');
+  }
 
   return parts.join('');
 }
@@ -2008,13 +2024,21 @@ function updateTotpDomInPlace(): void {
   }
 }
 
-function scheduleTotpTimers(itemId: string, visitSeq: number): void {
-  stopTotpTimers();
+function scheduleTotpTimers(itemId: string, visitSeq: number, totpSeq: number): void {
+  if (totpTurnTimer !== null) {
+    clearTimeout(totpTurnTimer);
+    totpTurnTimer = null;
+  }
+  if (totpTickTimer !== null) {
+    clearInterval(totpTickTimer);
+    totpTickTimer = null;
+  }
   const delayMs = Math.max(50, detailState.totpValidUntil - Date.now() + 20);
   totpTurnTimer = setTimeout(() => {
     totpTurnTimer = null;
     if (
       visitSeq !== detailState.visitSeq ||
+      totpSeq !== detailState.totpSeq ||
       ui.view !== 'item' ||
       ui.selectedItemId !== itemId ||
       detailState.itemId !== itemId
@@ -2025,15 +2049,24 @@ function scheduleTotpTimers(itemId: string, visitSeq: number): void {
   }, delayMs);
 
   totpTickTimer = setInterval(() => {
-    if (visitSeq !== detailState.visitSeq || ui.view !== 'item') {
-      stopTotpTimers();
+    if (visitSeq !== detailState.visitSeq || totpSeq !== detailState.totpSeq || ui.view !== 'item') {
+      if (totpTickTimer !== null) {
+        clearInterval(totpTickTimer);
+        totpTickTimer = null;
+      }
       return;
     }
     updateTotpDomInPlace();
   }, 250);
 }
 
-async function loadTotp(itemId: string, visitSeq: number, silentTurn = false): Promise<void> {
+async function loadTotp(
+  itemId: string,
+  visitSeq: number,
+  silentTurn = false,
+  promptIfExpired = false,
+): Promise<void> {
+  const totpSeq = ++detailState.totpSeq;
   if (!silentTurn) {
     detailState.totpStatus = 'loading';
     detailState.totpError = '';
@@ -2045,6 +2078,7 @@ async function loadTotp(itemId: string, visitSeq: number, silentTurn = false): P
   const res = await sendItemRequest<BgTotpResponse>({ type: 'getItemTotp', itemId });
   if (
     visitSeq !== detailState.visitSeq ||
+    totpSeq !== detailState.totpSeq ||
     ui.view !== 'item' ||
     ui.selectedItemId !== itemId ||
     detailState.itemId !== itemId
@@ -2055,7 +2089,7 @@ async function loadTotp(itemId: string, visitSeq: number, silentTurn = false): P
     stopTotpTimers();
     detailState.totpCode = null;
     detailState.totpStatus = 'error';
-    detailState.totpError = 'Couldn’t reach the vault background. Try again.';
+    detailState.totpError = 'notchkey didn’t answer. Try again.';
     renderItemPreservingScroll(null);
     return;
   }
@@ -2069,7 +2103,11 @@ async function loadTotp(itemId: string, visitSeq: number, silentTurn = false): P
     if (res.reason === 'reprompt_required') {
       detailState.repromptGranted = false;
       detailState.totpStatus = 'locked_reprompt';
-      renderItemPreservingScroll(null);
+      if (promptIfExpired) {
+        openRepromptPrompt({ kind: 'totp' }, '[data-act=unlockTotp]');
+      } else {
+        renderItemPreservingScroll(null);
+      }
       return;
     }
     if (res.reason === 'totp_unsupported') {
@@ -2101,23 +2139,25 @@ async function loadTotp(itemId: string, visitSeq: number, silentTurn = false): P
   } else {
     renderItemPreservingScroll(null);
   }
-  scheduleTotpTimers(itemId, visitSeq);
+  scheduleTotpTimers(itemId, visitSeq, totpSeq);
 }
 
 async function loadLoginDetail(
   itemId: string,
   opts?: { preserveScroll?: boolean; focusSelector?: string | null; silent?: boolean },
 ): Promise<void> {
-  const visitSeq = ++detailState.visitSeq;
-  const hadShownSecrets =
-    detailState.shownPassword !== null || detailState.shownFields.size > 0;
   const prevDetail =
     opts?.silent && detailState.itemId === itemId ? detailState.detail : null;
+  const isSilent = Boolean(opts?.silent && prevDetail);
+  const visitSeq = isSilent ? detailState.visitSeq : ++detailState.visitSeq;
+  const reloadSeq = ++detailState.detailReloadSeq;
+  const hadShownSecrets =
+    detailState.shownPassword !== null || detailState.shownFields.size > 0;
 
   hideRevealedSecretsOnly();
   detailState.itemId = itemId;
 
-  if (opts?.silent && prevDetail) {
+  if (isSilent) {
     // Keep the current page, scroll, focus, and any open reprompt prompt until the fresh answer arrives.
     if (hadShownSecrets) {
       renderItemPreservingScroll(null);
@@ -2133,6 +2173,7 @@ async function loadLoginDetail(
     detailState.totpError = '';
     detailState.totpReason = '';
     detailState.repromptOpen = false;
+    detailState.repromptBusy = false;
     detailState.repromptPending = null;
     detailState.repromptError = '';
     if (opts?.preserveScroll) {
@@ -2143,7 +2184,12 @@ async function loadLoginDetail(
   }
 
   const res = await sendItemRequest<BgItemDetailResponse>({ type: 'getItemDetail', itemId });
-  if (visitSeq !== detailState.visitSeq || ui.view !== 'item' || ui.selectedItemId !== itemId) {
+  if (
+    visitSeq !== detailState.visitSeq ||
+    reloadSeq !== detailState.detailReloadSeq ||
+    ui.view !== 'item' ||
+    ui.selectedItemId !== itemId
+  ) {
     return;
   }
   if (!res) {
@@ -2152,11 +2198,12 @@ async function loadLoginDetail(
     detailState.detail = null;
     detailState.repromptGranted = false;
     detailState.repromptOpen = false;
+    detailState.repromptBusy = false;
     detailState.repromptPending = null;
     detailState.repromptError = '';
     detailState.status = 'error';
     detailState.errorKind = 'failed';
-    detailState.errorMsg = 'Couldn’t reach the vault background. Try again.';
+    detailState.errorMsg = 'notchkey didn’t answer. Try again.';
     renderItemPreservingScroll(null);
     return;
   }
@@ -2170,6 +2217,7 @@ async function loadLoginDetail(
     detailState.detail = null;
     detailState.repromptGranted = false;
     detailState.repromptOpen = false;
+    detailState.repromptBusy = false;
     detailState.repromptPending = null;
     detailState.repromptError = '';
     detailState.status = 'error';
@@ -2192,6 +2240,7 @@ async function loadLoginDetail(
   detailState.repromptGranted = res.repromptGranted;
   if (!unchanged) {
     detailState.repromptOpen = false;
+    detailState.repromptBusy = false;
     detailState.repromptPending = null;
     detailState.repromptError = '';
   }
@@ -2200,7 +2249,7 @@ async function loadLoginDetail(
       stopTotpTimers();
       detailState.totpCode = null;
       detailState.totpStatus = 'locked_reprompt';
-    } else if (!unchanged || detailState.totpStatus !== 'ok') {
+    } else if (!isSilent || detailState.totpStatus !== 'ok') {
       detailState.totpStatus = 'loading';
     }
   } else {
@@ -2210,9 +2259,8 @@ async function loadLoginDetail(
   }
   renderItemPreservingScroll(null);
   if (res.detail.hasTotp && (!res.detail.reprompt || res.repromptGranted)) {
-    if (!unchanged || detailState.totpStatus !== 'ok') {
-      void loadTotp(itemId, visitSeq, Boolean(opts?.silent && detailState.totpCode !== null));
-    }
+    // Always refresh TOTP after reload (quietly on silent sync) so timers stay live and a changed 2FA key updates immediately.
+    void loadTotp(itemId, visitSeq, Boolean(isSilent && detailState.totpCode !== null));
   }
 }
 
@@ -2227,6 +2275,7 @@ function openRepromptPrompt(
   detailState.repromptPending = pending;
   detailState.repromptReturnFocus = returnFocus;
   renderItemPreservingScroll('#rmp');
+  document.getElementById('rf')?.scrollIntoView({ block: 'nearest' });
 }
 
 function closeRepromptPrompt(): void {
@@ -2260,6 +2309,7 @@ async function togglePasswordReveal(): Promise<void> {
   }
 
   const visitSeq = detailState.visitSeq;
+  const secretSeq = detailState.secretSeq;
   detailState.passwordLoading = true;
   detailState.passwordError = '';
   renderItemPreservingScroll('[data-act=togglePassword]');
@@ -2269,12 +2319,17 @@ async function togglePasswordReveal(): Promise<void> {
     itemId,
     target: { kind: 'password' },
   });
-  if (visitSeq !== detailState.visitSeq || ui.view !== 'item' || detailState.itemId !== itemId) {
+  if (
+    visitSeq !== detailState.visitSeq ||
+    secretSeq !== detailState.secretSeq ||
+    ui.view !== 'item' ||
+    detailState.itemId !== itemId
+  ) {
     return;
   }
   detailState.passwordLoading = false;
   if (!res) {
-    detailState.passwordError = 'Couldn’t reach the vault background. Try again.';
+    detailState.passwordError = 'notchkey didn’t answer. Try again.';
     renderItemPreservingScroll('[data-act=togglePassword]');
     return;
   }
@@ -2328,6 +2383,7 @@ async function toggleFieldReveal(index: number): Promise<void> {
   }
 
   const visitSeq = detailState.visitSeq;
+  const secretSeq = detailState.secretSeq;
   detailState.loadingFieldIndex = index;
   detailState.fieldErrors.delete(index);
   renderItemPreservingScroll(focusSel);
@@ -2337,12 +2393,17 @@ async function toggleFieldReveal(index: number): Promise<void> {
     itemId,
     target: { kind: 'field', index },
   });
-  if (visitSeq !== detailState.visitSeq || ui.view !== 'item' || detailState.itemId !== itemId) {
+  if (
+    visitSeq !== detailState.visitSeq ||
+    secretSeq !== detailState.secretSeq ||
+    ui.view !== 'item' ||
+    detailState.itemId !== itemId
+  ) {
     return;
   }
   detailState.loadingFieldIndex = null;
   if (!res) {
-    detailState.fieldErrors.set(index, 'Couldn’t reach the vault background. Try again.');
+    detailState.fieldErrors.set(index, 'notchkey didn’t answer. Try again.');
     renderItemPreservingScroll(focusSel);
     return;
   }
@@ -2399,13 +2460,19 @@ async function handleRepromptSubmit(): Promise<void> {
     itemId,
     masterPassword,
   });
-  if (visitSeq !== detailState.visitSeq || ui.view !== 'item' || detailState.itemId !== itemId) {
+  if (
+    visitSeq !== detailState.visitSeq ||
+    ui.view !== 'item' ||
+    detailState.itemId !== itemId ||
+    !detailState.repromptOpen
+  ) {
+    detailState.repromptBusy = false;
     return;
   }
   detailState.repromptBusy = false;
 
   if (!res) {
-    detailState.repromptError = 'Couldn’t reach the vault background. Try again.';
+    detailState.repromptError = 'notchkey didn’t answer. Try again.';
     renderItemPreservingScroll('#rmp');
     return;
   }
@@ -2426,8 +2493,10 @@ async function handleRepromptSubmit(): Promise<void> {
   detailState.repromptPending = null;
   if (pending?.kind === 'password') {
     void togglePasswordReveal();
+    if (detailState.detail?.hasTotp) void loadTotp(itemId, visitSeq, false);
   } else if (pending?.kind === 'field') {
     void toggleFieldReveal(pending.index);
+    if (detailState.detail?.hasTotp) void loadTotp(itemId, visitSeq, false);
   } else if (pending?.kind === 'totp') {
     renderItemPreservingScroll('[data-act=back]');
     void loadTotp(itemId, visitSeq, false);
@@ -2866,6 +2935,10 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'unlockTotp') {
+    if (detailState.repromptGranted && detailState.itemId) {
+      void loadTotp(detailState.itemId, detailState.visitSeq, false, true);
+      return;
+    }
     openRepromptPrompt({ kind: 'totp' }, '[data-act=unlockTotp]');
     return;
   }

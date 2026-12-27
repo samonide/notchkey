@@ -157,7 +157,7 @@ export function parseTotpInput(raw: string): ParseTotpResult {
     }
     const keyBytes = decodeBase32(secretRaw);
     if (!keyBytes) {
-      return { ok: false, reason: 'The key isn’t valid Base32.' };
+      return { ok: false, reason: 'The key looks incomplete or has characters that don’t belong in it.' };
     }
 
     const algorithm = parseAlgorithm(getParam('algorithm'));
@@ -191,7 +191,7 @@ export function parseTotpInput(raw: string): ParseTotpResult {
   // Plain Base32 secret
   const keyBytes = decodeBase32(trimmed);
   if (!keyBytes) {
-    return { ok: false, reason: 'The key isn’t valid Base32.' };
+    return { ok: false, reason: 'The key looks incomplete or has characters that don’t belong in it.' };
   }
   return {
     ok: true,

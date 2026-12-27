@@ -13,8 +13,8 @@ export function formatTotpCode(code: string): string {
 /**
  * Renders a revealed password in mono HTML:
  * - Digits: bold + --digit colour (<b class="d">)
- * - Symbols: distinct underline + --symbol colour (<span class="s">)
- * - Letters: regular weight + default ink
+ * - Symbols: semibold + --symbol colour (<span class="s">)
+ * - Letters of any alphabet: regular weight + default ink
  * - Leading and trailing whitespace: visibly framed (<span class="pw-sp">)
  * Everything is HTML-escaped.
  */
@@ -37,7 +37,7 @@ export function renderPasswordHtml(pw: string): string {
       out += `<span class="pw-sp">${esc(ch)}</span>`;
     } else if (/^[0-9]$/.test(ch)) {
       out += `<b class="d">${ch}</b>`;
-    } else if (/^[A-Za-z]$/.test(ch) || /\s/.test(ch)) {
+    } else if (/^[\p{L}\p{M}]$/u.test(ch) || /\s/.test(ch)) {
       out += esc(ch);
     } else {
       out += `<span class="s">${esc(ch)}</span>`;

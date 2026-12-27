@@ -379,9 +379,8 @@ function isMissingHttps(uri: string): boolean {
   const trimmed = uri.trim();
   if (!trimmed) return false;
   if (/^http:\/\//i.test(trimmed)) return true;
-  if (/^https:\/\//i.test(trimmed)) return false;
-  // Bare host/address without scheme lacks https://; custom app schemes (e.g. androidapp://) are not web HTTP.
-  return !/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  // An address saved without http:// or https:// says nothing about the connection, so it gets no warning.
+  return false;
 }
 
 function linkedFieldLabel(linkedId: unknown): string {

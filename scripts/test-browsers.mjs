@@ -926,10 +926,15 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
   }
 
   async function openPopup() {
+    if (popupContext) {
+      try {
+        await bidi.send('browsingContext.reload', { context: popupContext, wait: 'complete' });
+      } catch {
+        popupContext = null;
+      }
+    }
     if (!popupContext) {
       popupContext = await findPopupContext();
-    } else {
-      await bidi.send('browsingContext.reload', { context: popupContext, wait: 'complete' });
     }
     return pageIn(popupContext);
   }

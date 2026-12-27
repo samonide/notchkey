@@ -1249,6 +1249,9 @@ async function init(): Promise<void> {
       if (!res?.ok || ui.busy) return;
       const prevScreen = ui.state?.screen;
       if (res.state.screen !== prevScreen) {
+        ui.error = '';
+        ui.errorField = '';
+        ui.saveError = '';
         applySnapshot(res.state);
         render();
       } else if (ui.view === 'unlocked') {

@@ -6,6 +6,10 @@ import { isAllowedSender } from './security.js';
 const controller = createBackgroundController(ext);
 void controller.ensureTrustedSessionAccess();
 
+ext.runtime.onStartup?.addListener(() => {
+  void controller.clearReloadMark();
+});
+
 ext.alarms.onAlarm.addListener((alarm) => {
   void controller.handleAlarm(alarm.name);
 });

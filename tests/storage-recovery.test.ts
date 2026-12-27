@@ -2447,6 +2447,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
             if ('lockReason' in items) events.push(`lockReason:${(items.lockReason as { kind?: string })?.kind}`);
             if ('signingOut' in items) events.push('signingOut');
             if ('reloadAttempted' in items) {
+              assert.deepEqual(Object.keys(items), ['reloadAttempted'], 'reload mark must not include vault data');
               events.push('reloadMark');
               if (opts.blockReloadMark?.()) throw new Error('disk full');
             }
@@ -2503,7 +2504,6 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         });
         const origWhen = h.alarms.get('notchkey-autolock');
         assert.ok(typeof origWhen === 'number' && origWhen > Date.now() + 3 * 3600_000);
-        const origGen = h.mock.localData.get(LOCAL_STORAGE_GEN);
         const origAcct = h.mock.localData.get(LOCAL_ACCOUNT);
 
         h.events.length = 0;
@@ -2516,7 +2516,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         const reasonIdx = h.events.indexOf('lockReason:manual');
         const reloadIdx = h.events.indexOf('reload');
         assert.ok(reasonIdx >= 0 && reloadIdx > reasonIdx, `lockReason must be saved before reload: ${h.events.join(',')}`);
-        assert.equal(h.mock.localData.get(LOCAL_STORAGE_GEN), origGen, 'reload mark must not bump storageGen');
+        assert.equal(h.events.includes('reloadMark'), true, 'reload mark must be written separately before reload');
         assert.deepEqual(h.mock.localData.get(LOCAL_ACCOUNT), origAcct, 'reload mark must not touch account');
 
         // Reload didn't help (key still present) -> second attempt after restart must NOT reload again.
@@ -2640,7 +2640,11 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         assert.equal(conn.ok, true);
         await c2.handleAlarm('notchkey-autolock');
         const st = await c2.handleMessage({ type: 'getState' });
-        assert.equal(st.state?.screen, 'unlocked', `${act}: new account must never be touched by old failure`);
+        assert.ok(
+          st.state?.screen === 'unlocked' || st.state?.screen === 'syncing',
+          `${act}: new account must never be touched by old failure, got ${st.state?.screen}`,
+        );
+        assert.equal(h.mock.sessionData.has('userKeyB64'), true);
         assert.equal(h.mock.localData.has(LOCAL_ACCOUNT), true);
       });
     }

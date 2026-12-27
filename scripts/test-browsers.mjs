@@ -645,7 +645,14 @@ export class CDP {
   }
 }
 
-async function launchChrome(extDir, userDataDir) {
+async function launchChrome(extDir, userDataDir, opts = {}) {
+  if (opts.devMode) {
+    fs.mkdirSync(path.join(userDataDir, 'Default'), { recursive: true });
+    fs.writeFileSync(
+      path.join(userDataDir, 'Default', 'Preferences'),
+      JSON.stringify({ extensions: { ui: { developer_mode: true } } }),
+    );
+  }
   const proc = spawn(
     CHROME_BIN,
     [
@@ -2836,6 +2843,70 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
     await inst2.stop().catch(() => {});
     fs.rmSync(brokenCopy, { recursive: true, force: true });
     fs.rmSync(profile2, { recursive: true, force: true });
+  }
+
+  // 4. Real runtime.reload() clears a stuck session key in both Chrome (dev mode on) and Firefox.
+  const reloadCopy = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-reload-${browserName}-`));
+  fs.cpSync(extCopy, reloadCopy, { recursive: true });
+  const bgPath = path.join(reloadCopy, 'background.js');
+  const bgShim = `(() => {
+    const a = globalThis.browser ?? globalThis.chrome;
+    const origClear = a.storage.session.clear.bind(a.storage.session);
+    const origRemove = a.storage.session.remove.bind(a.storage.session);
+    const origSet = a.storage.session.set.bind(a.storage.session);
+    const shouldFail = async () => Boolean((await a.storage.local.get('__testFailClear')).__testFailClear);
+    a.storage.session.clear = async () => { if (await shouldFail()) throw new Error('clear stuck'); return origClear(); };
+    a.storage.session.remove = async (k) => { if (await shouldFail()) throw new Error('remove stuck'); return origRemove(k); };
+    a.storage.session.set = async (v) => {
+      if (v && ('userKeyB64' in v || 'userKeyVersion' in v || 'accessToken' in v) && (await shouldFail())) {
+        throw new Error('set stuck');
+      }
+      return origSet(v);
+    };
+  })();\n`;
+  fs.writeFileSync(bgPath, bgShim + fs.readFileSync(bgPath, 'utf8'));
+  const profile3 = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-sc3-${browserName}-`));
+  const inst3 =
+    browserName === 'chrome'
+      ? await launchFn(reloadCopy, profile3, { devMode: true })
+      : await launchFn(reloadCopy, profile3);
+  try {
+    const p3 = await inst3.openPopup();
+    await waitForSelector(p3.evalJs, '#sf');
+    await p3.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'v1argon@example.test';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(p3.evalJs, '#list');
+    await p3.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.set({ __testFailClear: true })`);
+    await p3.evalJs(`document.querySelector('[data-act="lock"]')?.click()`).catch(() => {});
+    await sleep(1800);
+    let pAfter = null;
+    for (let i = 0; i < 15 && !pAfter; i++) {
+      try {
+        pAfter = await inst3.openPopup();
+      } catch {
+        await sleep(300);
+      }
+    }
+    assert(pAfter, `${browserName}: could not reopen popup after runtime.reload()`);
+    await waitForSelector(pAfter.evalJs, '#uf');
+    const bodyText = await pAfter.evalJs(`document.body.innerText`);
+    assert(
+      bodyText.includes('You locked the vault at'),
+      `${browserName}: expected manual lock reason after reload, got: ${bodyText}`,
+    );
+    const sessionAfter = await pAfter.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.session.get(['userKeyB64', 'userKeyVersion'])`);
+    assert(!sessionAfter?.userKeyB64 && !sessionAfter?.userKeyVersion, `${browserName}: session key must be gone after runtime.reload()`);
+    const markAfter = await pAfter.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('reloadAttempted')`);
+    assert(markAfter?.reloadAttempted === true, `${browserName}: reloadAttempted mark must survive reload`);
+    console.log(`  [ok] ${browserName}: stuck session clear triggers runtime.reload(), clears key, keeps manual reason`);
+  } finally {
+    await inst3.stop().catch(() => {});
+    fs.rmSync(reloadCopy, { recursive: true, force: true });
+    fs.rmSync(profile3, { recursive: true, force: true });
   }
 }
 

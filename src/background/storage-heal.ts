@@ -152,19 +152,27 @@ async function readText(
   name: string,
   dataTimeoutMs: number,
   onTimeout: () => void,
-): Promise<{ ok: true; text: string | null } | { ok: false }> {
+): Promise<{ ok: true; text: string | null } | { ok: false; exists: boolean }> {
+  let fh: FileSystemFileHandle;
   try {
-    const fh = await withOpfsTimeout(root.getFileHandle(name), OPFS_SHORT_TIMEOUT_MS, `getFileHandle:${name}`);
+    fh = await withOpfsTimeout(root.getFileHandle(name), OPFS_SHORT_TIMEOUT_MS, `getFileHandle:${name}`);
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      onTimeout();
+      return { ok: false, exists: false };
+    }
+    if (isNotFoundError(err)) return { ok: true, text: null };
+    return { ok: false, exists: false };
+  }
+  try {
     const f = await withOpfsTimeout(fh.getFile(), dataTimeoutMs, `getFile:${name}`);
     const text = await withOpfsTimeout(f.text(), dataTimeoutMs, `readText:${name}`);
     return { ok: true, text };
   } catch (err) {
     if (err instanceof OpfsTimeoutError) {
       onTimeout();
-      return { ok: false };
     }
-    if (isNotFoundError(err)) return { ok: true, text: null };
-    return { ok: false };
+    return { ok: false, exists: true };
   }
 }
 
@@ -202,28 +210,33 @@ async function writeTextBounded(
       onLateArtifact?.();
     },
   );
+  const notifyTimeout = () => onTimeout?.();
   const w = (await withOpfsTimeout(
     fh.createWritable(),
     OPFS_SHORT_TIMEOUT_MS,
     `createWritable:${name}`,
     (lateW) => {
-      void (lateW as AbortableWritable).abort?.().catch(() => {});
-      onLateArtifact?.();
+      void abortWritableBounded(lateW as AbortableWritable, name, notifyTimeout).then((ok) => {
+        if (ok) onLateArtifact?.();
+      });
     },
   )) as AbortableWritable;
+  let abortPromise: Promise<boolean> | null = null;
+  const abortOnce = () => (abortPromise ??= abortWritableBounded(w, name, notifyTimeout));
+  const dropLateAfterAbort = () => {
+    void abortOnce().then((ok) => {
+      if (ok) onLateArtifact?.();
+    });
+  };
   try {
-    await withOpfsTimeout(w.write(text), dataTimeoutMs, `write:${name}`, () => {
-      onLateArtifact?.();
-    });
-    await withOpfsTimeout(w.close(), dataTimeoutMs, `close:${name}`, () => {
-      onLateArtifact?.();
-    });
+    await withOpfsTimeout(w.write(text), dataTimeoutMs, `write:${name}`, dropLateAfterAbort);
+    await withOpfsTimeout(w.close(), dataTimeoutMs, `close:${name}`, dropLateAfterAbort);
   } catch (err) {
     if (err instanceof OpfsTimeoutError) {
-      void w.abort?.().catch(() => {});
-      onTimeout?.();
+      void abortOnce();
+      notifyTimeout();
     } else {
-      await abortWritableBounded(w, name, () => onTimeout?.());
+      await abortOnce();
     }
     throw err;
   }
@@ -362,6 +375,8 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     const localEpoch = typeof localMeta[LOCAL_EPOCH] === 'number' ? localMeta[LOCAL_EPOCH] : 0;
     const localAcct = localMeta[LOCAL_ACCOUNT];
     const completeAccount = hasCompleteAccount(localAcct);
+    const emptyStorage = !completeAccount && !localAcct;
+    const canProceedWithoutOpfs = completeAccount || emptyStorage;
     const localDeviceId = completeAccount ? localAcct.deviceId : null;
     const signingOut = opts?.signingOut === true || localMeta[LOCAL_SIGNING_OUT] === true;
 
@@ -375,25 +390,35 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     }
 
     if (opfsDisabledThisSession) {
-      return completeAccount ? 'ok' : 'error';
+      return canProceedWithoutOpfs ? 'ok' : 'error';
     }
 
     let root: FileSystemDirectoryHandle;
     try {
       root = await getRoot();
     } catch {
-      return completeAccount ? 'ok' : 'error';
+      if (emptyStorage && !opfsDisabledThisSession) {
+        try {
+          root = await getRoot();
+        } catch {
+          return 'ok';
+        }
+      } else {
+        return canProceedWithoutOpfs ? 'ok' : 'error';
+      }
     }
 
     // Never restore a leftover staging file; storage.local was not cleared before move().
     await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
     if (opfsDisabledThisSession) {
-      return completeAccount ? 'ok' : 'error';
+      return canProceedWithoutOpfs ? 'ok' : 'error';
     }
 
     const read = await readText(root, OPFS_BACKUP_FILE, OPFS_BACKUP_TIMEOUT_MS, tripTimeout);
     if (!read.ok) {
-      return completeAccount ? 'ok' : 'error';
+      // Only block empty storage if a backup file is confirmed present but unreadable.
+      if (read.exists) return completeAccount ? 'ok' : 'error';
+      return canProceedWithoutOpfs ? 'ok' : 'error';
     }
     if (read.text === null) {
       backupChecked = true;
@@ -413,14 +438,12 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       return 'error';
     }
 
-    // Ignore and delete any backup older than what is already stored (or from another account at >= gen).
+    // Ignore and delete any backup older than what is already stored, or from a different account
+    // while storage already holds a complete account.
     const isOlder =
+      localEpoch > env.epoch ||
       localGen > env.gen ||
-      (localGen === env.gen && localEpoch > env.epoch) ||
-      (localDeviceId !== null &&
-        env.deviceId !== null &&
-        localDeviceId !== env.deviceId &&
-        localGen >= env.gen);
+      (localDeviceId !== null && localDeviceId !== env.deviceId);
     if (isOlder) {
       const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
         onTimeout: tripTimeout,
@@ -558,51 +581,50 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
         'getFileHandle:tmp',
         dropLateTmp,
       )) as MoveableHandle;
+      if (typeof tmp.move !== 'function') {
+        tripWriteCooldown();
+        await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
+        return false;
+      }
       const w = (await withOpfsTimeout(
         tmp.createWritable(),
         OPFS_SHORT_TIMEOUT_MS,
         'createWritable:tmp',
         (lateW) => {
-          void (lateW as AbortableWritable).abort?.().catch(() => {});
-          dropLateTmp();
+          void abortWritableBounded(lateW as AbortableWritable, 'tmp', tripTimeout).then((ok) => {
+            if (ok) dropLateTmp();
+          });
         },
       )) as AbortableWritable;
+      let abortPromise: Promise<boolean> | null = null;
+      const abortOnce = () => (abortPromise ??= abortWritableBounded(w, 'tmp', tripTimeout));
+      const dropLateTmpAfterAbort = () => {
+        void abortOnce().then((ok) => {
+          if (ok) dropLateTmp();
+        });
+      };
       try {
-        await withOpfsTimeout(w.write(serialized), OPFS_BACKUP_TIMEOUT_MS, 'write:tmp', dropLateTmp);
-        await withOpfsTimeout(w.close(), OPFS_BACKUP_TIMEOUT_MS, 'close:tmp', dropLateTmp);
+        await withOpfsTimeout(w.write(serialized), OPFS_BACKUP_TIMEOUT_MS, 'write:tmp', dropLateTmpAfterAbort);
+        await withOpfsTimeout(w.close(), OPFS_BACKUP_TIMEOUT_MS, 'close:tmp', dropLateTmpAfterAbort);
       } catch (err) {
         if (err instanceof OpfsTimeoutError) {
-          void w.abort?.().catch(() => {});
+          void abortOnce();
           throw err;
         }
         // Abort the writable stream BEFORE removing nk-backup.tmp; deleting an open OPFS
         // writable stream on a 0-byte disk can deadlock Chrome's service worker.
-        const abortedCleanly = await abortWritableBounded(w, 'tmp', tripTimeout);
+        const abortedCleanly = await abortOnce();
         if (!abortedCleanly) {
           throw new OpfsTimeoutError('abort:tmp', OPFS_SHORT_TIMEOUT_MS);
         }
         throw err;
       }
-      if (typeof tmp.move === 'function') {
-        await withOpfsTimeout(
-          tmp.move(OPFS_BACKUP_FILE),
-          OPFS_SHORT_TIMEOUT_MS,
-          'move:backup',
-          dropLateBackup,
-        );
-      } else {
-        await writeTextBounded(
-          root,
-          OPFS_BACKUP_FILE,
-          serialized,
-          OPFS_BACKUP_TIMEOUT_MS,
-          dropLateBackup,
-          tripTimeout,
-        );
-        if (!(await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout }))) {
-          return false;
-        }
-      }
+      await withOpfsTimeout(
+        tmp.move(OPFS_BACKUP_FILE),
+        OPFS_SHORT_TIMEOUT_MS,
+        'move:backup',
+        dropLateBackup,
+      );
     } catch (err) {
       aborted = true;
       if (err instanceof OpfsTimeoutError) {

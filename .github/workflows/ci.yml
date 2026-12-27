@@ -89,11 +89,19 @@ jobs:
         env:
           SMALL_DISK: /mnt/small
         run: node scripts/test-browsers.mjs --browser chrome --screenshots screenshots
+      - name: Run Chrome Stage A and Step 2c popup home/search tests and screenshots
+        run: node scripts/test-popup-2c.mjs --browser chrome --screenshots screenshots-2c
       - name: Upload screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: step1-screenshots
           path: screenshots/
+          retention-days: 7
+      - name: Upload Step 2c screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: popup-2c-screenshots
+          path: screenshots-2c/
           retention-days: 7
 
   browser-firefox:
@@ -123,6 +131,8 @@ jobs:
         env:
           SMALL_DISK: /mnt/small
         run: node scripts/test-browsers.mjs --browser firefox
+      - name: Run Firefox Stage A and Step 2c popup home/search tests
+        run: node scripts/test-popup-2c.mjs --browser firefox
 
   vaultwarden-e2e:
     runs-on: ubuntu-24.04

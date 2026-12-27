@@ -2114,4 +2114,189 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       });
     }
   });
+
+  it('clearSessionRaw keeps/reschedules auto-lock alarm on failure, clears it on success, and suppresses locked notifications', async () => {
+    const fx = await makeFixture();
+    let blockSession = false;
+    let alarmCleared = 0;
+    const alarmCreates: Array<{ name: string; when?: number }> = [];
+    let stateChangedMsgs = 0;
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onSessionClear: () => { if (blockSession) throw new Error('clear boom'); },
+        onSessionRemove: () => { if (blockSession) throw new Error('remove boom'); },
+        onSessionSet: (items) => {
+          if (blockSession && ('userKeyB64' in items || 'userKeyVersion' in items)) {
+            throw new Error('set boom');
+          }
+        },
+      },
+    });
+    mock.api.alarms.clear = async () => { alarmCleared++; return true; };
+    mock.api.alarms.create = (name, info) => {
+      alarmCreates.push({ name, when: info.when });
+    };
+    mock.api.runtime.sendMessage = async (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+        stateChangedMsgs++;
+      }
+      return undefined as never;
+    };
+
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+
+      // 1. Failure on lock: alarm must NOT be cleared; must reschedule ~60s later.
+      blockSession = true;
+      alarmCleared = 0;
+      alarmCreates.length = 0;
+      const before = Date.now();
+      const failedLock = await ctrl.handleMessage({ type: 'lock' });
+      assert.equal(failedLock.ok, false);
+      assert.equal(alarmCleared, 0, 'alarm must not be cleared when session key stays');
+      assert.ok(alarmCreates.length >= 1, 'alarm must be rescheduled when session key stays');
+      const delay = (alarmCreates[alarmCreates.length - 1]!.when ?? 0) - before;
+      assert.ok(delay >= 45_000 && delay <= 90_000, `expected ~60s retry alarm, got ${delay} ms`);
+
+      // 2. Auto-lock alarm when session cannot be cleared: must NOT notifyStateChanged().
+      mock.sessionData.set('lockAt', Date.now() - 1000);
+      stateChangedMsgs = 0;
+      alarmCleared = 0;
+      alarmCreates.length = 0;
+      await ctrl.handleAlarm('notchkey-autolock');
+      assert.equal(stateChangedMsgs, 0, 'failed auto-lock must not send stateChanged');
+      assert.equal(alarmCleared, 0, 'failed auto-lock must keep alarm scheduled');
+      assert.ok(alarmCreates.length >= 1, 'failed auto-lock must reschedule retry alarm');
+
+      // 3. Recovery: next lock succeeds and clears the alarm.
+      blockSession = false;
+      alarmCleared = 0;
+      const okLock = await ctrl.handleMessage({ type: 'lock' });
+      assert.equal(okLock.ok, true);
+      assert.ok(alarmCleared >= 1, 'successful lock must clear auto-lock alarm');
+    });
+
+    // 4. Late disabled and session_ended from deferredRefresh must NOT send stateChanged when clear fails.
+    for (const errMode of ['disabled', 'ended'] as const) {
+      let offline = false;
+      let serverReply: 'disabled' | 'ended' | null = null;
+      let releaseRefresh!: () => void;
+      let refreshStarted!: () => void;
+      const refreshGate = new Promise<void>((r) => { releaseRefresh = r; });
+      const refreshHit = new Promise<void>((r) => { refreshStarted = r; });
+      const base = makeFetch(fx, () => offline);
+      const slowFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/identity/connect/token') && serverReply) {
+          refreshStarted();
+          await refreshGate;
+          if (serverReply === 'disabled') {
+            return new Response(JSON.stringify({ message: 'This user has been disabled' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return base(input, init);
+      };
+
+      let block = false;
+      let changedCount = 0;
+      const m = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { if (block) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (block) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (block && ('userKeyB64' in items || 'userKeyVersion' in items)) throw new Error('set boom');
+          },
+        },
+      });
+      m.api.runtime.sendMessage = async (msg: unknown) => {
+        if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+          changedCount++;
+        }
+        return undefined as never;
+      };
+
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(m.api, slowFetch, { fastCheckMs: 30 });
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        await ctrl.handleMessage({ type: 'lock' });
+
+        serverReply = errMode;
+        const unlocked = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+        assert.equal(unlocked.ok, true);
+        await refreshHit;
+        block = true;
+        changedCount = 0;
+        releaseRefresh();
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(changedCount, 0, `late ${errMode} with stuck session key must not send stateChanged`);
+      });
+      void offline;
+    }
+
+    // 5. sync hitting SessionEndedError with stuck session key must NOT return errorCode: session_ended.
+    {
+      let block = false;
+      let endedSync = false;
+      const base = makeFetch(fx);
+      const syncFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (endedSync && url.endsWith('/api/sync')) {
+          return new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } });
+        }
+        if (endedSync && url.endsWith('/identity/connect/token')) {
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return base(input, init);
+      };
+      const m = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { if (block) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (block) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (block && ('userKeyB64' in items || 'userKeyVersion' in items)) throw new Error('set boom');
+          },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(m.api, syncFetch);
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        endedSync = true;
+        block = true;
+        const sr = await ctrl.handleMessage({ type: 'sync' });
+        assert.notEqual(sr.ok ? '' : sr.errorCode, 'session_ended', 'sync must not report session_ended lock when key stays');
+      });
+    }
+  });
 });

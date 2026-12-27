@@ -2717,6 +2717,127 @@ async function runRecoveryScreenSuite(browserName, launchFn, extCopy) {
   }
 }
 
+async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock) {
+  const MSG = 'Could not lock the open session. Close the browser to clear it.';
+  const inst = await launchFn(extCopy);
+  try {
+    const popup = await inst.openPopup();
+    const click = (act) => popup.evalJs(`document.querySelector('[data-act="${act}"]')?.click()`);
+    const shot = async (name) => {
+      if (browserName !== 'chrome') return;
+      for (const theme of ['light', 'dark']) {
+        await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+        await sleep(60);
+        await popup.screenshot(`${name}-${theme}`);
+      }
+      await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
+    };
+    const injectFailOnce = (type) =>
+      popup.evalJs(`(() => {
+        const api = globalThis.browser || globalThis.chrome;
+        if (!window.__origSend) window.__origSend = api.runtime.sendMessage.bind(api.runtime);
+        let armed = true;
+        api.runtime.sendMessage = (msg, ...rest) => {
+          if (armed && msg && msg.type === ${JSON.stringify(type)}) {
+            armed = false;
+            return Promise.resolve({ ok: false, error: ${JSON.stringify(MSG)} });
+          }
+          return window.__origSend(msg, ...rest);
+        };
+      })()`);
+
+    await waitForSelector(popup.evalJs, '#sf');
+    await popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'v2user@example.test';
+      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#list');
+
+    // 1. Failed lock shows alert on unlocked screen, keeps lock clickable, and clears on retry.
+    await injectFailOnce('lock');
+    await click('lock');
+    await waitForSelector(popup.evalJs, '.note[role="alert"]');
+    const lockErr = await popup.evalJs(`document.querySelector('.note[role="alert"]')?.innerText || ''`);
+    assert(lockErr.includes(MSG), `${browserName}: missing lock failure message: ${lockErr}`);
+    assert(
+      await popup.evalJs(`Boolean(document.querySelector('#list'))`),
+      `${browserName}: must stay on unlocked screen after failed lock`,
+    );
+    await shot('27-lock-failed');
+    await click('lock');
+    await waitForSelector(popup.evalJs, '#uf');
+    assert(
+      !(await popup.evalJs(`document.body.innerText`)).includes(MSG),
+      `${browserName}: lock error must clear after successful retry`,
+    );
+
+    // 2. Failed signOut from Settings shows alert, keeps Sign out clickable, and clears on retry.
+    await popup.evalJs(`
+      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('uf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#list');
+    await click('settings');
+    await waitForSelector(popup.evalJs, '[data-act="signOut"]');
+    await injectFailOnce('signOut');
+    await click('signOut');
+    await waitForSelector(popup.evalJs, '.note[role="alert"]');
+    const soErr = await popup.evalJs(`document.querySelector('.note[role="alert"]')?.innerText || ''`);
+    assert(soErr.includes(MSG), `${browserName}: missing signOut failure message: ${soErr}`);
+    await click('signOut');
+    await waitForSelector(popup.evalJs, '#sf');
+    assert(
+      !(await popup.evalJs(`document.body.innerText`)).includes(MSG),
+      `${browserName}: signOut error must clear after successful retry`,
+    );
+    console.log(`  [ok] ${browserName}: failed lock & signOut show alert and clear on second click`);
+  } finally {
+    await inst.stop().catch(() => {});
+  }
+
+  // 3. Failed resetLocal on unreadable screen shows alert with exact message.
+  const brokenCopy = makeHeadlessExtCopy(browserName === 'chrome' ? DIST_CHROME : DIST_FIREFOX, `${browserName}-rf`);
+  const bgPath = path.join(brokenCopy, 'background.js');
+  fs.writeFileSync(
+    bgPath,
+    `let failReset = true;
+const api = globalThis.browser || globalThis.chrome;
+api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg && msg.type === 'resetLocal') {
+    if (failReset) {
+      failReset = false;
+      sendResponse({ ok: false, error: ${JSON.stringify(MSG)} });
+      return true;
+    }
+    sendResponse({ ok: true, state: { screen: 'setup', serverUrl: null, serverHost: null, email: null, stayDuration: '12h', lockAt: null, lockReason: null, syncedAt: null, offline: false, syncing: false, theme: null, items: [] } });
+    return true;
+  }
+  sendResponse(undefined);
+  return true;
+});
+`,
+  );
+  const inst2 = await launchFn(brokenCopy);
+  try {
+    const p2 = await inst2.openPopup();
+    await waitForSelector(p2.evalJs, '[data-act="retryInit"]');
+    await p2.evalJs(`document.querySelector('[data-act="retryInit"]').click()`);
+    await waitForSelector(p2.evalJs, '[data-act="armReset"]');
+    await p2.evalJs(`document.querySelector('[data-act="armReset"]').click()`);
+    await waitForSelector(p2.evalJs, '[data-act="confirmReset"]');
+    await p2.evalJs(`document.querySelector('[data-act="confirmReset"]').click()`);
+    await waitForSelector(p2.evalJs, '.fine[role="alert"]');
+    const rErr = await p2.evalJs(`document.querySelector('.fine[role="alert"]')?.innerText || ''`);
+    assert(rErr.includes(MSG), `${browserName}: missing reset failure message: ${rErr}`);
+    console.log(`  [ok] ${browserName}: failed resetLocal shows exact alert`);
+  } finally {
+    await inst2.stop().catch(() => {});
+    fs.rmSync(brokenCopy, { recursive: true, force: true });
+  }
+}
+
 // Every suite runs, so one run shows all failures
 async function runSuites(...suites) {
   const errors = [];
@@ -2742,6 +2863,7 @@ try {
       () => runLargeVaultSuite(...run),
       () => runFullDiskSuite(...run),
       () => runRecoveryScreenSuite('chrome', launchChrome, chromeExtCopy),
+      () => runSessionClearFailureSuite(...run),
     );
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
@@ -2752,6 +2874,7 @@ try {
       () => runInterruptionSuite(...run),
       () => runLargeVaultSuite(...run),
       () => runFullDiskSuite(...run),
+      () => runSessionClearFailureSuite(...run),
     );
   }
   console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);

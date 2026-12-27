@@ -126,6 +126,7 @@ async function fillUntilRefused(page) {
 async function startTraceServer() {
   const events = [];
   const waiters = [];
+  const flags = {};
   const server = http.createServer((req, res) => {
     try {
       const u = new URL(req.url || '/', 'http://127.0.0.1');
@@ -143,6 +144,18 @@ async function startTraceServer() {
             w.resolve(rec);
           }
         }
+        res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
+        res.end();
+        return;
+      }
+      if (u.pathname === '/flag') {
+        const k = u.searchParams.get('k') || '';
+        const consume = u.searchParams.get('consume') === '1';
+        const val = Boolean(flags[k]);
+        if (consume && val) flags[k] = false;
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+        res.end(JSON.stringify({ v: val }));
+        return;
       }
     } catch {}
     res.writeHead(204, { 'Access-Control-Allow-Origin': '*' });
@@ -153,7 +166,10 @@ async function startTraceServer() {
   return {
     url: `http://127.0.0.1:${port}`,
     events,
-    clear: () => { events.length = 0; },
+    flags,
+    setFlag: (k, v) => { flags[k] = Boolean(v); },
+    count: (name) => events.filter((x) => x.e === name).length,
+    clear: () => { events.length = 0; for (const k of Object.keys(flags)) delete flags[k]; },
     has: (name) => events.some((x) => x.e === name),
     find: (name) => events.find((x) => x.e === name) || null,
     waitFor: (pred, timeoutMs = 15000) => new Promise((resolve, reject) => {
@@ -352,6 +368,75 @@ if (globalThis.navigator?.storage) {
     return origSet(v);
   };
 })();\n`);
+  } else if (extraMode === 'sc-spy-reload' && traceUrl) {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const origReload = api.runtime.reload?.bind(api.runtime);
+  if (origReload) api.runtime.reload = () => { __qaTrace('reload_called'); return origReload(); };
+})();\n`);
+  } else if (extraMode === 'sc-fail-once' && traceUrl) {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const origReload = api.runtime.reload?.bind(api.runtime);
+  if (origReload) api.runtime.reload = () => { __qaTrace('reload_called'); return origReload(); };
+  let failedOnce = false;
+  const origClear = api.storage.session.clear.bind(api.storage.session);
+  api.storage.session.clear = async () => {
+    if (!failedOnce) { failedOnce = true; __qaTrace('session_clear_failed_once'); throw new Error('Injected one-time session.clear failure'); }
+    return origClear();
+  };
+})();\n`);
+  } else if (extraMode === 'sc-always-fail' && traceUrl) {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const origReload = api.runtime.reload?.bind(api.runtime);
+  if (origReload) api.runtime.reload = () => { __qaTrace('reload_called'); return origReload(); };
+  const shouldFail = () => fetch(${JSON.stringify(traceUrl)} + '/flag?k=failSc').then((r) => r.json()).then((j) => Boolean(j.v)).catch(() => true);
+  const origClear = api.storage.session.clear.bind(api.storage.session);
+  const origRemove = api.storage.session.remove.bind(api.storage.session);
+  const origSet = api.storage.session.set.bind(api.storage.session);
+  api.storage.session.clear = async () => { if (await shouldFail()) throw new Error('Injected session.clear failure'); return origClear(); };
+  api.storage.session.remove = async (k) => { if (await shouldFail()) throw new Error('Injected session.remove failure'); return origRemove(k); };
+  api.storage.session.set = async (v) => {
+    if (v && ('userKeyB64' in v || 'userKeyVersion' in v || 'accessToken' in v) && await shouldFail()) {
+      throw new Error('Injected session.set failure');
+    }
+    return origSet(v);
+  };
+})();\n`);
+  } else if (extraMode === 'sc-always-fail-no-reload' && traceUrl) {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  try { Object.defineProperty(api.runtime, 'reload', { configurable: true, value: undefined }); } catch { api.runtime.reload = undefined; }
+  const shouldFail = () => fetch(${JSON.stringify(traceUrl)} + '/flag?k=failSc').then((r) => r.json()).then((j) => Boolean(j.v)).catch(() => true);
+  const origClear = api.storage.session.clear.bind(api.storage.session);
+  const origRemove = api.storage.session.remove.bind(api.storage.session);
+  const origSet = api.storage.session.set.bind(api.storage.session);
+  api.storage.session.clear = async () => { if (await shouldFail()) throw new Error('Injected session.clear failure'); return origClear(); };
+  api.storage.session.remove = async (k) => { if (await shouldFail()) throw new Error('Injected session.remove failure'); return origRemove(k); };
+  api.storage.session.set = async (v) => {
+    if (v && ('userKeyB64' in v || 'userKeyVersion' in v || 'accessToken' in v) && await shouldFail()) {
+      throw new Error('Injected session.set failure');
+    }
+    return origSet(v);
+  };
+})();\n`);
+  } else if (extraMode === 'sc-refuse-remove-reason-once' && traceUrl) {
+    parts.push(`(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const origRemove = api.storage.local.remove.bind(api.storage.local);
+  api.storage.local.remove = async (keys) => {
+    const wantsReason = keys === 'lockReason' || (Array.isArray(keys) && keys.includes('lockReason'));
+    if (wantsReason) {
+      const f = await fetch(${JSON.stringify(traceUrl)} + '/flag?k=refuseRemove&consume=1').then((r) => r.json()).catch(() => ({ v: false }));
+      if (f.v) {
+        __qaTrace('remove_lock_reason_refused_once');
+        throw new Error('Injected lockReason removal refusal');
+      }
+    }
+    return origRemove(keys);
+  };
+})();\n`);
   }
   return parts.join('');
 }
@@ -461,6 +546,24 @@ async function restartClean(session) {
   await session.launch();
   return IS_FF ? session.popup : await session.openPopup();
 }
+async function reopenAfterReload(session) {
+  await sleep(900);
+  if (!IS_FF) return await session.openPopup();
+  let found = null;
+  for (let i = 0; i < 60 && !found; i++) {
+    try {
+      const { contexts } = await session.bidi.send('browsingContext.getTree', {});
+      found = contexts.find((c) => c.url && c.url.startsWith('moz-extension://') && c.url.endsWith('/popup.html'));
+    } catch {}
+    if (!found) await sleep(150);
+  }
+  expect(Boolean(found), 'Firefox popup tab did not reopen after runtime.reload()');
+  session.contextId = found.context;
+  const page = session.makeFirefoxPage();
+  await page.waitForSelector('#app', 15000);
+  return page;
+}
+
 async function restartKill(session) {
   await stopKill(session);
   await session.launch();
@@ -1611,57 +1714,6 @@ async function run() {
           return { order, delayTokenMs, afterReason: stAfter?.lockReason, offlineReason: stOff?.lockReason, keyLeaked };
         }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'delay-queue-for-lock' }));
       }
-
-      // Session-clear verification (cbbb48b+): normal ops show no error/delay; failing session clear shows "Could not lock", never #uf.
-      const acctScNorm = await mkAcct('sc_ok');
-      await check('edge-session-clear-normal-ops', () => withFresh(async ({ popup }) => {
-        await connectViaUi(popup, proxy.url, acctScNorm);
-        const tL = Date.now();
-        await lockViaUi(popup);
-        const lockMs = Date.now() - tL;
-        expect(!(await bodyText(popup)).includes('Could not lock'), 'Unexpected Could not lock on normal lock!');
-        await submitUnlock(popup, acctScNorm.password);
-        await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 100);
-        // Normal sign out
-        const tS = Date.now();
-        const so = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
-        const signOutMs = Date.now() - tS;
-        expect(so?.ok === true && !so?.error, `Normal signOut failed: ${JSON.stringify(so)}`);
-        // Normal reset
-        const tR = Date.now();
-        const rs = await popup.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`);
-        const resetMs = Date.now() - tR;
-        expect(rs?.ok === true && !rs?.error, `Normal resetLocal failed: ${JSON.stringify(rs)}`);
-        expect(lockMs < 3000 && signOutMs < 3000 && resetMs < 3000, `Unexpected delay: lock=${lockMs}ms so=${signOutMs}ms rs=${resetMs}ms`);
-        return { lockMs, signOutMs, resetMs };
-      }, { useSmallDisk: false }));
-
-      const acctScFail = await mkAcct('sc_fail');
-      await check('edge-session-clear-fail-shows-could-not-lock', () => withFresh(async ({ session, popup }) => {
-        await connectViaUi(popup, proxy.url, acctScFail);
-        const { targetInfos } = await session.cdp.send('Target.getTargets');
-        const sw = targetInfos.find((t) => t.type === 'service_worker' && String(t.url || '').includes(session.extId));
-        expect(Boolean(sw), 'Could not find extension SW');
-        const { sessionId: swSid } = await session.cdp.send('Target.attachToTarget', { targetId: sw.targetId, flatten: true });
-        await session.cdp.send('Runtime.evaluate', { expression: 'globalThis.__qaFailSessionClear = true;' }, swSid);
-
-        // Lock via UI: MUST show "Could not lock", NEVER switch to #uf locked screen!
-        await popup.click('.foot [data-act=lock]');
-        await sleep(300);
-        const lockUiText = await bodyText(popup);
-        const lockHasUf = await popup.eval(`Boolean(document.querySelector('#uf'))`);
-        const lockMsg = await popup.eval(`chrome.runtime.sendMessage({ type: 'lock' })`);
-        const soMsg = await popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`);
-        const rsMsg = await popup.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`);
-        await session.cdp.send('Runtime.evaluate', { expression: 'globalThis.__qaFailSessionClear = false;' }, swSid);
-        await session.cdp.send('Target.detachFromTarget', { sessionId: swSid }).catch(() => {});
-
-        expect(lockMsg?.ok === false && String(lockMsg?.error || '').includes('Could not lock'), `lock did not report Could not lock: ${JSON.stringify(lockMsg)}`);
-        expect(soMsg?.ok === false && String(soMsg?.error || '').includes('Could not lock'), `signOut did not report Could not lock: ${JSON.stringify(soMsg)}`);
-        expect(rsMsg?.ok === false && String(rsMsg?.error || '').includes('Could not lock'), `resetLocal did not report Could not lock: ${JSON.stringify(rsMsg)}`);
-        expect(!lockHasUf && lockUiText.includes('Could not lock'), `UI showed locked screen or hid Could not lock! hasUf=${lockHasUf} text="${lockUiText.slice(0, 200)}"`);
-        return { lockHasUf, lockUiSawCouldNotLock: lockUiText.includes('Could not lock'), lockErr: lockMsg.error, soErr: soMsg.error, rsErr: rsMsg.error };
-      }, { useSmallDisk: false, extraMode: 'fail-session-clear' }));
     }
 
     // -----------------------------------------------------------------------
@@ -1756,6 +1808,192 @@ async function run() {
           },
         };
       });
+    }
+
+    // -----------------------------------------------------------------------
+    // GROUP: session-clear (Both Chrome & Firefox: checks a-e for c22526d)
+    // -----------------------------------------------------------------------
+    if (GROUP === 'session-clear') {
+      const SC_ERR = 'Could not lock the open session. Close the browser to clear it.';
+
+      // a. Clearing fails once: normal lock, no message, no reload.
+      const acctA = await mkAcct('sca');
+      await check('sc-a-fail-once', () => withFresh(async ({ popup }) => {
+        await connectViaUi(popup, proxy.url, acctA);
+        await lockViaUi(popup);
+        const txt = await bodyText(popup);
+        const keyLeft = Boolean((await getSess(popup, ['userKeyB64'])).userKeyB64);
+        expect(!keyLeft, 'Session key still present after fallback remove');
+        expect(!txt.includes('Could not lock'), `Unexpected Could not lock message: ${txt.slice(0, 140)}`);
+        expect(trace.count('reload_called') === 0, `Unexpected reload! count=${trace.count('reload_called')}`);
+        expect(trace.has('session_clear_failed_once'), 'Did not actually trigger one-time session.clear failure');
+        return { failedOnce: true, reloadCount: 0, keyLeft };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-fail-once' }));
+
+      // b1. Clearing always fails — Lock: one reload, key gone, manual reason, never two reloads.
+      const acctBL = await mkAcct('scbl');
+      await check('sc-b-always-fail-lock', () => withFresh(async ({ session, popup }) => {
+        trace.setFlag('failSc', true);
+        await connectViaUi(popup, proxy.url, acctBL);
+        await popup.click('.foot [data-act=lock]');
+        await trace.waitFor((r) => r.e === 'reload_called', 15000);
+        let p = await reopenAfterReload(session);
+        await p.waitForSelector('#uf', 15000);
+        const key1 = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
+        const st1 = (await getState(p))?.state;
+        expect(trace.count('reload_called') === 1, `Expected 1 reload, got ${trace.count('reload_called')}`);
+        expect(!key1 && st1?.lockReason?.kind === 'manual', `Bad post-reload state: key1=${key1} reason=${JSON.stringify(st1?.lockReason)}`);
+        // Unlock and click Lock again while fault is STILL active: MUST NOT reload a second time!
+        await submitUnlock(p, acctBL.password);
+        await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+        await p.click('.foot [data-act=lock]');
+        await sleep(500);
+        expect(trace.count('reload_called') === 1, `RELOAD LOOP! count=${trace.count('reload_called')}`);
+        const txt2 = await bodyText(p);
+        expect(txt2.includes('Could not lock'), `Expected Could not lock on 2nd stuck lock, got "${txt2.slice(0, 160)}"`);
+        return { reloadCount: trace.count('reload_called'), key1, reason1: st1.lockReason.kind, secondLockShowedMsg: true };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-always-fail' }));
+
+      // b2. Clearing always fails — Auto-lock (timer expiry): one reload, key gone, timeout reason.
+      const acctBA = await mkAcct('scba');
+      await check('sc-b-always-fail-autolock', () => withFresh(async ({ session, popup }) => {
+        trace.setFlag('failSc', true);
+        await connectViaUi(popup, proxy.url, acctBA);
+        await popup.eval(`(async () => {
+          const api = globalThis.browser ?? globalThis.chrome;
+          await api.storage.session.set({ lockAt: Date.now() - 500 });
+          await api.alarms.create('notchkey-autolock', { when: Date.now() + 200 });
+        })()`);
+        // Kick getState right after lockAt passes in case browser clamps alarm 'when' to 30s.
+        setTimeout(() => { popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => {}); }, 600);
+        await trace.waitFor((r) => r.e === 'reload_called', 15000);
+        let p = await reopenAfterReload(session);
+        await p.waitForSelector('#uf', 15000);
+        const key1 = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
+        const st1 = (await getState(p))?.state;
+        expect(trace.count('reload_called') === 1, `Expected 1 reload, got ${trace.count('reload_called')}`);
+        expect(!key1 && st1?.lockReason?.kind === 'timeout', `Bad auto-lock state: key1=${key1} reason=${JSON.stringify(st1?.lockReason)}`);
+        return { reloadCount: trace.count('reload_called'), key1, reason: st1.lockReason.kind };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-always-fail' }));
+
+      // b3. Clearing always fails — Sign out, then sign in new Account B & wait for timer: B untouched and just locks.
+      const acctBS1 = await mkAcct('scbs1');
+      const acctBS2 = await mkAcct('scbs2');
+      await check('sc-b-always-fail-signout-then-account-b', () => withFresh(async ({ session, popup }) => {
+        trace.setFlag('failSc', true);
+        await connectViaUi(popup, proxy.url, acctBS1);
+        popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'signOut' })`).catch(() => {});
+        await trace.waitFor((r) => r.e === 'reload_called', 15000);
+        let p = await reopenAfterReload(session);
+        await p.waitForSelector('#sf', 15000);
+        const key1 = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
+        expect(trace.count('reload_called') === 1 && !key1, `Bad post-signOut reload: count=${trace.count('reload_called')} key1=${key1}`);
+        // Allow session clear for Account B, sign in B, expire timer: B must remain untouched and just lock!
+        trace.setFlag('failSc', false);
+        await connectViaUi(p, proxy.url, acctBS2);
+        await p.eval(`(async () => {
+          const api = globalThis.browser ?? globalThis.chrome;
+          await api.storage.session.set({ lockAt: Date.now() - 500 });
+        })()`);
+        const gs = await p.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`);
+        expect(gs?.state?.screen === 'locked' && gs?.state?.email === acctBS2.email && gs?.state?.lockReason?.kind === 'timeout',
+          `Account B wiped or wrong state after timer! got=${JSON.stringify({ screen: gs?.state?.screen, email: gs?.state?.email, reason: gs?.state?.lockReason })}`);
+        expect(trace.count('reload_called') === 1, `Unexpected 2nd reload! count=${trace.count('reload_called')}`);
+        return { reloadCount: 1, accountBTouched: false, lockReason: gs.state.lockReason.kind };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-always-fail' }));
+
+      // b4. Clearing always fails — Reset: one reload, key gone, setup screen.
+      const acctBR = await mkAcct('scbr');
+      await check('sc-b-always-fail-reset', () => withFresh(async ({ session, popup }) => {
+        trace.setFlag('failSc', true);
+        await connectViaUi(popup, proxy.url, acctBR);
+        popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'resetLocal' })`).catch(() => {});
+        await trace.waitFor((r) => r.e === 'reload_called', 15000);
+        let p = await reopenAfterReload(session);
+        await p.waitForSelector('#sf', 15000);
+        const key1 = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
+        const keys = await getLocalKeys(p);
+        expect(trace.count('reload_called') === 1 && !key1 && !keys.includes('account'), `Bad post-reset state: count=${trace.count('reload_called')} key1=${key1} keys=${JSON.stringify(keys)}`);
+        return { reloadCount: 1, key1, localKeys: keys };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-always-fail' }));
+
+      // c. Reload not available: message shown, button works again, never a fake locked screen.
+      const acctC = await mkAcct('scc');
+      await check('sc-c-reload-unavailable', () => withFresh(async ({ popup }) => {
+        trace.setFlag('failSc', true);
+        await connectViaUi(popup, proxy.url, acctC);
+        await popup.click('.foot [data-act=lock]');
+        await waitUntil(async () => (await bodyText(popup)).includes('Could not lock'), 8000, 100);
+        const hasUf1 = await popup.eval(`Boolean(document.querySelector('#uf'))`);
+        const lockBtnDisabled = await popup.eval(`Boolean(document.querySelector('.foot [data-act=lock]')?.disabled)`);
+        expect(!hasUf1, 'Showed fake locked screen when reload was unavailable!');
+        expect(!lockBtnDisabled, 'Lock button stayed disabled after failure!');
+        // Turn off fault and verify the Lock button works again cleanly.
+        trace.setFlag('failSc', false);
+        await popup.click('.foot [data-act=lock]');
+        await popup.waitForSelector('#uf', 15000);
+        const keyAfter = Boolean((await getSess(popup, ['userKeyB64'])).userKeyB64);
+        expect(!keyAfter, 'Key left after retry Lock succeeded!');
+        // Turn fault back on for API check on signOut and resetLocal.
+        await submitUnlock(popup, acctC.password);
+        await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 150);
+        trace.setFlag('failSc', true);
+        const so = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'signOut' })`);
+        const rs = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'resetLocal' })`);
+        expect(so?.ok === false && so?.error === SC_ERR, `Bad signOut err: ${JSON.stringify(so)}`);
+        expect(rs?.ok === false && rs?.error === SC_ERR, `Bad resetLocal err: ${JSON.stringify(rs)}`);
+        return { fakeLockedShown: false, buttonWorkedAgain: true, soErr: so.error, rsErr: rs.error };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-always-fail-no-reload' }));
+
+      // d. Re-enabled account, removal of old disabled reason refused once at unlock, manual Lock, restart -> manual, opens offline.
+      const acctD = await mkAcct('scd');
+      await check('sc-d-reenabled-remove-reason-refused-once', () => withFresh(async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, acctD);
+        await lockViaUi(popup);
+        await adminUser(VW_URL, acctD.email, 'disable');
+        await submitUnlock(popup, acctD.password);
+        expect((await bodyText(popup)).includes(DISABLED_TEXT), 'Account did not hit disabled state');
+        await adminUser(VW_URL, acctD.email, 'enable');
+        trace.setFlag('refuseRemove', true);
+        await submitUnlock(popup, acctD.password);
+        const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 20000, 150);
+        expect(opened, 'Re-enabled account did not unlock');
+        expect(trace.has('remove_lock_reason_refused_once'), 'Did not actually refuse lockReason removal at unlock');
+        await lockViaUi(popup);
+        let p = await restartClean(session);
+        await p.waitForSelector('#uf', 15000);
+        const st = (await getState(p))?.state;
+        expect(st?.lockReason?.kind === 'manual', `Expected manual reason after restart, got ${JSON.stringify(st?.lockReason)}`);
+        proxy.setConfig({ offline: true });
+        await submitUnlock(p, acctD.password);
+        const openedOff = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+        expect(openedOff, 'Re-enabled account failed to open offline after manual lock!');
+        return { refusedOnce: true, reasonAfterRestart: st.lockReason.kind, openedOffline: true };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-refuse-remove-reason-once' }));
+
+      // e. Normal use: no reload ever, no added delay.
+      const acctE = await mkAcct('sce');
+      await check('sc-e-normal-no-reload-no-delay', () => withFresh(async ({ popup }) => {
+        await connectViaUi(popup, proxy.url, acctE);
+        const tL = Date.now();
+        await lockViaUi(popup);
+        const lockMs = Date.now() - tL;
+        expect(!(await bodyText(popup)).includes('Could not lock'), 'Unexpected Could not lock on normal lock');
+        const tU = Date.now();
+        await submitUnlock(popup, acctE.password);
+        await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 15000, 50);
+        const unlockMs = Date.now() - tU;
+        const tS = Date.now();
+        const so = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'signOut' })`);
+        const signOutMs = Date.now() - tS;
+        const tR = Date.now();
+        const rs = await popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'resetLocal' })`);
+        const resetMs = Date.now() - tR;
+        expect(so?.ok === true && rs?.ok === true, `Normal signOut/reset failed: so=${JSON.stringify(so)} rs=${JSON.stringify(rs)}`);
+        expect(trace.count('reload_called') === 0, `Unexpected reload in normal use! count=${trace.count('reload_called')}`);
+        expect(lockMs < 3000 && unlockMs < 5000 && signOutMs < 3000 && resetMs < 3000, `Unexpected delay: lock=${lockMs} unlock=${unlockMs} so=${signOutMs} rs=${resetMs}`);
+        return { reloadCount: 0, lockMs, unlockMs, signOutMs, resetMs };
+      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-spy-reload' }));
     }
 
     // -----------------------------------------------------------------------

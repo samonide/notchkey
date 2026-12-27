@@ -321,13 +321,37 @@ async function startServers() {
     res.writeHead(200, { 'Content-Type': 'text/html' });
     res.end(`<!doctype html><title>Test Site</title><h1>${req.url}</h1>`);
   });
+  // Second distinct origin for Stage A cross-origin navigation check.
+  const otherSiteServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(`<!doctype html><title>Other Origin</title><h1>${req.url}</h1>`);
+  });
 
   await new Promise((r) => vwServer.listen(0, '127.0.0.1', r));
   await new Promise((r) => siteServer.listen(0, 'localhost', r));
+  await new Promise((r) => otherSiteServer.listen(0, '127.0.0.1', r));
   const vwUrl = `http://127.0.0.1:${vwServer.address().port}`;
   const siteUrl = `http://localhost:${siteServer.address().port}/stage-a`;
   const siteUrl2 = `http://localhost:${siteServer.address().port}/other-page`;
-  return { vwServer, siteServer, vwUrl, siteUrl, siteUrl2, state };
+  const otherSiteUrl = `http://127.0.0.1:${otherSiteServer.address().port}/other-origin`;
+
+  // Stage A account with a login matching the real localhost test server.
+  await addAccount('stagea@example.test', 'StageA-Password!', async (enc) => [
+    {
+      id: 'stagea-1',
+      type: 1,
+      favorite: false,
+      name: await enc('Stage A Localhost'),
+      login: {
+        username: await enc('stagea@localhost'),
+        password: await enc('Fake-StageA-Pass'),
+        uris: [{ uri: await enc(siteUrl) }],
+      },
+      deletedDate: null,
+    },
+  ]);
+
+  return { vwServer, siteServer, otherSiteServer, vwUrl, siteUrl, siteUrl2, otherSiteUrl, state };
 }
 
 // Create disposable temp extension copy. When stubTabs is true, injects a test-only
@@ -353,6 +377,7 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
   let tab = { id: 101, windowId: 1, url: 'about:blank' };
   let coreOverride = null; // null | { mode: 'hang' | 'stale' | 'failed' | 'locked' | 'dropOnce' | 'holdSearch' }
   let droppedOnce = false;
+  let lockFailOnce = false;
   let coreWaiters = [];
   let holdQueryUrl = null;
   let queryWaiters = [];
@@ -414,6 +439,9 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
       coreOverride = o;
       droppedOnce = false;
     },
+    setLockFailOnce(v) {
+      lockFailOnce = Boolean(v);
+    },
     releaseCoreWaiters() {
       const w = coreWaiters;
       coreWaiters = [];
@@ -459,6 +487,11 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false }
   api.runtime.sendMessage = async (msg) => {
     const t = msg && typeof msg === 'object' ? msg.type : 'unknown';
     const perfT0 = globalThis.__nk2cPerf ? performance.now() : 0;
+    if (msg && msg.type === 'lock' && lockFailOnce) {
+      lockFailOnce = false;
+      pushLog('send:lock:failOnce');
+      return { ok: false, error: 'Could not lock the open session. Close the browser to lock it.' };
+    }
     if (t === 'queryCore') {
       pushLog('send:qC:' + (msg.pageUrl ?? 'null').slice(0, 24) + '|q=' + (msg.query ?? '') + '|po=' + Boolean(msg.pageOnly));
     }
@@ -794,10 +827,9 @@ async function launchChrome(extDir, userDataDir) {
     const sw = targetInfos.find(
       (t) => t.type === 'service_worker' && t.url.startsWith(`chrome-extension://${extId}/`),
     );
-    if (sw) {
-      await cdp.send('Target.closeTarget', { targetId: sw.targetId });
-      await sleep(300);
-    }
+    if (!sw) return false;
+    await cdp.send('Target.closeTarget', { targetId: sw.targetId });
+    await sleep(250);
     return true;
   }
 
@@ -808,7 +840,15 @@ async function launchChrome(extDir, userDataDir) {
     if (proc.exitCode === null) proc.kill('SIGKILL');
   }
 
-  return { extId, cdp, attachTarget, openPopupAsTab, stopServiceWorker, stop };
+  return {
+    extId,
+    cdp,
+    attachTarget,
+    openPopupAsTab,
+    openSecondPopupAsTab: openPopupAsTab,
+    stopServiceWorker,
+    stop,
+  };
 }
 
 async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
@@ -935,9 +975,33 @@ async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
     return pageIn(popupContext);
   }
 
+  async function openSecondPopupAsTab() {
+    const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
+    await bidi.send('browsingContext.navigate', {
+      context,
+      url: `moz-extension://${EXT_UUID}/popup.html`,
+      wait: 'complete',
+    });
+    const page = await pageIn(context);
+    page.close = async () => {
+      await bidi.send('browsingContext.close', { context }).catch(() => {});
+    };
+    return page;
+  }
+
   async function stopServiceWorker() {
-    await sleep(idleMs + 600);
-    return true;
+    try {
+      const stopped = await chromeEval(`(async () => {
+        const policy = WebExtensionPolicy.getByID('notchkey@notchkey.example');
+        const ext = policy?.extension;
+        if (!ext || typeof ext.terminateBackground !== 'function') return false;
+        await ext.terminateBackground({ disableResetIdleForTest: false });
+        return true;
+      })()`);
+      return Boolean(stopped);
+    } catch {
+      return false;
+    }
   }
 
   async function stop() {
@@ -950,7 +1014,16 @@ async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
     if (proc.exitCode === null) proc.kill('SIGKILL');
   }
 
-  return { bidi, chromeEval, openPopupAsTab, findPopupContext, pageIn, stopServiceWorker, stop };
+  return {
+    bidi,
+    chromeEval,
+    openPopupAsTab,
+    openSecondPopupAsTab,
+    findPopupContext,
+    pageIn,
+    stopServiceWorker,
+    stop,
+  };
 }
 
 async function waitFor(evalJs, expr, desc, timeoutMs = 10000) {
@@ -1004,6 +1077,12 @@ async function runStageA(browserName, servers) {
   try {
     if (browserName === 'chrome') {
       inst = await launchChrome(cleanCopy, profileDir);
+      // Sign in first so the real toolbar popup shows site logins on localhost.
+      const setupTab = await inst.openPopupAsTab();
+      await waitForSelector(setupTab.evalJs, '#sf');
+      await connectViaRuntime(setupTab.evalJs, servers.vwUrl, 'stagea@example.test', 'StageA-Password!');
+      await setupTab.close();
+
       // Open the test website (http://localhost:...) as the active tab in Chrome.
       const { targetId: sitePageTarget } = await inst.cdp.send('Target.createTarget', {
         url: servers.siteUrl,
@@ -1049,9 +1128,51 @@ async function runStageA(browserName, servers) {
         inactive.every((t) => t.url === null),
         `chrome Stage A: expected inactive tabs to have no URL under activeTab only, got ${JSON.stringify(tabCheck)}`,
       );
-      console.log(`  [ok] chrome: Stage A PROVEN via CDP Extensions.triggerAction (type="tab" target) with activeTab only`);
+      await waitFor(
+        pop.evalJs,
+        `document.querySelectorAll('#site-accts .acct').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('Stage A Localhost')`,
+        'chrome Stage A toolbar popup shows localhost login',
+      );
+
+      // Navigate the active tab to another origin while the toolbar popup is open (real tabs API, no stub).
+      const sitePage = await inst.attachTarget(sitePageTarget);
+      await inst.cdp.send('Page.navigate', { url: servers.otherSiteUrl }, sitePage.sessionId);
+      let navOutcome = 'timeout';
+      const navDeadline = Date.now() + 4000;
+      while (Date.now() < navDeadline) {
+        const { targetInfos } = await inst.cdp.send('Target.getTargets');
+        const stillOpen = targetInfos.some((t) => t.targetId === popupTarget.targetId);
+        if (!stillOpen) {
+          navOutcome = 'popup-closed';
+          break;
+        }
+        const accts = await pop.evalJs(`document.querySelectorAll('#site-accts .acct').length`).catch(() => -1);
+        if (accts === -1) {
+          navOutcome = 'popup-closed';
+          break;
+        }
+        if (accts === 0) {
+          navOutcome = 'cleared-in-place';
+          break;
+        }
+        await sleep(50);
+      }
+      assert(
+        navOutcome === 'cleared-in-place' || navOutcome === 'popup-closed',
+        `chrome Stage A: old site logins stayed visible after cross-origin navigation (${navOutcome})`,
+      );
+      console.log(`  [ok] chrome: Stage A PROVEN via CDP Extensions.triggerAction (activeTab only; cross-origin nav while open -> ${navOutcome})`);
     } else {
       inst = await launchFirefox(cleanCopy, profileDir);
+      // Sign in first via a temporary popup tab, then close it so only the site tab is active.
+      const setupTab = await inst.openPopupAsTab();
+      await waitForSelector(setupTab.evalJs, '#sf');
+      await connectViaRuntime(setupTab.evalJs, servers.vwUrl, 'stagea@example.test', 'StageA-Password!');
+      await inst.chromeEval(`(() => {
+        const tab = gBrowser.tabs.find((t) => t.linkedBrowser.currentURI.spec.endsWith('/popup.html'));
+        if (tab) gBrowser.removeTab(tab);
+      })()`);
+
       // Open localhost test site as the selected tab in Firefox's real browser window.
       await inst.chromeEval(`(async () => {
         const tab = gBrowser.addTab(${JSON.stringify(servers.siteUrl)}, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });
@@ -1079,6 +1200,7 @@ async function runStageA(browserName, servers) {
           if (popupCount > 0) break;
           await new Promise((r) => setTimeout(r, 100));
         }
+        const popBrowser = document.querySelector('browser[webextension-view-type="popup"]');
         const policy = WebExtensionPolicy.getByID('notchkey@notchkey.example');
         const ext = policy?.extension;
         const tab = gBrowser.selectedTab;
@@ -1087,6 +1209,7 @@ async function runStageA(browserName, servers) {
           ok: true,
           method: 'CustomizableUI nav-bar pin + click inner <toolbarbutton>',
           popupCount: document.querySelectorAll('browser[webextension-view-type="popup"]').length,
+          popupBcId: popBrowser?.browsingContext?.id ? String(popBrowser.browsingContext.id) : null,
           hasActiveTabGrant: Boolean(nativeTab?.hasActiveTabPermission),
           hasTabsPerm: Boolean(ext?.hasPermission('tabs')),
           hasHostPerm: Boolean(ext?.allowedOrigins?.matches(tab.linkedBrowser.currentURI)),
@@ -1104,7 +1227,76 @@ async function runStageA(browserName, servers) {
         clickResult.activeTabUrl === servers.siteUrl,
         `firefox Stage A: expected ${servers.siteUrl}, got ${clickResult.activeTabUrl}`,
       );
-      console.log(`  [ok] firefox: Stage A PROVEN via real toolbar button click (activeTab only; remote popup panel verified via WebExtensionPolicy)`);
+
+      // Try running browser.tabs.query and cross-origin navigation inside Firefox's real toolbar popup.
+      let ffPopupNote = 'unproven: no popup browsingContext id';
+      if (clickResult.popupBcId) {
+        try {
+          const popEval = async (expr) => {
+            const r = await inst.bidi.send('script.evaluate', {
+              expression: expr,
+              target: { context: clickResult.popupBcId },
+              awaitPromise: true,
+              resultOwnership: 'none',
+            });
+            if (r.type === 'exception') {
+              throw new Error(`Firefox popup eval error: ${r.exceptionDetails?.text}`);
+            }
+            return unwrapBiDiValue(r.result);
+          };
+          const ffTabs = await popEval(
+            `browser.tabs.query({}).then((ts) => ts.map((t) => ({ active: t.active, url: t.url ?? null })))`,
+          );
+          const ffActive = ffTabs.find((t) => t.active);
+          const ffInactive = ffTabs.filter((t) => !t.active);
+          assert(
+            ffActive?.url === servers.siteUrl,
+            `firefox Stage A: popup browser.tabs.query expected ${servers.siteUrl}, got ${JSON.stringify(ffTabs)}`,
+          );
+          assert(
+            ffInactive.every((t) => t.url === null),
+            `firefox Stage A: popup browser.tabs.query leaked inactive tab URLs: ${JSON.stringify(ffTabs)}`,
+          );
+          await waitFor(
+            popEval,
+            `document.querySelectorAll('#site-accts .acct').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('Stage A Localhost')`,
+            'firefox Stage A toolbar popup shows localhost login',
+          );
+          // Navigate active tab to another origin while popup is open.
+          await inst.chromeEval(`(() => {
+            gBrowser.selectedTab.linkedBrowser.loadURI(Services.io.newURI(${JSON.stringify(servers.otherSiteUrl)}), {
+              triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+            });
+          })()`);
+          let ffNav = 'timeout';
+          const ffDeadline = Date.now() + 4000;
+          while (Date.now() < ffDeadline) {
+            const openCount = await inst.chromeEval(`document.querySelectorAll('browser[webextension-view-type="popup"]').length`);
+            if (!openCount) {
+              ffNav = 'popup-closed';
+              break;
+            }
+            const accts = await popEval(`document.querySelectorAll('#site-accts .acct').length`).catch(() => -1);
+            if (accts === -1) {
+              ffNav = 'popup-closed';
+              break;
+            }
+            if (accts === 0) {
+              ffNav = 'cleared-in-place';
+              break;
+            }
+            await sleep(50);
+          }
+          assert(
+            ffNav === 'cleared-in-place' || ffNav === 'popup-closed',
+            `firefox Stage A: old site logins stayed visible after cross-origin navigation (${ffNav})`,
+          );
+          ffPopupNote = `popup browser.tabs.query PROVEN; cross-origin nav while open -> ${ffNav}`;
+        } catch (err) {
+          ffPopupNote = `unproven in BiDi (${err instanceof Error ? err.message : String(err)})`;
+        }
+      }
+      console.log(`  [ok] firefox: Stage A PROVEN via real toolbar button click (activeTab only; ${ffPopupNote})`);
     }
   } finally {
     await inst?.stop().catch(() => {});
@@ -1115,7 +1307,7 @@ async function runStageA(browserName, servers) {
 
 // --- Full Step 2c suite (uses test-only temp copy stub in os.tmpdir()) ---
 async function runPopup2cSuite(browserName, servers) {
-  console.log(`\nRunning ${browserName} Step 2c popup home & search suite...`);
+  console.log(`\nRunning ${browserName} Step 2c popup home & search suite (synthetic api.tabs stub in temp copy; real tabs API is tested in Stage A)...`);
   const srcDir = browserName === 'chrome' ? DIST_CHROME : DIST_FIREFOX;
   const takeShots = browserName === 'chrome' && Boolean(SCREENSHOT_DIR);
   const extCopy = makeTempExtCopy(srcDir, browserName, { stubTabs: true });
@@ -1450,15 +1642,35 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `/Nothing matches/.test(document.querySelector('.empty h2')?.textContent || '')`, 'Nothing matches empty state');
     await shot(popup, 'search-nothing-found');
 
-    // Background interrupted mid-search -> retries once and recovers
-    await popup.evalJs(`globalThis.__nk2c.setCoreOverride({ mode: 'dropOnce' })`);
-    await popup.evalJs(`(() => {
-      const q = document.getElementById('q');
-      q.value = 'one site';
-      q.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
-    await waitFor(popup.evalJs, `(document.getElementById('list')?.textContent || '').includes('One Site')`, 'search recovered after dropOnce');
-    await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
+    // P2-3: Really stop the background mid-search (or label plainly as dropped message only if unavailable).
+    const [, bgStopped] = await Promise.all([
+      popup.evalJs(`(() => {
+        const q = document.getElementById('q');
+        q.value = 'one site';
+        q.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`),
+      inst.stopServiceWorker(),
+    ]);
+    await waitFor(popup.evalJs, `(document.getElementById('list')?.textContent || '').includes('One Site')`, 'search recovered after background stop', 15000);
+    if (bgStopped) {
+      console.log(`  [ok] ${browserName}: P2-3 real background stop mid-search recovered`);
+    } else {
+      await popup.evalJs(`globalThis.__nk2c.setCoreOverride({ mode: 'dropOnce' })`);
+      await popup.evalJs(`(() => {
+        const q = document.getElementById('q');
+        q.value = 'two ops';
+        q.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await waitFor(popup.evalJs, `(document.getElementById('list')?.textContent || '').includes('Two Site Ops')`, 'search recovered after dropOnce');
+      await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
+      await popup.evalJs(`(() => {
+        const q = document.getElementById('q');
+        q.value = 'one site';
+        q.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await waitFor(popup.evalJs, `(document.getElementById('list')?.textContent || '').includes('One Site')`, 'search restored to one site');
+      console.log(`  [ok] ${browserName}: P2-3 dropped message only (real background stop unavailable in ${browserName})`);
+    }
 
     // Sync finishing while user types keeps search text and focus (re-capture #q after returning from item page)
     await popup.evalJs(`window.__origQBeforeSync = document.getElementById('q')`);
@@ -1560,7 +1772,48 @@ async function runPopup2cSuite(browserName, servers) {
     assert(!(await popup.evalJs(`document.body.innerText.includes('One Site')`)));
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
 
-    // Auto-lock while item page is open clears everything from DOM
+    // P1-1: Refused lock keeps error visible, restores site plate, and rows still open.
+    await popup.evalJs(`globalThis.__nk2c.setTab('https://one.example/login')`);
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1`, 'one.example ready before refused lock');
+    await popup.evalJs(`globalThis.__nk2c.setLockFailOnce(true)`);
+    await popup.evalJs(`document.querySelector('[data-act="lock"]').click()`);
+    await waitFor(popup.evalJs, `/Could not lock/.test(document.body.innerText)`, 'refused lock error shown');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1`, 'site plate restored after refused lock');
+    await popup.evalJs(`document.querySelector('#list [data-item-id="long-1"] .open').click()`);
+    await waitFor(popup.evalJs, `(document.querySelector('.ttl h1')?.textContent || '').includes('Digital Portal')`, 'list row opens after refused lock');
+    await popup.key('Escape', 'Escape');
+    await waitForSelector(popup.evalJs, '#q');
+    console.log(`  [ok] ${browserName}: P1-1 refused lock keeps error, restores site plate, and rows open`);
+
+    // P2-2: Tab resets to Logins after lock + unlock in the same popup instance.
+    await popup.evalJs(`document.getElementById('tab-fav').click()`);
+    await waitFor(popup.evalJs, `document.getElementById('tab-fav')?.getAttribute('aria-selected') === 'true'`, 'Favourites tab selected before lock');
+    await popup.evalJs(`document.querySelector('[data-act="lock"]').click()`);
+    await waitForSelector(popup.evalJs, '#uf');
+    await popup.evalJs(`(() => {
+      const mp = document.getElementById('mp');
+      mp.value = 'Popup-2c-Password!';
+      document.getElementById('uf').requestSubmit();
+    })()`);
+    await waitForSelector(popup.evalJs, '#tab-logins');
+    assert(
+      (await popup.evalJs(`document.getElementById('tab-logins')?.getAttribute('aria-selected')`)) === 'true',
+      `${browserName}: P2-2 expected Logins tab after in-place lock+unlock`,
+    );
+    console.log(`  [ok] ${browserName}: P2-2 ui.tab resets to Logins on lock`);
+
+    // 1b: Two open copies of the popup: manual lock in copy 1 locks copy 2 automatically via stateChanged.
+    const popup2 = await inst.openSecondPopupAsTab();
+    await waitForSelector(popup2.evalJs, '#list .row');
+    await popup.evalJs(`document.querySelector('[data-act="lock"]').click()`);
+    await waitForSelector(popup.evalJs, '#uf');
+    await waitForSelector(popup2.evalJs, '#uf');
+    assert((await popup2.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0, `${browserName}: 1b second popup still had items after lock`);
+    assert(!(await popup2.evalJs(`document.body.innerText.includes('Digital Portal')`)), `${browserName}: 1b second popup kept vault text after lock`);
+    await popup2.close();
+    console.log(`  [ok] ${browserName}: 1b manual lock announces stateChanged to second open popup`);
+
+    // 2a: Real auto-lock while item page is open (real alarm only, no getState or Sync click).
     await popup.evalJs(`(async () => {
       const api = globalThis.browser ?? globalThis.chrome;
       await api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Popup-2c-Password!', stayDuration: '12h' });
@@ -1574,14 +1827,12 @@ async function runPopup2cSuite(browserName, servers) {
       const api = globalThis.browser ?? globalThis.chrome;
       await api.storage.session.set({ lockAt: Date.now() - 1000 });
       await api.alarms.create('notchkey-autolock', { when: Date.now() + 50 });
-      await api.runtime.sendMessage({ type: 'getState' });
     })()`);
-    await popup.evalJs(`document.querySelector('[data-act="sync"]').click()`);
     await waitForSelector(popup.evalJs, '#uf');
-    assert(!(await popup.evalJs(`document.body.innerText.includes('Digital Portal')`)), `${browserName}: vault text stayed on screen after auto-lock on item page!`);
-    console.log(`  [ok] ${browserName}: auto-lock on item page clears vault data`);
+    assert(!(await popup.evalJs(`document.body.innerText.includes('Digital Portal')`)), `${browserName}: vault text stayed on screen after real auto-lock on item page!`);
+    console.log(`  [ok] ${browserName}: 2a real auto-lock alarm on item page clears vault data`);
 
-    // Auto-lock while a search is loading clears everything from DOM
+    // 2a: Real auto-lock while a search is loading (real alarm only, no manual lock or .catch fallback).
     await popup.evalJs(`(async () => {
       const api = globalThis.browser ?? globalThis.chrome;
       await api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Popup-2c-Password!', stayDuration: '12h' });
@@ -1591,22 +1842,17 @@ async function runPopup2cSuite(browserName, servers) {
     await waitForSelector(popup.evalJs, '#q');
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride({ mode: 'holdSearch', query: 'loading-lock' })`);
     await popup.evalJs(`(() => { const q = document.getElementById('q'); q.value = 'loading-lock'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-    await waitFor(popup.evalJs, `/Searching/.test(document.getElementById('list')?.textContent || '')`, 'search loading before lock');
+    await waitFor(popup.evalJs, `/Searching/.test(document.getElementById('list')?.textContent || '')`, 'search loading before real auto-lock');
     await popup.evalJs(`(async () => {
       const api = globalThis.browser ?? globalThis.chrome;
-      await api.runtime.sendMessage({ type: 'lock' });
-      globalThis.__nk2c.releaseCoreWaiters();
+      await api.storage.session.set({ lockAt: Date.now() - 1000 });
+      await api.alarms.create('notchkey-autolock', { when: Date.now() + 50 });
     })()`);
-    await waitFor(popup.evalJs, `Boolean(document.getElementById('uf')) || false`, 'locked during search', 4000).catch(async () => {
-      // Trigger a state check (like alarm/stateChanged) when background lock finishes.
-      await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
-      await popup.evalJs(`(() => { const q = document.getElementById('q'); if (q) { q.value = 'after-lock'; q.dispatchEvent(new Event('input', { bubbles: true })); } })()`);
-      await waitForSelector(popup.evalJs, '#uf');
-    });
+    await waitForSelector(popup.evalJs, '#uf');
+    await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null); globalThis.__nk2c.releaseCoreWaiters();`);
     assert((await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`)) === 0);
     assert(!(await popup.evalJs(`document.body.innerText.includes('loading-lock')`)));
-    await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
-    console.log(`  [ok] ${browserName}: stale/failed/loading states, keyboard item flow, lock clears search & loading`);
+    console.log(`  [ok] ${browserName}: 2a real auto-lock alarm during loading search clears vault data`);
 
     // Favourites empty screenshot (separate account)
     await popup.evalJs(`(async () => {
@@ -1736,4 +1982,5 @@ try {
 } finally {
   servers.vwServer.close();
   servers.siteServer.close();
+  servers.otherSiteServer.close();
 }

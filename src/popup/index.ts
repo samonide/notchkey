@@ -1294,8 +1294,12 @@ async function trySendCore(req: BgCoreRequest): Promise<BgCoreResponse | null> {
 async function handleCoreLocked(): Promise<void> {
   clearHomeMemory();
   const res = await trySend({ type: 'getState' });
-  if (res?.ok) {
+  if (res?.ok && res.state.screen !== 'unlocked') {
     applySnapshot(res.state);
+    render();
+  } else if (res?.ok) {
+    // Core reported locked while getState still said unlocked: fail closed to the lock screen with zero vault items.
+    applySnapshot({ ...res.state, screen: 'locked', items: [] });
     render();
   } else if (ui.state) {
     ui.state = { ...ui.state, screen: 'locked', items: [] };

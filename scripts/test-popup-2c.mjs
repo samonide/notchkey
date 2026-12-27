@@ -378,6 +378,9 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
     holdNextQueryFor(url) {
       holdQueryUrl = url;
     },
+    heldQueryCount() {
+      return queryWaiters.length;
+    },
     releaseHeldQueries() {
       const w = queryWaiters;
       queryWaiters = [];
@@ -745,7 +748,9 @@ async function waitFor(evalJs, expr, desc, timeoutMs = 10000) {
   }
   const diag = await evalJs(`({
     site: document.getElementById('site-slot')?.textContent?.slice(0, 200) || '',
+    siteHtml: document.getElementById('site-slot')?.innerHTML?.slice(0, 200) || '',
     list: document.getElementById('list')?.textContent?.slice(0, 200) || '',
+    qVal: document.getElementById('q')?.value ?? null,
     active: document.activeElement?.id || document.activeElement?.tagName || '',
   })`).catch(() => ({}));
   throw new Error(`Timed out waiting for ${desc}. Diag: ${JSON.stringify(diag)}`);
@@ -1002,7 +1007,7 @@ async function runPopup2cSuite(browserName, servers) {
     // #4: Slow older tabs.query must NOT overwrite a newer site URL
     await popup.evalJs(`globalThis.__nk2c.holdNextQueryFor('https://two.example/')`);
     await popup.evalJs(`globalThis.__nk2c.emitCompleteWithoutUrl('https://two.example/')`);
-    await waitFor(popup.evalJs, `true`, 'tick');
+    await waitFor(popup.evalJs, `globalThis.__nk2c.heldQueryCount() === 1`, 'older tabs.query held in flight');
     await popup.evalJs(`globalThis.__nk2c.setTab('https://one.example/login')`);
     await waitFor(popup.evalJs, `(document.getElementById('site-slot')?.textContent || '').includes('one.example') && document.querySelectorAll('#site-accts .acct').length === 1`, 'one.example active');
     await popup.evalJs(`globalThis.__nk2c.releaseHeldQueries()`);
@@ -1035,7 +1040,7 @@ async function runPopup2cSuite(browserName, servers) {
     assert(xssRes.rawText.includes('<script>'), `${browserName}: escaped script text missing: ${JSON.stringify(xssRes)}`);
     console.log(`  [ok] ${browserName}: HTML-like names escaped, zero XSS`);
 
-    // Capture search input DOM node identity so we prove #q is never rebuilt
+    // Capture search input DOM node identity so we prove #q is never rebuilt while typing
     await popup.evalJs(`window.__origQ = document.getElementById('q')`);
 
     // Live search (English) + highlight
@@ -1104,7 +1109,8 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `(document.getElementById('list')?.textContent || '').includes('One Site')`, 'search recovered after dropOnce');
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
 
-    // Sync finishing while user types keeps search text and focus
+    // Sync finishing while user types keeps search text and focus (re-capture #q after returning from item page)
+    await popup.evalJs(`window.__origQBeforeSync = document.getElementById('q')`);
     servers.state.extraItem = true;
     await popup.evalJs(`(() => {
       document.getElementById('q').focus();
@@ -1114,7 +1120,7 @@ async function runPopup2cSuite(browserName, servers) {
     const afterSync = await popup.evalJs(`({
       val: document.getElementById('q')?.value || '',
       focusId: document.activeElement?.id || '',
-      sameNode: document.getElementById('q') === window.__origQ,
+      sameNode: document.getElementById('q') === window.__origQBeforeSync,
     })`);
     assert(afterSync.val === 'one site' && afterSync.focusId === 'q' && afterSync.sameNode, `${browserName}: sync disturbed search: ${JSON.stringify(afterSync)}`);
     servers.state.extraItem = false;
@@ -1142,14 +1148,14 @@ async function runPopup2cSuite(browserName, servers) {
     await waitForSelector(popup.evalJs, '#site-accts .acct');
     console.log(`  [ok] ${browserName}: #9 Try again works on failed site and search states`);
 
-    // #8: Focusing a row in the list keeps focus across sync redraw
+    // #8: Focusing a visible row in the list keeps focus across sync redraw
     await popup.evalJs(`document.getElementById('tab-logins').click()`);
-    await waitFor(popup.evalJs, `Boolean(document.querySelector('#list [data-item-id="one-1"] .open'))`, 'one-1 row in Logins');
-    await popup.evalJs(`document.querySelector('#list [data-item-id="one-1"] .open').focus()`);
+    await waitFor(popup.evalJs, `Boolean(document.querySelector('#list [data-item-id="long-1"] .open'))`, 'long-1 row in Logins');
+    await popup.evalJs(`document.querySelector('#list [data-item-id="long-1"] .open').focus()`);
     await popup.evalJs(`document.querySelector('[data-act="sync"]').click()`);
     await waitFor(popup.evalJs, `(document.querySelector('.foot')?.textContent || '').includes('Up to date')`, 'sync completed with row focused');
     const focusedAfterSync = await popup.evalJs(`document.activeElement?.dataset?.x || ''`);
-    assert(focusedAfterSync === 'one-1', `${browserName}: #8 focused row lost focus on sync, got: ${focusedAfterSync}`);
+    assert(focusedAfterSync === 'long-1', `${browserName}: #8 focused row lost focus on sync, got: ${focusedAfterSync}`);
     console.log(`  [ok] ${browserName}: #8 focused row keeps focus on sync`);
 
     // Site loading state screenshot
@@ -1210,8 +1216,8 @@ async function runPopup2cSuite(browserName, servers) {
     })()`);
     await popup.close();
     popup = await inst.openPopupAsTab();
-    await waitForSelector(popup.evalJs, '#list [data-item-id="one-1"] .open');
-    await popup.evalJs(`document.querySelector('#list [data-item-id="one-1"] .open').click()`);
+    await waitForSelector(popup.evalJs, '#list [data-item-id="long-1"] .open');
+    await popup.evalJs(`document.querySelector('#list [data-item-id="long-1"] .open').click()`);
     await waitForSelector(popup.evalJs, '.ttl h1');
     await popup.evalJs(`(async () => {
       const api = globalThis.browser ?? globalThis.chrome;
@@ -1221,7 +1227,7 @@ async function runPopup2cSuite(browserName, servers) {
     })()`);
     await popup.evalJs(`document.querySelector('[data-act="sync"]').click()`);
     await waitForSelector(popup.evalJs, '#uf');
-    assert(!(await popup.evalJs(`document.body.innerText.includes('One Site')`)), `${browserName}: vault text stayed on screen after auto-lock on item page!`);
+    assert(!(await popup.evalJs(`document.body.innerText.includes('Digital Portal')`)), `${browserName}: vault text stayed on screen after auto-lock on item page!`);
     console.log(`  [ok] ${browserName}: auto-lock on item page clears vault data`);
 
     // Auto-lock while a search is loading clears everything from DOM

@@ -11,6 +11,7 @@ import {
   type UnwrappedUserKey,
 } from '../crypto/vault.js';
 import type { WebExtApi } from '../platform/ext.js';
+import type { CoreUnavailableReason } from '../types/messages.js';
 
 export interface CoreAssets {
   wasmBytes: BufferSource;
@@ -29,8 +30,19 @@ export interface CoreMatchEntry {
 
 export interface CoreQueryOutput {
   coreAvailable: boolean;
+  reason?: CoreUnavailableReason;
   totalMatched: number;
   matches: CoreMatchEntry[];
+}
+
+type BuildStatus = 'ready' | CoreUnavailableReason;
+
+interface InFlightBuild {
+  sessionGen: number;
+  syncKey: string;
+  lockWipeGen: number;
+  syncGen: number;
+  promise: Promise<BuildStatus>;
 }
 
 export function createExtensionAssetLoader(ext: WebExtApi): CoreAssetLoader {
@@ -53,33 +65,34 @@ export function createExtensionAssetLoader(ext: WebExtApi): CoreAssetLoader {
  * Background-only manager for the Blood WebAssembly index.
  *
  * - Built lazily on first query (zero cost on unlock or lock).
+ * - Deduplicates concurrent cold builds per (sessionGen, syncKey).
  * - Lives strictly in memory; never written to any browser storage.
- * - Guarded by session generation + wipe generation so a late build can never
- *   resurrect an index after a lock, sign-out, account switch, or reset.
+ * - Guarded by session generation, lock-wipe generation, and sync generation so
+ *   a late build can never resurrect an index after a lock/sign-out/reset, and
+ *   a sync landing mid-build is reported as `stale` (retryable while unlocked)
+ *   rather than `failed`.
  * - On any load error or WASM trap, drops the instance and returns empty matches
- *   with `coreAvailable: false` (never falls back to a second matcher).
+ *   with `coreAvailable: false, reason: 'failed'` (never falls back to a second matcher).
  */
 export class BackgroundCoreIndex {
   private readonly loadAssets: CoreAssetLoader;
   private engine: CoreEngine | null = null;
   private idTable: string[] = [];
   private builtSessionGen = -1;
-  private builtSyncedAt = -1;
-  private wipeGen = 0;
+  private builtSyncKey = '';
+  private lockWipeGen = 0;
+  private syncGen = 0;
+  private inFlightBuild: InFlightBuild | null = null;
 
   constructor(loadAssets: CoreAssetLoader) {
     this.loadAssets = loadAssets;
   }
 
-  /**
-   * Synchronously overwrites WASM linear memory with zeros and drops the instance.
-   * Never throws: a core failure can never stop or delay a lock.
-   */
-  wipeAndInvalidate(): void {
-    this.wipeGen++;
+  private dropEngine(): void {
     this.builtSessionGen = -1;
-    this.builtSyncedAt = -1;
+    this.builtSyncKey = '';
     this.idTable = [];
+    this.inFlightBuild = null;
     const eng = this.engine;
     this.engine = null;
     if (eng) {
@@ -92,11 +105,33 @@ export class BackgroundCoreIndex {
   }
 
   /**
-   * Marks the current index stale (e.g. after a vault sync) and wipes it so the
-   * next query builds a fresh replacement index as a whole.
+   * Synchronously overwrites WASM linear memory with zeros and drops the instance.
+   * Called on lock, sign-out, account switch, reset, or WASM trap.
+   * Never throws: a core failure can never stop or delay a lock.
+   */
+  wipeAndInvalidate(): void {
+    this.lockWipeGen++;
+    this.dropEngine();
+  }
+
+  /**
+   * Marks the current index stale after a vault sync and wipes it so the
+   * next query (or retry) builds a fresh replacement index as a whole.
    */
   invalidateIndex(): void {
-    this.wipeAndInvalidate();
+    this.syncGen++;
+    this.dropEngine();
+  }
+
+  /** True if the in-memory index is alive and built for this exact session & sync snapshot. */
+  isCurrentFor(sessionGen: number, syncKey: string): boolean {
+    return (
+      this.engine !== null &&
+      this.engine.isAlive() &&
+      this.engine.hasIndex() &&
+      this.builtSessionGen === sessionGen &&
+      this.builtSyncKey === syncKey
+    );
   }
 
   /** Exposed strictly for tests to verify lazy build & wipe behavior. */
@@ -109,109 +144,185 @@ export class BackgroundCoreIndex {
     return this.engine;
   }
 
+  private startBuild(params: {
+    sessionGen: number;
+    syncKey: string;
+    loadCiphers: () => Promise<RawCipher[] | null>;
+    userKey: UnwrappedUserKey;
+    isSessionValid: () => boolean;
+  }): Promise<BuildStatus> {
+    const startLockWipeGen = this.lockWipeGen;
+    const startSyncGen = this.syncGen;
+
+    const checkValid = (): 'ok' | 'locked' | 'stale' => {
+      if (!params.isSessionValid() || this.lockWipeGen !== startLockWipeGen) return 'locked';
+      if (this.syncGen !== startSyncGen) return 'stale';
+      return 'ok';
+    };
+
+    const entry: InFlightBuild = {
+      sessionGen: params.sessionGen,
+      syncKey: params.syncKey,
+      lockWipeGen: startLockWipeGen,
+      syncGen: startSyncGen,
+      promise: (async (): Promise<BuildStatus> => {
+        let freshEngine: CoreEngine | null = null;
+        try {
+          const [assets, ciphers] = await Promise.all([
+            this.loadAssets(),
+            params.loadCiphers(),
+          ]);
+          const v1 = checkValid();
+          if (v1 !== 'ok') return v1;
+          if (!ciphers) return 'stale';
+
+          const coreItems = await decryptVaultForCore(ciphers, params.userKey);
+          const v2 = checkValid();
+          if (v2 !== 'ok') return v2;
+
+          freshEngine = await CoreEngine.create(assets.wasmBytes, assets.pslBytes);
+          const v3 = checkValid();
+          if (v3 !== 'ok') {
+            freshEngine.wipe();
+            return v3;
+          }
+
+          // Assign deterministic numeric IDs in UUID order so Blood tie-breaking by numericId
+          // matches lexicographical UUID order, and Blood only ever sees numeric IDs.
+          coreItems.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+          const idTable = new Array<string>(coreItems.length);
+          const inputs: CoreItemInput[] = new Array(coreItems.length);
+          for (let i = 0; i < coreItems.length; i++) {
+            const item = coreItems[i]!;
+            idTable[i] = item.id;
+            inputs[i] = {
+              numericId: i,
+              name: item.name,
+              username: item.username,
+              noSiteMatch: item.failed,
+              uris: item.uris.map((u) => ({
+                parsed: parseSavedUri(u.uri),
+                matchType: normalizeMatchType(u.match),
+              })),
+            };
+          }
+
+          const built = freshEngine.buildIndex(inputs);
+          const v4 = checkValid();
+          if (v4 !== 'ok') {
+            freshEngine.wipe();
+            return v4;
+          }
+          if (!built) {
+            freshEngine.wipe();
+            return 'failed';
+          }
+
+          // Replace whole index atomically (wiping any previous instance)
+          const prev = this.engine;
+          this.engine = freshEngine;
+          this.idTable = idTable;
+          this.builtSessionGen = params.sessionGen;
+          this.builtSyncKey = params.syncKey;
+          freshEngine = null;
+          if (prev && prev !== this.engine) {
+            try {
+              prev.wipe();
+            } catch {}
+          }
+          return 'ready';
+        } catch {
+          if (freshEngine) {
+            try {
+              freshEngine.wipe();
+            } catch {}
+          }
+          const v = checkValid();
+          return v === 'ok' ? 'failed' : v;
+        } finally {
+          if (this.inFlightBuild === entry) {
+            this.inFlightBuild = null;
+          }
+        }
+      })(),
+    };
+
+    this.inFlightBuild = entry;
+    return entry.promise;
+  }
+
   async query(params: {
     sessionGen: number;
-    syncedAt: number;
-    ciphers: RawCipher[];
+    syncKey: string;
+    loadCiphers: () => Promise<RawCipher[] | null>;
     userKey: UnwrappedUserKey;
-    isStillValid: () => boolean;
+    isSessionValid: () => boolean;
     pageUrl: string | null;
     searchQuery: string;
     options?: CoreQueryOptions;
   }): Promise<CoreQueryOutput> {
-    const startWipeGen = this.wipeGen;
-    const stillValid = () => this.wipeGen === startWipeGen && params.isStillValid();
+    const startLockWipeGen = this.lockWipeGen;
+    const startSyncGen = this.syncGen;
 
-    // Reuse existing index if alive and built for this exact session & sync snapshot
-    let eng = this.engine;
-    const needsRebuild =
-      !eng ||
-      !eng.isAlive() ||
-      !eng.hasIndex() ||
-      this.builtSessionGen !== params.sessionGen ||
-      this.builtSyncedAt !== params.syncedAt;
+    const checkValid = (): 'ok' | 'locked' | 'stale' => {
+      if (!params.isSessionValid() || this.lockWipeGen !== startLockWipeGen) return 'locked';
+      if (this.syncGen !== startSyncGen) return 'stale';
+      return 'ok';
+    };
 
-    if (needsRebuild) {
-      let freshEngine: CoreEngine | null = null;
-      try {
-        const [assets, coreItems] = await Promise.all([
-          this.loadAssets(),
-          decryptVaultForCore(params.ciphers, params.userKey),
-        ]);
-        if (!stillValid()) {
-          return { coreAvailable: false, totalMatched: 0, matches: [] };
-        }
+    if (!this.isCurrentFor(params.sessionGen, params.syncKey)) {
+      let buildPromise: Promise<BuildStatus>;
+      if (
+        this.inFlightBuild &&
+        this.inFlightBuild.sessionGen === params.sessionGen &&
+        this.inFlightBuild.syncKey === params.syncKey &&
+        this.inFlightBuild.lockWipeGen === startLockWipeGen &&
+        this.inFlightBuild.syncGen === startSyncGen
+      ) {
+        buildPromise = this.inFlightBuild.promise;
+      } else {
+        buildPromise = this.startBuild({
+          sessionGen: params.sessionGen,
+          syncKey: params.syncKey,
+          loadCiphers: params.loadCiphers,
+          userKey: params.userKey,
+          isSessionValid: params.isSessionValid,
+        });
+      }
 
-        freshEngine = await CoreEngine.create(assets.wasmBytes, assets.pslBytes);
-        if (!stillValid()) {
-          freshEngine.wipe();
-          return { coreAvailable: false, totalMatched: 0, matches: [] };
-        }
-
-        // Assign deterministic numeric IDs in UUID order so Blood tie-breaking by numericId
-        // matches lexicographical UUID order, and Blood only ever sees numeric IDs.
-        coreItems.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-        const idTable = new Array<string>(coreItems.length);
-        const inputs: CoreItemInput[] = new Array(coreItems.length);
-        for (let i = 0; i < coreItems.length; i++) {
-          const item = coreItems[i]!;
-          idTable[i] = item.id;
-          inputs[i] = {
-            numericId: i,
-            name: item.name,
-            username: item.username,
-            noSiteMatch: item.failed,
-            uris: item.uris.map((u) => ({
-              parsed: parseSavedUri(u.uri),
-              matchType: normalizeMatchType(u.match),
-            })),
-          };
-        }
-
-        const built = freshEngine.buildIndex(inputs);
-        if (!built || !stillValid()) {
-          freshEngine.wipe();
-          return { coreAvailable: false, totalMatched: 0, matches: [] };
-        }
-
-        // Replace whole index atomically (wiping any previous instance)
-        const prev = this.engine;
-        this.engine = freshEngine;
-        this.idTable = idTable;
-        this.builtSessionGen = params.sessionGen;
-        this.builtSyncedAt = params.syncedAt;
-        freshEngine = null;
-        if (prev && prev !== this.engine) {
-          try {
-            prev.wipe();
-          } catch {}
-        }
-        eng = this.engine;
-      } catch {
-        if (freshEngine) {
-          try {
-            freshEngine.wipe();
-          } catch {}
-        }
-        return { coreAvailable: false, totalMatched: 0, matches: [] };
+      const status = await buildPromise;
+      if (status !== 'ready') {
+        return { coreAvailable: false, reason: status, totalMatched: 0, matches: [] };
       }
     }
 
-    if (!eng || !eng.isAlive() || !stillValid()) {
-      return { coreAvailable: false, totalMatched: 0, matches: [] };
+    const vBefore = checkValid();
+    if (vBefore !== 'ok') {
+      return { coreAvailable: false, reason: vBefore, totalMatched: 0, matches: [] };
+    }
+
+    const eng = this.engine;
+    if (!eng || !eng.isAlive()) {
+      return { coreAvailable: false, reason: 'failed', totalMatched: 0, matches: [] };
     }
 
     const res = eng.query(params.pageUrl, params.searchQuery, params.options);
     if (!res) {
-      // Trap or error: drop instance, no fallback matcher
       if (!eng.isAlive()) {
         this.wipeAndInvalidate();
       }
-      return { coreAvailable: false, totalMatched: 0, matches: [] };
+      const vTrap = checkValid();
+      return {
+        coreAvailable: false,
+        reason: vTrap === 'ok' ? 'failed' : vTrap,
+        totalMatched: 0,
+        matches: [],
+      };
     }
 
-    if (!stillValid()) {
-      return { coreAvailable: false, totalMatched: 0, matches: [] };
+    const vAfter = checkValid();
+    if (vAfter !== 'ok') {
+      return { coreAvailable: false, reason: vAfter, totalMatched: 0, matches: [] };
     }
 
     const matches: CoreMatchEntry[] = [];

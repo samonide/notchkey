@@ -655,6 +655,8 @@ priv fn match_item_uris(
     page_host_len: u64,
     page_reg_off: u32,
     page_td: bool,
+    page_pq_trunc: bool,
+    page_hash_trunc: bool,
     page_buf: [u8],
     page_pq_off: u64,
     page_pq_end: u64,
@@ -669,7 +671,9 @@ priv fn match_item_uris(
     while u < uri_cnt {
         let uoff: u64 = uris_off + (uri_start + u) * 32u64
         let meta: u32 = read_u32_le(idx, uoff)
-        let s_scheme: u32 = meta & 0xFFu32
+        let s_scheme: u32 = meta & 0x0Fu32
+        let s_pq_trunc: bool = (meta & 0x10u32) != 0u32
+        let s_hash_trunc: bool = (meta & 0x20u32) != 0u32
         let match_type: u32 = (meta >> 8u32) & 0xFFu32
         let s_port: u32 = (meta >> 16u32) & 0xFFFFu32
 
@@ -731,8 +735,12 @@ priv fn match_item_uris(
                 strength = 2u32
             }
         } else if match_type == 2u32 {
-            // Starts with: same scheme, host and port, then page path+query starts with saved path+query
-            if s_scheme == page_scheme
+            // Starts with: same scheme, host and port, then page path+query starts with saved path+query.
+            // If any saved part was over the wire limit, fail closed. If page path+query was over
+            // the limit, starts_with_bytes only matches when saved path+query fits fully in what was compared.
+            if !s_pq_trunc
+                && !s_hash_trunc
+                && s_scheme == page_scheme
                 && s_port == page_port
                 && eq_bytes(idx, sh_off, sh_end, page_host, 0u64, page_host_len)
             {
@@ -750,8 +758,12 @@ priv fn match_item_uris(
                 }
             }
         } else if match_type == 3u32 {
-            // Exact: whole normalized address equal (scheme, host, port, path+query, hash)
-            if s_scheme == page_scheme
+            // Exact: whole normalized address equal; never matches if either side was truncated.
+            if !s_pq_trunc
+                && !s_hash_trunc
+                && !page_pq_trunc
+                && !page_hash_trunc
+                && s_scheme == page_scheme
                 && s_port == page_port
                 && eq_bytes(idx, sh_off, sh_end, page_host, 0u64, page_host_len)
             {
@@ -1063,11 +1075,16 @@ pub fn nk_query(
     let page_pq_end: u64 = 0u64
     let page_hash_off: u64 = 0u64
     let page_hash_end: u64 = 0u64
+    let page_pq_trunc: bool = false
+    let page_hash_trunc: bool = false
     let page_valid: bool = false
 
     if has_page {
         if page.len < 10u64 { return 2u32 }
-        page_scheme = page[0].to_u32()
+        page_scheme = page[0].to_u32() & 0x0Fu32
+        let page_flags: u32 = page[1].to_u32()
+        page_pq_trunc = (page_flags & 1u32) != 0u32
+        page_hash_trunc = (page_flags & 2u32) != 0u32
         page_port = read_u16_le(page, 2u64)
         let hlen: u64 = read_u16_le(page, 4u64).to_u64()
         let pqlen: u64 = read_u16_le(page, 6u64).to_u64()
@@ -1135,6 +1152,8 @@ pub fn nk_query(
                 page_host_len,
                 page_reg_off,
                 page_td,
+                page_pq_trunc,
+                page_hash_trunc,
                 page,
                 page_pq_off,
                 page_pq_end,

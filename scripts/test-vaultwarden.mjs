@@ -902,4 +902,55 @@ const suffix = Date.now();
   assert(failures.length === 0, `wrong message for: ${failures.join(', ')}`);
 }
 
+// 9. Observe V1 uriChecksum round-trip on Vaultwarden 1.38.0
+{
+  const email = `urichecksum-${Date.now()}@example.test`;
+  const password = 'UriChecksum-Password-1!';
+  const kdf = { kdf: 0, iterations: 600000 };
+  const { rawUserKey } = await registerAccount({ email, password, kdf, v2: false });
+  const mk = await app.deriveMasterKey(password, email, kdf);
+  const hash = await app.hashMasterPassword(mk, password);
+  const tok = await app.requestPasswordToken(VW_URL, email, hash, crypto.randomUUID());
+  const enc = (s) => app.encryptV1(app.utf8ToBytes(s), rawUserKey);
+  const sha256B64 = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('base64');
+
+  const goodUri = 'https://good-checksum.example/login';
+  const badUri = 'https://swapped-checksum.example/login';
+  const missingUri = 'https://missing-checksum.example/login';
+  const postRes = await fetch(`${VW_URL}/api/ciphers`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 1,
+      name: await enc('Checksum Roundtrip'),
+      login: {
+        username: await enc('cs@example.test'),
+        password: await enc('Secret-123'),
+        uris: [
+          { uri: await enc(goodUri), match: null, uriChecksum: await enc(sha256B64(goodUri)) },
+          { uri: await enc(badUri), match: null, uriChecksum: await enc(sha256B64('https://real.example/')) },
+          { uri: await enc(missingUri), match: null },
+        ],
+      },
+    }),
+  });
+  assert(postRes.ok, `POST /api/ciphers (uriChecksum) failed: ${postRes.status}`);
+
+  const sync = await app.fetchSync(VW_URL, tok.accessToken);
+  const rawCiphers = Array.isArray(sync.ciphers) ? sync.ciphers : [];
+  assert(rawCiphers.length === 1, `Expected 1 synced cipher, got ${rawCiphers.length}`);
+  const syncedUris = rawCiphers[0].login?.uris ?? [];
+  assert(
+    typeof syncedUris[0]?.uriChecksum === 'string' && syncedUris[0].uriChecksum.startsWith('2.'),
+    `Vaultwarden 1.38.0 did not preserve uriChecksum: ${JSON.stringify(syncedUris)}`,
+  );
+  const [coreItem] = await app.decryptVaultForCore(rawCiphers, { version: 1, rawKey: rawUserKey });
+  assert(coreItem && !coreItem.failed, 'Item with one bad uriChecksum must still decrypt and show');
+  const keptUris = coreItem.uris.map((u) => u.uri);
+  assert(keptUris.includes(goodUri), 'Valid uriChecksum must be kept');
+  assert(keptUris.includes(missingUri), 'Missing uriChecksum must be kept for now');
+  assert(!keptUris.includes(badUri), 'Mismatched uriChecksum must be excluded from matching');
+  console.log('  [ok] Vaultwarden 1.38.0: V1 uriChecksum preserved on sync; valid/missing kept, wrong rejected');
+}
+
 console.log('\nALL VAULTWARDEN 1.38.0 PROTOCOL TESTS PASSED');

@@ -372,6 +372,40 @@ async function startMockServer() {
     });
   }
 
+  // Performance benchmark accounts: 1,000 items and 10,000 items (V1)
+  for (const [email, password, count] of [
+    ['perf1k@example.test', 'Perf-1K-Password!', 1000],
+    ['perf10k@example.test', 'Perf-10K-Password!', 10000],
+  ]) {
+    const kdf = { kdf: 0, iterations: 600000 };
+    const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
+    const key = new Uint8Array(64).fill(count === 1000 ? 0x51 : 0x52);
+    const enc = (text) => cryptoHelper.encryptV1(cryptoHelper.utf8ToBytes(text), key);
+    const ciphers = await Promise.all(
+      Array.from({ length: count }, async (_, i) => ({
+        id: `perf-${count}-${i}`,
+        type: 1,
+        name: await enc(`Service ${i}`),
+        login: {
+          username: await enc(`user${i}@perf.example`),
+          password: await enc(`Pass-${i}`),
+          uris: [{ uri: await enc(`https://svc${i}.example/login`) }],
+        },
+        deletedDate: null,
+      })),
+    );
+    accounts.set(email, {
+      email,
+      password,
+      kdf,
+      loginHash: await cryptoHelper.hashMasterPassword(mk, password),
+      wrappedUserKey: await cryptoHelper.encryptV1(key, await cryptoHelper.stretchMasterKey(mk)),
+      ciphers,
+      twoFactorProviders: [],
+      v2: false,
+    });
+  }
+
   const state = {
     offline: false,
     revokeSession: false,
@@ -2947,6 +2981,130 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
   }
 }
 
+async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
+  console.log(`\nRunning ${browserName} core query timing benchmark (cold vs warm)...`);
+  const cases = [
+    {
+      label: '1,000 items',
+      email: 'perf1k@example.test',
+      password: 'Perf-1K-Password!',
+      pageUrl: 'https://svc999.example/login',
+      expectedId: 'perf-1000-999',
+      query: 'service 999',
+    },
+    {
+      label: '10,000 items',
+      email: 'perf10k@example.test',
+      password: 'Perf-10K-Password!',
+      pageUrl: 'https://svc9999.example/login',
+      expectedId: 'perf-10000-9999',
+      query: 'service 9999',
+    },
+    {
+      label: '>10 MB cache (4,500 items)',
+      email: 'big@example.test',
+      password: 'Big-Vault-Password!',
+      pageUrl: `https://site${BIG_ITEMS - 1}.example/`,
+      expectedId: `big-item-${BIG_ITEMS - 1}`,
+      query: `site ${BIG_ITEMS - 1}`,
+    },
+  ];
+
+  for (const c of cases) {
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-perf-${browserName}-`));
+    const inst = await launchFn(extCopy, profileDir);
+    try {
+      const popup = await inst.openPopup();
+      await waitForSelector(popup.evalJs, '#sf');
+      await popup.evalJs(`
+        document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+        document.getElementById('em').value = ${JSON.stringify(c.email)};
+        document.getElementById('mp').value = ${JSON.stringify(c.password)};
+        document.getElementById('sf').requestSubmit();
+      `);
+      // Wait for syncCache to be populated (sign-in + sync complete)
+      let cacheInfo = { items: 0, bytes: 0 };
+      for (const end = Date.now() + 90_000; Date.now() < end; await sleep(100)) {
+        cacheInfo = JSON.parse(
+          await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then((r) =>
+            JSON.stringify({
+              items: r.syncCache?.ciphers?.length ?? 0,
+              bytes: r.syncCache ? JSON.stringify(r.syncCache).length : 0,
+            }))`),
+        );
+        if (cacheInfo.items > 0) break;
+      }
+      assert(cacheInfo.items > 0, `${browserName} perf (${c.label}): syncCache never populated`);
+
+      // Stop background worker so the next queryCore is truly cold (storage read + decrypt + WASM build)
+      if (inst.stopServiceWorker) {
+        const stopped = await inst.stopServiceWorker();
+        assert(stopped, `${browserName} perf (${c.label}): could not stop background worker`);
+      }
+      await sleep(300);
+
+      const timings = await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        const t0 = performance.now();
+        const coldRes = await api.runtime.sendMessage({
+          type: 'queryCore',
+          pageUrl: ${JSON.stringify(c.pageUrl)},
+          pageOnly: true,
+        });
+        const coldMs = performance.now() - t0;
+
+        const warmSiteSamples = [];
+        for (let i = 0; i < 5; i++) {
+          const s0 = performance.now();
+          const r = await api.runtime.sendMessage({
+            type: 'queryCore',
+            pageUrl: ${JSON.stringify(c.pageUrl)},
+            pageOnly: true,
+          });
+          warmSiteSamples.push(performance.now() - s0);
+          if (!r?.coreAvailable || r.matches?.[0]?.id !== ${JSON.stringify(c.expectedId)}) {
+            return { error: 'warm site mismatch: ' + JSON.stringify(r) };
+          }
+        }
+
+        const warmSearchSamples = [];
+        for (let i = 0; i < 5; i++) {
+          const s0 = performance.now();
+          const r = await api.runtime.sendMessage({
+            type: 'queryCore',
+            query: ${JSON.stringify(c.query)},
+            limit: 50,
+          });
+          warmSearchSamples.push(performance.now() - s0);
+          if (!r?.coreAvailable || r.matches?.[0]?.id !== ${JSON.stringify(c.expectedId)}) {
+            return { error: 'warm search mismatch: ' + JSON.stringify(r) };
+          }
+        }
+
+        warmSiteSamples.sort((a, b) => a - b);
+        warmSearchSamples.sort((a, b) => a - b);
+        return {
+          coldOk: coldRes?.coreAvailable === true && coldRes.matches?.[0]?.id === ${JSON.stringify(c.expectedId)},
+          coldMs: Math.round(coldMs * 10) / 10,
+          warmSiteMedianMs: Math.round(warmSiteSamples[2] * 10) / 10,
+          warmSearchMedianMs: Math.round(warmSearchSamples[2] * 10) / 10,
+        };
+      })()`);
+
+      assert(!timings?.error, `${browserName} perf (${c.label}): ${timings?.error}`);
+      assert(timings?.coldOk === true, `${browserName} perf (${c.label}): cold query failed`);
+      const mb = (cacheInfo.bytes / (1024 * 1024)).toFixed(2);
+      console.log(
+        `  [perf] ${browserName} | ${c.label} (${cacheInfo.items} items, ${mb} MiB cache): cold=${timings.coldMs}ms, warm_site=${timings.warmSiteMedianMs}ms, warm_search=${timings.warmSearchMedianMs}ms`,
+      );
+      await popup.close();
+    } finally {
+      await inst.stop().catch(() => {});
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    }
+  }
+}
+
 // Every suite runs, so one run shows all failures
 async function runSuites(...suites) {
   const errors = [];
@@ -2973,6 +3131,7 @@ try {
       () => runFullDiskSuite(...run),
       () => runRecoveryScreenSuite('chrome', launchChrome, chromeExtCopy),
       () => runSessionClearFailureSuite(...run),
+      () => runCorePerfSuite(...run),
     );
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
@@ -2984,6 +3143,7 @@ try {
       () => runLargeVaultSuite(...run),
       () => runFullDiskSuite(...run),
       () => runSessionClearFailureSuite(...run),
+      () => runCorePerfSuite(...run),
     );
   }
   console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);

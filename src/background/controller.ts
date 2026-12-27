@@ -43,6 +43,7 @@ import {
   LOCAL_SIGNING_OUT,
   LOCAL_STORAGE_GEN,
   LOCAL_SYNC_CACHE,
+  LOCAL_SYNC_STAMP,
 } from '../platform/storage-keys.js';
 import {
   BackgroundCoreIndex,
@@ -137,6 +138,7 @@ export function createBackgroundController(
     opts?.coreAssetLoader ?? createExtensionAssetLoader(ext),
   );
   let storageGen = 0;
+  let syncStampSeq = 0;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = () => {
     void ext.runtime.sendMessage?.({ type: 'stateChanged' }).catch?.(() => {});
@@ -439,9 +441,13 @@ export function createBackgroundController(
     return false;
   }
 
-  async function readLocalAndRecoverRaw(sessionUserKey: UnwrappedUserKey | null): Promise<{
+  async function readLocalAndRecoverRaw(
+    sessionUserKey: UnwrappedUserKey | null,
+    opts?: { skipSyncCache?: boolean },
+  ): Promise<{
     account: StoredAccount | null;
     syncCache: StoredSyncCache | null;
+    syncStamp: string | null;
     prefs: StoredPrefs;
     lockReason: LockReason | null;
     epoch: number;
@@ -457,7 +463,8 @@ export function createBackgroundController(
     }
     const raw = await ext.storage.local.get([
       LOCAL_ACCOUNT,
-      LOCAL_SYNC_CACHE,
+      ...(opts?.skipSyncCache ? [] : [LOCAL_SYNC_CACHE]),
+      LOCAL_SYNC_STAMP,
       LOCAL_PREFS,
       LOCAL_LOCK_REASON,
       LOCAL_EPOCH,
@@ -511,13 +518,14 @@ export function createBackgroundController(
     if (signingOut) {
       const res = await eraseAccount(epoch, prefs);
       if (res === 'ok') {
-        return { account: null, syncCache: null, prefs, lockReason: null, epoch, signingOut: false };
+        return { account: null, syncCache: null, syncStamp: null, prefs, lockReason: null, epoch, signingOut: false };
       }
       await markUnfinishedSignOut(epoch, res);
-      const after = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]).catch(() => ({} as Record<string, unknown>));
+      const after = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE, LOCAL_SYNC_STAMP]).catch(() => ({} as Record<string, unknown>));
       return {
         account: (after[LOCAL_ACCOUNT] as StoredAccount | undefined) ?? null,
         syncCache: (after[LOCAL_SYNC_CACHE] as StoredSyncCache | undefined) ?? null,
+        syncStamp: typeof after[LOCAL_SYNC_STAMP] === 'string' ? after[LOCAL_SYNC_STAMP] : null,
         prefs,
         lockReason: null,
         epoch,
@@ -551,10 +559,13 @@ export function createBackgroundController(
       account = cleaned;
     }
 
-    const syncCache = (raw[LOCAL_SYNC_CACHE] as StoredSyncCache | undefined) ?? null;
+    const syncCache = opts?.skipSyncCache
+      ? null
+      : ((raw[LOCAL_SYNC_CACHE] as StoredSyncCache | undefined) ?? null);
+    const syncStamp = typeof raw[LOCAL_SYNC_STAMP] === 'string' ? raw[LOCAL_SYNC_STAMP] : null;
     const lockReason =
       kept?.lockReason ?? (raw[LOCAL_LOCK_REASON] as LockReason | undefined) ?? null;
-    return { account, syncCache, prefs, lockReason, epoch, signingOut };
+    return { account, syncCache, syncStamp, prefs, lockReason, epoch, signingOut };
   }
 
   // Must only be called inside enqueueWrite!
@@ -595,8 +606,11 @@ export function createBackgroundController(
 
   class SessionClearError extends Error {}
   class ReadExpiredLocked extends Error {}
-  async function readLocalOrLockExpired(s: { userKey: UnwrappedUserKey | null; lockAt: number | null; stayDuration: StayDuration | null }) {
-    try { return await readLocalAndRecoverRaw(s.userKey); } catch (err) {
+  async function readLocalOrLockExpired(
+    s: { userKey: UnwrappedUserKey | null; lockAt: number | null; stayDuration: StayDuration | null },
+    opts?: { skipSyncCache?: boolean },
+  ) {
+    try { return await readLocalAndRecoverRaw(s.userKey, opts); } catch (err) {
       if (s.userKey) {
         const r = resolveSessionStatus({ hasAccount: true, hasSessionKey: true, lockAt: s.lockAt, stayDuration: s.stayDuration ?? '12h', storedLockReason: null });
         if (r.expiredNow && r.lockReason) {
@@ -1014,11 +1028,13 @@ export function createBackgroundController(
           keyRotationWarning = false;
         }
 
+        const syncedAt = Date.now();
         const cache: StoredSyncCache = {
-          syncedAt: Date.now(),
+          syncedAt,
           ciphers: Array.isArray(syncData.ciphers) ? syncData.ciphers : [],
         };
-        await saveLocal({ [LOCAL_SYNC_CACHE]: cache });
+        const stamp = `${syncedAt}:${++syncStampSeq}`;
+        await saveLocal({ [LOCAL_SYNC_CACHE]: cache, [LOCAL_SYNC_STAMP]: stamp });
         coreIndex.invalidateIndex();
         lastSyncOffline = false;
         await ext.storage.session.remove(SESSION_NOTE);
@@ -1162,11 +1178,12 @@ export function createBackgroundController(
         keyRotationWarning = false;
         lastSyncOffline = false;
         await ext.storage.local
-          .remove([LOCAL_SYNC_CACHE, LOCAL_LOCK_REASON, LOCAL_SIGNING_OUT])
+          .remove([LOCAL_SYNC_CACHE, LOCAL_SYNC_STAMP, LOCAL_LOCK_REASON, LOCAL_SIGNING_OUT])
           .catch(async () => {
             if (healer.enabled) await healer.markDamaged();
             throw new SaveError();
           });
+        syncStampSeq++;
         await saveLocal({
           [LOCAL_EPOCH]: curEpoch + 1,
           [LOCAL_ACCOUNT]: account,
@@ -1727,49 +1744,78 @@ export function createBackgroundController(
   }
 
   async function handleCoreQuery(req: BgCoreRequest): Promise<BgCoreResponse> {
-    const snapshot = await enqueueWrite(async () => {
-      const session = await readSessionRaw();
-      const loc = await readLocalOrLockExpired(session);
-      const resolved = resolveSessionStatus({
-        hasAccount: Boolean(loc.account),
-        hasSessionKey: Boolean(session.userKey),
-        lockAt: session.lockAt,
-        stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
-        storedLockReason: loc.lockReason,
-      });
-      if (resolved.expiredNow && resolved.lockReason) {
-        await lockWithReasonInQueue(resolved.lockReason);
-        return null;
-      }
-      if (resolved.state !== 'unlocked' || !session.userKey || !loc.syncCache?.ciphers) {
-        return null;
-      }
-      return {
-        sessionGen,
-        syncedAt: loc.syncCache.syncedAt,
-        ciphers: loc.syncCache.ciphers as RawCipher[],
-        userKey: session.userKey,
-      };
-    }).catch(() => null);
+    const MAX_STALE_RETRIES = 3;
 
-    if (!snapshot) {
-      return { ok: true, coreAvailable: false, totalMatched: 0, matches: [] };
+    for (let attempt = 0; attempt <= MAX_STALE_RETRIES; attempt++) {
+      let snapshot:
+        | { status: 'ok'; sessionGen: number; syncKey: string; userKey: UnwrappedUserKey }
+        | { status: 'locked' }
+        | { status: 'failed' };
+      try {
+        snapshot = await enqueueWrite(async () => {
+          const session = await readSessionRaw();
+          const loc = await readLocalOrLockExpired(session, { skipSyncCache: true });
+          const resolved = resolveSessionStatus({
+            hasAccount: Boolean(loc.account),
+            hasSessionKey: Boolean(session.userKey),
+            lockAt: session.lockAt,
+            stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+            storedLockReason: loc.lockReason,
+          });
+          if (resolved.expiredNow && resolved.lockReason) {
+            await lockWithReasonInQueue(resolved.lockReason);
+            return { status: 'locked' as const };
+          }
+          if (resolved.state !== 'unlocked' || !session.userKey) {
+            return { status: 'locked' as const };
+          }
+          const syncKey = `${syncStampSeq}:${loc.syncStamp ?? 'unstamped'}`;
+          return {
+            status: 'ok' as const,
+            sessionGen,
+            syncKey,
+            userKey: session.userKey,
+          };
+        });
+      } catch (err) {
+        snapshot = { status: err instanceof ReadExpiredLocked ? 'locked' : 'failed' };
+      }
+
+      if (snapshot.status !== 'ok') {
+        return {
+          ok: true,
+          coreAvailable: false,
+          reason: snapshot.status,
+          totalMatched: 0,
+          matches: [],
+        };
+      }
+
+      const out = await coreIndex.query({
+        sessionGen: snapshot.sessionGen,
+        syncKey: snapshot.syncKey,
+        loadCiphers: async () => {
+          const raw = await ext.storage.local.get(LOCAL_SYNC_CACHE);
+          const cache = raw[LOCAL_SYNC_CACHE] as StoredSyncCache | undefined;
+          return Array.isArray(cache?.ciphers) ? (cache.ciphers as RawCipher[]) : null;
+        },
+        userKey: snapshot.userKey,
+        isSessionValid: () => sessionGen === snapshot.sessionGen,
+        pageUrl: req.pageUrl ?? null,
+        searchQuery: req.query ?? '',
+        options: {
+          pageFirst: req.pageFirst,
+          pageOnly: req.pageOnly,
+          limit: req.limit,
+        },
+      });
+
+      if (out.coreAvailable || out.reason !== 'stale') {
+        return { ok: true, ...out };
+      }
     }
-    const out = await coreIndex.query({
-      sessionGen: snapshot.sessionGen,
-      syncedAt: snapshot.syncedAt,
-      ciphers: snapshot.ciphers,
-      userKey: snapshot.userKey,
-      isStillValid: () => sessionGen === snapshot.sessionGen,
-      pageUrl: req.pageUrl ?? null,
-      searchQuery: req.query ?? '',
-      options: {
-        pageFirst: req.pageFirst,
-        pageOnly: req.pageOnly,
-        limit: req.limit,
-      },
-    });
-    return { ok: true, ...out };
+
+    return { ok: true, coreAvailable: false, reason: 'stale', totalMatched: 0, matches: [] };
   }
 
   async function handleMessage(req: BgRequest): Promise<BgResponse> {

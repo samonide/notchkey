@@ -1,5 +1,5 @@
 import type { VaultItemSummary } from '../types/vault.js';
-import { base64ToBytes, bytesToUtf8 } from './bytes.js';
+import { base64ToBytes, bytesToBase64, bytesToUtf8, utf8ToBytes } from './bytes.js';
 import { decryptV2, decryptV2LegacyKey, isV2Key, openV2Item, type CborValue } from './cose.js';
 import { decryptV1, decryptV1String, parseEncString } from './enc-v1.js';
 
@@ -103,9 +103,35 @@ function getMapString(map: Map<CborValue, CborValue> | undefined, key: string): 
   return typeof val === 'string' ? val : '';
 }
 
+function parseRawMatch(val: unknown): number | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 5) {
+    return val;
+  }
+  return 255;
+}
+
 function getMapMatch(map: Map<CborValue, CborValue> | undefined): number | null {
-  const val = map?.get('match');
-  return typeof val === 'number' && Number.isInteger(val) ? val : null;
+  return parseRawMatch(map?.get('match'));
+}
+
+async function verifyV1UriChecksum(
+  uri: string,
+  encChecksum: unknown,
+  itemKey: Uint8Array,
+): Promise<boolean> {
+  if (encChecksum === undefined || encChecksum === null || encChecksum === '') {
+    return true;
+  }
+  if (typeof encChecksum !== 'string') return false;
+  try {
+    const decrypted = await decryptEncText(encChecksum, itemKey);
+    const digest = await crypto.subtle.digest('SHA-256', utf8ToBytes(uri));
+    const expected = bytesToBase64(new Uint8Array(digest));
+    return decrypted === expected;
+  } catch {
+    return false;
+  }
 }
 
 async function decryptSingleCipherForCore(
@@ -158,8 +184,11 @@ async function decryptSingleCipherForCore(
     if (Array.isArray(cipher.login.uris)) {
       for (const u of cipher.login.uris) {
         const uri = await decryptEncText(u.uri, itemKey);
-        const match = typeof u.match === 'number' && Number.isInteger(u.match) ? u.match : null;
-        if (uri) uris.push({ uri, match });
+        if (!uri) continue;
+        const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey);
+        if (!checksumOk) continue;
+        const match = parseRawMatch(u.match);
+        uris.push({ uri, match });
       }
     }
   }

@@ -1,4 +1,9 @@
-import type { MatchStrength, ParsedUrlParts } from './url-parts.js';
+import {
+  MATCH_EXACT,
+  MATCH_STARTS_WITH,
+  type MatchStrength,
+  type ParsedUrlParts,
+} from './url-parts.js';
 
 export const ITEMS_MAGIC = 0x4e4b494e; // "NKIN"
 export const QUERY_FLAG_PAGE_FIRST = 1;
@@ -8,6 +13,17 @@ export const RESULT_FLAG_HTTP_DOWNGRADE = 1;
 export const RESULT_FLAG_UNSUPPORTED_REGEX = 2;
 
 export const MAX_QUERY_BYTES = 256;
+export const MAX_NAME_BYTES = 256;
+export const MAX_USERNAME_BYTES = 256;
+export const MAX_URL_PART_BYTES = 4096;
+export const MAX_URIS_PER_ITEM = 256;
+export const MAX_TOTAL_URL_PARTS_BYTES = 4 * 1024 * 1024;
+export const MAX_ITEMS_BUFFER_BYTES = 10 * 1024 * 1024;
+
+export const URI_FLAG_PQ_TRUNCATED = 0x10;
+export const URI_FLAG_HASH_TRUNCATED = 0x20;
+export const PAGE_FLAG_PQ_TRUNCATED = 0x01;
+export const PAGE_FLAG_HASH_TRUNCATED = 0x02;
 
 const encoder = new TextEncoder();
 
@@ -60,23 +76,32 @@ export function encodeNormalizedUtf8(text: string, maxBytes: number): Uint8Array
   return full.subarray(0, end);
 }
 
-function encodeRawUtf8Capped(text: string, maxBytes: number): Uint8Array {
+function encodeRawUtf8Capped(
+  text: string,
+  maxBytes: number,
+): { bytes: Uint8Array; truncated: boolean } {
   const full = encoder.encode(text);
-  if (full.length <= maxBytes) return full;
+  if (full.length <= maxBytes) return { bytes: full, truncated: false };
   let end = maxBytes;
   while (end > 0 && ((full[end] ?? 0) & 0xc0) === 0x80) {
     end--;
   }
-  return full.subarray(0, end);
+  return { bytes: full.subarray(0, end), truncated: true };
 }
 
 /**
  * Encodes items into the NKIN binary format for `nk_index_size` / `nk_index_build`.
  * Never accepts passwords, notes, TOTP secrets, or keys.
+ *
+ * Per-item and total payload caps ensure one oversized item or a 10,000-item vault
+ * with long fields never overflows u16 counts or the 32 MiB WASM memory limit.
+ * Any saved path+query or hash exceeding MAX_URL_PART_BYTES (or the total URL-part
+ * budget) is marked truncated so Exact and Starts-with fail closed instead of
+ * false-matching, while Base Domain and Host continue to work.
  */
 export function encodeItemsBuffer(items: CoreItemInput[]): Uint8Array {
   interface EncUri {
-    scheme: number;
+    schemeAndFlags: number;
     matchType: number;
     port: number;
     host: Uint8Array;
@@ -91,30 +116,69 @@ export function encodeItemsBuffer(items: CoreItemInput[]): Uint8Array {
     uris: EncUri[];
   }
 
+  const EMPTY = new Uint8Array(0);
   const encodedItems: EncItem[] = [];
   let totalUris = 0;
+  let totalUrlPartBytes = 0;
   let totalBytes = 16;
 
   for (const item of items) {
-    const name = encodeNormalizedUtf8(item.name, 4096);
-    const user = encodeNormalizedUtf8(item.username, 4096);
+    const name = encodeNormalizedUtf8(item.name, MAX_NAME_BYTES);
+    const user = encodeNormalizedUtf8(item.username, MAX_USERNAME_BYTES);
     const uris: EncUri[] = [];
-    for (const u of item.uris) {
-      const host = u.parsed ? encodeRawUtf8Capped(u.parsed.host, 253) : new Uint8Array(0);
-      const pq = u.parsed ? encodeRawUtf8Capped(u.parsed.pathQuery, 4096) : new Uint8Array(0);
-      const hash = u.parsed ? encodeRawUtf8Capped(u.parsed.hash, 4096) : new Uint8Array(0);
+    const uriLimit = Math.min(item.uris.length, MAX_URIS_PER_ITEM);
+
+    // Reserve item header + name + user first
+    totalBytes += 12 + name.length + user.length;
+
+    for (let i = 0; i < uriLimit; i++) {
+      const u = item.uris[i]!;
+      const matchType = u.matchType & 0xff;
+      const scheme = u.parsed ? u.parsed.scheme & 0x0f : 0;
+      const host = u.parsed ? encodeRawUtf8Capped(u.parsed.host, 253).bytes : EMPTY;
+      let truncFlags = 0;
+      let pq: Uint8Array = EMPTY;
+      let hash: Uint8Array = EMPTY;
+
+      if (u.parsed && (matchType === MATCH_STARTS_WITH || matchType === MATCH_EXACT)) {
+        const pqEnc = encodeRawUtf8Capped(u.parsed.pathQuery, MAX_URL_PART_BYTES);
+        if (pqEnc.truncated || totalUrlPartBytes + pqEnc.bytes.length > MAX_TOTAL_URL_PARTS_BYTES) {
+          truncFlags |= URI_FLAG_PQ_TRUNCATED;
+        } else {
+          pq = pqEnc.bytes;
+          totalUrlPartBytes += pq.length;
+        }
+
+        const hashEnc = encodeRawUtf8Capped(u.parsed.hash, MAX_URL_PART_BYTES);
+        if (hashEnc.truncated) {
+          truncFlags |= URI_FLAG_HASH_TRUNCATED;
+        } else if (matchType === MATCH_EXACT) {
+          if (totalUrlPartBytes + hashEnc.bytes.length > MAX_TOTAL_URL_PARTS_BYTES) {
+            truncFlags |= URI_FLAG_HASH_TRUNCATED;
+          } else {
+            hash = hashEnc.bytes;
+            totalUrlPartBytes += hash.length;
+          }
+        }
+      }
+
+      const uriBytes = 10 + host.length + pq.length + hash.length;
+      if (totalBytes + uriBytes > MAX_ITEMS_BUFFER_BYTES) {
+        break;
+      }
+
       uris.push({
-        scheme: u.parsed ? u.parsed.scheme : 0,
-        matchType: u.matchType & 0xff,
+        schemeAndFlags: scheme | truncFlags,
+        matchType,
         port: u.parsed ? u.parsed.port & 0xffff : 0,
         host,
         pq,
         hash,
       });
-      totalBytes += 10 + host.length + pq.length + hash.length;
+      totalBytes += uriBytes;
     }
+
     totalUris += uris.length;
-    totalBytes += 12 + name.length + user.length;
     encodedItems.push({
       numericId: item.numericId >>> 0,
       flags: item.noSiteMatch ? 1 : 0,
@@ -147,7 +211,7 @@ export function encodeItemsBuffer(items: CoreItemInput[]): Uint8Array {
     pos += it.user.length;
 
     for (const u of it.uris) {
-      buf[pos] = u.scheme;
+      buf[pos] = u.schemeAndFlags;
       buf[pos + 1] = u.matchType;
       view.setUint16(pos + 2, u.port, true);
       view.setUint16(pos + 4, u.host.length, true);
@@ -169,23 +233,26 @@ export function encodeItemsBuffer(items: CoreItemInput[]): Uint8Array {
 
 export function encodePageBuffer(page: ParsedUrlParts | null): Uint8Array {
   if (!page) return new Uint8Array(0);
-  const host = encodeRawUtf8Capped(page.host, 253);
-  const pq = encodeRawUtf8Capped(page.pathQuery, 4096);
-  const hash = encodeRawUtf8Capped(page.hash, 4096);
-  const buf = new Uint8Array(10 + host.length + pq.length + hash.length);
+  const host = encodeRawUtf8Capped(page.host, 253).bytes;
+  const pqEnc = encodeRawUtf8Capped(page.pathQuery, MAX_URL_PART_BYTES);
+  const hashEnc = encodeRawUtf8Capped(page.hash, MAX_URL_PART_BYTES);
+  const pageFlags =
+    (pqEnc.truncated ? PAGE_FLAG_PQ_TRUNCATED : 0) |
+    (hashEnc.truncated ? PAGE_FLAG_HASH_TRUNCATED : 0);
+  const buf = new Uint8Array(10 + host.length + pqEnc.bytes.length + hashEnc.bytes.length);
   const view = new DataView(buf.buffer);
-  buf[0] = page.scheme;
-  buf[1] = 0;
+  buf[0] = page.scheme & 0x0f;
+  buf[1] = pageFlags;
   view.setUint16(2, page.port, true);
   view.setUint16(4, host.length, true);
-  view.setUint16(6, pq.length, true);
-  view.setUint16(8, hash.length, true);
+  view.setUint16(6, pqEnc.bytes.length, true);
+  view.setUint16(8, hashEnc.bytes.length, true);
   let pos = 10;
   buf.set(host, pos);
   pos += host.length;
-  buf.set(pq, pos);
-  pos += pq.length;
-  buf.set(hash, pos);
+  buf.set(pqEnc.bytes, pos);
+  pos += pqEnc.bytes.length;
+  buf.set(hashEnc.bytes, pos);
   return buf;
 }
 

@@ -40,7 +40,7 @@ export interface RawCipher {
   login?: {
     username?: string | null;
     password?: string | null;
-    uris?: Array<{ uri?: string | null; match?: number | null }> | null;
+    uris?: Array<{ uri?: string | null; match?: number | null; uriChecksum?: string | null }> | null;
   } | null;
   deletedDate?: string | null;
 }

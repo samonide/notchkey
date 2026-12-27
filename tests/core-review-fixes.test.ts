@@ -1,0 +1,798 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { createBackgroundController } from '../src/background/controller.js';
+import { CoreEngine } from '../src/core/engine.js';
+import {
+  MATCH_BASE_DOMAIN,
+  MATCH_EXACT,
+  MATCH_HOST,
+  MATCH_STARTS_WITH,
+  normalizeMatchType,
+  parseSavedUri,
+} from '../src/core/url-parts.js';
+import type { CoreItemInput } from '../src/core/wire.js';
+import { bytesToBase64, utf8ToBytes } from '../src/crypto/bytes.js';
+import { cborEncode, sealV2Item, wrapV1KeyWithV2, type CborValue } from '../src/crypto/cose.js';
+import { encryptV1 } from '../src/crypto/enc-v1.js';
+import { decryptVaultForCore, decryptVaultItems, type RawCipher, type UnwrappedUserKey } from '../src/crypto/vault.js';
+import type { WebExtApi } from '../src/platform/ext.js';
+import { LOCAL_ACCOUNT, LOCAL_SYNC_CACHE } from '../src/platform/storage-keys.js';
+
+const ROOT = path.resolve(import.meta.dirname, '..', '..');
+const WASM_PATH = path.join(ROOT, 'out', 'core', 'notchkey_core.wasm');
+const PSL_BIN_PATH = path.join(ROOT, 'out', 'core', 'psl.bin');
+
+const hasWasm = fs.existsSync(WASM_PATH) && fs.existsSync(PSL_BIN_PATH);
+
+function requireWasmIfCi(): boolean {
+  if (hasWasm) return true;
+  if (process.env.CI === 'true') {
+    assert.fail(`Missing built WASM/PSL artifacts in CI: ${WASM_PATH}, ${PSL_BIN_PATH}`);
+  }
+  return false;
+}
+
+function makeFakeExt() {
+  const localData = new Map<string, unknown>();
+  const sessionData = new Map<string, unknown>();
+  const localGetKeys: string[][] = [];
+
+  const makeArea = (store: Map<string, unknown>, record?: string[][]) => ({
+    async get(keys?: string | string[] | Record<string, unknown> | null) {
+      if (!keys) {
+        record?.push(['*']);
+        return Object.fromEntries(store.entries());
+      }
+      const list = typeof keys === 'string' ? [keys] : Array.isArray(keys) ? keys : Object.keys(keys);
+      record?.push([...list]);
+      const out: Record<string, unknown> = {};
+      for (const k of list) {
+        if (store.has(k)) out[k] = store.get(k);
+      }
+      return out;
+    },
+    async set(items: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(items)) store.set(k, v);
+    },
+    async remove(keys: string | string[]) {
+      for (const k of Array.isArray(keys) ? keys : [keys]) store.delete(k);
+    },
+    async clear() {
+      store.clear();
+    },
+  });
+
+  const ext: WebExtApi = {
+    storage: {
+      local: makeArea(localData, localGetKeys),
+      session: {
+        ...makeArea(sessionData),
+        async setAccessLevel() {},
+      },
+    },
+    alarms: {
+      async create() {},
+      async clear() {
+        return true;
+      },
+      onAlarm: { addListener() {} },
+    },
+    runtime: {
+      id: 'test-ext-id',
+      getURL: (p: string) => `chrome-extension://test-ext-id/${p}`,
+      async sendMessage<T = unknown>(): Promise<T> {
+        return undefined as T;
+      },
+      onMessage: { addListener() {} },
+    },
+    permissions: {
+      async contains() {
+        return true;
+      },
+      async request() {
+        return true;
+      },
+    },
+  };
+
+  return { ext, localData, sessionData, localGetKeys };
+}
+
+function sha256Base64(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('base64');
+}
+
+describe('Review fix #1: unrecognized match types never fall back to Base Domain', () => {
+  it('V1 and V2 map non-integer / unexpected match values to 255 (no match), only null/undefined to null', async () => {
+    const v1Key: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x21) };
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), v1Key.rawKey);
+
+    const v1Cipher: RawCipher = {
+      id: 'v1-weird-match',
+      type: 1,
+      name: await enc('V1 Weird'),
+      login: {
+        username: await enc('u'),
+        uris: [
+          { uri: await enc('https://str-never.example/'), match: '5' as unknown as number },
+          { uri: await enc('https://float-match.example/'), match: 5.5 },
+          { uri: await enc('https://bool-match.example/'), match: true as unknown as number },
+          { uri: await enc('https://obj-match.example/'), match: {} as unknown as number },
+          { uri: await enc('https://neg-match.example/'), match: -1 },
+          { uri: await enc('https://high-match.example/'), match: 6 },
+          { uri: await enc('https://null-match.example/'), match: null },
+          { uri: await enc('https://undef-match.example/') },
+        ],
+      },
+      deletedDate: null,
+    };
+
+    const [v1Item] = await decryptVaultForCore([v1Cipher], v1Key);
+    assert.ok(v1Item);
+    assert.equal(v1Item.uris.length, 8);
+    for (let i = 0; i < 6; i++) {
+      assert.equal(v1Item.uris[i]!.match, 255, `V1 uri[${i}] must be 255, got ${v1Item.uris[i]!.match}`);
+    }
+    assert.equal(v1Item.uris[6]!.match, null);
+    assert.equal(v1Item.uris[7]!.match, null);
+
+    // V2 sealed CBOR item
+    const kid = new Uint8Array(16).fill(0x11);
+    const rawCoseKey = cborEncode(
+      new Map<CborValue, CborValue>([
+        [1, 4],
+        [2, kid],
+        [3, -70010],
+        [4, [3, 4, 5, 6]],
+        [-1, new Uint8Array(32).fill(0x33)],
+      ]),
+    );
+    const padLen = 69 - rawCoseKey.length;
+    const v2Raw = new Uint8Array(69);
+    v2Raw.set(rawCoseKey);
+    v2Raw.fill(padLen, rawCoseKey.length);
+    const v2Key: UnwrappedUserKey = { version: 2, rawKey: v2Raw };
+    const cipherKey = new Uint8Array(64).fill(0x44);
+    const wrappedKey = '7.' + bytesToBase64(await wrapV1KeyWithV2(cipherKey, v2Raw));
+
+    const { envelope, key: cek } = await sealV2Item(
+      new Map<CborValue, CborValue>([
+        ['name', 'V2 Weird'],
+        [
+          'typeData',
+          new Map<CborValue, CborValue>([
+            ['type', 'login'],
+            ['username', 'u2'],
+            [
+              'uris',
+              [
+                new Map<CborValue, CborValue>([['uri', 'https://v2-str.example/'], ['match', '5']]),
+                new Map<CborValue, CborValue>([['uri', 'https://v2-bool.example/'], ['match', true]]),
+                new Map<CborValue, CborValue>([['uri', 'https://v2-neg.example/'], ['match', -1]]),
+                new Map<CborValue, CborValue>([['uri', 'https://v2-high.example/'], ['match', 99]]),
+                new Map<CborValue, CborValue>([['uri', 'https://v2-null.example/'], ['match', null]]),
+                new Map<CborValue, CborValue>([['uri', 'https://v2-missing.example/']]),
+              ],
+            ],
+          ]),
+        ],
+      ]),
+    );
+    const v2Cipher: RawCipher = {
+      id: 'v2-weird-match',
+      type: 1,
+      key: wrappedKey,
+      data: JSON.stringify({
+        format_version: 1,
+        wrapped_cek: await encryptV1(cek, cipherKey),
+        envelope: bytesToBase64(envelope),
+      }),
+      deletedDate: null,
+    };
+
+    const [v2Item] = await decryptVaultForCore([v2Cipher], v2Key);
+    assert.ok(v2Item);
+    assert.equal(v2Item.uris.length, 6);
+    for (let i = 0; i < 4; i++) {
+      assert.equal(v2Item.uris[i]!.match, 255, `V2 uri[${i}] must be 255, got ${v2Item.uris[i]!.match}`);
+    }
+    assert.equal(v2Item.uris[4]!.match, null);
+    assert.equal(v2Item.uris[5]!.match, null);
+
+    // End-to-end WASM check: match=255 must never match
+    if (!requireWasmIfCi()) return;
+    const engine = await CoreEngine.create(
+      fs.readFileSync(WASM_PATH),
+      new Uint8Array(fs.readFileSync(PSL_BIN_PATH)),
+    );
+    try {
+      assert.equal(
+        engine.buildIndex([
+          {
+            numericId: 1,
+            name: v1Item.name,
+            username: v1Item.username,
+            noSiteMatch: false,
+            uris: v1Item.uris.map((u) => ({
+              parsed: parseSavedUri(u.uri),
+              matchType: normalizeMatchType(u.match),
+            })),
+          },
+        ]),
+        true,
+      );
+      const resBad = engine.query('https://str-never.example/', '', { pageOnly: true });
+      assert.equal(resBad?.rows.length, 0);
+      const resGood = engine.query('https://null-match.example/', '', { pageOnly: true });
+      assert.equal(resGood?.rows.length, 1);
+    } finally {
+      engine.wipe();
+    }
+  });
+});
+
+describe('Review fix #2: over-4096-byte pathQuery / hash truncation never causes false matches', () => {
+  it('enforces fail-closed exact and starts-with rules while keeping base-domain and host working', async () => {
+    if (!requireWasmIfCi()) return;
+    const engine = await CoreEngine.create(
+      fs.readFileSync(WASM_PATH),
+      new Uint8Array(fs.readFileSync(PSL_BIN_PATH)),
+    );
+    try {
+      const longPrefix = '/' + 'a'.repeat(4100);
+      const longSavedExactA = `https://long.example${longPrefix}A`;
+      const longSavedExactB = `https://long.example${longPrefix}B`;
+      const longHashA = `https://longhash.example/p#${'h'.repeat(4100)}A`;
+      const longHashB = `https://longhash.example/p#${'h'.repeat(4100)}B`;
+      const shortPrefix = 'https://page-long.example/app/login';
+      // 4094 ASCII bytes + 3-byte UTF-8 char = 4097 bytes; truncated at 4094 bytes on UTF-8 boundary
+      const pageMultibyteCut = `https://mb.example/${'b'.repeat(4093)}\u20ac/tail`;
+      const saved4095 = `https://mb.example/${'b'.repeat(4094)}`;
+
+      const items: CoreItemInput[] = [
+        // 1: Saved pathQuery > 4096 with Exact
+        {
+          numericId: 1,
+          name: 'SavedLongExact',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(longSavedExactA), matchType: MATCH_EXACT }],
+        },
+        // 2: Saved pathQuery > 4096 with StartsWith
+        {
+          numericId: 2,
+          name: 'SavedLongStarts',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(longSavedExactA), matchType: MATCH_STARTS_WITH }],
+        },
+        // 3: Saved pathQuery > 4096 with BaseDomain
+        {
+          numericId: 3,
+          name: 'SavedLongBase',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(longSavedExactA), matchType: MATCH_BASE_DOMAIN }],
+        },
+        // 4: Saved pathQuery > 4096 with Host
+        {
+          numericId: 4,
+          name: 'SavedLongHost',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(longSavedExactA), matchType: MATCH_HOST }],
+        },
+        // 5: Saved hash > 4096 with Exact
+        {
+          numericId: 5,
+          name: 'SavedLongHashExact',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(longHashA), matchType: MATCH_EXACT }],
+        },
+        // 6: Saved hash > 4096 with StartsWith
+        {
+          numericId: 6,
+          name: 'SavedLongHashStarts',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(longHashA), matchType: MATCH_STARTS_WITH }],
+        },
+        // 7: Short saved Exact vs long page
+        {
+          numericId: 7,
+          name: 'ShortExact',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(`https://page-long.example/${'p'.repeat(4095)}`), matchType: MATCH_EXACT }],
+        },
+        // 8: Short saved StartsWith vs long page (fits fully)
+        {
+          numericId: 8,
+          name: 'ShortStarts',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(shortPrefix), matchType: MATCH_STARTS_WITH }],
+        },
+        // 9: Saved 4095 bytes StartsWith vs page cut at 4094 bytes on UTF-8 boundary
+        {
+          numericId: 9,
+          name: 'MbStarts',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(saved4095), matchType: MATCH_STARTS_WITH }],
+        },
+        // 10: Short saved Exact with hash vs page with >4096 hash
+        {
+          numericId: 10,
+          name: 'HashExact',
+          username: 'u',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri(`https://page-hash.example/p#${'z'.repeat(4095)}`), matchType: MATCH_EXACT }],
+        },
+      ];
+
+      assert.equal(engine.buildIndex(items), true);
+
+      // Saved pq > 4096: Exact (1) and StartsWith (2) must NOT match even identical or prefix-matching URLs;
+      // BaseDomain (3) and Host (4) MUST still match!
+      const rLongA = engine.query(longSavedExactA, '', { pageOnly: true });
+      assert.deepEqual(
+        rLongA?.rows.map((r) => r.numericId).sort((a, b) => a - b),
+        [3, 4],
+      );
+      const rLongB = engine.query(longSavedExactB, '', { pageOnly: true });
+      assert.deepEqual(
+        rLongB?.rows.map((r) => r.numericId).sort((a, b) => a - b),
+        [3, 4],
+      );
+
+      // Saved hash > 4096: Exact (5) and StartsWith (6) must NOT match
+      const rHashA = engine.query(longHashA, '', { pageOnly: true });
+      assert.deepEqual(rHashA?.rows.map((r) => r.numericId), []);
+      const rHashB = engine.query(longHashB, '', { pageOnly: true });
+      assert.deepEqual(rHashB?.rows.map((r) => r.numericId), []);
+
+      // Page pq > 4096: Exact (7) must NOT match even when first 4096 bytes match
+      const rPageLongExact = engine.query(`https://page-long.example/${'p'.repeat(4095)}EXTRA`, '', {
+        pageOnly: true,
+      });
+      assert.deepEqual(rPageLongExact?.rows.map((r) => r.numericId), []);
+
+      // Page pq > 4096: StartsWith (8) MUST match when saved prefix fits fully
+      const rPageLongStarts = engine.query(`${shortPrefix}?q=${'x'.repeat(5000)}`, '', { pageOnly: true });
+      assert.deepEqual(rPageLongStarts?.rows.map((r) => r.numericId), [8]);
+
+      // Page pq cut at 4094 bytes vs saved 4095 bytes: StartsWith (9) must NOT match
+      const rMb = engine.query(pageMultibyteCut, '', { pageOnly: true });
+      assert.deepEqual(rMb?.rows.map((r) => r.numericId), []);
+
+      // Page hash > 4096: Exact (10) must NOT match
+      const rPageHash = engine.query(`https://page-hash.example/p#${'z'.repeat(4095)}EXTRA`, '', {
+        pageOnly: true,
+      });
+      assert.deepEqual(rPageHash?.rows.map((r) => r.numericId), []);
+    } finally {
+      engine.wipe();
+    }
+  });
+});
+
+describe('Review fix #3: V1 uriChecksum validation', () => {
+  it('allows valid or missing uriChecksum, rejects wrong or unreadable uriChecksum without hiding the item', async () => {
+    const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x55) };
+    const otherKey = new Uint8Array(64).fill(0x99);
+    const enc = (s: string, k = userKey.rawKey) => encryptV1(utf8ToBytes(s), k);
+
+    const validUri = 'https://valid-cs.example/login';
+    const swappedUri = 'https://evil-swapped.example/login';
+    const unreadableUri = 'https://unreadable-cs.example/login';
+    const missingUri = 'https://missing-cs.example/login';
+
+    const cipher: RawCipher = {
+      id: 'cs-item-1',
+      type: 1,
+      name: await enc('Checksum Item'),
+      login: {
+        username: await enc('alice@example.test'),
+        uris: [
+          {
+            uri: await enc(validUri),
+            match: null,
+            uriChecksum: await enc(sha256Base64(validUri)),
+          },
+          {
+            uri: await enc(swappedUri),
+            match: null,
+            // Checksum is for a different URL (server swapped encrypted URI field)
+            uriChecksum: await enc(sha256Base64('https://real-bank.example/login')),
+          },
+          {
+            uri: await enc(unreadableUri),
+            match: null,
+            // Encrypted with wrong key / corrupted MAC
+            uriChecksum: await enc(sha256Base64(unreadableUri), otherKey),
+          },
+          {
+            uri: await enc(missingUri),
+            match: null,
+            // Missing uriChecksum
+          },
+        ],
+      },
+      deletedDate: null,
+    };
+
+    const [coreItem] = await decryptVaultForCore([cipher], userKey);
+    assert.ok(coreItem);
+    assert.equal(coreItem.failed, false);
+    assert.equal(coreItem.name, 'Checksum Item');
+
+    // Item still shows in plain vault list
+    const [summary] = await decryptVaultItems([cipher], userKey);
+    assert.ok(summary);
+    assert.equal(summary.error, undefined);
+    assert.equal(summary.name, 'Checksum Item');
+
+    if (!requireWasmIfCi()) return;
+    const engine = await CoreEngine.create(
+      fs.readFileSync(WASM_PATH),
+      new Uint8Array(fs.readFileSync(PSL_BIN_PATH)),
+    );
+    try {
+      assert.equal(
+        engine.buildIndex([
+          {
+            numericId: 1,
+            name: coreItem.name,
+            username: coreItem.username,
+            noSiteMatch: coreItem.failed,
+            uris: coreItem.uris.map((u) => ({
+              parsed: parseSavedUri(u.uri),
+              matchType: normalizeMatchType(u.match),
+            })),
+          },
+        ]),
+        true,
+      );
+
+      assert.equal(engine.query(validUri, '', { pageOnly: true })?.rows.length, 1, 'Valid checksum must match');
+      assert.equal(engine.query(missingUri, '', { pageOnly: true })?.rows.length, 1, 'Missing checksum must still match for now');
+      assert.equal(engine.query(swappedUri, '', { pageOnly: true })?.rows.length, 0, 'Wrong checksum must never match');
+      assert.equal(engine.query(unreadableUri, '', { pageOnly: true })?.rows.length, 0, 'Unreadable checksum must never match');
+    } finally {
+      engine.wipe();
+    }
+  });
+});
+
+describe('Review fixes #4, #5, #6: sync stamp, failure reasons + stale retry, and singleflight build', () => {
+  it('warm queries never read syncCache from storage.local and still enforce strict lock expiry', async () => {
+    if (!requireWasmIfCi()) return;
+    const { ext, localGetKeys } = makeFakeExt();
+    const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x61) };
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey.rawKey);
+
+    await ext.storage.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: 'https://vw.example.test',
+        email: 'u@example.test',
+        kdf: { kdf: 0, iterations: 600000 },
+        wrappedUserKey: '2.fake|fake|fake',
+        deviceId: 'dev-1',
+        encryptedRefreshToken: null,
+      },
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: 1000,
+        ciphers: [
+          {
+            id: 'item-1',
+            type: 1,
+            name: await enc('Alpha'),
+            login: { username: await enc('a'), uris: [{ uri: await enc('https://alpha.example') }] },
+            deletedDate: null,
+          },
+        ],
+      },
+    });
+    await ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: 1,
+      lockAt: Date.now() + 60_000,
+      stayDuration: '4h',
+    });
+
+    const wasmBytes = fs.readFileSync(WASM_PATH);
+    const pslBytes = new Uint8Array(fs.readFileSync(PSL_BIN_PATH));
+    const controller = createBackgroundController(ext, fetch, {
+      coreAssetLoader: async () => ({ wasmBytes, pslBytes }),
+    });
+
+    // Cold query: allowed to read LOCAL_SYNC_CACHE once
+    const q1 = await controller.handleCoreQuery({ type: 'queryCore', query: 'alpha' });
+    assert.equal(q1.coreAvailable, true);
+    assert.equal(q1.matches.length, 1);
+
+    // Clear recorded storage.local.get calls and run 5 warm queries
+    localGetKeys.length = 0;
+    for (const q of ['a', 'al', 'alp', 'alph', 'alpha']) {
+      const res = await controller.handleCoreQuery({ type: 'queryCore', query: q });
+      assert.equal(res.coreAvailable, true);
+      assert.equal(res.matches.length, 1);
+    }
+    const readSyncCacheOnWarm = localGetKeys.some((keys) => keys.includes(LOCAL_SYNC_CACHE) || keys.includes('*'));
+    assert.equal(readSyncCacheOnWarm, false, `Warm queries must not read syncCache; saw gets: ${JSON.stringify(localGetKeys)}`);
+
+    // Strict expiry check still locks immediately on expired lockAt
+    await ext.storage.session.set({ lockAt: Date.now() - 1000 });
+    const qExp = await controller.handleCoreQuery({ type: 'queryCore', query: 'alpha' });
+    assert.equal(qExp.coreAvailable, false);
+    assert.equal(qExp.reason, 'locked');
+    assert.equal(controller.coreIndex.hasActiveInstance(), false);
+  });
+
+  it('separates locked/stale/failed reasons, retries stale while unlocked, never retries after lock', async () => {
+    if (!requireWasmIfCi()) return;
+    const { ext } = makeFakeExt();
+    const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x62) };
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey.rawKey);
+
+    await ext.storage.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: 'https://vw.example.test',
+        email: 'u@example.test',
+        kdf: { kdf: 0, iterations: 600000 },
+        wrappedUserKey: '2.fake|fake|fake',
+        deviceId: 'dev-2',
+        encryptedRefreshToken: null,
+      },
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: 1000,
+        ciphers: [
+          {
+            id: 'old-item',
+            type: 1,
+            name: await enc('Old Item'),
+            login: { username: await enc('o'), uris: [{ uri: await enc('https://old.example') }] },
+            deletedDate: null,
+          },
+        ],
+      },
+    });
+    await ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: 1,
+      lockAt: Date.now() + 60_000,
+      stayDuration: '4h',
+    });
+
+    const wasmBytes = fs.readFileSync(WASM_PATH);
+    const pslBytes = new Uint8Array(fs.readFileSync(PSL_BIN_PATH));
+    let loadCalls = 0;
+    let onFirstLoad: (() => Promise<void>) | null = null;
+
+    const controller = createBackgroundController(ext, fetch, {
+      coreAssetLoader: async () => {
+        loadCalls++;
+        if (loadCalls === 1 && onFirstLoad) {
+          await onFirstLoad();
+        }
+        return { wasmBytes, pslBytes };
+      },
+    });
+
+    // Simulate a sync landing mid-build while unlocked
+    const newCipher = {
+      id: 'new-item',
+      type: 1,
+      name: await enc('New Item'),
+      login: { username: await enc('n'), uris: [{ uri: await enc('https://new.example') }] },
+      deletedDate: null,
+    };
+    onFirstLoad = async () => {
+      await ext.storage.local.set({
+        [LOCAL_SYNC_CACHE]: { syncedAt: 2000, ciphers: [newCipher] },
+      });
+      controller.coreIndex.invalidateIndex();
+    };
+
+    const resAfterSync = await controller.handleCoreQuery({
+      type: 'queryCore',
+      pageUrl: 'https://new.example/',
+      pageOnly: true,
+    });
+    assert.equal(resAfterSync.coreAvailable, true, 'Stale build during sync must retry and succeed');
+    assert.deepEqual(resAfterSync.matches.map((m) => m.id), ['new-item']);
+    assert.equal(loadCalls, 2);
+
+    // Lock mid-build: must return reason: 'locked' and NEVER retry
+    await controller.handleMessage({ type: 'lock' });
+    await ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: 1,
+      lockAt: Date.now() + 60_000,
+      stayDuration: '4h',
+    });
+    let lockLoadCalls = 0;
+    const lockController = createBackgroundController(ext, fetch, {
+      coreAssetLoader: async () => {
+        lockLoadCalls++;
+        if (lockLoadCalls === 1) {
+          await lockController.handleMessage({ type: 'lock' });
+        }
+        return { wasmBytes, pslBytes };
+      },
+    });
+    const resLocked = await lockController.handleCoreQuery({ type: 'queryCore', query: 'new' });
+    assert.equal(resLocked.coreAvailable, false);
+    assert.equal(resLocked.reason, 'locked');
+    assert.equal(lockLoadCalls, 1, 'Must never retry after a lock');
+
+    // Broken core: must return reason: 'failed'
+    await ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: 1,
+      lockAt: Date.now() + 60_000,
+      stayDuration: '4h',
+    });
+    const brokenController = createBackgroundController(ext, fetch, {
+      coreAssetLoader: async () => {
+        throw new Error('boom');
+      },
+    });
+    const resFailed = await brokenController.handleCoreQuery({ type: 'queryCore', query: 'new' });
+    assert.equal(resFailed.coreAvailable, false);
+    assert.equal(resFailed.reason, 'failed');
+  });
+
+  it('deduplicates concurrent cold queries into a single build/decryption', async () => {
+    if (!requireWasmIfCi()) return;
+    const { ext, localGetKeys } = makeFakeExt();
+    const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x63) };
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey.rawKey);
+
+    await ext.storage.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: 'https://vw.example.test',
+        email: 'u@example.test',
+        kdf: { kdf: 0, iterations: 600000 },
+        wrappedUserKey: '2.fake|fake|fake',
+        deviceId: 'dev-3',
+        encryptedRefreshToken: null,
+      },
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: 1000,
+        ciphers: [
+          {
+            id: 'c-1',
+            type: 1,
+            name: await enc('Alpha One'),
+            login: { username: await enc('a'), uris: [{ uri: await enc('https://one.example') }] },
+            deletedDate: null,
+          },
+          {
+            id: 'c-2',
+            type: 1,
+            name: await enc('Beta Two'),
+            login: { username: await enc('b'), uris: [{ uri: await enc('https://two.example') }] },
+            deletedDate: null,
+          },
+        ],
+      },
+    });
+    await ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: 1,
+      lockAt: Date.now() + 60_000,
+      stayDuration: '4h',
+    });
+
+    const wasmBytes = fs.readFileSync(WASM_PATH);
+    const pslBytes = new Uint8Array(fs.readFileSync(PSL_BIN_PATH));
+    let loadCalls = 0;
+    const controller = createBackgroundController(ext, fetch, {
+      coreAssetLoader: async () => {
+        loadCalls++;
+        await new Promise((r) => setTimeout(r, 30));
+        return { wasmBytes, pslBytes };
+      },
+    });
+
+    localGetKeys.length = 0;
+    const [r1, r2, r3] = await Promise.all([
+      controller.handleCoreQuery({ type: 'queryCore', pageUrl: 'https://one.example/', pageOnly: true }),
+      controller.handleCoreQuery({ type: 'queryCore', pageUrl: 'https://two.example/', pageOnly: true }),
+      controller.handleCoreQuery({ type: 'queryCore', query: 'beta' }),
+    ]);
+
+    assert.equal(loadCalls, 1, `Expected 1 shared build, got ${loadCalls}`);
+    assert.equal(r1.coreAvailable, true);
+    assert.deepEqual(r1.matches.map((m) => m.id), ['c-1']);
+    assert.equal(r2.coreAvailable, true);
+    assert.deepEqual(r2.matches.map((m) => m.id), ['c-2']);
+    assert.equal(r3.coreAvailable, true);
+    assert.deepEqual(r3.matches.map((m) => m.id), ['c-2']);
+  });
+});
+
+describe('Review fix #7: per-item URI cap (>65,535) and 32 MiB limit with 10,000 long-field items', () => {
+  it('does not fail index build when one item has >65,535 URIs', async () => {
+    if (!requireWasmIfCi()) return;
+    const engine = await CoreEngine.create(
+      fs.readFileSync(WASM_PATH),
+      new Uint8Array(fs.readFileSync(PSL_BIN_PATH)),
+    );
+    try {
+      const parsedOne = parseSavedUri('https://huge-item.example/0');
+      const manyUris = Array.from({ length: 70_000 }, () => ({
+        parsed: parsedOne,
+        matchType: MATCH_BASE_DOMAIN,
+      }));
+      const ok = engine.buildIndex([
+        {
+          numericId: 1,
+          name: 'Huge URI Item',
+          username: 'u',
+          noSiteMatch: false,
+          uris: manyUris,
+        },
+        {
+          numericId: 2,
+          name: 'Normal Item',
+          username: 'u2',
+          noSiteMatch: false,
+          uris: [{ parsed: parseSavedUri('https://normal.example/login'), matchType: MATCH_BASE_DOMAIN }],
+        },
+      ]);
+      assert.equal(ok, true, 'One item with >65,535 URIs must not break index build');
+      assert.equal(engine.isAlive(), true);
+      assert.deepEqual(
+        engine.query('https://normal.example/', '', { pageOnly: true })?.rows.map((r) => r.numericId),
+        [2],
+      );
+      assert.deepEqual(
+        engine.query('https://huge-item.example/', '', { pageOnly: true })?.rows.map((r) => r.numericId),
+        [1],
+      );
+    } finally {
+      engine.wipe();
+    }
+  });
+
+  it('builds and queries a 10,000-item vault with long fields inside the 32 MiB WASM memory limit', async () => {
+    if (!requireWasmIfCi()) return;
+    const engine = await CoreEngine.create(
+      fs.readFileSync(WASM_PATH),
+      new Uint8Array(fs.readFileSync(PSL_BIN_PATH)),
+    );
+    try {
+      const longTail = 'x'.repeat(2000);
+      const longPath = '/' + 'p'.repeat(2000);
+      const items: CoreItemInput[] = Array.from({ length: 10_000 }, (_, i) => ({
+        numericId: i,
+        name: `LongItem ${i} ${longTail}`,
+        username: `user${i}@example.test ${longTail}`,
+        noSiteMatch: false,
+        uris: [
+          {
+            parsed: parseSavedUri(`https://site${i % 500}.example${longPath}`),
+            matchType: i === 42 ? MATCH_BASE_DOMAIN : MATCH_EXACT,
+          },
+        ],
+      }));
+
+      const ok = engine.buildIndex(items);
+      assert.equal(ok, true, '10,000-item vault with long fields must fit in 32 MiB WASM memory');
+      assert.equal(engine.isAlive(), true);
+      const siteRes = engine.query('https://site42.example/anything', '', { pageOnly: true });
+      assert.ok(siteRes && siteRes.rows.some((r) => r.numericId === 42));
+      const searchRes = engine.query(null, 'longitem 9999', { limit: 10 });
+      assert.ok(searchRes && searchRes.rows[0]?.numericId === 9999);
+    } finally {
+      engine.wipe();
+    }
+  });
+});

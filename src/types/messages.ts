@@ -52,9 +52,12 @@ export type BgCoreRequest = {
   limit?: number;
 };
 
+export type CoreUnavailableReason = 'locked' | 'stale' | 'failed';
+
 export interface BgCoreResponse {
   ok: true;
   coreAvailable: boolean;
+  reason?: CoreUnavailableReason;
   totalMatched: number;
   matches: CoreMatchResultItem[];
 }

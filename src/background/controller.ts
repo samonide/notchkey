@@ -387,31 +387,36 @@ export function createBackgroundController(
 
   // Always returns whether the session key was cleared; falls back once to remove and null-overwrite.
   async function clearSessionRaw(): Promise<boolean> {
-    // Wipe in-memory Blood WASM index immediately; never throws or delays lock.
-    coreIndex.wipeAndInvalidate();
-    let opOk = false;
+    // Refuse queries synchronously before wiping and hold the refusal until key removal completes.
+    coreIndex.beginSessionClear();
+    let cleared = false;
     try {
-      await ext.storage.session.clear();
-      opOk = true;
-    } catch {}
-    let gone = await checkSessionKeyGone();
-    if (gone === false || (gone === null && !opOk)) {
-      if (await ext.storage.session.remove(SESSION_KEYS).then(() => true, () => false)) opOk = true;
-      gone = await checkSessionKeyGone();
+      let opOk = false;
+      try {
+        await ext.storage.session.clear();
+        opOk = true;
+      } catch {}
+      let gone = await checkSessionKeyGone();
+      if (gone === false || (gone === null && !opOk)) {
+        if (await ext.storage.session.remove(SESSION_KEYS).then(() => true, () => false)) opOk = true;
+        gone = await checkSessionKeyGone();
+      }
+      if (gone === false || (gone === null && !opOk)) {
+        const nulled = await ext.storage.session
+          .set({ [SESSION_KEY_B64]: null, [SESSION_KEY_VER]: null, [SESSION_ACCESS_TOKEN]: null })
+          .then(() => true, () => false);
+        if (nulled) opOk = true;
+        gone = await checkSessionKeyGone();
+      }
+      cleared = gone === null ? opOk : gone;
+      if (cleared) {
+        stuckDisabledReason = null;
+        await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
+      }
+      return cleared;
+    } finally {
+      coreIndex.endSessionClear(cleared);
     }
-    if (gone === false || (gone === null && !opOk)) {
-      const nulled = await ext.storage.session
-        .set({ [SESSION_KEY_B64]: null, [SESSION_KEY_VER]: null, [SESSION_ACCESS_TOKEN]: null })
-        .then(() => true, () => false);
-      if (nulled) opOk = true;
-      gone = await checkSessionKeyGone();
-    }
-    const cleared = gone === null ? opOk : gone;
-    if (cleared) {
-      stuckDisabledReason = null;
-      await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
-    }
-    return cleared;
   }
 
   async function readReloadAttempted(): Promise<boolean | null> {
@@ -1195,6 +1200,7 @@ export function createBackgroundController(
         sessionGen++;
         stuckDisabledReason = null;
         await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
+        coreIndex.markSessionUnlocked();
         return { ok: true, state: await buildSnapshotInQueue() };
       });
 
@@ -1552,6 +1558,7 @@ export function createBackgroundController(
         sessionGen++;
         stuckDisabledReason = null;
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
+        coreIndex.markSessionUnlocked();
         return { aborted: false as const, nextEpoch, openedSessionGen: sessionGen, updatedAccount };
       });
 
@@ -1753,6 +1760,8 @@ export function createBackgroundController(
         | { status: 'failed' };
       try {
         snapshot = await enqueueWrite(async () => {
+          // Refuse immediately while any clearSessionRaw() is running or after a failed clear.
+          if (coreIndex.isClearBlocked()) return { status: 'locked' as const };
           // Capture lockWipeGen BEFORE readSessionRaw so a lock clearing session outside
           // the queue after the key read is always caught.
           const startLockWipeGen = coreIndex.getLockWipeGen();
@@ -1772,7 +1781,8 @@ export function createBackgroundController(
           if (
             resolved.state !== 'unlocked' ||
             !session.userKey ||
-            coreIndex.getLockWipeGen() !== startLockWipeGen
+            coreIndex.getLockWipeGen() !== startLockWipeGen ||
+            coreIndex.isClearBlocked()
           ) {
             return { status: 'locked' as const };
           }

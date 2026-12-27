@@ -81,6 +81,8 @@ export class BackgroundCoreIndex {
   private builtSessionGen = -1;
   private builtSyncKey = '';
   private lockWipeGen = 0;
+  private clearingCount = 0;
+  private clearFailed = false;
   private syncGen = 0;
   private inFlightBuild: InFlightBuild | null = null;
 
@@ -123,6 +125,40 @@ export class BackgroundCoreIndex {
     this.dropEngine();
   }
 
+  /**
+   * Synchronously marks a session clear in progress and wipes the core before any async storage call.
+   * Pairs with endSessionClear() in a finally block so the counter can never get stuck.
+   */
+  beginSessionClear(): void {
+    this.clearingCount++;
+    this.wipeAndInvalidate();
+  }
+
+  /**
+   * Re-wipes after the session key clear attempt finishes (including on error),
+   * records clear failure persistently until the next successful unlock/sign-in,
+   * and lowers the in-flight counter.
+   */
+  endSessionClear(cleared: boolean): void {
+    this.wipeAndInvalidate();
+    if (!cleared) {
+      this.clearFailed = true;
+    }
+    if (this.clearingCount > 0) {
+      this.clearingCount--;
+    }
+  }
+
+  /** Clears a sticky failed-clear refusal only after a successful unlock or sign-in wrote a fresh session. */
+  markSessionUnlocked(): void {
+    this.clearFailed = false;
+  }
+
+  /** True while any clearSessionRaw() is running or after a clear failed to confirm key removal. */
+  isClearBlocked(): boolean {
+    return this.clearingCount > 0 || this.clearFailed;
+  }
+
   /** Current lock-wipe generation counter (captured inside enqueueWrite before reading session). */
   getLockWipeGen(): number {
     return this.lockWipeGen;
@@ -161,7 +197,9 @@ export class BackgroundCoreIndex {
     const startSyncGen = this.syncGen;
 
     const checkValid = (): 'ok' | 'locked' | 'stale' => {
-      if (!params.isSessionValid() || this.lockWipeGen !== startLockWipeGen) return 'locked';
+      if (this.isClearBlocked() || !params.isSessionValid() || this.lockWipeGen !== startLockWipeGen) {
+        return 'locked';
+      }
       if (this.syncGen !== startSyncGen) return 'stale';
       return 'ok';
     };
@@ -275,7 +313,9 @@ export class BackgroundCoreIndex {
     const startSyncGen = this.syncGen;
 
     const checkValid = (): 'ok' | 'locked' | 'stale' => {
-      if (!params.isSessionValid() || this.lockWipeGen !== startLockWipeGen) return 'locked';
+      if (this.isClearBlocked() || !params.isSessionValid() || this.lockWipeGen !== startLockWipeGen) {
+        return 'locked';
+      }
       if (this.syncGen !== startSyncGen) return 'stale';
       return 'ok';
     };

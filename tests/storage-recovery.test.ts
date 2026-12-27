@@ -144,6 +144,8 @@ interface LocalHooks {
   onLocalRemove?: (keys: string | string[]) => Promise<void> | void | 'ignored';
   onLocalClear?: () => Promise<void> | void | 'ignored';
   onSessionGet?: (keys: string | string[] | null | undefined) => Promise<void> | void;
+  onSessionSet?: (items: Record<string, unknown>) => Promise<void> | void;
+  onSessionRemove?: (keys: string | string[]) => Promise<void> | void;
   onSessionClear?: () => Promise<void> | void;
 }
 
@@ -202,9 +204,11 @@ function createMockExt(opts: { origin?: 'chrome' | 'firefox'; hooks?: LocalHooks
           return out;
         },
         async set(items: Record<string, unknown>) {
+          await hooks.onSessionSet?.(items);
           for (const [k, v] of Object.entries(items)) sessionData.set(k, structuredClone(v));
         },
         async remove(keys: string | string[]) {
+          await hooks.onSessionRemove?.(keys);
           for (const k of Array.isArray(keys) ? keys : [keys]) sessionData.delete(k);
         },
         async clear() {
@@ -1983,5 +1987,809 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       assert.equal(typeof resetRes.ok, 'boolean', 'resetLocal must return a definite answer');
       assert.ok(resetRes.state, 'resetLocal must include a state snapshot');
     });
+  });
+
+  it('clearSessionRaw retries remove and null-overwrite, and reports ok: false when session key stays', async () => {
+    const fx = await makeFixture();
+
+    // 1. clear fails once -> remove clears key -> lock succeeds.
+    {
+      let clearAttempts = 0;
+      const events: string[] = [];
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => {
+            events.push('clear');
+            if (++clearAttempts === 1) throw new Error('transient session clear error');
+          },
+          onSessionRemove: () => { events.push('remove'); },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        events.length = 0;
+        const r = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(r.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false, 'session key must be gone after remove fallback');
+        assert.ok(events.includes('clear') && events.includes('remove'), `expected clear + remove, got ${JSON.stringify(events)}`);
+      });
+    }
+
+    // 2. clear always fails, remove works -> lock, signOut, resetLocal, and lock timer all clear key.
+    {
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { throw new Error('session clear broken'); },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+        const lockR = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(lockR.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false);
+
+        await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+        mock.sessionData.set('lockAt', Date.now() - 1000);
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(mock.sessionData.has('userKeyB64'), false);
+
+        await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+        const soR = await ctrl.handleMessage({ type: 'signOut' });
+        assert.equal(soR.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false);
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+
+        await ctrl.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+        const rsR = await ctrl.handleMessage({ type: 'resetLocal' });
+        assert.equal(rsR.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false);
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+      });
+    }
+
+    // 3. clear, remove, and null-overwrite all fail -> lock, signOut, resetLocal report ok: false with plain message and still do the rest of the job.
+    for (const action of ['lock', 'signOut', 'resetLocal', 'alarm'] as const) {
+      let blockSession = false;
+      const attempts: string[] = [];
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => {
+            if (blockSession) {
+              attempts.push('clear');
+              throw new Error('clear boom');
+            }
+          },
+          onSessionRemove: () => {
+            if (blockSession) {
+              attempts.push('remove');
+              throw new Error('remove boom');
+            }
+          },
+          onSessionSet: (items) => {
+            if (blockSession && ('userKeyB64' in items || 'userKeyVersion' in items)) {
+              attempts.push('set-null');
+              throw new Error('set boom');
+            }
+          },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+        blockSession = true;
+
+        if (action === 'alarm') {
+          mock.sessionData.set('lockAt', Date.now() - 1000);
+          await ctrl.handleAlarm('notchkey-autolock');
+          assert.ok(attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `alarm must try clear, remove, and set-null: ${JSON.stringify(attempts)}`);
+          assert.equal((mock.localData.get('lockReason') as { kind: string } | undefined)?.kind, 'timeout', 'alarm must still write timeout lock reason');
+          assert.equal(mock.sessionData.has('userKeyB64'), true);
+          return;
+        }
+
+        const res = await ctrl.handleMessage({ type: action });
+        assert.equal(res.ok, false, `${action} must answer ok: false when session key remains`);
+        if (!res.ok) {
+          assert.match(res.error, /close the browser/i, `${action} must tell user to close the browser`);
+          assert.notEqual(res.state?.screen, 'locked', `${action} must not return a false locked screen`);
+          assert.notEqual(res.state?.screen, 'setup', `${action} must not return a false setup screen`);
+        }
+        assert.ok(attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `${action} must try clear, remove, and set-null: ${JSON.stringify(attempts)}`);
+        if (action === 'lock') {
+          assert.equal((mock.localData.get('lockReason') as { kind: string } | undefined)?.kind, 'manual', 'lock must still save lock reason');
+        } else {
+          assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `${action} must still delete saved account`);
+        }
+      });
+    }
+  });
+
+  it('clearSessionRaw keeps/reschedules auto-lock alarm on failure, clears it on success, and suppresses locked notifications', async () => {
+    const fx = await makeFixture();
+    let blockSession = false;
+    let alarmCleared = 0;
+    const alarmCreates: Array<{ name: string; when?: number }> = [];
+    let stateChangedMsgs = 0;
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onSessionClear: () => { if (blockSession) throw new Error('clear boom'); },
+        onSessionRemove: () => { if (blockSession) throw new Error('remove boom'); },
+        onSessionSet: (items) => {
+          if (blockSession && ('userKeyB64' in items || 'userKeyVersion' in items)) {
+            throw new Error('set boom');
+          }
+        },
+      },
+    });
+    mock.api.alarms.clear = async () => { alarmCleared++; return true; };
+    mock.api.alarms.create = (name, info) => {
+      alarmCreates.push({ name, when: info.when });
+    };
+    mock.api.runtime.sendMessage = async (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+        stateChangedMsgs++;
+      }
+      return undefined as never;
+    };
+
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+
+      // 1. Failure on lock: auto-lock alarm must NOT be cleared or replaced by a retry alarm.
+      blockSession = true;
+      alarmCleared = 0;
+      alarmCreates.length = 0;
+      const failedLock = await ctrl.handleMessage({ type: 'lock' });
+      assert.equal(failedLock.ok, false);
+      assert.equal(alarmCleared, 0, 'alarm must not be cleared when session key stays');
+      assert.equal(alarmCreates.length, 0, 'must not schedule a retry alarm');
+
+      // 2. Auto-lock alarm when session cannot be cleared: must NOT notifyStateChanged() or schedule a retry alarm.
+      mock.sessionData.set('lockAt', Date.now() - 1000);
+      stateChangedMsgs = 0;
+      alarmCleared = 0;
+      alarmCreates.length = 0;
+      await ctrl.handleAlarm('notchkey-autolock');
+      assert.equal(stateChangedMsgs, 0, 'failed auto-lock must not send stateChanged');
+      assert.equal(alarmCleared, 0, 'failed auto-lock must keep alarm scheduled');
+      assert.equal(alarmCreates.length, 0, 'failed auto-lock must not schedule a retry alarm');
+
+      // 3. Recovery: next lock succeeds and clears the alarm.
+      blockSession = false;
+      alarmCleared = 0;
+      const okLock = await ctrl.handleMessage({ type: 'lock' });
+      assert.equal(okLock.ok, true);
+      assert.ok(alarmCleared >= 1, 'successful lock must clear auto-lock alarm');
+    });
+
+    // 4. Late disabled and session_ended from deferredRefresh must NOT send stateChanged when clear fails.
+    for (const errMode of ['disabled', 'ended'] as const) {
+      let offline = false;
+      let serverReply: 'disabled' | 'ended' | null = null;
+      let releaseRefresh!: () => void;
+      let refreshStarted!: () => void;
+      const refreshGate = new Promise<void>((r) => { releaseRefresh = r; });
+      const refreshHit = new Promise<void>((r) => { refreshStarted = r; });
+      const base = makeFetch(fx, () => offline);
+      const slowFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/identity/connect/token') && serverReply) {
+          refreshStarted();
+          await refreshGate;
+          if (serverReply === 'disabled') {
+            return new Response(JSON.stringify({ message: 'This user has been disabled' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return base(input, init);
+      };
+
+      let block = false;
+      let changedCount = 0;
+      const m = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { if (block) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (block) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (block && ('userKeyB64' in items || 'userKeyVersion' in items)) throw new Error('set boom');
+          },
+        },
+      });
+      m.api.runtime.sendMessage = async (msg: unknown) => {
+        if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+          changedCount++;
+        }
+        return undefined as never;
+      };
+
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(m.api, slowFetch, { fastCheckMs: 30 });
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        await ctrl.handleMessage({ type: 'lock' });
+
+        serverReply = errMode;
+        const unlocked = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+        assert.equal(unlocked.ok, true);
+        await refreshHit;
+        block = true;
+        changedCount = 0;
+        releaseRefresh();
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(changedCount, 0, `late ${errMode} with stuck session key must not send stateChanged`);
+      });
+      void offline;
+    }
+
+    // 5. sync hitting SessionEndedError with stuck session key must NOT return errorCode: session_ended.
+    {
+      let block = false;
+      let endedSync = false;
+      const base = makeFetch(fx);
+      const syncFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (endedSync && url.endsWith('/api/sync')) {
+          return new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } });
+        }
+        if (endedSync && url.endsWith('/identity/connect/token')) {
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return base(input, init);
+      };
+      const m = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { if (block) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (block) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (block && ('userKeyB64' in items || 'userKeyVersion' in items)) throw new Error('set boom');
+          },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(m.api, syncFetch);
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        endedSync = true;
+        block = true;
+        const sr = await ctrl.handleMessage({ type: 'sync' });
+        assert.notEqual(sr.ok ? '' : sr.errorCode, 'session_ended', 'sync must not report session_ended lock when key stays');
+      });
+    }
+  });
+
+  it('expired time with stuck session key fails getState and sync honestly, and lock does not trust stale preCleared', async () => {
+    const fx = await makeFixture();
+
+    // 1. Expired time with stuck session key: getState and sync must report ok: false (never screen: locked), and alarm sends no stateChanged.
+    {
+      let block = false;
+      let changedMsgs = 0;
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { if (block) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (block) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (block && ('userKeyB64' in items || 'userKeyVersion' in items)) throw new Error('set boom');
+          },
+        },
+      });
+      mock.api.runtime.sendMessage = async (msg: unknown) => {
+        if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+          changedMsgs++;
+        }
+        return undefined as never;
+      };
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        mock.sessionData.set('lockAt', Date.now() - 1000);
+        block = true;
+
+        const st = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(st.ok, false, 'expired getState with stuck key must return ok: false');
+        if (!st.ok) {
+          assert.match(st.error, /close the browser/i);
+          assert.notEqual(st.state?.screen, 'locked');
+          assert.equal((st.state?.items ?? []).length, 0);
+        }
+
+        const sr = await ctrl.handleMessage({ type: 'sync' });
+        assert.equal(sr.ok, false, 'expired sync with stuck key must return ok: false');
+        if (!sr.ok) {
+          assert.match(sr.error, /close the browser/i);
+          assert.notEqual(sr.state?.screen, 'locked');
+          assert.equal((sr.state?.items ?? []).length, 0);
+        }
+
+        changedMsgs = 0;
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(changedMsgs, 0, 'expired alarm with stuck key must not send stateChanged');
+      });
+    }
+
+    // 2. Key written back between lock pre-clear and queued lockWithReasonInQueue must NOT trust stale preCleared.
+    {
+      let holdNextTheme = false;
+      let releaseHold!: () => void;
+      let holdActive!: () => void;
+      const holdP = new Promise<void>((r) => { releaseHold = r; });
+      const holdStarted = new Promise<void>((r) => { holdActive = r; });
+      let block = false;
+
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalSet: async (items) => {
+            if (holdNextTheme && LOCAL_PREFS in items) {
+              holdNextTheme = false;
+              holdActive();
+              await holdP;
+            }
+          },
+          onSessionClear: () => { if (block) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (block) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (block && ('userKeyB64' in items || 'userKeyVersion' in items)) throw new Error('set boom');
+          },
+        },
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        const savedKey = mock.sessionData.get('userKeyB64');
+        const savedVer = mock.sessionData.get('userKeyVersion');
+
+        holdNextTheme = true;
+        const themeP = ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+        await holdStarted;
+
+        // lock's pre-clear succeeds while themeP holds the queue.
+        const lockP = ctrl.handleMessage({ type: 'lock' });
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(mock.sessionData.has('userKeyB64'), false, 'pre-clear should have cleared key initially');
+
+        // Another queued task writes the key back and session clear now fails.
+        mock.sessionData.set('userKeyB64', savedKey);
+        mock.sessionData.set('userKeyVersion', savedVer);
+        block = true;
+        releaseHold();
+
+        const [, lockRes] = await Promise.all([themeP, lockP]);
+        assert.equal(lockRes.ok, false, 'lock must not trust stale preCleared when queued clear fails');
+        if (!lockRes.ok) {
+          assert.match(lockRes.error, /close the browser/i);
+          assert.notEqual(lockRes.state?.screen, 'locked');
+        }
+      });
+    }
+  });
+
+  it('failed clear finishes the job, calls runtime.reload once without looping, preserves disabled, and handles unreadable local on expiry', async () => {
+    const fx = await makeFixture();
+
+    function makeReloadMock(opts: {
+      isBlocked: () => boolean;
+      blockReloadMark?: () => boolean;
+      blockLocalRead?: () => boolean;
+      onReload?: () => void;
+      clearOnReload?: boolean;
+      throwOnReload?: boolean;
+      omitReload?: boolean;
+    }) {
+      const alarms = new Map<string, number>();
+      const events: string[] = [];
+      let reloads = 0;
+      let changedMsgs = 0;
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { if (opts.isBlocked()) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (opts.isBlocked()) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (opts.isBlocked() && ('userKeyB64' in items || 'userKeyVersion' in items)) {
+              throw new Error('set boom');
+            }
+          },
+          onLocalSet: (items) => {
+            if ('lockReason' in items) events.push(`lockReason:${(items.lockReason as { kind?: string })?.kind}`);
+            if ('signingOut' in items) events.push('signingOut');
+            if ('reloadAttempted' in items) {
+              assert.deepEqual(Object.keys(items), ['reloadAttempted'], 'reload mark must not include vault data');
+              events.push('reloadMark');
+              if (opts.blockReloadMark?.()) throw new Error('disk full');
+            }
+          },
+          onLocalClear: () => { events.push('localClear'); },
+        },
+      });
+      const origLocalGet = mock.api.storage.local.get.bind(mock.api.storage.local);
+      mock.api.storage.local.get = async (keys) => {
+        if (opts.blockLocalRead?.()) throw new Error('local read boom');
+        return origLocalGet(keys);
+      };
+      mock.api.alarms.create = (name, info) => {
+        if (typeof info.when === 'number') alarms.set(name, info.when);
+      };
+      mock.api.alarms.clear = async (name) => alarms.delete(name);
+      mock.api.runtime.sendMessage = async (msg: unknown) => {
+        if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+          changedMsgs++;
+        }
+        return undefined as never;
+      };
+      if (!opts.omitReload) {
+        (mock.api.runtime as { reload?: () => void }).reload = () => {
+          reloads++;
+          events.push('reload');
+          if (opts.throwOnReload) throw new Error('reload boom');
+          if (opts.clearOnReload) mock.sessionData.clear();
+          opts.onReload?.();
+        };
+      }
+      return {
+        mock,
+        alarms,
+        events,
+        getReloads: () => reloads,
+        getChanged: () => changedMsgs,
+        resetChanged: () => { changedMsgs = 0; },
+      };
+    }
+
+    // 1. Failed manual lock: writes lockReason BEFORE reload, keeps original auto-lock alarm, reloads once, no second reload.
+    {
+      let block = false;
+      const h = makeReloadMock({ isBlocked: () => block });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        const origWhen = h.alarms.get('notchkey-autolock');
+        assert.ok(typeof origWhen === 'number' && origWhen > Date.now() + 3 * 3600_000);
+        const origAcct = h.mock.localData.get(LOCAL_ACCOUNT);
+
+        h.events.length = 0;
+        block = true;
+        const r1 = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(r1.ok, false);
+        assert.equal(h.getReloads(), 1, 'lock must call runtime.reload() once when key stays');
+        assert.equal(h.alarms.size, 1, 'ALARM_AUTOLOCK must be the only alarm (no retry alarm)');
+        assert.equal(h.alarms.get('notchkey-autolock'), origWhen, 'original auto-lock alarm must stay intact');
+        const reasonIdx = h.events.indexOf('lockReason:manual');
+        const reloadIdx = h.events.indexOf('reload');
+        assert.ok(reasonIdx >= 0 && reloadIdx > reasonIdx, `lockReason must be saved before reload: ${h.events.join(',')}`);
+        assert.equal(h.events.includes('reloadMark'), true, 'reload mark must be written separately before reload');
+        assert.deepEqual(h.mock.localData.get(LOCAL_ACCOUNT), origAcct, 'reload mark must not touch account');
+
+        // Reload didn't help (key still present) -> second attempt after restart must NOT reload again.
+        const c2 = createBackgroundController(h.mock.api, makeFetch(fx));
+        const r2 = await c2.handleMessage({ type: 'lock' });
+        assert.equal(r2.ok, false);
+        assert.match((r2 as { error: string }).error, /close the browser/i);
+        assert.equal(h.getReloads(), 1, 'must not reload a second time in the same browser session');
+      });
+    }
+
+    // 2. Failed timer (handleAlarm) -> writes timeout reason, reloads once, no second reload.
+    {
+      let block = false;
+      const h = makeReloadMock({ isBlocked: () => block });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        h.events.length = 0;
+        block = true;
+        h.mock.sessionData.set('lockAt', Date.now() - 1000);
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(h.getReloads(), 1, 'expired alarm must reload once when key stays');
+        assert.equal((h.mock.localData.get('lockReason') as { kind?: string })?.kind, 'timeout');
+        assert.equal(h.getChanged(), 0);
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(h.getReloads(), 1, 'expired alarm must not reload a second time');
+      });
+    }
+
+    // 3. Failed disabled lock -> writes disabled reason, reloads once; subsequent manual lock does NOT replace disabled with manual.
+    {
+      let block = false;
+      let disabled = false;
+      const base = makeFetch(fx);
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (disabled && url.endsWith('/api/sync')) {
+          return new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } });
+        }
+        if (disabled && url.endsWith('/identity/connect/token')) {
+          return new Response(JSON.stringify({ message: 'This user has been disabled' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return base(input, init);
+      };
+      const h = makeReloadMock({ isBlocked: () => block });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, fetchImpl);
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        disabled = true;
+        block = true;
+        await ctrl.handleMessage({ type: 'sync' });
+        assert.equal(h.getReloads(), 1, 'disabled lock must reload once when key stays');
+        assert.equal((h.mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled');
+
+        // Manual lock while vault never opened in between must preserve disabled and not reload again.
+        await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(h.getReloads(), 1, 'must not reload twice after disabled lock');
+        assert.equal((h.mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled', 'manual lock must not overwrite disabled');
+        await ctrl.handleMessage({ type: 'getState' });
+        assert.equal((h.mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled', 'getState must not remove disabled while stuck');
+        block = false;
+        const st = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(st.ok, true);
+        assert.equal(st.state?.lockReason?.kind, 'disabled', 'disabled must survive until vault actually opens');
+      });
+    }
+
+    // 4. Failed signOut and resetLocal -> erase account BEFORE reload, reload once, no second reload; new account after reload is untouched.
+    for (const act of ['signOut', 'resetLocal'] as const) {
+      let block = false;
+      const h = makeReloadMock({ isBlocked: () => block, clearOnReload: false });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        h.events.length = 0;
+        block = true;
+        const r1 = await ctrl.handleMessage({ type: act });
+        assert.equal(r1.ok, false);
+        assert.equal(h.getReloads(), 1, `${act}: must call runtime.reload() once when key stays`);
+        assert.equal(h.mock.localData.has(LOCAL_ACCOUNT), false, `${act}: account must be erased before reload`);
+        assert.ok(h.events.indexOf('localClear') < h.events.indexOf('reload'), `${act}: clear must finish before reload`);
+
+        // Second attempt must not reload again.
+        const r2 = await ctrl.handleMessage({ type: act });
+        assert.equal(r2.ok, false);
+        assert.equal(h.getReloads(), 1, `${act}: must not reload twice`);
+        assert.equal(h.alarms.size, 1, `${act}: no retry alarm may be scheduled`);
+
+        // Recover, sign in to a new account, and fire the old auto-lock alarm before end time -> new account stays untouched.
+        block = false;
+        const c2 = createBackgroundController(h.mock.api, makeFetch(fx));
+        h.mock.sessionData.clear();
+        const conn = await c2.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        assert.equal(conn.ok, true);
+        await c2.handleAlarm('notchkey-autolock');
+        const st = await c2.handleMessage({ type: 'getState' });
+        assert.ok(
+          st.state?.screen === 'unlocked' || st.state?.screen === 'syncing',
+          `${act}: new account must never be touched by old failure, got ${st.state?.screen}`,
+        );
+        assert.equal(h.mock.sessionData.has('userKeyB64'), true);
+        assert.equal(h.mock.localData.has(LOCAL_ACCOUNT), true);
+      });
+    }
+
+    // 5. Mark write failure, missing reload, and throwing reload all skip/handle reload and return honest error.
+    for (const mode of ['markFail', 'omitReload', 'throwOnReload'] as const) {
+      let block = false;
+      const h = makeReloadMock({
+        isBlocked: () => block,
+        blockReloadMark: () => mode === 'markFail',
+        omitReload: mode === 'omitReload',
+        throwOnReload: mode === 'throwOnReload',
+      });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        block = true;
+        const r = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(r.ok, false, `${mode}: must return ok: false`);
+        assert.match((r as { error: string }).error, /close the browser/i);
+        if (mode === 'markFail') {
+          assert.equal(h.getReloads(), 0, 'must not reload if reload mark cannot be written');
+        }
+      });
+    }
+
+    // 6. Local storage unreadable when auto-lock alarm fires -> still locks and clears session key.
+    {
+      let blockLocalRead = false;
+      const h = makeReloadMock({ isBlocked: () => false, blockLocalRead: () => blockLocalRead });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        h.mock.sessionData.set('lockAt', Date.now() - 1000);
+        blockLocalRead = true;
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(h.mock.sessionData.has('userKeyB64'), false, 'alarm must still clear session key when local storage is unreadable');
+        assert.equal(h.getChanged(), 1, 'alarm must notify popup when session key was cleared');
+      });
+    }
+  });
+
+  it('re-enabled account with refused lockReason removal at unlock (normal disk or post-recovery) locks as manual and opens offline', async () => {
+    for (const origin of ['firefox', 'chrome'] as const) {
+      for (const mode of ['normal-disk', 'after-unsaved-forgotten'] as const) {
+        const fx = await makeFixture();
+        let disabled = false;
+        let offline = false;
+        let failRemoveOnce = false;
+        let failRemoveUntilRead = false;
+        const base = makeFetch(fx);
+        const fetchImpl: typeof fetch = async (input, init) => {
+          if (offline) throw new TypeError('Failed to fetch');
+          const url = String(input);
+          if (disabled && url.endsWith('/identity/connect/token')) {
+            return new Response(JSON.stringify({ message: 'This user has been disabled' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return base(input, init);
+        };
+        const mock = createMockExt({
+          origin,
+          hooks: {
+            onLocalRemove: (keys) => {
+              const list = Array.isArray(keys) ? keys : [keys];
+              if (!list.includes('lockReason')) return;
+              if (failRemoveOnce) {
+                failRemoveOnce = false;
+                throw new Error('transient remove failure');
+              }
+              if (failRemoveUntilRead) throw new Error('disk remove blocked');
+            },
+          },
+        });
+        await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+          const ctrl = createBackgroundController(mock.api, fetchImpl);
+          await ctrl.handleMessage({
+            type: 'connect',
+            serverUrl: TEST_URL,
+            email: TEST_EMAIL,
+            masterPassword: TEST_PW,
+            stayDuration: '4h',
+          });
+          await ctrl.handleMessage({ type: 'sync' });
+          await ctrl.handleMessage({ type: 'lock' });
+
+          // Account disabled -> lockReason 'disabled' written to disk.
+          disabled = true;
+          const ref = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+          assert.equal(ref.ok, false);
+          assert.equal((mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled');
+
+          // Re-enable account; lockReason removal fails at unlock (no unsaved record left).
+          disabled = false;
+          if (mode === 'normal-disk') {
+            failRemoveOnce = true;
+            const opened = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+            assert.equal(opened.ok, true);
+          } else {
+            failRemoveUntilRead = true;
+            const opened = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+            assert.equal(opened.ok, true);
+            await ctrl.handleMessage({ type: 'getState' });
+            assert.equal(mock.sessionData.has('unsaved'), false, 'unsaved record should be forgotten after local.set succeeded');
+            assert.equal((mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled');
+            failRemoveUntilRead = false;
+          }
+
+          // Next read removes the stale disabled reason; manual Lock writes manual.
+          await ctrl.handleMessage({ type: 'getState' });
+          assert.equal(mock.localData.has('lockReason'), false, `${origin}/${mode}: open read must remove stale disabled`);
+          const locked = await ctrl.handleMessage({ type: 'lock' });
+          assert.equal(locked.ok, true);
+          assert.equal(locked.state?.lockReason?.kind, 'manual', `${origin}/${mode}: manual Lock must save manual`);
+
+          // Restart browser and unlock offline -> never disabled again, opens offline.
+          mock.sessionData.clear();
+          const c2 = createBackgroundController(mock.api, fetchImpl);
+          const afterRestart = await c2.handleMessage({ type: 'getState' });
+          assert.equal(
+            afterRestart.state?.lockReason?.kind,
+            origin === 'firefox' ? 'manual' : 'restart',
+            `${origin}/${mode}: restart must not restore disabled`,
+          );
+          offline = true;
+          const off = await c2.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+          assert.equal(off.ok, true, `${origin}/${mode}: re-enabled account must unlock offline`);
+          assert.equal(off.state?.screen, 'unlocked');
+        });
+      }
+    }
   });
 });

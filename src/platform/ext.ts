@@ -25,6 +25,7 @@ interface RuntimeApi {
   sendMessage<T = unknown>(message: unknown): Promise<T>;
   getURL(path: string): string;
   getPlatformInfo?: () => Promise<unknown>;
+  reload?: () => void;
   onMessage: {
     addListener(
       cb: (

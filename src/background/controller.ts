@@ -39,6 +39,7 @@ import {
   LOCAL_EPOCH,
   LOCAL_LOCK_REASON,
   LOCAL_PREFS,
+  LOCAL_RELOAD_ATTEMPT,
   LOCAL_SIGNING_OUT,
   LOCAL_STORAGE_GEN,
   LOCAL_SYNC_CACHE,
@@ -214,6 +215,8 @@ export function createBackgroundController(
 
   // Kept in memory and in the session, so it also outlives a stopped background part.
   let unsaved: Unsaved | null = null;
+  let reloadedThisSession = false;
+  let stuckDisabledReason: LockReason | null = null;
   let highestEpoch = 0;
   let disabledLockSeq = 0;
   let sessionGen = 0;
@@ -344,9 +347,79 @@ export function createBackgroundController(
     await scheduleAutoLock(lockAt);
   }
 
-  async function clearSessionRaw(): Promise<void> {
-    await ext.storage.session.clear();
-    await ext.alarms.clear(ALARM_AUTOLOCK);
+  const SESSION_KEYS = [
+    SESSION_KEY_B64,
+    SESSION_KEY_VER,
+    SESSION_ACCESS_TOKEN,
+    SESSION_LOCK_AT,
+    SESSION_STAY,
+    SESSION_NOTE,
+    SESSION_SIGN_IN,
+    SESSION_UNSAVED,
+  ];
+  const SESSION_CLEAR_ERROR = 'Could not lock the open session. Close the browser to clear it.';
+
+  async function checkSessionKeyGone(): Promise<boolean | null> {
+    try {
+      const r = await ext.storage.session.get([SESSION_KEY_B64, SESSION_KEY_VER]);
+      return !r[SESSION_KEY_B64] && !r[SESSION_KEY_VER];
+    } catch {
+      return null;
+    }
+  }
+
+  // Always returns whether the session key was cleared; falls back once to remove and null-overwrite.
+  async function clearSessionRaw(): Promise<boolean> {
+    let opOk = false;
+    try {
+      await ext.storage.session.clear();
+      opOk = true;
+    } catch {}
+    let gone = await checkSessionKeyGone();
+    if (gone === false || (gone === null && !opOk)) {
+      if (await ext.storage.session.remove(SESSION_KEYS).then(() => true, () => false)) opOk = true;
+      gone = await checkSessionKeyGone();
+    }
+    if (gone === false || (gone === null && !opOk)) {
+      const nulled = await ext.storage.session
+        .set({ [SESSION_KEY_B64]: null, [SESSION_KEY_VER]: null, [SESSION_ACCESS_TOKEN]: null })
+        .then(() => true, () => false);
+      if (nulled) opOk = true;
+      gone = await checkSessionKeyGone();
+    }
+    const cleared = gone === null ? opOk : gone;
+    if (cleared) {
+      stuckDisabledReason = null;
+      await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
+    }
+    return cleared;
+  }
+
+  async function readReloadAttempted(): Promise<boolean | null> {
+    if (reloadedThisSession) return true;
+    return ext.storage.local.get(LOCAL_RELOAD_ATTEMPT).then((r) => r[LOCAL_RELOAD_ATTEMPT] === true, () => null);
+  }
+  async function clearReloadMark(): Promise<void> {
+    await enqueueWrite(async () => {
+      reloadedThisSession = false;
+      await ext.storage.local.remove(LOCAL_RELOAD_ATTEMPT).catch(async () => {
+        if (healer.enabled) await healer.markDamaged();
+      });
+    });
+  }
+  // Last step inside enqueueWrite. Separate storage.local mark (no vault data); skips reload if mark fails.
+  async function reloadIfSessionStuckInQueue(wasReloaded?: boolean): Promise<void> {
+    if (wasReloaded || reloadedThisSession || (await checkSessionKeyGone()) !== false) return;
+    if ((await readReloadAttempted()) !== false) return;
+    if (!(await ext.storage.local.set({ [LOCAL_RELOAD_ATTEMPT]: true }).then(() => true, () => false))) return;
+    reloadedThisSession = true;
+    try { ext.runtime.reload?.(); } catch {}
+  }
+  async function finishEraseClearInQueue(cleared: boolean, prevReloaded: boolean | null): Promise<boolean> {
+    if (prevReloaded === true) await ext.storage.local.set({ [LOCAL_RELOAD_ATTEMPT]: true }).catch(() => {});
+    if (cleared || (await checkSessionKeyGone()) === true) return true;
+    await reloadIfSessionStuckInQueue(prevReloaded !== false);
+    return false;
   }
 
   async function readLocalAndRecoverRaw(sessionUserKey: UnwrappedUserKey | null): Promise<{
@@ -403,7 +476,7 @@ export function createBackgroundController(
         }
       }
     }
-    if (sessionUserKey && raw[LOCAL_LOCK_REASON]) {
+    if (sessionUserKey && raw[LOCAL_LOCK_REASON] && !stuckDisabledReason) {
       await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
         if (healer.enabled) await healer.markDamaged();
       });
@@ -468,10 +541,11 @@ export function createBackgroundController(
   }
 
   // Must only be called inside enqueueWrite!
-  async function lockWithReasonInQueue(reason: LockReason, wasOpenOverride?: boolean): Promise<void> {
+  async function lockWithReasonInQueue(reason: LockReason, wasOpenOverride?: boolean): Promise<boolean> {
     if (reason.kind === 'disabled') disabledLockSeq++;
     let wasOpen = wasOpenOverride ?? false;
     let kept: Unsaved | null = null;
+    let cleared = false;
     try {
       if (wasOpenOverride === undefined) {
         wasOpen = Boolean((await readSessionRaw().catch(() => null))?.userKey);
@@ -479,7 +553,7 @@ export function createBackgroundController(
       kept = await readUnsaved().catch(() => null); // Keep in memory so clearing session does not lose it
     } finally {
       // Clear session key FIRST so if background dies mid-lock, vault is already locked.
-      await clearSessionRaw().catch(() => {});
+      cleared = await clearSessionRaw();
     }
     let nextReason = reason;
     if (!wasOpen) {
@@ -491,11 +565,30 @@ export function createBackgroundController(
       // Preserve an existing disabled reason when already locked (e.g. Lock in a second popup).
       if (existing?.kind === 'disabled') nextReason = existing;
     }
+    if (stuckDisabledReason && reason.kind === 'manual') nextReason = stuckDisabledReason;
+    if (!cleared && nextReason.kind === 'disabled') stuckDisabledReason = nextReason;
     await saveOrRemember({
       epoch: (await readEpochRaw()) + 1,
       lockReason: nextReason,
       signingOut: kept?.signingOut,
     });
+    if (!cleared) await reloadIfSessionStuckInQueue();
+    return cleared;
+  }
+
+  class SessionClearError extends Error {}
+  class ReadExpiredLocked extends Error {}
+  async function readLocalOrLockExpired(s: { userKey: UnwrappedUserKey | null; lockAt: number | null; stayDuration: StayDuration | null }) {
+    try { return await readLocalAndRecoverRaw(s.userKey); } catch (err) {
+      if (s.userKey) {
+        const r = resolveSessionStatus({ hasAccount: true, hasSessionKey: true, lockAt: s.lockAt, stayDuration: s.stayDuration ?? '12h', storedLockReason: null });
+        if (r.expiredNow && r.lockReason) {
+          if (!(await lockWithReasonInQueue(r.lockReason))) throw new SessionClearError();
+          throw new ReadExpiredLocked();
+        }
+      }
+      throw err;
+    }
   }
 
   // Always clear storage.local and remove OPFS backups so nothing stays that can be removed.
@@ -527,7 +620,7 @@ export function createBackgroundController(
       if (healer.enabled) await healer.markDamaged();
     });
     const storageGone = await isGone().catch(() => false);
-    await clearSessionRaw().catch(() => {});
+    await clearSessionRaw();
     if (!storageGone) {
       if (healer.enabled) await healer.markDamaged();
       return 'storage';
@@ -584,14 +677,15 @@ export function createBackgroundController(
   }
 
   // Must only be called inside enqueueWrite!
-  async function signOutInQueue(): Promise<{ ok: true } | { ok: false; error: string }> {
+  async function signOutInQueue(): Promise<{ ok: true } | { ok: false; error: string; sessionStuck?: boolean }> {
     sessionGen++;
     let kept: Unsaved | null = null;
+    let cleared = false;
     try {
       kept = await readUnsaved().catch(() => null);
     } finally {
       // Clear session key FIRST. A sync that is still running stops at the new epoch.
-      await clearSessionRaw().catch(() => {});
+      cleared = await clearSessionRaw();
     }
     const raw = await ext.storage.local
       .get([LOCAL_PREFS, LOCAL_EPOCH, ...(healer.enabled ? [LOCAL_STORAGE_GEN] : [])])
@@ -610,19 +704,25 @@ export function createBackgroundController(
     highestEpoch = epoch;
     lastSyncOffline = false;
     keyRotationWarning = false;
+    const prevReloaded = await readReloadAttempted();
     const res = await eraseAccount(epoch, prefs);
-    if (res === 'ok') return { ok: true };
-    await markUnfinishedSignOut(epoch, res);
-    return { ok: false, error: signOutNoteFor(res, res === 'storage') };
+    if (res !== 'ok') await markUnfinishedSignOut(epoch, res);
+    if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
+      return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
+    }
+    return res !== 'ok' ? { ok: false, error: signOutNoteFor(res, res === 'storage') } : { ok: true };
   }
 
   async function signOutReply(): Promise<BgResponse> {
-    let res: { ok: true } | { ok: false; error: string };
+    let res: { ok: true } | { ok: false; error: string; sessionStuck?: boolean };
     try {
       res = await signOutInQueue();
     } catch {
       const error = signOutNoteFor('storage', true);
       return { ok: false, error, state: fallbackSnapshot('locked', { signOutNote: error }) };
+    }
+    if (!res.ok && res.sessionStuck) {
+      return { ok: false, error: res.error };
     }
     let state: PopupStateSnapshot;
     try {
@@ -639,7 +739,7 @@ export function createBackgroundController(
   async function resetLocalInQueue(): Promise<BgResponse> {
     sessionGen++;
     // Clear session key FIRST and cancel every running sign-in.
-    await clearSessionRaw().catch(() => {});
+    const cleared = await clearSessionRaw();
     for (const entry of runningSignIns.values()) {
       entry.cancelled = true;
     }
@@ -655,6 +755,7 @@ export function createBackgroundController(
     lastSyncOffline = false;
     keyRotationWarning = false;
 
+    const prevReloaded = await readReloadAttempted();
     await writeSigningOutMark(nextEpoch);
     const backupStatus = await healer.clearBackupsChecked();
     let storageGone = false;
@@ -683,6 +784,9 @@ export function createBackgroundController(
     } else if (!gone) {
       const reason = !storageGone ? 'storage' : backupStatus === 'unavailable' ? 'opfs' : 'backup';
       await markUnfinishedSignOut(nextEpoch, reason);
+      if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
+        return { ok: false, error: SESSION_CLEAR_ERROR };
+      }
       const error = storageGone
         ? signOutNoteFor(reason, false)
         : 'Could not clear saved data on this computer.';
@@ -697,6 +801,9 @@ export function createBackgroundController(
       await saveOrRemember({ epoch: nextEpoch });
       await forgetUnsaved().catch(() => {});
     }
+    if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
+      return { ok: false, error: SESSION_CLEAR_ERROR };
+    }
     let state: PopupStateSnapshot;
     try {
       state = await buildSnapshotInQueue();
@@ -706,10 +813,15 @@ export function createBackgroundController(
     return { ok: true, state };
   }
 
-  async function buildSnapshotInQueue(): Promise<PopupStateSnapshot> {
+  async function buildSnapshotInQueue(opts?: {
+    throwOnClearFail?: boolean;
+  }): Promise<PopupStateSnapshot> {
     const session = await readSessionRaw();
     const { account, syncCache, prefs, lockReason, signingOut, signOutReason } =
-      await readLocalAndRecoverRaw(session.userKey);
+      await readLocalOrLockExpired(session).catch((err) => {
+        if (err instanceof SessionClearError && !opts?.throwOnClearFail) throw new Error('Could not lock expired session.');
+        throw err;
+      });
 
     const stayDuration = session.stayDuration ?? prefs.stayDuration;
     const resolved = resolveSessionStatus({
@@ -721,7 +833,8 @@ export function createBackgroundController(
     });
 
     if (resolved.expiredNow && resolved.lockReason) {
-      await lockWithReasonInQueue(resolved.lockReason);
+      const cleared = await lockWithReasonInQueue(resolved.lockReason);
+      if (!cleared && opts?.throwOnClearFail) throw new SessionClearError();
     }
 
     let items: VaultItemSummary[] = [];
@@ -913,10 +1026,10 @@ export function createBackgroundController(
             ...cur.account,
             encryptedRefreshToken: null,
           };
-          await lockWithReasonInQueue({ kind: reasonKind, at: Date.now() });
+          const cleared = await lockWithReasonInQueue({ kind: reasonKind, at: Date.now() });
           // The server refuses this token already, so keeping it costs nothing.
           await saveLocal({ [LOCAL_ACCOUNT]: stripped }).catch(() => {});
-          return true;
+          return cleared;
         });
         return ended ? 'session_ended' : 'aborted';
       }
@@ -1045,6 +1158,7 @@ export function createBackgroundController(
         await ext.storage.session.remove(SESSION_NOTE);
         await ext.storage.session.set({ [SESSION_SIGN_IN]: req.signInId ?? null });
         sessionGen++;
+        stuckDisabledReason = null;
         await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
         return { ok: true, state: await buildSnapshotInQueue() };
       });
@@ -1201,11 +1315,14 @@ export function createBackgroundController(
               needsServerAuth = true;
               freshEncryptedRefreshToken = null;
             } else if (err instanceof AccountDisabledError) {
-              const snap = await enqueueWrite(async () => {
-                await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
-                return buildSnapshotInQueue();
+              const res = await enqueueWrite(async () => {
+                const cleared = await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+                if (!cleared) return { cleared: false as const };
+                return { cleared: true as const, snap: await buildSnapshotInQueue() };
               });
-              return { ok: false, error: err.message, state: snap };
+              return res.cleared
+                ? { ok: false, error: err.message, state: res.snap }
+                : { ok: false, error: SESSION_CLEAR_ERROR };
             } else if (err instanceof ServerError) {
               serverNote = noteFor(err);
               lastSyncOffline = false;
@@ -1290,11 +1407,14 @@ export function createBackgroundController(
           }
           if (err instanceof AccountDisabledError) {
             // Stays shut on purpose, even though the cached vault would open.
-            const snap = await enqueueWrite(async () => {
-              await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
-              return buildSnapshotInQueue();
+            const res = await enqueueWrite(async () => {
+              const cleared = await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+              if (!cleared) return { cleared: false as const };
+              return { cleared: true as const, snap: await buildSnapshotInQueue() };
             });
-            return { ok: false, error: err.message, state: snap };
+            return res.cleared
+              ? { ok: false, error: err.message, state: res.snap }
+              : { ok: false, error: SESSION_CLEAR_ERROR };
           }
           if (err instanceof AuthError) {
             const msg = req.twoFactorCode ? err.message : 'That password didn’t open the vault.';
@@ -1395,6 +1515,7 @@ export function createBackgroundController(
           [SESSION_SIGN_IN]: req.signInId ?? null,
         });
         sessionGen++;
+        stuckDisabledReason = null;
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
         return { aborted: false as const, nextEpoch, openedSessionGen: sessionGen, updatedAccount };
       });
@@ -1470,16 +1591,14 @@ export function createBackgroundController(
               if (!sameSession) return;
               if (err instanceof AccountDisabledError) {
                 lastSyncOffline = false;
-                await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
-                changed = true;
+                changed = await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
               } else if (err instanceof SessionEndedError) {
                 lastSyncOffline = false;
-                await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+                changed = await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
                 // Strip dead refresh token best-effort after locking.
                 await saveLocal({
                   [LOCAL_ACCOUNT]: { ...cur.account, encryptedRefreshToken: null },
                 }).catch(() => {});
-                changed = true;
               } else if (err instanceof ServerError) {
                 lastSyncOffline = false;
                 await ext.storage.session.set({ [SESSION_NOTE]: noteFor(err) });
@@ -1528,7 +1647,11 @@ export function createBackgroundController(
   async function handleSync(): Promise<BgResponse> {
     const prep = await enqueueWrite(async () => {
       const session = await readSessionRaw();
-      const loc = await readLocalAndRecoverRaw(session.userKey);
+      let loc;
+      try { loc = await readLocalOrLockExpired(session); } catch (err) {
+        if (err instanceof SessionClearError) return { run: false as const, error: SESSION_CLEAR_ERROR };
+        throw err;
+      }
       const resolved = resolveSessionStatus({
         hasAccount: Boolean(loc.account),
         hasSessionKey: Boolean(session.userKey),
@@ -1537,7 +1660,8 @@ export function createBackgroundController(
         storedLockReason: loc.lockReason,
       });
       if (resolved.expiredNow && resolved.lockReason) {
-        await lockWithReasonInQueue(resolved.lockReason);
+        const cleared = await lockWithReasonInQueue(resolved.lockReason);
+        if (!cleared) return { run: false as const, error: SESSION_CLEAR_ERROR };
         return { run: false as const, snapshot: await buildSnapshotInQueue() };
       }
       if (!loc.account || resolved.state !== 'unlocked' || !session.userKey) {
@@ -1553,7 +1677,8 @@ export function createBackgroundController(
     });
 
     if (!prep.run) {
-      return { ok: true, state: prep.snapshot };
+      if ('error' in prep && prep.error) return { ok: false, error: prep.error };
+      return { ok: true, state: prep.snapshot! };
     }
 
     const status = await performSync(prep.account, prep.userKey, prep.accessToken, prep.epoch);
@@ -1586,7 +1711,16 @@ export function createBackgroundController(
   async function handleMessage(req: BgRequest): Promise<BgResponse> {
     switch (req.type) {
       case 'getState':
-        return { ok: true, state: await enqueueWrite(() => buildSnapshotInQueue()) };
+        return enqueueWrite(async (): Promise<BgResponse> => {
+          try {
+            return { ok: true, state: await buildSnapshotInQueue({ throwOnClearFail: true }) };
+          } catch (err) {
+            if (err instanceof SessionClearError) {
+              return { ok: false, error: SESSION_CLEAR_ERROR };
+            }
+            throw err;
+          }
+        });
 
       case 'connect':
         return trackSignIn(req.signInId, () => handleConnect(req));
@@ -1613,29 +1747,29 @@ export function createBackgroundController(
         let wasOpen = false;
         const disabledSeqAtRequest = disabledLockSeq;
         try {
-          wasOpen = Boolean((await readSessionRaw().catch(() => null))?.userKey);
+          wasOpen = Boolean((await readSessionRaw().catch(() => null))?.userKey) && !stuckDisabledReason;
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
-          await clearSessionRaw().catch(() => {});
+          await clearSessionRaw();
         }
-        return {
-          ok: true,
-          state: await enqueueWrite(async () => {
-            const reason: LockReason = { kind: 'manual', at: Date.now() };
-            const disabledSinceRequest = disabledLockSeq !== disabledSeqAtRequest;
-            try {
-              await lockWithReasonInQueue(reason, wasOpen && !disabledSinceRequest);
-            } catch {
-              // Session key is already cleared; still answer with a locked snapshot.
-            }
-            try {
-              return await buildSnapshotInQueue();
-            } catch {
-              return fallbackSnapshot('locked', { lockReason: reason });
-            }
-          }),
-        };
+        return enqueueWrite(async (): Promise<BgResponse> => {
+          const reason: LockReason = { kind: 'manual', at: Date.now() };
+          const disabledSinceRequest = disabledLockSeq !== disabledSeqAtRequest;
+          let cleared = false;
+          try {
+            cleared = await lockWithReasonInQueue(reason, wasOpen && !disabledSinceRequest);
+          } catch {
+            // Re-check whether the session key is actually gone before reporting locked.
+            cleared = (await checkSessionKeyGone()) === true;
+          }
+          if (!cleared) return { ok: false, error: SESSION_CLEAR_ERROR };
+          try {
+            return { ok: true, state: await buildSnapshotInQueue() };
+          } catch {
+            return { ok: true, state: fallbackSnapshot('locked', { lockReason: reason }) };
+          }
+        });
       }
 
       case 'sync':
@@ -1644,7 +1778,11 @@ export function createBackgroundController(
       case 'setStayDuration':
         return enqueueWrite(async () => {
           const session = await readSessionRaw();
-          const loc = await readLocalAndRecoverRaw(session.userKey);
+          let loc;
+          try { loc = await readLocalOrLockExpired(session); } catch (err) {
+            if (err instanceof SessionClearError) return { ok: false, error: SESSION_CLEAR_ERROR };
+            throw err;
+          }
           const resolved = resolveSessionStatus({
             hasAccount: Boolean(loc.account),
             hasSessionKey: Boolean(session.userKey),
@@ -1653,7 +1791,8 @@ export function createBackgroundController(
             storedLockReason: loc.lockReason,
           });
           if (resolved.expiredNow && resolved.lockReason) {
-            await lockWithReasonInQueue(resolved.lockReason);
+            const cleared = await lockWithReasonInQueue(resolved.lockReason);
+            if (!cleared) return { ok: false, error: SESSION_CLEAR_ERROR };
             return { ok: true, state: await buildSnapshotInQueue() };
           }
           const nextLockAt = computeLockAt(req.stayDuration);
@@ -1683,7 +1822,7 @@ export function createBackgroundController(
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
-          await clearSessionRaw().catch(() => {});
+          await clearSessionRaw();
         }
         return enqueueWrite(signOutReply);
 
@@ -1695,7 +1834,7 @@ export function createBackgroundController(
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
-          await clearSessionRaw().catch(() => {});
+          await clearSessionRaw();
         }
         return enqueueWrite(resetLocalInQueue);
     }
@@ -1704,8 +1843,17 @@ export function createBackgroundController(
   async function handleAlarm(alarmName: string): Promise<void> {
     if (alarmName !== ALARM_AUTOLOCK) return;
     await enqueueWrite(async () => {
-      const session = await readSessionRaw();
-      const loc = await readLocalAndRecoverRaw(session.userKey);
+      const session = await readSessionRaw().catch(() => ({
+        userKey: null,
+        accessToken: null,
+        lockAt: null,
+        stayDuration: null,
+      }));
+      let loc;
+      try { loc = await readLocalOrLockExpired(session); } catch (err) {
+        if (err instanceof ReadExpiredLocked) notifyStateChanged();
+        return;
+      }
       const resolved = resolveSessionStatus({
         hasAccount: Boolean(loc.account),
         hasSessionKey: Boolean(session.userKey),
@@ -1713,12 +1861,18 @@ export function createBackgroundController(
         stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
         storedLockReason: loc.lockReason,
       });
+
+      if (loc.signingOut) {
+        const res = await signOutInQueue();
+        if (res.ok || !res.sessionStuck) notifyStateChanged();
+        return;
+      }
       if (resolved.expiredNow && resolved.lockReason) {
-        await lockWithReasonInQueue(resolved.lockReason);
-        notifyStateChanged();
+        const cleared = await lockWithReasonInQueue(resolved.lockReason);
+        if (cleared) notifyStateChanged();
       }
     });
   }
 
-  return { ensureTrustedSessionAccess, handleMessage, handleAlarm };
+  return { ensureTrustedSessionAccess, clearReloadMark, handleMessage, handleAlarm };
 }

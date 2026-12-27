@@ -1085,8 +1085,8 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
 
     await popup.evalJs(`
       document.getElementById('srv').value = 'http://vault.example.test';
-      document.getElementById('em').value = 'v1argon@example.test';
-      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('em').value = 'v2user@example.test';
+      document.getElementById('mp').value = 'Correct-V2-Password!';
       document.getElementById('sf').requestSubmit();
     `);
     await waitForSelector(popup.evalJs, '#srve');
@@ -1294,7 +1294,7 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     // Server down -> offline unlock opens cached encrypted vault!
     mock.state.offline = true;
     await popup.evalJs(`
-      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('mp').value = 'Correct-V2-Password!';
       document.getElementById('uf').requestSubmit();
     `);
     await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
@@ -2749,8 +2749,8 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
     await waitForSelector(popup.evalJs, '#sf');
     await popup.evalJs(`
       document.getElementById('srv').value = ${JSON.stringify(mock.url)};
-      document.getElementById('em').value = 'v2user@example.test';
-      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('em').value = 'v1argon@example.test';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
       document.getElementById('sf').requestSubmit();
     `);
     await waitForSelector(popup.evalJs, '#list');
@@ -2775,7 +2775,7 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
 
     // 2. Failed signOut from Settings shows alert, keeps Sign out clickable, and clears on retry.
     await popup.evalJs(`
-      document.getElementById('mp').value = 'Correct-V2-Password!';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
       document.getElementById('uf').requestSubmit();
     `);
     await waitForSelector(popup.evalJs, '#list');

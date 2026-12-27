@@ -215,7 +215,7 @@ async function listOpfs(page) {
     try {
       const root = await navigator.storage.getDirectory();
       const files = {};
-      for (const [name, handle] of root.entries()) {
+      for await (const [name, handle] of root.entries()) {
         if (handle.kind === 'file') {
           const f = await handle.getFile();
           files[name] = { size: f.size };
@@ -231,7 +231,7 @@ async function readOpfsTexts(page) {
   return await page.eval(`(async () => {
     const out = {};
     const root = await navigator.storage.getDirectory();
-    for (const [name, handle] of root.entries()) {
+    for await (const [name, handle] of root.entries()) {
       if (handle.kind === 'file') {
         const f = await handle.getFile();
         out[name] = await f.text();
@@ -375,7 +375,7 @@ async function growVaultTo12Mb(page) {
     if (!syncCache || !Array.isArray(syncCache.ciphers) || !syncCache.ciphers.length) return { ok: false, size: 0 };
     const base = syncCache.ciphers[0];
     const unit = JSON.stringify(base).length + 20;
-    const need = Math.max(1, Math.ceil((12200000 - JSON.stringify(syncCache).length) / unit));
+    const need = Math.max(1, Math.ceil((13200000 - JSON.stringify(syncCache).length) / unit));
     const cloned = [...syncCache.ciphers];
     for (let i = 0; i < need; i++) {
       cloned.push({ ...base, id: 'pad-' + i });
@@ -385,6 +385,22 @@ async function growVaultTo12Mb(page) {
     return { ok: true, count: cloned.length, size: JSON.stringify(next).length };
   })()`);
   expect(res.ok && res.size >= 12000000, `growVaultTo12Mb failed: ${JSON.stringify(res)}`);
+  return res;
+}
+
+
+async function triggerNotchkeySeenDamage(page, acct) {
+  await fillUntilRefused(page);
+  const res = await page.eval(`(async () => {
+    const api = globalThis.browser ?? globalThis.chrome;
+    const themeRes = await api.runtime.sendMessage({ type: 'setTheme', theme: 'dark' }).catch((e) => ({ err: String(e) }));
+    const root = await navigator.storage.getDirectory().catch(() => null);
+    let cleanExists = null;
+    if (root) {
+      cleanExists = await root.getFileHandle('nk-clean').then(() => true, () => false);
+    }
+    return { themeResOk: themeRes?.ok, themeErr: themeRes?.error || null, cleanExists };
+  })()`);
   return res;
 }
 
@@ -496,97 +512,100 @@ async function run() {
         }));
       }
 
-      const acctDis = await mkAcct('lt_dis');
-      await check('item1-really-disabled', () => withFresh(async ({ session, popup }) => {
-        await connectViaUi(popup, proxy.url, acctDis);
-        await fillUntilRefused(popup);
-        freeSmallDisk();
-        let p = await restartClean(session);
-        await p.waitForSelector('#uf', 15000);
-        await adminUser(VW_URL, acctDis.email, 'disable');
-        await submitUnlock(p, acctDis.password);
-        expect((await bodyText(p)).includes(DISABLED_TEXT), 'Did not hit disabled state after R1');
-        p = await restartClean(session);
-        await p.waitForSelector('#uf', 15000);
-        proxy.setConfig({ offline: true });
-        await submitUnlock(p, acctDis.password);
-        const st = (await getState(p))?.state;
-        const keyLeaked = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
-        expect(st?.screen === 'locked' && st?.lockReason?.kind === 'disabled' && !keyLeaked, `Disabled vault opened or lost reason after R2! st=${JSON.stringify(st?.lockReason)} keyLeaked=${keyLeaked}`);
-        return `Stayed shut offline after R2 (kind=${st.lockReason.kind}, keyLeaked=false)`;
-      }));
+      for (const dmgMode of ['notchkey-seen', 'external-only']) {
+        const doDmg = async (popup, acct) => dmgMode === 'notchkey-seen' ? await triggerNotchkeySeenDamage(popup, acct) : { external: await fillUntilRefused(popup) };
+        const tag = dmgMode === 'notchkey-seen' ? 'nk' : 'ext';
 
-      const acctNew = await mkAcct('lt_new');
-      await check('item1-new-login-and-five-restarts', () => withFresh(async ({ session, popup }) => {
-        await connectViaUi(popup, proxy.url, acctNew);
-        await fillUntilRefused(popup);
-        freeSmallDisk();
-        let p = await restartClean(session);
-        await p.waitForSelector('#uf', 15000);
-        await postCipher(app, acctNew.accessToken, acctNew.userKey, {
-          name: 'NewLoginPR12', username: 'new@example.test', password: 'Pw!', uri: 'https://new.example.test',
-        });
-        await submitUnlock(p, acctNew.password);
-        const saw2 = await waitUntil(async () => (await p.eval(`document.querySelectorAll('#list .row').length`)) === 2, 15000, 150);
-        expect(saw2, 'Did not sync 2nd login after R1');
-        p = await restartClean(session);
-        await p.waitForSelector('#uf', 15000);
-        proxy.setConfig({ offline: true });
-        await submitUnlock(p, acctNew.password);
-        const openOk = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
-        expect(openOk && (await bodyText(p)).includes('NewLoginPR12'), 'New login was LOST after R2!');
-        // Also 5 consecutive write+restart cycles (mix clean & SIGKILL)
-        for (let i = 1; i <= 5; i++) {
-          await p.eval(`chrome.storage.local.set({ qaProbe_${i}: 'v${i}' })`);
-          p = i === 5 ? await restartKill(session) : await restartClean(session);
+        const acctDis = await mkAcct(`lt_dis_${tag}`);
+        await check(`item1-really-disabled-${tag}`, () => withFresh(async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, acctDis);
+          const dmg = await doDmg(popup, acctDis);
+          freeSmallDisk();
+          let p = await restartClean(session);
           await p.waitForSelector('#uf', 15000);
-        }
-        const probes = await getLocalRaw(p, ['qaProbe_1', 'qaProbe_2', 'qaProbe_3', 'qaProbe_4', 'qaProbe_5']);
-        expect(Object.keys(probes).length === 5, `Lost probes across 5 restarts: ${JSON.stringify(Object.keys(probes))}`);
-        return `New login kept after R2; 5/5 writes survived (4 clean + 1 SIGKILL)`;
-      }));
+          await adminUser(VW_URL, acctDis.email, 'disable');
+          await submitUnlock(p, acctDis.password);
+          expect((await bodyText(p)).includes(DISABLED_TEXT), 'Did not hit disabled state after R1');
+          p = await restartClean(session);
+          await p.waitForSelector('#uf', 15000);
+          proxy.setConfig({ offline: true });
+          await submitUnlock(p, acctDis.password);
+          const st = (await getState(p))?.state;
+          const keyLeaked = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
+          expect(st?.screen === 'locked' && st?.lockReason?.kind === 'disabled' && !keyLeaked, `Disabled vault opened or lost reason after R2! dmg=${JSON.stringify(dmg)} st=${JSON.stringify(st?.lockReason)} keyLeaked=${keyLeaked}`);
+          return `Stayed shut offline after R2 (dmg=${JSON.stringify(dmg)}, kind=${st.lockReason.kind})`;
+        }));
 
-      const acctPw = await mkAcct('lt_pw');
-      await check('item1-password-changed', () => withFresh(async ({ session, popup }) => {
-        await connectViaUi(popup, proxy.url, acctPw);
-        await fillUntilRefused(popup);
-        freeSmallDisk();
-        let p = await restartClean(session);
-        await p.waitForSelector('#uf', 15000);
-        const newPw = 'Qa2a4-NewPw-Changed-2026!';
-        await changeMasterPassword(app, VW_URL, acctPw, newPw);
-        await submitUnlock(p, newPw);
-        const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 20000, 150);
-        expect(opened, 'New password did not unlock online');
-        p = await restartClean(session);
-        await p.waitForSelector('#uf', 15000);
-        proxy.setConfig({ offline: true });
-        await submitUnlock(p, acctPw.password);
-        expect((await getState(p))?.state?.screen === 'locked', 'OLD password opened offline after R2!');
-        await submitUnlock(p, newPw);
-        const newOff = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
-        expect(newOff, 'NEW password failed offline after R2!');
-        return `Old password rejected offline; new password opened offline after R2`;
-      }));
+        const acctNew = await mkAcct(`lt_new_${tag}`);
+        await check(`item1-new-login-and-five-restarts-${tag}`, () => withFresh(async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, acctNew);
+          const dmg = await doDmg(popup, acctNew);
+          freeSmallDisk();
+          let p = await restartClean(session);
+          await p.waitForSelector('#uf', 15000);
+          await postCipher(app, acctNew.accessToken, acctNew.userKey, {
+            name: 'NewLoginPR12', username: 'new@example.test', password: 'Pw!', uri: 'https://new.example.test',
+          });
+          await submitUnlock(p, acctNew.password);
+          const saw2 = await waitUntil(async () => (await p.eval(`document.querySelectorAll('#list .row').length`)) === 2, 15000, 150);
+          expect(saw2, 'Did not sync 2nd login after R1');
+          p = await restartClean(session);
+          await p.waitForSelector('#uf', 15000);
+          proxy.setConfig({ offline: true });
+          await submitUnlock(p, acctNew.password);
+          const openOk = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+          expect(openOk && (await bodyText(p)).includes('NewLoginPR12'), `New login was LOST after R2! dmg=${JSON.stringify(dmg)}`);
+          for (let i = 1; i <= 5; i++) {
+            await p.eval(`chrome.storage.local.set({ qaProbe_${i}: 'v${i}' })`);
+            p = i === 5 ? await restartKill(session) : await restartClean(session);
+            await p.waitForSelector('#uf', 15000);
+          }
+          const probes = await getLocalRaw(p, ['qaProbe_1', 'qaProbe_2', 'qaProbe_3', 'qaProbe_4', 'qaProbe_5']);
+          expect(Object.keys(probes).length === 5, `Lost probes across 5 restarts: ${JSON.stringify(Object.keys(probes))}`);
+          return `New login kept + 5/5 writes survived (dmg=${JSON.stringify(dmg)})`;
+        }));
 
-      const acctKill = await mkAcct('lt_kill');
-      await check('item1-sigkill-after-damage', () => withFresh(async ({ session, popup }) => {
-        await connectViaUi(popup, proxy.url, acctKill);
-        await fillUntilRefused(popup);
-        freeSmallDisk();
-        let p = await restartKill(session);
-        await p.waitForSelector('#uf', 15000);
-        await p.eval(`chrome.storage.local.set({ qaKillProbe: 'alive' })`);
-        // Trigger a real extension write so healer repairs if damaged
-        await submitUnlock(p, acctKill.password);
-        const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
-        expect(opened, 'Vault did not unlock after SIGKILL R1');
-        p = await restartKill(session);
-        await p.waitForSelector('#uf', 15000);
-        const got = await getLocalRaw(p, ['qaKillProbe', 'account', 'syncCache']);
-        expect(got.qaKillProbe === 'alive' && Boolean(got.account) && Boolean(got.syncCache), `Post-SIGKILL write lost or account missing: ${JSON.stringify(Object.keys(got))}`);
-        return `SIGKILL repair + write survived 2nd SIGKILL`;
-      }));
+        const acctPw = await mkAcct(`lt_pw_${tag}`);
+        await check(`item1-password-changed-${tag}`, () => withFresh(async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, acctPw);
+          const dmg = await doDmg(popup, acctPw);
+          freeSmallDisk();
+          let p = await restartClean(session);
+          await p.waitForSelector('#uf', 15000);
+          const newPw = 'Qa2a4-NewPw-Changed-2026!';
+          await changeMasterPassword(app, VW_URL, acctPw, newPw);
+          await submitUnlock(p, newPw);
+          const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 20000, 150);
+          expect(opened, 'New password did not unlock online');
+          p = await restartClean(session);
+          await p.waitForSelector('#uf', 15000);
+          proxy.setConfig({ offline: true });
+          await submitUnlock(p, acctPw.password);
+          expect((await getState(p))?.state?.screen === 'locked', `OLD password opened offline after R2! dmg=${JSON.stringify(dmg)}`);
+          await submitUnlock(p, newPw);
+          const newOff = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+          expect(newOff, 'NEW password failed offline after R2!');
+          return `Old password rejected offline; new opened offline (dmg=${JSON.stringify(dmg)})`;
+        }));
+
+        const acctKill = await mkAcct(`lt_kill_${tag}`);
+        await check(`item1-sigkill-after-damage-${tag}`, () => withFresh(async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, acctKill);
+          const dmg = await doDmg(popup, acctKill);
+          freeSmallDisk();
+          let p = await restartKill(session);
+          await p.waitForSelector('#uf', 15000);
+          await submitUnlock(p, acctKill.password);
+          const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+          expect(opened, 'Vault did not unlock after SIGKILL R1');
+          await p.eval(`chrome.storage.local.set({ qaKillProbe: 'alive' })`);
+          p = await restartKill(session);
+          await p.waitForSelector('#uf', 15000);
+          const got = await getLocalRaw(p, ['qaKillProbe', 'account', 'syncCache']);
+          expect(got.qaKillProbe === 'alive' && Boolean(got.account) && Boolean(got.syncCache), `Post-SIGKILL write lost: ${JSON.stringify(Object.keys(got))} dmg=${JSON.stringify(dmg)}`);
+          return `SIGKILL repair + write survived 2nd SIGKILL (dmg=${JSON.stringify(dmg)})`;
+        }));
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -759,24 +778,51 @@ async function run() {
     if (GROUP === 'opfs-and-unfinished') {
       for (const mode of ['refuse', 'hang']) {
         const acct = await mkAcct(`opfs_${mode}`);
-        await check(`item5-opfs-${mode}`, () => withFresh(async ({ session, popup }) => {
-          await connectViaUi(popup, proxy.url, acct);
-          await lockViaUi(popup);
-          await submitUnlock(popup, acct.password);
-          const opened = await waitUntil(async () => (await getState(popup))?.state?.screen === 'unlocked', 20000, 150);
-          expect(opened, `Healthy vault did not open with OPFS=${mode}`);
+        await check(`item5-opfs-existing-${mode}`, async () => {
+          const cleanExt = makeExtCopy(distDir);
+          const faultExt = makeExtCopy(distDir, { opfsMode: mode });
+          const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-2a4-opfs-${mode}-`));
+          let s = null;
+          try {
+            s = (await launchBrowserSession('chrome', { extDir: cleanExt, profileDir, headless: true })).session;
+            let p = await s.openPopup();
+            await connectViaUi(p, proxy.url, acct);
+            await stopClean(s);
 
-          const tSo = Date.now();
-          const so = await withTimeout(`so-${mode}`, 15000, () => popup.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`));
-          const soMs = Date.now() - tSo;
-          expect(so && typeof so.ok === 'boolean', `signOut bad reply with OPFS=${mode}: ${JSON.stringify(so)}`);
-          expect(so.ok === false && Boolean(so.error), `Expected honest OPFS warning on signOut with OPFS=${mode}, got ${JSON.stringify(so)}`);
+            s.extDir = faultExt;
+            await s.launch();
+            p = await s.openPopup();
+            await p.wait(`Boolean(document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+            const hasRetry = await p.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`);
+            expect(!hasRetry, `Existing healthy vault blocked on unreadable screen with OPFS=${mode}!`);
+            await submitUnlock(p, acct.password);
+            const opened = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 20000, 150);
+            expect(opened, `Healthy vault did not open with OPFS=${mode}`);
 
-          const tRs = Date.now();
-          const rs = await withTimeout(`rs-${mode}`, 15000, () => popup.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`));
-          const rsMs = Date.now() - tRs;
-          expect(rs && rs.ok === false && Boolean(rs.error), `Expected honest OPFS warning on resetLocal with OPFS=${mode}, got ${JSON.stringify(rs)}`);
-          return { mode, opened, soMs, soOk: so.ok, soErr: so.error, rsMs, rsOk: rs.ok, rsErr: rs.error };
+            const tSo = Date.now();
+            const so = await withTimeout(`so-${mode}`, 15000, () => p.eval(`chrome.runtime.sendMessage({ type: 'signOut' })`));
+            const soMs = Date.now() - tSo;
+            expect(so && so.ok === false && Boolean(so.error), `Expected honest OPFS warning on signOut with OPFS=${mode}, got ${JSON.stringify(so)}`);
+
+            const tRs = Date.now();
+            const rs = await withTimeout(`rs-${mode}`, 15000, () => p.eval(`chrome.runtime.sendMessage({ type: 'resetLocal' })`));
+            const rsMs = Date.now() - tRs;
+            expect(rs && rs.ok === false && Boolean(rs.error), `Expected honest OPFS warning on resetLocal with OPFS=${mode}, got ${JSON.stringify(rs)}`);
+            return { mode, opened, soMs, soErr: so.error, rsMs, rsErr: rs.error };
+          } finally {
+            try { if (s) await s.stop(); } catch {}
+            fs.rmSync(profileDir, { recursive: true, force: true });
+            fs.rmSync(cleanExt, { recursive: true, force: true });
+            fs.rmSync(faultExt, { recursive: true, force: true });
+          }
+        });
+
+        await check(`item5-opfs-fresh-${mode}`, () => withFresh(async ({ popup }) => {
+          await popup.wait(`Boolean(document.querySelector('#sf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+          const hasRetry = await popup.eval(`Boolean(document.querySelector('[data-act=retryInit]'))`);
+          const text = await bodyText(popup);
+          expect(!hasRetry, `Fresh profile stuck on unreadable screen with OPFS=${mode}! text="${text.slice(0, 180)}"`);
+          return `Fresh profile showed #sf cleanly with OPFS=${mode}`;
         }, { opfsMode: mode, useSmallDisk: false }));
       }
 

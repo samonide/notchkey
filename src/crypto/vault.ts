@@ -126,7 +126,7 @@ async function verifyV1UriChecksum(
   if (typeof encChecksum !== 'string') return false;
   try {
     const decrypted = await decryptEncText(encChecksum, itemKey);
-    const digest = await crypto.subtle.digest('SHA-256', utf8ToBytes(uri));
+    const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(utf8ToBytes(uri)));
     const expected = bytesToBase64(new Uint8Array(digest));
     return decrypted === expected;
   } catch {

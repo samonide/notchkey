@@ -160,95 +160,98 @@ export class BackgroundCoreIndex {
       return 'ok';
     };
 
-    const entry: InFlightBuild = {
+    let entry!: InFlightBuild;
+    const promise = (async (): Promise<BuildStatus> => {
+      let freshEngine: CoreEngine | null = null;
+      try {
+        const [assets, ciphers] = await Promise.all([
+          this.loadAssets(),
+          params.loadCiphers(),
+        ]);
+        const v1 = checkValid();
+        if (v1 !== 'ok') return v1;
+        if (!ciphers) return 'stale';
+
+        const coreItems = await decryptVaultForCore(ciphers, params.userKey);
+        const v2 = checkValid();
+        if (v2 !== 'ok') return v2;
+
+        freshEngine = await CoreEngine.create(assets.wasmBytes, assets.pslBytes);
+        const v3 = checkValid();
+        if (v3 !== 'ok') {
+          freshEngine.wipe();
+          return v3;
+        }
+
+        // Assign deterministic numeric IDs in UUID order so Blood tie-breaking by numericId
+        // matches lexicographical UUID order, and Blood only ever sees numeric IDs.
+        coreItems.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const idTable = new Array<string>(coreItems.length);
+        const inputs: CoreItemInput[] = new Array(coreItems.length);
+        for (let i = 0; i < coreItems.length; i++) {
+          const item = coreItems[i]!;
+          idTable[i] = item.id;
+          inputs[i] = {
+            numericId: i,
+            name: item.name,
+            username: item.username,
+            noSiteMatch: item.failed,
+            uris: item.uris.map((u) => ({
+              parsed: parseSavedUri(u.uri),
+              matchType: normalizeMatchType(u.match),
+            })),
+          };
+        }
+
+        const built = freshEngine.buildIndex(inputs);
+        const v4 = checkValid();
+        if (v4 !== 'ok') {
+          freshEngine.wipe();
+          return v4;
+        }
+        if (!built) {
+          freshEngine.wipe();
+          return 'failed';
+        }
+
+        // Replace whole index atomically (wiping any previous instance)
+        const prev = this.engine;
+        this.engine = freshEngine;
+        this.idTable = idTable;
+        this.builtSessionGen = params.sessionGen;
+        this.builtSyncKey = params.syncKey;
+        freshEngine = null;
+        if (prev && prev !== this.engine) {
+          try {
+            prev.wipe();
+          } catch {}
+        }
+        return 'ready';
+      } catch {
+        if (freshEngine) {
+          try {
+            freshEngine.wipe();
+          } catch {}
+        }
+        const v = checkValid();
+        return v === 'ok' ? 'failed' : v;
+      } finally {
+        if (this.inFlightBuild === entry) {
+          this.inFlightBuild = null;
+        }
+      }
+    })();
+
+    entry = {
       sessionGen: params.sessionGen,
       syncKey: params.syncKey,
       lockWipeGen: startLockWipeGen,
       syncGen: startSyncGen,
-      promise: (async (): Promise<BuildStatus> => {
-        let freshEngine: CoreEngine | null = null;
-        try {
-          const [assets, ciphers] = await Promise.all([
-            this.loadAssets(),
-            params.loadCiphers(),
-          ]);
-          const v1 = checkValid();
-          if (v1 !== 'ok') return v1;
-          if (!ciphers) return 'stale';
-
-          const coreItems = await decryptVaultForCore(ciphers, params.userKey);
-          const v2 = checkValid();
-          if (v2 !== 'ok') return v2;
-
-          freshEngine = await CoreEngine.create(assets.wasmBytes, assets.pslBytes);
-          const v3 = checkValid();
-          if (v3 !== 'ok') {
-            freshEngine.wipe();
-            return v3;
-          }
-
-          // Assign deterministic numeric IDs in UUID order so Blood tie-breaking by numericId
-          // matches lexicographical UUID order, and Blood only ever sees numeric IDs.
-          coreItems.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-          const idTable = new Array<string>(coreItems.length);
-          const inputs: CoreItemInput[] = new Array(coreItems.length);
-          for (let i = 0; i < coreItems.length; i++) {
-            const item = coreItems[i]!;
-            idTable[i] = item.id;
-            inputs[i] = {
-              numericId: i,
-              name: item.name,
-              username: item.username,
-              noSiteMatch: item.failed,
-              uris: item.uris.map((u) => ({
-                parsed: parseSavedUri(u.uri),
-                matchType: normalizeMatchType(u.match),
-              })),
-            };
-          }
-
-          const built = freshEngine.buildIndex(inputs);
-          const v4 = checkValid();
-          if (v4 !== 'ok') {
-            freshEngine.wipe();
-            return v4;
-          }
-          if (!built) {
-            freshEngine.wipe();
-            return 'failed';
-          }
-
-          // Replace whole index atomically (wiping any previous instance)
-          const prev = this.engine;
-          this.engine = freshEngine;
-          this.idTable = idTable;
-          this.builtSessionGen = params.sessionGen;
-          this.builtSyncKey = params.syncKey;
-          freshEngine = null;
-          if (prev && prev !== this.engine) {
-            try {
-              prev.wipe();
-            } catch {}
-          }
-          return 'ready';
-        } catch {
-          if (freshEngine) {
-            try {
-              freshEngine.wipe();
-            } catch {}
-          }
-          const v = checkValid();
-          return v === 'ok' ? 'failed' : v;
-        } finally {
-          if (this.inFlightBuild === entry) {
-            this.inFlightBuild = null;
-          }
-        }
-      })(),
+      promise,
     };
 
     this.inFlightBuild = entry;
-    return entry.promise;
+    return promise;
   }
 
   async query(params: {

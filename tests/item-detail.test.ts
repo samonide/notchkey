@@ -715,6 +715,46 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
     assert.equal(verifyRes.ok, false);
     if (!verifyRes.ok) assert.equal(verifyRes.reason, 'locked');
   });
+
+  it('omits V1 URIs with a mismatched uriChecksum and reports omittedUriCount', async () => {
+    const badUri = 'https://tampered.example/login';
+    const goodUri = 'https://valid.example/login';
+    const env = await seedUnlockedVault({
+      v2: false,
+      ciphers: async (enc) => [
+        {
+          id: 'bad-cs-1',
+          type: 1,
+          name: await enc('Checksum Item'),
+          login: {
+            username: await enc('cs@example.test'),
+            password: await enc('Cs-Pass-1!'),
+            uris: [
+              { uri: await enc(goodUri), match: null },
+              {
+                uri: await enc(badUri),
+                match: null,
+                uriChecksum: await enc('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='),
+              },
+            ],
+          },
+          deletedDate: null,
+        },
+      ],
+    });
+
+    const det = (await env.controller.handleItemMessage({
+      type: 'getItemDetail',
+      itemId: 'bad-cs-1',
+    })) as BgItemDetailResponse;
+    assert.equal(det.ok, true);
+    assert.equal(JSON.stringify(det).includes(badUri), false, 'bad checksum URI must be omitted');
+    if (det.ok) {
+      assert.equal(det.detail.uris.length, 1);
+      assert.equal(det.detail.uris[0]?.uri, goodUri);
+      assert.equal(det.detail.omittedUriCount, 1);
+    }
+  });
 });
 
 describe('Popup detail formatting helpers', () => {

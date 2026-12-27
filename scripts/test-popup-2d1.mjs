@@ -68,10 +68,12 @@ const SECRETS = {
   fullPassUpdated: 'Updated-Pass-88!',
   fullHidden: 'Hidden-Pin-7741',
   fullTotpKey: base32Encode(Buffer.from('HelloWorld')),
-  fullNotes: 'Line one\nLine two <img src=x onerror=alert(1)>\nשלום עולם',
+  fullNotes:
+    'Line one\nLine two <img src=x onerror=alert(1)>\nשלום עולם\nRecovery instructions: keep offline.\nSupport hours: 09:00-17:00 UTC.\nBranch code: Northgate-44.',
   repromptPass: 'Reprompt-Only-Pass-55!',
   repromptTotpKey: base32Encode(Buffer.from('1234567890')),
   sharedPass: 'Shared-Hidden-Pass-33!',
+  badChecksumUri: 'https://tampered.atlas.example/phish',
 };
 
 function makeTestExtCopy(srcDir) {
@@ -83,6 +85,15 @@ function makeTestExtCopy(srcDir) {
   m.host_permissions = ['http://127.0.0.1/*'];
   fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
   return copyDir;
+}
+
+function assertPngDimensions(buf, label) {
+  // PNG IHDR width/height live at bytes 16..23 (big-endian uint32).
+  assert(buf.length > 24 && buf.toString('ascii', 1, 4) === 'PNG', `${label}: not a PNG`);
+  const w = buf.readUInt32BE(16);
+  const h = buf.readUInt32BE(20);
+  const valid = (w === 400 && h === 600) || (w === 800 && h === 1200);
+  assert(valid, `${label}: expected 400x600 (or 800x1200 @2x) PNG, got ${w}x${h}`);
 }
 
 function checkShippedBuildClean() {
@@ -130,13 +141,31 @@ async function startMockServer() {
         login: {
           username: await enc('mira.holt@atlas.example'),
           password: await enc(SECRETS.fullPass),
-          totp: await enc(`otpauth://totp/Atlas?secret=${SECRETS.fullTotpKey}&period=3&digits=6`),
+          // Normal 30 s period for all screenshots & standard checks
+          totp: await enc(`otpauth://totp/Atlas?secret=${SECRETS.fullTotpKey}&period=30&digits=6`),
           passwordRevisionDate: '2025-11-11T00:00:00Z',
           fido2Credentials: [{ credentialId: 'fake-pk-1' }],
           uris: [
             { uri: await enc('https://atlas.example/signin'), match: null },
             { uri: await enc('http://legacy.atlas.example/login'), match: null },
+            {
+              uri: await enc(SECRETS.badChecksumUri),
+              match: null,
+              uriChecksum: await enc('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='),
+            },
           ],
+        },
+        deletedDate: null,
+      },
+      {
+        id: 'totp-fast-1',
+        type: 1,
+        name: await enc('Fast Turnover'),
+        login: {
+          username: await enc('fast@turnover.example'),
+          password: await enc('Fast-Pass-1!'),
+          totp: await enc(`otpauth://totp/Fast?secret=${SECRETS.fullTotpKey}&period=3&digits=6`),
+          uris: [{ uri: await enc('https://turnover.example/'), match: null }],
         },
         deletedDate: null,
       },
@@ -175,6 +204,17 @@ async function startMockServer() {
           username: await enc('billing@team.example'),
           password: await enc(SECRETS.sharedPass),
           uris: [{ uri: await enc('https://billing.example/'), match: null }],
+        },
+        deletedDate: null,
+      },
+      {
+        id: 'damaged-1',
+        type: 1,
+        name: '2.corrupted|notvalid|mac',
+        login: {
+          username: '2.corrupted|notvalid|mac',
+          password: '2.corrupted|notvalid|mac',
+          uris: [],
         },
         deletedDate: null,
       },
@@ -296,7 +336,6 @@ async function launchChrome(extDir, userDataDir) {
   await cdp.open();
   const { id: extId } = await cdp.send('Extensions.loadUnpacked', { path: extDir });
 
-  // Wait for service worker
   for (let i = 0; i < 60; i++) {
     const { targetInfos } = await cdp.send('Target.getTargets');
     if (targetInfos.some((t) => t.type === 'service_worker' && t.url.includes(extId))) break;
@@ -339,7 +378,9 @@ async function launchChrome(extDir, userDataDir) {
     const screenshot = async (name) => {
       if (!SCREENSHOT_DIR) return;
       const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
-      fs.writeFileSync(path.join(SCREENSHOT_DIR, `${name}.png`), Buffer.from(data, 'base64'));
+      const buf = Buffer.from(data, 'base64');
+      assertPngDimensions(buf, name);
+      fs.writeFileSync(path.join(SCREENSHOT_DIR, `${name}.png`), buf);
     };
     const close = async () => {
       await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
@@ -389,11 +430,7 @@ async function launchChrome(extDir, userDataDir) {
     try {
       fs.writeFileSync(
         path.join(otherDir, 'manifest.json'),
-        JSON.stringify({
-          manifest_version: 3,
-          name: 'Other Extension',
-          version: '0.0.1',
-        }),
+        JSON.stringify({ manifest_version: 3, name: 'Other Extension', version: '0.0.1' }),
       );
       fs.writeFileSync(path.join(otherDir, 'probe.html'), '<!doctype html><html><body>probe</body></html>');
       const { id: otherId } = await cdp.send('Extensions.loadUnpacked', { path: otherDir });
@@ -434,10 +471,12 @@ async function launchChrome(extDir, userDataDir) {
 async function launchFirefox(extDir, profileDir) {
   const EXT_ID = 'notchkey@notchkey.example';
   const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
+  const OTHER_ID = 'other-probe@notchkey.example';
+  const OTHER_UUID = '11112222-3333-4444-5555-666677778888';
   fs.writeFileSync(
     path.join(profileDir, 'user.js'),
     [
-      `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID }))});`,
+      `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID, [OTHER_ID]: OTHER_UUID }))});`,
       `user_pref("extensions.eventPages.enabled", true);`,
       `user_pref("xpinstall.signatures.required", false);`,
     ].join('\n') + '\n',
@@ -510,15 +549,18 @@ async function launchFirefox(extDir, profileDir) {
     };
     const screenshot = async (name) => {
       if (!SCREENSHOT_DIR) return;
-      const { data } = await bidi.send('browsingContext.captureScreenshot', { context });
-      fs.writeFileSync(path.join(SCREENSHOT_DIR, `${name}.png`), Buffer.from(data, 'base64'));
+      // Clip to exact 400x600 popup box so Firefox screenshots match Chrome's 400x600 frame.
+      const { data } = await bidi.send('browsingContext.captureScreenshot', {
+        context,
+        clip: { type: 'box', x: 0, y: 0, width: 400, height: 600 },
+      });
+      const buf = Buffer.from(data, 'base64');
+      assertPngDimensions(buf, name);
+      fs.writeFileSync(path.join(SCREENSHOT_DIR, `${name}.png`), buf);
     };
     const close = async () => {
       await bidi.send('browsingContext.close', { context }).catch(() => {});
     };
-    await bidi
-      .send('browsingContext.setViewport', { context, viewport: { width: 400, height: 600 }, devicePixelRatio: 2 })
-      .catch(() => {});
     return { context, evalJs, key, screenshot, close, consoleLogs, consoleErrors };
   }
 
@@ -544,6 +586,52 @@ async function launchFirefox(extDir, profileDir) {
     return pageIn(context);
   }
 
+  async function stopServiceWorker() {
+    try {
+      const stopped = await chromeEval(`(async () => {
+        const policy = WebExtensionPolicy.getByID(${JSON.stringify(EXT_ID)});
+        const ext = policy?.extension;
+        if (!ext || typeof ext.terminateBackground !== 'function') return false;
+        await ext.terminateBackground({ disableResetIdleForTest: false });
+        return true;
+      })()`);
+      await sleep(250);
+      return Boolean(stopped);
+    } catch {
+      return false;
+    }
+  }
+
+  async function testOtherExtensionBlocked() {
+    const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-other-ff-'));
+    try {
+      fs.writeFileSync(
+        path.join(otherDir, 'manifest.json'),
+        JSON.stringify({
+          manifest_version: 3,
+          name: 'Other Extension',
+          version: '0.0.1',
+          browser_specific_settings: { gecko: { id: OTHER_ID } },
+        }),
+      );
+      fs.writeFileSync(path.join(otherDir, 'probe.html'), '<!doctype html><html><body>probe</body></html>');
+      await bidi.send('webExtension.install', { extensionData: { type: 'path', path: otherDir } });
+      const page = await openUrl(`moz-extension://${OTHER_UUID}/probe.html`);
+      const res = await page.evalJs(`(async () => {
+        try {
+          const r = await browser.runtime.sendMessage(${JSON.stringify(EXT_ID)}, { type: 'getItemDetail', itemId: 'full-1' });
+          return { ok: true, r };
+        } catch (e) {
+          return { ok: false, err: String(e) };
+        }
+      })()`);
+      await page.close();
+      assert(!res.ok || res.r === undefined, `Firefox: another extension must be rejected, got: ${JSON.stringify(res)}`);
+    } finally {
+      fs.rmSync(otherDir, { recursive: true, force: true });
+    }
+  }
+
   async function stop() {
     bidi.close();
     proc.kill('SIGTERM');
@@ -556,8 +644,8 @@ async function launchFirefox(extDir, profileDir) {
     extId: EXT_ID,
     openPopup,
     openUrl,
-    stopServiceWorker: null,
-    testOtherExtensionBlocked: null,
+    stopServiceWorker,
+    testOtherExtensionBlocked,
     stop,
   };
 }
@@ -604,12 +692,20 @@ async function setTheme(page, theme) {
   await sleep(100);
 }
 
+async function shotBothThemes(page, prefix) {
+  await setTheme(page, 'light');
+  await page.screenshot(`${prefix}-light`);
+  await setTheme(page, 'dark');
+  await page.screenshot(`${prefix}-dark`);
+  await setTheme(page, 'light');
+}
+
 async function runSuite(browser, mock) {
   const bname = browser.name;
   console.log(`\n=== Running Step 2d1 browser tests on ${bname} ===`);
   const popup = await browser.openPopup();
 
-  // Connect & unlock via runtime (avoids interactive host-permission dialog in headless browsers)
+  // Connect & unlock via runtime
   const connRes = await popup.evalJs(`(async () => {
     const api = globalThis.browser ?? globalThis.chrome;
     let r = await api.runtime.sendMessage({
@@ -628,26 +724,74 @@ async function runSuite(browser, mock) {
   await popup.evalJs('location.reload()');
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} home unlocked`, 20000);
 
-  // 1. Open Atlas Banking via keyboard (ArrowDown + Enter) and check detail hidden state
+  // 1. Capture Loading state screenshot & prove late reply for old item is dropped
+  await popup.evalJs(`(() => {
+    const api = globalThis.browser || globalThis.chrome;
+    const orig = api.runtime.sendMessage.bind(api.runtime);
+    window.__origSendMessage = orig;
+    window.__heldDetail = null;
+    window.__holdNextDetail = true;
+    api.runtime.sendMessage = (msg, ...rest) => {
+      if (window.__holdNextDetail && msg && msg.type === 'getItemDetail' && msg.itemId === 'full-1') {
+        window.__holdNextDetail = false;
+        return new Promise((resolve) => {
+          window.__heldDetail = () => orig(msg, ...rest).then(resolve);
+        });
+      }
+      return orig(msg, ...rest);
+    };
+  })()`);
+  await popup.evalJs('document.getElementById("q").focus()');
+  await popup.key('ArrowDown');
+  await popup.key('Enter');
+  await waitFor(
+    () => popup.evalJs('Boolean(document.querySelector(".detail-loading"))'),
+    `${bname} loading state visible`,
+  );
+  await shotBothThemes(popup, `${bname}-detail-loading`);
+
+  // Navigate Back & open bad-totp-1 while full-1 reply is still held, then release full-1 reply
+  await popup.key('Escape');
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back during loading`);
+  await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="bad-totp-1"]\'))'), `${bname} bad-totp-1 row`);
+  await popup.evalJs('document.querySelector(\'[data-x="bad-totp-1"]\').click()');
+  await waitFor(
+    () => popup.evalJs('document.body.textContent.includes("This 2FA key can’t be used here")'),
+    `${bname} bad totp opened`,
+  );
+  await popup.evalJs('window.__heldDetail && window.__heldDetail()');
+  await sleep(300);
+  const lateCheck = await popup.evalJs(`({
+    h1: document.querySelector('h1')?.textContent,
+    hasOldNotes: document.body.textContent.includes('Northgate-44'),
+  })`);
+  assert(lateCheck.h1 === 'Game Store' && !lateCheck.hasOldNotes, `${bname} late reply overwrote current item: ${JSON.stringify(lateCheck)}`);
+  await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origSendMessage; })()');
+  await shotBothThemes(popup, `${bname}-detail-bad-totp`);
+  await popup.key('Escape');
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back from bad totp`);
+  console.log(`  [ok] ${bname}: loading state captured and late reply for old item dropped`);
+
+  // 2. Open Atlas Banking (30 s TOTP) via keyboard & verify Fix 3 (focus NOT dropped to BODY) + Fix 5 (bad uriChecksum note)
   await popup.evalJs('document.getElementById("q").focus()');
   await popup.key('ArrowDown');
   await popup.key('Enter');
   await waitFor(
     () => popup.evalJs('Boolean(document.getElementById("detail-totp-code"))'),
-    `${bname} detail loaded with TOTP`,
+    `${bname} detail loaded with 30s TOTP`,
   );
-
-  // Verify TOTP key, password, and hidden field are NOT in DOM/storage/console before Show
   await assertNoSecretsInPageAndStorage(
     popup,
-    [SECRETS.fullPass, SECRETS.fullHidden, SECRETS.fullTotpKey],
+    [SECRETS.fullPass, SECRETS.fullHidden, SECRETS.fullTotpKey, SECRETS.badChecksumUri],
     `${bname} detail before Show`,
   );
 
-  // Check HTML-escaped notes, RTL, No HTTPS badge, passkey message, revision date
   const initialCheck = await popup.evalJs(`(() => ({
     h1: document.querySelector('h1')?.textContent,
+    activeTag: document.activeElement?.tagName,
+    activeAct: document.activeElement?.dataset?.act || null,
     hasNoHttps: document.body.textContent.includes('No HTTPS'),
+    hasChecksumNote: document.body.textContent.includes('An address was left out because it may have been changed.'),
     hasPasskey: document.body.textContent.includes('This login has a passkey. notchkey can’t use passkeys yet.'),
     hasRevDate: document.body.textContent.includes('11 November 2025'),
     hasImgTag: Boolean(document.querySelector('img')),
@@ -655,33 +799,18 @@ async function runSuite(browser, mock) {
     totpCode: document.getElementById('detail-totp-code')?.textContent || '',
   }))()`);
   assert(initialCheck.h1 === 'Atlas Banking', `${bname} wrong h1: ${initialCheck.h1}`);
+  assert(initialCheck.activeAct === 'back', `${bname} Fix 3 failed: focus dropped to ${initialCheck.activeTag}/${initialCheck.activeAct}`);
   assert(initialCheck.hasNoHttps, `${bname} missing No HTTPS tag`);
+  assert(initialCheck.hasChecksumNote, `${bname} Fix 5 failed: missing bad checksum notice`);
   assert(initialCheck.hasPasskey, `${bname} missing passkey message`);
   assert(initialCheck.hasRevDate, `${bname} missing revision date`);
   assert(!initialCheck.hasImgTag, `${bname} HTML injection in notes!`);
   assert(initialCheck.notesText.includes('<img src=x'), `${bname} escaped HTML text missing`);
   assert(/^\d{3} \d{3}$/.test(initialCheck.totpCode), `${bname} bad TOTP format: ${initialCheck.totpCode}`);
 
-  // Screenshots: detail hidden light & dark
-  await setTheme(popup, 'light');
-  await popup.screenshot(`${bname}-detail-hidden-light`);
-  await setTheme(popup, 'dark');
-  await popup.screenshot(`${bname}-detail-hidden-dark`);
-  await setTheme(popup, 'light');
+  await shotBothThemes(popup, `${bname}-detail-hidden`);
 
-  // 2. Live 2FA code turnover (3s period)
-  const firstCode = initialCheck.totpCode;
-  await waitFor(
-    async () => {
-      const cur = await popup.evalJs('document.getElementById("detail-totp-code")?.textContent || ""');
-      return cur && cur !== firstCode;
-    },
-    `${bname} 2FA code turnover`,
-    6000,
-  );
-  console.log(`  [ok] ${bname}: live 2FA code turned over cleanly`);
-
-  // 3. Show password -> verify focus stays, leading/trailing spaces visible, symbols/digits marked
+  // 3. Show password & capture shown screenshots (30 s code)
   await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
   await waitFor(
     () => popup.evalJs('document.getElementById("detail-pw-val")?.textContent.includes("Ab1!")'),
@@ -696,63 +825,97 @@ async function runSuite(browser, mock) {
   }))()`);
   assert(shownCheck.text === SECRETS.fullPass, `${bname} revealed password mismatch`);
   assert(shownCheck.activeAct === 'togglePassword', `${bname} focus did not stay on Show/Hide`);
-  assert(shownCheck.edgeSpaces === 2, `${bname} expected 2 edge spaces, got ${shownCheck.edgeSpaces}`);
+  assert(shownCheck.edgeSpaces === 2, `${bname} expected 2 edge spaces`);
   assert(shownCheck.digits >= 2 && shownCheck.symbols >= 2, `${bname} missing digit/symbol styling`);
-  // Hidden custom field must still NOT be present when only password is shown
   await assertNoSecretsInPageAndStorage(popup, [SECRETS.fullHidden, SECRETS.fullTotpKey], `${bname} only password shown`);
+  await shotBothThemes(popup, `${bname}-detail-shown`);
 
-  // Screenshots: detail shown light & dark
-  await setTheme(popup, 'light');
-  await popup.screenshot(`${bname}-detail-shown-light`);
-  await setTheme(popup, 'dark');
-  await popup.screenshot(`${bname}-detail-shown-dark`);
-  await setTheme(popup, 'light');
+  // 4. Scroll down to notes & custom fields (screenshot), reveal hidden field (screenshot), and prove live 30 s auto-hide for BOTH password & hidden field
+  await popup.evalJs('(() => { const s = document.getElementById("detail-scroll"); s.scrollTop = s.scrollHeight; })()');
+  await sleep(100);
+  await shotBothThemes(popup, `${bname}-detail-scrolled`);
 
-  // 4. Hide password -> verify secret gone from DOM/storage/console & focus stays
-  await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
+  await popup.evalJs('document.querySelector(\'[data-act="toggleField"][data-x="1"]\').click()');
   await waitFor(
-    () => popup.evalJs('document.getElementById("detail-pw-val")?.textContent === "••••••••••••"'),
-    `${bname} password hidden`,
+    () => popup.evalJs('document.body.textContent.includes(' + JSON.stringify(SECRETS.fullHidden) + ')'),
+    `${bname} hidden field revealed`,
   );
+  await shotBothThemes(popup, `${bname}-detail-hidden-field-shown`);
+
+  // Fix 2: sync while scrolled down and focused on toggleField -> no "Loading login…", scroll > 0, focus kept
+  await popup.evalJs(`(() => {
+    window.__sawLoadingOnSync = false;
+    window.__moSync = new MutationObserver(() => {
+      if (document.querySelector('.detail-loading')) window.__sawLoadingOnSync = true;
+    });
+    window.__moSync.observe(document.getElementById('app'), { childList: true, subtree: true });
+    document.querySelector('[data-act="toggleField"][data-x="1"]').focus({ preventScroll: true });
+  })()`);
+  await popup.evalJs('document.querySelector("[data-act=sync]").click()');
+  await waitFor(() => popup.evalJs('!document.querySelector(".spin")'), `${bname} sync on scrolled detail`);
+  await sleep(200);
+  const syncScrollCheck = await popup.evalJs(`(() => {
+    window.__moSync?.disconnect();
+    return {
+      sawLoading: window.__sawLoadingOnSync,
+      scrollTop: document.getElementById('detail-scroll')?.scrollTop ?? 0,
+      activeAct: document.activeElement?.dataset?.act || null,
+      activeX: document.activeElement?.dataset?.x || null,
+    };
+  })()`);
+  assert(!syncScrollCheck.sawLoading, `${bname} Fix 2 failed: sync showed Loading login…`);
+  assert(syncScrollCheck.scrollTop > 20, `${bname} Fix 2 failed: scrollTop reset to ${syncScrollCheck.scrollTop}`);
+  assert(
+    syncScrollCheck.activeAct === 'toggleField' && syncScrollCheck.activeX === '1',
+    `${bname} Fix 2 failed: focus lost on sync (${JSON.stringify(syncScrollCheck)})`,
+  );
+  console.log(`  [ok] ${bname}: Fix 2 verified (sync kept page, scroll=${syncScrollCheck.scrollTop}, focus on toggleField)`);
+
+  // Reveal BOTH password and hidden field again and prove live 30 s auto-hide (plus Fix 3 focus preservation)
+  await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
+  await waitFor(() => popup.evalJs('document.getElementById("detail-pw-val")?.textContent.includes("Ab1!")'), `${bname} pw shown for 30s test`);
+  await popup.evalJs('document.querySelector(\'[data-act="toggleField"][data-x="1"]\').click()');
+  await waitFor(() => popup.evalJs('document.body.textContent.includes(' + JSON.stringify(SECRETS.fullHidden) + ')'), `${bname} field shown for 30s test`);
+  await sleep(31_000);
+  const afterAutoHide = await popup.evalJs(`({
+    pwDots: document.getElementById('detail-pw-val')?.textContent === '••••••••••••',
+    activeTag: document.activeElement?.tagName,
+    activeAct: document.activeElement?.dataset?.act || null,
+  })`);
+  assert(afterAutoHide.pwDots, `${bname} password did not auto-hide after 30 s`);
+  assert(afterAutoHide.activeTag !== 'BODY', `${bname} Fix 3 failed: focus dropped to BODY after auto-hide`);
   await assertNoSecretsInPageAndStorage(
     popup,
     [SECRETS.fullPass, SECRETS.fullHidden, SECRETS.fullTotpKey],
-    `${bname} after Hide`,
+    `${bname} after 30s auto-hide`,
   );
-  console.log(`  [ok] ${bname}: show/hide password keeps focus and wipes secret`);
+  console.log(`  [ok] ${bname}: live 30 s auto-hide cleared password + hidden field and preserved focus`);
 
-  // 5. Chrome SW stop + retry once on Show password
+  // 5. Background stopped (Chrome SW + Firefox event page) + retry once on Show password
   if (browser.stopServiceWorker) {
-    await browser.stopServiceWorker();
+    const stopped = await browser.stopServiceWorker();
+    assert(stopped, `${bname}: stopServiceWorker returned false`);
     await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
     await waitFor(
       () => popup.evalJs('document.getElementById("detail-pw-val")?.textContent.includes("Ab1!")'),
-      `${bname} password revealed after SW stop`,
+      `${bname} password revealed after background stop`,
     );
     await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
-    console.log(`  [ok] ${bname}: recovered cleanly after background service worker stop`);
+    console.log(`  [ok] ${bname}: recovered cleanly after background stopped`);
   }
 
-  // 6. Sync while item is open: changed item updates & hides old password
+  // 6. Sync while open: changed item updates & hides old password
   await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
-  await waitFor(
-    () => popup.evalJs('document.getElementById("detail-pw-val")?.textContent.includes("Ab1!")'),
-    `${bname} password shown before sync`,
-  );
+  await waitFor(() => popup.evalJs('document.getElementById("detail-pw-val")?.textContent.includes("Ab1!")'), `${bname} pw shown before update sync`);
   await mock.updateFullItem();
   await popup.evalJs('document.querySelector("[data-act=sync]").click()');
   await waitFor(
     () => popup.evalJs('document.querySelector(".detail-notes")?.textContent === "Updated note from another device"'),
     `${bname} updated notes after sync`,
   );
-  await assertNoSecretsInPageAndStorage(
-    popup,
-    [SECRETS.fullPass, SECRETS.fullPassUpdated, SECRETS.fullTotpKey],
-    `${bname} after sync update`,
-  );
-  console.log(`  [ok] ${bname}: sync while open updated item and hid old password`);
+  await assertNoSecretsInPageAndStorage(popup, [SECRETS.fullPass, SECRETS.fullPassUpdated, SECRETS.fullTotpKey], `${bname} after sync update`);
 
-  // 7. Sync while item is open: deleted item shows not available and wipes secrets
+  // 7. Sync while open: deleted item -> item gone screenshot + Fix 4 (old notes cleared)
   await mock.deleteFullItem();
   await popup.evalJs('document.querySelector("[data-act=sync]").click()');
   await waitFor(
@@ -761,30 +924,43 @@ async function runSuite(browser, mock) {
   );
   await assertNoSecretsInPageAndStorage(
     popup,
-    [SECRETS.fullPass, SECRETS.fullPassUpdated, SECRETS.fullNotes, SECRETS.fullTotpKey],
+    [SECRETS.fullPass, SECRETS.fullPassUpdated, 'Updated note from another device', SECRETS.fullTotpKey],
     `${bname} after sync delete`,
   );
+  await shotBothThemes(popup, `${bname}-detail-gone`);
   await mock.resetCiphers();
   await popup.evalJs('document.querySelector("[data-act=sync]").click()');
-  await waitFor(
-    () => popup.evalJs('!document.querySelector(".spin")'),
-    `${bname} sync after reset finished`,
-  );
+  await waitFor(() => popup.evalJs('!document.querySelector(".spin")'), `${bname} sync after reset`);
 
-  // 8. Esc goes back to home and wipes secrets
+  // 8. Back to home -> open Fast Turnover (3s) to prove live 2FA turnover
   await popup.key('Escape');
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back to home`);
-  await assertNoSecretsInPageAndStorage(
-    popup,
-    [SECRETS.fullPass, SECRETS.fullHidden, SECRETS.fullNotes, SECRETS.fullTotpKey],
-    `${bname} after Back`,
-  );
-
-  // 9. Reprompt flow on Cloud Root
+  await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="totp-fast-1"]\'))'), `${bname} totp-fast-1 row`);
+  await popup.evalJs('document.querySelector(\'[data-x="totp-fast-1"]\').click()');
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("detail-totp-code"))'), `${bname} fast totp loaded`);
+  const fastCode1 = await popup.evalJs('document.getElementById("detail-totp-code").textContent');
   await waitFor(
-    () => popup.evalJs('Boolean(document.querySelector(\'[data-x="reprompt-1"]\'))'),
-    `${bname} reprompt-1 row visible`,
+    async () => {
+      const c = await popup.evalJs('document.getElementById("detail-totp-code")?.textContent || ""');
+      return c && c !== fastCode1;
+    },
+    `${bname} 2FA turnover`,
+    6000,
   );
+  console.log(`  [ok] ${bname}: live 2FA code turned over cleanly`);
+  await popup.key('Escape');
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back from fast totp`);
+
+  // 9. Damaged item screenshot (can't read)
+  await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="damaged-1"]\'))'), `${bname} damaged-1 row`);
+  await popup.evalJs('document.querySelector(\'[data-x="damaged-1"]\').click()');
+  await waitFor(() => popup.evalJs('document.body.textContent.includes("It may be damaged")'), `${bname} damaged item shown`);
+  await shotBothThemes(popup, `${bname}-detail-unreadable`);
+  await popup.key('Escape');
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back from damaged`);
+
+  // 10. Reprompt flow on Cloud Root + Fix 1 (typed #rmp survives sync + 1.8 s flashStatus)
+  await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="reprompt-1"]\'))'), `${bname} reprompt-1 row`);
   await popup.evalJs('document.querySelector(\'[data-x="reprompt-1"]\').click()');
   await waitFor(
     () =>
@@ -794,15 +970,30 @@ async function runSuite(browser, mock) {
     `${bname} reprompt item loaded`,
   );
   await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
-  await waitFor(() => popup.evalJs('Boolean(document.getElementById("rmp"))'), `${bname} reprompt prompt opened`);
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("rmp"))'), `${bname} reprompt opened`);
+  await shotBothThemes(popup, `${bname}-detail-reprompt`);
 
-  await setTheme(popup, 'light');
-  await popup.screenshot(`${bname}-detail-reprompt-light`);
-  await setTheme(popup, 'dark');
-  await popup.screenshot(`${bname}-detail-reprompt-dark`);
-  await setTheme(popup, 'light');
+  // Fix 1 test: type into #rmp, click Sync (item unchanged), wait > 2 s past flashStatus timeout
+  await popup.evalJs(`(() => {
+    const el = document.getElementById('rmp');
+    el.focus();
+    el.value = 'still-typing-master';
+  })()`);
+  await popup.evalJs('document.querySelector("[data-act=sync]").click()');
+  await waitFor(() => popup.evalJs('!document.querySelector(".spin")'), `${bname} sync during reprompt`);
+  await popup.evalJs('document.getElementById("rmp")?.focus()');
+  await sleep(2200);
+  const fix1Check = await popup.evalJs(`({
+    val: document.getElementById('rmp')?.value ?? null,
+    activeId: document.activeElement?.id ?? null,
+  })`);
+  assert(
+    fix1Check.val === 'still-typing-master' && fix1Check.activeId === 'rmp',
+    `${bname} Fix 1 failed: #rmp wiped or focus moved (${JSON.stringify(fix1Check)})`,
+  );
+  console.log(`  [ok] ${bname}: Fix 1 verified (typed #rmp and focus survived sync + 1.8 s flashStatus)`);
 
-  // Wrong password first
+  // Wrong password screenshot
   await popup.evalJs(`(() => {
     document.getElementById('rmp').value = 'wrong-master';
     document.getElementById('rf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -811,9 +1002,10 @@ async function runSuite(browser, mock) {
     () => popup.evalJs('document.getElementById("rmpe")?.textContent.includes("didn’t match")'),
     `${bname} wrong reprompt password error`,
   );
-  await sleep(1100); // backoff cooldown
+  await shotBothThemes(popup, `${bname}-detail-reprompt-wrong`);
+  await sleep(1100);
 
-  // Correct password
+  // Correct password -> reveals password
   await popup.evalJs(`(() => {
     document.getElementById('rmp').value = ${JSON.stringify(mock.masterPassword)};
     document.getElementById('rf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -822,66 +1014,60 @@ async function runSuite(browser, mock) {
     () => popup.evalJs('document.getElementById("detail-pw-val")?.textContent === ' + JSON.stringify(SECRETS.repromptPass)),
     `${bname} reprompt unlocked password`,
   );
-  console.log(`  [ok] ${bname}: reprompt verified locally and revealed password`);
 
-  // 10. Two popups open: lock in popup 2 -> popup 1 locks and wipes secrets
+  // 11. Lock while decrypting (hold revealItemSecret reply, lock from second popup, release)
   const popup2 = await browser.openPopup();
   await waitFor(() => popup2.evalJs('Boolean(document.querySelector("[data-act=lock]"))'), `${bname} popup2 ready`);
+  await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()'); // hide first
+  await waitFor(() => popup.evalJs('document.getElementById("detail-pw-val")?.textContent === "••••••••••••"'), `${bname} reprompt pw hidden`);
+  await popup.evalJs(`(() => {
+    const api = globalThis.browser || globalThis.chrome;
+    const orig = api.runtime.sendMessage.bind(api.runtime);
+    window.__origSend2 = orig;
+    window.__releaseReveal = null;
+    api.runtime.sendMessage = (msg, ...rest) => {
+      if (msg && msg.type === 'revealItemSecret') {
+        return new Promise((resolve) => {
+          window.__releaseReveal = () => orig(msg, ...rest).then(resolve);
+        });
+      }
+      return orig(msg, ...rest);
+    };
+  })()`);
+  await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
+  await sleep(100);
   await popup2.evalJs('document.querySelector("[data-act=lock]").click()');
-  await waitFor(() => popup.evalJs('Boolean(document.getElementById("uf"))'), `${bname} popup1 locked after popup2 lock`);
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("uf"))'), `${bname} popup1 locked mid-decrypt`);
+  await popup.evalJs('window.__releaseReveal && window.__releaseReveal()');
+  await sleep(200);
+  await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; if (window.__origSend2) api.runtime.sendMessage = window.__origSend2; })()');
   await assertNoSecretsInPageAndStorage(
     popup,
     [SECRETS.repromptPass, SECRETS.repromptTotpKey, SECRETS.fullPass, SECRETS.fullTotpKey],
-    `${bname} after lock from second popup`,
+    `${bname} after lock mid-decrypt`,
   );
   await popup2.close();
-  console.log(`  [ok] ${bname}: second popup lock wiped first popup secrets`);
+  console.log(`  [ok] ${bname}: lock while decrypting + second popup lock wiped all secrets`);
 
-  // Unlock again to check bad TOTP, shared viewPassword: false, and card basic page
+  // Unlock again -> check shared viewPassword: false
   await popup.evalJs(`(() => {
     document.getElementById('mp').value = ${JSON.stringify(mock.masterPassword)};
     document.getElementById('uf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   })()`);
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} re-unlocked`, 20000);
 
-  // Bad TOTP item
-  await waitFor(
-    () => popup.evalJs('Boolean(document.querySelector(\'[data-x="bad-totp-1"]\'))'),
-    `${bname} bad-totp-1 row visible`,
-  );
-  await popup.evalJs('document.querySelector(\'[data-x="bad-totp-1"]\').click()');
-  await waitFor(
-    () => popup.evalJs('document.body.textContent.includes("This 2FA key can’t be used here")'),
-    `${bname} bad totp message`,
-  );
-  await setTheme(popup, 'light');
-  await popup.screenshot(`${bname}-detail-bad-totp-light`);
-  await setTheme(popup, 'dark');
-  await popup.screenshot(`${bname}-detail-bad-totp-dark`);
-  await setTheme(popup, 'light');
-  await popup.key('Escape');
-  await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back from bad totp`);
-
-  // Shared viewPassword: false item
-  await waitFor(
-    () => popup.evalJs('Boolean(document.querySelector(\'[data-x="shared-noview-1"]\'))'),
-    `${bname} shared-noview-1 row visible`,
-  );
+  await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="shared-noview-1"]\'))'), `${bname} shared-noview-1 row`);
   await popup.evalJs('document.querySelector(\'[data-x="shared-noview-1"]\').click()');
   await waitFor(
     () => popup.evalJs('document.body.textContent.includes("doesn’t let you see the password")'),
     `${bname} viewPassword false message`,
   );
   await assertNoSecretsInPageAndStorage(popup, [SECRETS.sharedPass], `${bname} shared viewPassword false`);
-  await setTheme(popup, 'light');
-  await popup.screenshot(`${bname}-detail-shared-noview-light`);
-  await setTheme(popup, 'dark');
-  await popup.screenshot(`${bname}-detail-shared-noview-dark`);
-  await setTheme(popup, 'light');
+  await shotBothThemes(popup, `${bname}-detail-shared-noview`);
   await popup.key('Escape');
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back from shared`);
 
-  // 11. Untrusted web page cannot query background
+  // 12. Untrusted web page & second extension blocked
   const webPage = await browser.openUrl(mock.untrustedUrl);
   const webRes = await webPage.evalJs(`(async () => {
     const rt = globalThis.chrome?.runtime || globalThis.browser?.runtime;

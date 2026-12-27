@@ -630,24 +630,31 @@ async function main() {
         return { refusedWhenFull: true, healMs, opfsBench, cycles };
       }), 240000);
 
-      // 3b. Damaged, restart at 0 bytes free and at 16 KB free: unlock, lock, signOut, resetLocal all answer quickly; then free space, restart, healed.
+      // 3b. Damaged, restart at 0 bytes free and at 16 KB free: pinpoint exact blocking call via live HTTP log.
+      const http = await import('node:http');
+      const liveLog = [];
+      const logSrv = http.createServer((req, res) => {
+        const u = new URL(req.url || '/', 'http://127.0.0.1');
+        const msg = u.searchParams.get('m') || '';
+        const line = `[LIVE+${Date.now() - logT0}ms] ${msg}`;
+        liveLog.push(line);
+        log(line);
+        res.writeHead(200, { 'Access-Control-Allow-Origin': '*' });
+        res.end('ok');
+      });
+      await new Promise((r) => logSrv.listen(0, '127.0.0.1', r));
+      const logPort = logSrv.address().port;
+      let logT0 = Date.now();
       const freeBytesNow = () => {
         try { const s = fs.statfsSync(SMALL_DISK); return s.bavail * s.bsize; } catch { return -1; }
       };
       const traceBgPrepend = `(() => {
-        const T0 = Date.now();
-        const ev = [];
-        const rec = (op, info = '') => {
-          const e = { op, info, t: Date.now() - T0, end: null, err: null };
-          ev.push(e);
-          if (ev.length > 200) ev.shift();
-          return e;
-        };
+        const L = (m) => { fetch('http://127.0.0.1:${logPort}/?m=' + encodeURIComponent(m)).catch(() => {}); };
         const wrapP = (op, info, p) => {
-          const e = rec(op, info);
+          L('START ' + op + ' ' + info);
           return Promise.resolve(p).then(
-            (v) => { e.end = Date.now() - T0; return v; },
-            (err) => { e.end = Date.now() - T0; e.err = err?.name || String(err); throw err; },
+            (v) => { L('OK ' + op + ' ' + info); return v; },
+            (err) => { L('ERR ' + op + ' ' + info + ' ' + (err?.name || String(err))); throw err; },
           );
         };
         const wrapDir = (dir) => new Proxy(dir, {
@@ -685,35 +692,67 @@ async function main() {
           const orig = chrome.storage.local[m].bind(chrome.storage.local);
           chrome.storage.local[m] = (...a) => wrapP('local.' + m, m === 'set' ? Object.keys(a[0] || {}).join(',') : (typeof a[0] === 'string' ? a[0] : (Array.isArray(a[0]) ? a[0].join(',') : '')), orig(...a));
         }
-        chrome.runtime.onMessage.addListener((msg, _s, send) => {
-          if (msg?.type === '__qaTrace') { send({ ok: true, ev }); return true; }
-          if (msg?.type === '__qaMark') { rec('MARK', msg.label); send({ ok: true }); return true; }
-        });
+        for (const m of ['get', 'set', 'remove', 'clear']) {
+          const orig = chrome.storage.session[m].bind(chrome.storage.session);
+          chrome.storage.session[m] = (...a) => wrapP('session.' + m, m === 'set' ? Object.keys(a[0] || {}).join(',') : '', orig(...a));
+        }
+        const origFetch = globalThis.fetch.bind(globalThis);
+        globalThis.fetch = (input, init) => {
+          const u = String(input);
+          if (u.startsWith('http://127.0.0.1:${logPort}/')) return origFetch(input, init);
+          return wrapP('fetch', u, origFetch(input, init));
+        };
+        L('SW_BOOT');
       })();`;
       const traceExtDir = makeExtCopy(distDir, traceBgPrepend);
       try {
-      for (const [freeBytes, useTrace, pinZero] of [[0, false, true], [0, true, true], [16 * 1024, true, false]]) {
+      // Isolated probe: on a damaged 0 B Chrome restart, test each popup/SW storage API separately.
+      const aProbe = await mkAcct('probe0b');
+      await record('chrome-0b-culprit-probe', () => withBrowser(extDir, async ({ session, popup }) => {
+        await connectViaUi(popup, proxy.url, aProbe);
+        await triggerDamagedChrome(popup);
+        await restartSession(session);
+        leaveFreeBytes(0);
+        keepFullTimer ??= setInterval(topUpSmallDisk, 10);
+        const p = await session.openFreshPopup();
+        const probe = async (name, expr) => {
+          const t0 = Date.now();
+          const res = await Promise.race([p.eval(expr), sleep(5000).then(() => 'TIMEOUT')]);
+          log(`PROBE ${name}: ${Date.now() - t0}ms -> ${JSON.stringify(res)}`);
+          return res;
+        };
+        await probe('popup.session.set', `chrome.storage.session.set({ p: 1 }).then(() => 'OK', (e) => 'ERR:' + e?.message)`);
+        await probe('popup.local.get', `chrome.storage.local.get(['stateEpoch']).then(() => 'OK', (e) => 'ERR:' + e?.message)`);
+        await probe('popup.local.set', `chrome.storage.local.set({ p: 'x'.repeat(8192) }).then(() => 'OK', (e) => 'ERR:' + e?.message)`);
+        await probe('popup.opfs.getDir', `navigator.storage.getDirectory().then(() => 'OK', (e) => 'ERR:' + e?.name)`);
+        await probe('popup.opfs.getFileHandle', `navigator.storage.getDirectory().then(r => r.getFileHandle('p.tmp', { create: true })).then(() => 'OK', (e) => 'ERR:' + e?.name)`);
+        await probe('popup.opfs.createWritable', `navigator.storage.getDirectory().then(r => r.getFileHandle('p.tmp', { create: true })).then(fh => fh.createWritable()).then(w => w.abort().then(() => 'OK'), (e) => 'ERR:' + e?.name)`);
+        await probe('popup.opfs.write', `(async () => { const r = await navigator.storage.getDirectory(); const fh = await r.getFileHandle('p2.tmp', { create: true }); const w = await fh.createWritable(); await w.write('x'.repeat(8192)); await w.close(); return 'OK'; })().catch(e => 'ERR:' + e?.name)`);
+        freeSmallDisk();
+        return { done: true };
+      }), 120000);
+      for (const [freeBytes, useTrace, pinZero] of [[0, true, true], [16 * 1024, true, false]]) {
         const label = `${freeBytes === 0 ? '0b' : '16kb'}${useTrace ? '-trace' : '-plain'}`;
         const aResp = await mkAcct(`resp${freeBytes === 0 ? '0' : '16'}${useTrace ? 't' : 'p'}`);
         await record(`chrome-damaged-restart-${label}-responsive-and-heals`, () => withBrowser(useTrace ? traceExtDir : extDir, async ({ session, popup }) => {
           await connectViaUi(popup, proxy.url, aResp);
           await triggerDamagedChrome(popup);
           await restartSession(session);
+          logT0 = Date.now();
           // Hold disk at freeBytes before opening popup / calling operations.
           leaveFreeBytes(freeBytes);
           if (pinZero) keepFullTimer ??= setInterval(topUpSmallDisk, 10);
           const p = await session.openFreshPopup();
           const timed = async (name, expr) => {
-            if (useTrace) {
-              await Promise.race([p.eval(`chrome.runtime.sendMessage({ type: '__qaMark', label: ${JSON.stringify(name)} })`), sleep(1000)]).catch(() => {});
-            }
             const before = freeBytesNow();
             const t0 = Date.now();
+            log(`CALL ${name} (free=${before})`);
             const res = await Promise.race([
               p.eval(expr),
-              sleep(8000).then(() => ({ __timeout: true })),
+              sleep(6000).then(() => ({ __timeout: true })),
             ]);
             const after = freeBytesNow();
+            log(`RET ${name} ${Date.now() - t0}ms (free=${after}) ok=${res?.ok ?? res?.__timeout} err=${res?.error || ''}`);
             return { ms: Date.now() - t0, before, after, res };
           };
           const st = await timed('getState', `chrome.runtime.sendMessage({ type: 'getState' })`);
@@ -721,20 +760,7 @@ async function main() {
           const lk = await timed('lock', `chrome.runtime.sendMessage({ type: 'lock' })`);
           const so = await timed('signOut', `chrome.runtime.sendMessage({ type: 'signOut' })`);
           const rs = await timed('resetLocal', `chrome.runtime.sendMessage({ type: 'resetLocal' })`);
-          let trace = null;
-          if (useTrace) {
-            trace = await Promise.race([
-              p.eval(`chrome.runtime.sendMessage({ type: '__qaTrace' })`),
-              sleep(2000).then(() => ({ ok: false, err: 'trace_timeout' })),
-            ]).catch((e) => ({ ok: false, err: String(e) }));
-          }
           freeSmallDisk();
-          log(`${label} timings: st=${st.ms}ms(b=${st.before},a=${st.after},ok=${st.res?.ok ?? st.res?.__timeout}) un=${un.ms}ms(b=${un.before},a=${un.after},ok=${un.res?.ok ?? un.res?.__timeout},err=${un.res?.error || ''}) lk=${lk.ms}ms(ok=${lk.res?.ok ?? lk.res?.__timeout}) so=${so.ms}ms(ok=${so.res?.ok ?? so.res?.__timeout}) rs=${rs.ms}ms(ok=${rs.res?.ok ?? rs.res?.__timeout})`);
-          if (useTrace) {
-            const evs = trace?.ev || [];
-            const unIdx = evs.findIndex((e) => e.op === 'MARK' && e.info === 'unlock');
-            log(`${label} unlock trace: ${JSON.stringify(unIdx >= 0 ? evs.slice(unIdx, unIdx + 45) : evs.slice(-45))}`);
-          }
           for (const [name, out] of [['getState', st], ['unlock', un], ['lock', lk], ['signOut', so], ['resetLocal', rs]]) {
             expect(!out.res?.__timeout && out.ms < 6000, `${label} ${name} hung or too slow: ${out.ms}ms`);
           }
@@ -768,6 +794,7 @@ async function main() {
         }), 240000);
       }
       } finally {
+        logSrv.close();
         try { fs.rmSync(traceExtDir, { recursive: true, force: true }); } catch {}
       }
 

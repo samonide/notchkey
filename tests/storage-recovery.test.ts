@@ -2419,4 +2419,202 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       });
     }
   });
+
+  it('failed clear keeps original auto-lock alarm, retries pending lock/disabled/signOut/reset across restart, and clears on new unlock', async () => {
+    const fx = await makeFixture();
+
+    function makeAlarmMock(opts: {
+      isBlocked: () => boolean;
+      blockPendingNote?: () => boolean;
+    }) {
+      const alarms = new Map<string, number>();
+      let changedMsgs = 0;
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onSessionClear: () => { if (opts.isBlocked()) throw new Error('clear boom'); },
+          onSessionRemove: () => { if (opts.isBlocked()) throw new Error('remove boom'); },
+          onSessionSet: (items) => {
+            if (opts.isBlocked() && ('userKeyB64' in items || 'userKeyVersion' in items)) {
+              throw new Error('set boom');
+            }
+            if (opts.blockPendingNote?.() && 'pendingLock' in items) {
+              throw new Error('pending note refused');
+            }
+          },
+        },
+      });
+      mock.api.alarms.create = (name, info) => {
+        if (typeof info.when === 'number') alarms.set(name, info.when);
+      };
+      mock.api.alarms.clear = async (name) => alarms.delete(name);
+      mock.api.runtime.sendMessage = async (msg: unknown) => {
+        if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+          changedMsgs++;
+        }
+        return undefined as never;
+      };
+      return { mock, alarms, getChanged: () => changedMsgs, resetChanged: () => { changedMsgs = 0; } };
+    }
+
+    // 1. Manual Lock fails with 4 h left -> original auto-lock alarm untouched; retry alarm fires -> locked with reason 'manual' + stateChanged.
+    {
+      let block = false;
+      const h = makeAlarmMock({ isBlocked: () => block });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        const origWhen = h.alarms.get('notchkey-autolock');
+        assert.ok(typeof origWhen === 'number' && origWhen > Date.now() + 3 * 3600_000);
+
+        block = true;
+        const lockRes = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(lockRes.ok, false);
+        // Original auto-lock alarm must NOT have been replaced with a 60 s alarm.
+        assert.equal(h.alarms.get('notchkey-autolock'), origWhen, 'original auto-lock alarm must stay intact');
+        const retryName = [...h.alarms.keys()].find((k) => k !== 'notchkey-autolock');
+        assert.ok(retryName, 'a separate retry alarm must be scheduled');
+
+        // Still failing at original end time -> tries again there without losing the alarm.
+        h.mock.sessionData.set('lockAt', Date.now() - 1000);
+        h.resetChanged();
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(h.getChanged(), 0);
+        assert.equal(h.mock.sessionData.has('userKeyB64'), true);
+
+        // Space/session recovers -> retry alarm locks with reason 'manual' and notifies popup.
+        h.mock.sessionData.set('lockAt', origWhen);
+        block = false;
+        h.resetChanged();
+        await ctrl.handleAlarm(retryName!);
+        assert.equal(h.mock.sessionData.has('userKeyB64'), false);
+        assert.equal(h.getChanged(), 1, 'successful retry must send stateChanged');
+        const st = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(st.state?.screen, 'locked');
+        assert.equal(st.state?.lockReason?.kind, 'manual', 'retry must keep original manual reason');
+        assert.equal(h.alarms.size, 0, 'successful retry must clear all lock/retry alarms');
+
+        // Unlock again with new 4 h duration -> new time stands and firing retry alarm does NOT lock it.
+        const re = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+        assert.equal(re.ok, true);
+        const newWhen = h.alarms.get('notchkey-autolock');
+        assert.ok(typeof newWhen === 'number' && newWhen > Date.now() + 3 * 3600_000);
+        await ctrl.handleAlarm(retryName!);
+        const stAfter = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(stAfter.state?.screen, 'unlocked', 'old retry alarm must not lock a newly unlocked vault');
+      });
+    }
+
+    // 2. Failed Lock, background stopped in between (even with pendingLock write refused), retry alarm fires -> locked with reason 'manual'.
+    {
+      let block = false;
+      const h = makeAlarmMock({ isBlocked: () => block, blockPendingNote: () => true });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const c1 = createBackgroundController(h.mock.api, makeFetch(fx));
+        await c1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        block = true;
+        const lockRes = await c1.handleMessage({ type: 'lock' });
+        assert.equal(lockRes.ok, false);
+        const retryName = [...h.alarms.keys()].find((k) => k !== 'notchkey-autolock');
+        assert.ok(retryName, 'separate retry alarm must exist across restart');
+
+        // Stop background (new controller) and recover session storage.
+        block = false;
+        h.resetChanged();
+        const c2 = createBackgroundController(h.mock.api, makeFetch(fx));
+        await c2.handleAlarm(retryName!);
+        assert.equal(h.mock.sessionData.has('userKeyB64'), false, 'retry after restart must lock even without pending note');
+        assert.equal(h.getChanged(), 1);
+        const st = await c2.handleMessage({ type: 'getState' });
+        assert.equal(st.state?.screen, 'locked');
+        assert.equal(st.state?.lockReason?.kind, 'manual');
+      });
+    }
+
+    // 3. Failed disabled lock -> retry alarm keeps reason 'disabled'.
+    {
+      let block = false;
+      let disabled = false;
+      const base = makeFetch(fx);
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const url = String(input);
+        if (disabled && url.endsWith('/api/sync')) {
+          return new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } });
+        }
+        if (disabled && url.endsWith('/identity/connect/token')) {
+          return new Response(JSON.stringify({ message: 'This user has been disabled' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return base(input, init);
+      };
+      const h = makeAlarmMock({ isBlocked: () => block });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, fetchImpl);
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        disabled = true;
+        block = true;
+        await ctrl.handleMessage({ type: 'sync' });
+        const retryName = [...h.alarms.keys()].find((k) => k !== 'notchkey-autolock');
+        assert.ok(retryName, 'failed disabled lock must schedule retry alarm');
+
+        block = false;
+        h.resetChanged();
+        await ctrl.handleAlarm(retryName!);
+        assert.equal(h.mock.sessionData.has('userKeyB64'), false);
+        assert.equal(h.getChanged(), 1);
+        const st = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(st.state?.lockReason?.kind, 'disabled', 'retry must preserve disabled reason');
+      });
+    }
+
+    // 4. Failed signOut and resetLocal -> retry alarm finishes sign-out (not a plain lock).
+    for (const act of ['signOut', 'resetLocal'] as const) {
+      let block = false;
+      const h = makeAlarmMock({ isBlocked: () => block });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        block = true;
+        const r = await ctrl.handleMessage({ type: act });
+        assert.equal(r.ok, false);
+        const retryName = [...h.alarms.keys()].find((k) => k !== 'notchkey-autolock');
+        assert.ok(retryName, `${act}: must schedule retry alarm`);
+
+        block = false;
+        h.resetChanged();
+        await ctrl.handleAlarm(retryName!);
+        assert.equal(h.mock.sessionData.has('userKeyB64'), false);
+        assert.equal(h.mock.localData.has(LOCAL_ACCOUNT), false, `${act}: retry must finish erasing account`);
+        assert.equal(h.getChanged(), 1);
+        const st = await ctrl.handleMessage({ type: 'getState' });
+        assert.equal(st.state?.screen, 'setup', `${act}: retry must finish as setup, not plain lock`);
+      });
+    }
+  });
 });

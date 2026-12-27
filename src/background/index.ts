@@ -1,7 +1,15 @@
 import { ext } from '../platform/ext.js';
-import type { BgCoreRequest, BgRequest } from '../types/messages.js';
+import type { BgCoreRequest, BgItemRequest, BgRequest } from '../types/messages.js';
 import { createBackgroundController } from './controller.js';
 import { isAllowedSender } from './security.js';
+
+const ITEM_REQUEST_TYPES = new Set([
+  'getItemDetail',
+  'revealItemSecret',
+  'getItemTotp',
+  'verifyReprompt',
+  'clearReprompt',
+]);
 
 const controller = createBackgroundController(ext);
 void controller.ensureTrustedSessionAccess();
@@ -19,15 +27,17 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!isAllowedSender(sender, ext.runtime.id, ext.runtime.getURL(''))) {
     return false;
   }
-  const req = message as BgRequest | BgCoreRequest;
+  const req = message as BgRequest | BgCoreRequest | BgItemRequest;
   if (!req || typeof req !== 'object' || typeof req.type !== 'string') {
     return false;
   }
   // Always answer: the popup treats an empty reply as interrupted and checks the real state.
   const pending =
     req.type === 'queryCore'
-      ? controller.handleCoreQuery(req)
-      : controller.handleMessage(req);
+      ? controller.handleCoreQuery(req as BgCoreRequest)
+      : ITEM_REQUEST_TYPES.has(req.type)
+        ? controller.handleItemMessage(req as BgItemRequest)
+        : controller.handleMessage(req as BgRequest);
   void pending.then(sendResponse, () => sendResponse(undefined));
   return true;
 });

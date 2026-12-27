@@ -249,6 +249,7 @@ function cleanupQuiet(root: FileSystemDirectoryHandle, name: string): void {
 export function createStorageHealer(ext: WebExtApi): StorageHealer {
   const enabled = isChromeOpfsAvailable(ext);
   let damaged = false;
+  let suspect = false;
   let damagedThisSession = false;
   let opfsDisabledThisSession = false;
   let opfsWriteCooldownUntil = 0;
@@ -308,29 +309,59 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     }
   }
 
+  async function dropCleanMarker(existingRoot?: FileSystemDirectoryHandle): Promise<void> {
+    if (opfsDisabledThisSession) return;
+    try {
+      const root = existingRoot ?? (await getRoot());
+      await removeOpfsFileChecked(root, OPFS_CLEAN_FILE, { onTimeout: tripTimeout });
+    } catch (err) {
+      if (err instanceof OpfsTimeoutError) tripTimeout();
+      // Keep suspect set so the next write retries removing nk-clean.
+    }
+  }
+
   async function markClean(gen: number): Promise<void> {
     damaged = false;
-    if (opfsDisabledThisSession || inWriteCooldown()) return;
+    if (opfsDisabledThisSession) return;
+    if (inWriteCooldown()) {
+      suspect = true;
+      await dropCleanMarker();
+      return;
+    }
+    let root: FileSystemDirectoryHandle | undefined;
     try {
-      const root = await getRoot();
+      root = await getRoot();
       await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
       await writeTextBounded(root, OPFS_CLEAN_FILE, '1', OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
+      suspect = false;
     } catch (err) {
       if (err instanceof OpfsTimeoutError) {
         tripTimeout();
         damaged = true;
       } else {
         tripWriteCooldown();
+        suspect = true;
+        await dropCleanMarker(root);
       }
       // Non-fatal; missing nk-clean simply triggers a safe heal on a later restart.
     }
   }
 
   async function recordGen(gen: number): Promise<void> {
-    if (opfsDisabledThisSession || inWriteCooldown()) return;
+    if (opfsDisabledThisSession) return;
+    if (inWriteCooldown()) {
+      suspect = true;
+      await dropCleanMarker();
+      return;
+    }
+    let root: FileSystemDirectoryHandle | undefined;
     try {
-      const root = await getRoot();
+      root = await getRoot();
       await writeTextBounded(root, OPFS_GEN_FILE, String(gen), OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
+      if (suspect) {
+        await dropCleanMarker(root);
+        return;
+      }
       if (!damaged) {
         const hasClean = await opfsFileExists(root, OPFS_CLEAN_FILE).catch((err) => {
           if (err instanceof OpfsTimeoutError) throw err;
@@ -345,6 +376,8 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
         tripTimeout();
       } else {
         tripWriteCooldown();
+        suspect = true;
+        await dropCleanMarker(root);
       }
       // Non-fatal.
     }

@@ -3016,34 +3016,28 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
     try {
       const popup = await inst.openPopup();
       await waitForSelector(popup.evalJs, '#sf');
-      await popup.evalJs(`
-        document.getElementById('srv').value = ${JSON.stringify(mock.url)};
-        document.getElementById('em').value = ${JSON.stringify(c.email)};
-        document.getElementById('mp').value = ${JSON.stringify(c.password)};
-        document.getElementById('sf').requestSubmit();
-      `);
-      // Wait for saved cache (syncStamp) and unlocked session state without repeatedly
-      // serializing the full syncCache or waiting on Step 1's unvirtualized 10,000-row DOM list.
+      // Connect directly via runtime message so we measure true sign-in + sync completion
+      // without drawing Step 1's unvirtualized 10,000-row DOM list or racing stopServiceWorker()
+      // against an in-flight handleConnect snapshot build.
       const setupT0 = Date.now();
-      let readyState = { hasStamp: false, hasKey: false };
-      for (const end = Date.now() + 90_000; Date.now() < end; await sleep(150)) {
-        readyState = await popup.evalJs(`(async () => {
-          const api = globalThis.browser ?? globalThis.chrome;
-          const [loc, sess] = await Promise.all([
-            api.storage.local.get('syncStamp'),
-            api.storage.session.get('userKeyB64'),
-          ]);
-          return {
-            hasStamp: typeof loc.syncStamp === 'string' && loc.syncStamp.length > 0,
-            hasKey: typeof sess.userKeyB64 === 'string' && sess.userKeyB64.length > 0,
-          };
-        })()`);
-        if (readyState?.hasStamp && readyState?.hasKey) break;
-      }
+      const connRes = await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        let r = await api.runtime.sendMessage({
+          type: 'connect',
+          serverUrl: ${JSON.stringify(mock.url)},
+          email: ${JSON.stringify(c.email)},
+          masterPassword: ${JSON.stringify(c.password)},
+          stayDuration: '4h',
+        });
+        if (r?.ok && r.state?.screen === 'syncing') {
+          r = await api.runtime.sendMessage({ type: 'sync' });
+        }
+        return { ok: Boolean(r?.ok), screen: r?.state?.screen ?? null, error: r?.error ?? null };
+      })()`);
       const setupMs = Date.now() - setupT0;
       assert(
-        readyState?.hasStamp && readyState?.hasKey,
-        `${browserName} perf (${c.label}): timed out after ${setupMs}ms waiting for saved cache + unlocked state (${JSON.stringify(readyState)})`,
+        connRes?.ok && connRes.screen === 'unlocked',
+        `${browserName} perf (${c.label}): connect/sync failed after ${setupMs}ms: ${JSON.stringify(connRes)}`,
       );
       const cacheInfo = JSON.parse(
         await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then((r) =>
@@ -3052,7 +3046,7 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
             bytes: r.syncCache ? JSON.stringify(r.syncCache).length : 0,
           }))`),
       );
-      assert(cacheInfo.items > 0, `${browserName} perf (${c.label}): syncCache empty after syncStamp set`);
+      assert(cacheInfo.items > 0, `${browserName} perf (${c.label}): syncCache empty after connect`);
       await sleep(300);
 
       // Stop background worker so the next queryCore is truly cold (wake + storage read + decrypt + WASM build)
@@ -3071,7 +3065,7 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
         const sendCold = async () => {
           const t0 = performance.now();
           let coldRes;
-          for (let tries = 0; tries < 3; tries++) {
+          for (let tries = 0; tries < 10; tries++) {
             try {
               coldRes = await api.runtime.sendMessage({
                 type: 'queryCore',
@@ -3080,7 +3074,7 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
               });
               break;
             } catch (err) {
-              if (tries === 2 || !String(err).includes('Receiving end does not exist')) throw err;
+              if (tries === 9 || !String(err).includes('Receiving end does not exist')) throw err;
               await new Promise((r) => setTimeout(r, 100));
             }
           }

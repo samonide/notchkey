@@ -4,6 +4,7 @@ import type { WebExtApi } from './ext.js';
 // and the popup reset fallback.
 export const OPFS_CLEAN_FILE = 'nk-clean';
 export const OPFS_GEN_FILE = 'nk-gen';
+export const OPFS_SIGNING_OUT_FILE = 'nk-signing-out';
 export const OPFS_BACKUP_TMP = 'nk-backup.tmp';
 export const OPFS_BACKUP_FILE = 'nk-backup.json';
 export const OPFS_BACKUP_FILES = [OPFS_BACKUP_TMP, OPFS_BACKUP_FILE] as const;

@@ -283,7 +283,8 @@ export function createBackgroundController(
     const raw = await ext.storage.local.get(LOCAL_EPOCH).catch(() => ({} as Record<string, unknown>));
     const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
     const keptEpoch = (await readUnsaved().catch(() => null))?.epoch ?? unsaved?.epoch ?? 0;
-    const epoch = Math.max(saved, keptEpoch, highestEpoch);
+    const markEpoch = healer.enabled ? healer.getSigningOutEpoch() : 0;
+    const epoch = Math.max(saved, keptEpoch, highestEpoch, markEpoch);
     highestEpoch = epoch;
     return epoch;
   }
@@ -482,7 +483,10 @@ export function createBackgroundController(
       await healer.checkNeedsHeal(storageGen);
     }
 
-    const signingOut = raw[LOCAL_SIGNING_OUT] === true || kept?.signingOut === true;
+    const signingOut =
+      raw[LOCAL_SIGNING_OUT] === true ||
+      kept?.signingOut === true ||
+      (healer.enabled && healer.hasPendingSigningOut());
     if (kept && !signingOut) {
       let ready = true;
       if (healer.enabled && healer.isDamaged()) {
@@ -511,7 +515,8 @@ export function createBackgroundController(
       });
     }
     const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
-    const epoch = Math.max(saved, kept?.epoch ?? 0, highestEpoch);
+    const markEpoch = healer.enabled ? healer.getSigningOutEpoch() : 0;
+    const epoch = Math.max(saved, kept?.epoch ?? 0, highestEpoch, markEpoch);
     highestEpoch = epoch;
     const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
     const prefs: StoredPrefs = {
@@ -653,6 +658,9 @@ export function createBackgroundController(
     // Write a tiny signingOut marker before touching OPFS or clearing storage so a kill finishes sign-out.
     await writeSigningOutMark(epoch);
     const backupStatus = await healer.clearBackupsChecked();
+    if (backupStatus !== 'ok' && healer.enabled) {
+      await healer.markSigningOut(epoch);
+    }
     await ext.storage.local.clear().catch(async () => {
       if (healer.enabled) await healer.markDamaged();
     });
@@ -680,7 +688,10 @@ export function createBackgroundController(
         return signOutReason;
       }
       await forgetUnsaved().catch(() => {});
-      if (healer.enabled) await healer.markClean(nextGen);
+      if (healer.enabled) {
+        await healer.markClean(nextGen);
+        await healer.clearSigningOutMark();
+      }
       return 'ok';
     } catch {
       if (healer.enabled) await healer.markDamaged();
@@ -737,7 +748,8 @@ export function createBackgroundController(
       theme: prefsRaw?.theme ?? null,
     };
     const savedEpoch = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
-    const epoch = Math.max(savedEpoch, kept?.epoch ?? 0, highestEpoch) + 1;
+    const markEpoch = healer.enabled ? healer.getSigningOutEpoch() : 0;
+    const epoch = Math.max(savedEpoch, kept?.epoch ?? 0, highestEpoch, markEpoch) + 1;
     highestEpoch = epoch;
     lastSyncOffline = false;
     keyRotationWarning = false;
@@ -796,6 +808,9 @@ export function createBackgroundController(
     const prevReloaded = await readReloadAttempted();
     await writeSigningOutMark(nextEpoch);
     const backupStatus = await healer.clearBackupsChecked();
+    if (backupStatus !== 'ok' && healer.enabled) {
+      await healer.markSigningOut(nextEpoch);
+    }
     let storageGone = false;
     try {
       await ext.storage.local.clear();
@@ -814,6 +829,7 @@ export function createBackgroundController(
         await ext.storage.local.set({ [LOCAL_EPOCH]: nextEpoch, [LOCAL_STORAGE_GEN]: nextGen });
         await forgetUnsaved().catch(() => {});
         await healer.markClean(nextGen);
+        await healer.clearSigningOutMark();
       } catch {
         await healer.markDamaged();
         unsaved = { epoch: nextEpoch };
@@ -1193,11 +1209,14 @@ export function createBackgroundController(
             throw new SaveError();
           });
         syncStampSeq++;
+        const nextEpoch = Math.max(curEpoch, cur.epoch) + 1;
+        highestEpoch = nextEpoch;
         await saveLocal({
-          [LOCAL_EPOCH]: curEpoch + 1,
+          [LOCAL_EPOCH]: nextEpoch,
           [LOCAL_ACCOUNT]: account,
           [LOCAL_PREFS]: nextPrefs,
         });
+        if (healer.enabled) await healer.clearSigningOutMark();
         await forgetUnsaved();
         await ext.storage.session.remove(SESSION_NOTE);
         await ext.storage.session.set({ [SESSION_SIGN_IN]: req.signInId ?? null });

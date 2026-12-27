@@ -32,6 +32,7 @@ import {
   OPFS_CLEAN_FILE,
   OPFS_GEN_FILE,
   OPFS_SHORT_TIMEOUT_MS,
+  OPFS_SIGNING_OUT_FILE,
   OpfsTimeoutError,
   opfsFileExists,
   removeOpfsFileChecked,
@@ -66,6 +67,14 @@ export interface StorageHealer {
   markDamaged(): Promise<void>;
   markClean(gen: number): Promise<void>;
   recordGen(gen: number): Promise<void>;
+  /** Writes the OPFS signing-out epoch marker before clear() when backups could not be removed. */
+  markSigningOut(epoch: number): Promise<void>;
+  /** Removes the OPFS signing-out marker once backups are confirmed gone and epoch is saved. */
+  clearSigningOutMark(): Promise<void>;
+  /** Highest epoch seen in or written to the OPFS signing-out marker. */
+  getSigningOutEpoch(): number;
+  /** True when prepareRead found an unfinished OPFS signing-out marker that must finish. */
+  hasPendingSigningOut(): boolean;
   /** Deletes OPFS backup and tmp files and reports whether all are gone, leftover, or OPFS unavailable. */
   clearBackupsChecked(): Promise<OpfsClearStatus>;
   /**
@@ -130,6 +139,13 @@ function hasCompleteAccount(value: unknown): value is { deviceId: string } {
     typeof value.kdf.iterations === 'number' &&
     Number.isFinite(value.kdf.iterations)
   );
+}
+
+function parseSigningOutEpoch(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
 function parseEnvelope(raw: string): BackupEnvelope | null {
@@ -255,6 +271,8 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
   let opfsWriteCooldownUntil = 0;
   let backupChecked = false;
   let healthChecked = false;
+  let signingOutMarkEpoch = 0;
+  let pendingSigningOut = false;
   const OPFS_WRITE_RETRY_COOLDOWN_MS = 1000;
   const inWriteCooldown = () => Date.now() < opfsWriteCooldownUntil;
   const tripWriteCooldown = () => {
@@ -270,6 +288,10 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       markDamaged: async () => {},
       markClean: async () => {},
       recordGen: async () => {},
+      markSigningOut: async () => {},
+      clearSigningOutMark: async () => {},
+      getSigningOutEpoch: () => 0,
+      hasPendingSigningOut: () => false,
       clearBackupsChecked: async () => 'ok',
       healNow: async () => true,
     };
@@ -383,6 +405,37 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     }
   }
 
+  async function markSigningOut(epoch: number): Promise<void> {
+    if (epoch > signingOutMarkEpoch) signingOutMarkEpoch = epoch;
+    if (opfsDisabledThisSession) return;
+    try {
+      const root = await getRoot();
+      await writeTextBounded(
+        root,
+        OPFS_SIGNING_OUT_FILE,
+        String(signingOutMarkEpoch),
+        OPFS_SHORT_TIMEOUT_MS,
+        undefined,
+        tripTimeout,
+      );
+    } catch (err) {
+      if (err instanceof OpfsTimeoutError) tripTimeout();
+      // Best-effort; never block or fail sign-out or reset if OPFS refuses the mark.
+    }
+  }
+
+  async function clearSigningOutMark(): Promise<void> {
+    pendingSigningOut = false;
+    if (opfsDisabledThisSession) return;
+    try {
+      const root = await getRoot();
+      await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
+    } catch (err) {
+      if (err instanceof OpfsTimeoutError) tripTimeout();
+      // Best-effort; monotonic epoch keeps later backups newer than any leftover mark.
+    }
+  }
+
   async function clearBackupsChecked(): Promise<OpfsClearStatus> {
     if (opfsDisabledThisSession) return 'unavailable';
     const status = await clearOpfsFilesChecked(OPFS_BACKUP_FILES, { onTimeout: tripTimeout });
@@ -416,8 +469,20 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     // If sign-out or reset is in progress, never restore from a backup; only try to delete it.
     if (signingOut) {
       if (!opfsDisabledThisSession) {
-        const status = await clearBackupsChecked();
-        if (status === 'ok') backupChecked = true;
+        try {
+          const root = await getRoot();
+          const markRead = await readText(root, OPFS_SIGNING_OUT_FILE, OPFS_SHORT_TIMEOUT_MS, tripTimeout);
+          if (markRead.ok && markRead.text !== null) {
+            const parsed = parseSigningOutEpoch(markRead.text);
+            if (parsed !== null && parsed > signingOutMarkEpoch) signingOutMarkEpoch = parsed;
+          }
+        } catch {
+          // Best-effort; clearBackupsChecked below still runs if OPFS is available.
+        }
+        if (!opfsDisabledThisSession) {
+          const status = await clearBackupsChecked();
+          if (status === 'ok') backupChecked = true;
+        }
       }
       return 'ok';
     }
@@ -441,6 +506,26 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       }
     }
 
+    // Read the OPFS sign-out mark before inspecting or restoring any backup.
+    let markState: 'none' | 'valid' | 'broken' = 'none';
+    let markEpoch = 0;
+    const markRead = await readText(root, OPFS_SIGNING_OUT_FILE, OPFS_SHORT_TIMEOUT_MS, tripTimeout);
+    if (opfsDisabledThisSession) {
+      return canProceedWithoutOpfs ? 'ok' : 'error';
+    }
+    if (!markRead.ok) {
+      markState = 'broken';
+    } else if (markRead.text !== null) {
+      const parsed = parseSigningOutEpoch(markRead.text);
+      if (parsed !== null) {
+        markState = 'valid';
+        markEpoch = parsed;
+        if (markEpoch > signingOutMarkEpoch) signingOutMarkEpoch = markEpoch;
+      } else {
+        markState = 'broken';
+      }
+    }
+
     // Never restore a leftover staging file; storage.local was not cleared before move().
     await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
     if (opfsDisabledThisSession) {
@@ -454,6 +539,16 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       return canProceedWithoutOpfs ? 'ok' : 'error';
     }
     if (read.text === null) {
+      if (markState === 'valid') {
+        if (localEpoch < markEpoch) {
+          // Keep the mark until an epoch >= markEpoch is saved to storage.local.
+          pendingSigningOut = true;
+          return 'ok';
+        }
+        await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
+      } else if (markState === 'broken') {
+        await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
+      }
       backupChecked = true;
       return 'ok';
     }
@@ -471,6 +566,18 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       return 'error';
     }
 
+    // Broken/unreadable sign-out mark: backup cannot be shown newer, so never restore over empty storage.
+    if (markState === 'broken') {
+      return completeAccount ? 'ok' : 'error';
+    }
+
+    // Valid sign-out mark newer than the backup: never restore, only delete and finish sign-out.
+    if (markState === 'valid' && env.epoch < markEpoch) {
+      await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, { onTimeout: tripTimeout });
+      pendingSigningOut = true;
+      return 'ok';
+    }
+
     // Ignore and delete any backup older than what is already stored, or from a different account
     // while storage already holds a complete account.
     const isOlder =
@@ -482,6 +589,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
         onTimeout: tripTimeout,
       });
       if (removed) {
+        if (markState === 'valid' && localEpoch >= markEpoch) {
+          await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
+        }
         backupChecked = true;
         return 'ok';
       }
@@ -498,6 +608,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
             onTimeout: tripTimeout,
           });
           if (removed) {
+            if (markState === 'valid' && localEpoch >= markEpoch) {
+              await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
+            }
             backupChecked = true;
             await markClean(env.gen);
           }
@@ -524,6 +637,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       });
       if (!removed) {
         return 'error';
+      }
+      if (markState === 'valid' && env.epoch >= markEpoch) {
+        await removeOpfsFileChecked(root, OPFS_SIGNING_OUT_FILE, { onTimeout: tripTimeout });
       }
       backupChecked = true;
       await markClean(env.gen);
@@ -711,6 +827,10 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     markDamaged,
     markClean,
     recordGen,
+    markSigningOut,
+    clearSigningOutMark,
+    getSigningOutEpoch: () => signingOutMarkEpoch,
+    hasPendingSigningOut: () => pendingSigningOut,
     clearBackupsChecked,
     healNow,
   };

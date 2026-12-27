@@ -20,6 +20,7 @@ import {
   queryCoreWithRetry,
   readActiveTab,
   RequestTracker,
+  resolveCoreLockedAction,
   resolveSearchListItems,
   resolveSearchListState,
   resolveSiteViewState,
@@ -399,5 +400,45 @@ describe('race guards, search loading, sync view, and retry helpers', () => {
     assert.equal(shouldShowRetryButton('failed'), true);
     assert.equal(shouldShowRetryButton('loading'), false);
     assert.equal(shouldShowRetryButton('ready'), false);
+  });
+
+  it('P2-1: handleCoreLocked visit guard preserves a fresh unlock but never leaves items on screen when locked', () => {
+    // Fresh unlock completed while getState was in flight -> do not clobber unlocked screen
+    assert.deepEqual(
+      resolveCoreLockedAction({ visitChanged: true, currentView: 'unlocked', stateScreen: 'unlocked' }),
+      { kind: 'ignore' },
+    );
+    // Visit changed (e.g. navigated to settings/item) while vault really is locked -> MUST apply locked
+    assert.deepEqual(
+      resolveCoreLockedAction({ visitChanged: true, currentView: 'item', stateScreen: 'locked' }),
+      { kind: 'apply', screen: 'locked' },
+    );
+    assert.deepEqual(
+      resolveCoreLockedAction({ visitChanged: true, currentView: 'unlocked', stateScreen: 'setup' }),
+      { kind: 'apply', screen: 'setup' },
+    );
+    // Visit changed and getState failed while showing vault items -> fail closed
+    assert.deepEqual(
+      resolveCoreLockedAction({ visitChanged: true, currentView: 'unlocked', stateScreen: null }),
+      { kind: 'failClosed' },
+    );
+    // Visit changed and getState failed while already on locked/setup -> ignore
+    assert.deepEqual(
+      resolveCoreLockedAction({ visitChanged: true, currentView: 'locked', stateScreen: null }),
+      { kind: 'ignore' },
+    );
+    // Same visit: non-unlocked applies, unlocked or null fails closed
+    assert.deepEqual(
+      resolveCoreLockedAction({ visitChanged: false, currentView: 'unlocked', stateScreen: 'locked' }),
+      { kind: 'apply', screen: 'locked' },
+    );
+    assert.deepEqual(
+      resolveCoreLockedAction({ visitChanged: false, currentView: 'unlocked', stateScreen: 'unlocked' }),
+      { kind: 'failClosed' },
+    );
+    assert.deepEqual(
+      resolveCoreLockedAction({ visitChanged: false, currentView: 'unlocked', stateScreen: null }),
+      { kind: 'failClosed' },
+    );
   });
 });

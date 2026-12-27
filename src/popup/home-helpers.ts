@@ -288,6 +288,34 @@ export function shouldShowRetryButton(status: SiteCoreStatus): boolean {
   return status === 'stale' || status === 'failed';
 }
 
+export type CoreLockedAction =
+  | { kind: 'ignore' }
+  | { kind: 'apply'; screen: string }
+  | { kind: 'failClosed' };
+
+export function resolveCoreLockedAction(params: {
+  visitChanged: boolean;
+  currentView: string;
+  stateScreen: string | null;
+}): CoreLockedAction {
+  const { visitChanged, currentView, stateScreen } = params;
+  const showingVault =
+    currentView === 'unlocked' || currentView === 'item' || currentView === 'settings';
+  if (visitChanged) {
+    if (stateScreen && stateScreen !== 'unlocked') {
+      return { kind: 'apply', screen: stateScreen };
+    }
+    if (!stateScreen && showingVault) {
+      return { kind: 'failClosed' };
+    }
+    return { kind: 'ignore' };
+  }
+  if (stateScreen && stateScreen !== 'unlocked') {
+    return { kind: 'apply', screen: stateScreen };
+  }
+  return { kind: 'failClosed' };
+}
+
 export type SiteViewState =
   | { kind: 'not_site' }
   | { kind: 'loading'; host: string }

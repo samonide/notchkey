@@ -31,6 +31,7 @@ import {
   queryCoreWithRetry,
   readActiveTab,
   RequestTracker,
+  resolveCoreLockedAction,
   resolveSearchListItems,
   resolveSearchListState,
   resolveSiteViewState,
@@ -138,6 +139,7 @@ function clearHomeMemory(): void {
   searchTracker.invalidate();
   pendingSearchEnter.clear();
   ui.activeSearchReqId = 0;
+  ui.tab = 'logins';
   ui.query = '';
   ui.isComposing = false;
   ui.cur = -1;
@@ -1300,9 +1302,16 @@ async function trySendCore(req: BgCoreRequest): Promise<BgCoreResponse | null> {
 }
 
 async function handleCoreLocked(): Promise<void> {
+  const started = visit;
   clearHomeMemory();
   const res = await trySend({ type: 'getState' });
-  if (res?.ok && res.state.screen !== 'unlocked') {
+  const action = resolveCoreLockedAction({
+    visitChanged: started !== visit,
+    currentView: ui.view,
+    stateScreen: res?.ok ? res.state.screen : null,
+  });
+  if (action.kind === 'ignore') return;
+  if (action.kind === 'apply' && res?.ok) {
     applySnapshot(res.state);
     render();
   } else if (res?.ok) {
@@ -1962,6 +1971,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'lock') {
+    const prevTab = ui.tab;
     leaveScreen();
     clearHomeMemory();
     void send({ type: 'lock' }).then((res) => {
@@ -1973,7 +1983,15 @@ app.addEventListener('click', (e) => {
         render();
       } else {
         ui.saveError = res.error;
+        if (ui.state?.screen === 'unlocked') {
+          ui.tab = prevTab;
+          indexItemsById(ui.state.items);
+          if (ui.view === 'item') ui.view = 'unlocked';
+        }
         render('[data-act=lock]');
+        if (ui.state?.screen === 'unlocked') {
+          void refreshCurrentTab();
+        }
       }
     });
     return;

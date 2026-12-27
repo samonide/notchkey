@@ -3014,7 +3014,12 @@ async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
     const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-perf-${browserName}-`));
     let phase = 'launch';
     const caseT0 = Date.now();
-    const inst = await launchFn(extCopy, profileDir);
+    // Use Firefox's default 30 s idle timeout in the perf suite so a 10,000-item connect/sync
+    // on a slow runner does not trip the shortened 3 s test timeout (stopServiceWorker waits idleMs + 600).
+    const inst =
+      browserName === 'firefox'
+        ? await launchFn(extCopy, profileDir, { idleMs: 30_000 })
+        : await launchFn(extCopy, profileDir);
     try {
       const popup = await inst.openPopup();
       await waitForSelector(popup.evalJs, '#sf');

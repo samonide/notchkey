@@ -631,13 +631,16 @@ async function main() {
       }), 240000);
 
       // 3b. Damaged, restart at 0 bytes free and at 16 KB free: unlock, lock, signOut, resetLocal all answer quickly; then free space, restart, healed.
+      const freeBytesNow = () => {
+        try { const s = fs.statfsSync(SMALL_DISK); return s.bavail * s.bsize; } catch { return -1; }
+      };
       const traceBgPrepend = `(() => {
         const T0 = Date.now();
         const ev = [];
         const rec = (op, info = '') => {
           const e = { op, info, t: Date.now() - T0, end: null, err: null };
           ev.push(e);
-          if (ev.length > 80) ev.shift();
+          if (ev.length > 200) ev.shift();
           return e;
         };
         const wrapP = (op, info, p) => {
@@ -689,37 +692,49 @@ async function main() {
       })();`;
       const traceExtDir = makeExtCopy(distDir, traceBgPrepend);
       try {
-      for (const freeBytes of [0, 16 * 1024]) {
-        const label = freeBytes === 0 ? '0b' : '16kb';
-        const aResp = await mkAcct(`resp${label}`);
-        await record(`chrome-damaged-restart-${label}-responsive-and-heals`, () => withBrowser(traceExtDir, async ({ session, popup }) => {
+      for (const [freeBytes, useTrace, pinZero] of [[0, false, true], [0, true, true], [16 * 1024, true, false]]) {
+        const label = `${freeBytes === 0 ? '0b' : '16kb'}${useTrace ? '-trace' : '-plain'}`;
+        const aResp = await mkAcct(`resp${freeBytes === 0 ? '0' : '16'}${useTrace ? 't' : 'p'}`);
+        await record(`chrome-damaged-restart-${label}-responsive-and-heals`, () => withBrowser(useTrace ? traceExtDir : extDir, async ({ session, popup }) => {
           await connectViaUi(popup, proxy.url, aResp);
           await triggerDamagedChrome(popup);
           await restartSession(session);
           // Hold disk at freeBytes before opening popup / calling operations.
           leaveFreeBytes(freeBytes);
+          if (pinZero) keepFullTimer ??= setInterval(topUpSmallDisk, 10);
           const p = await session.openFreshPopup();
           const timed = async (name, expr) => {
-            await Promise.race([p.eval(`chrome.runtime.sendMessage({ type: '__qaMark', label: ${JSON.stringify(name)} })`), sleep(1000)]).catch(() => {});
+            if (useTrace) {
+              await Promise.race([p.eval(`chrome.runtime.sendMessage({ type: '__qaMark', label: ${JSON.stringify(name)} })`), sleep(1000)]).catch(() => {});
+            }
+            const before = freeBytesNow();
             const t0 = Date.now();
             const res = await Promise.race([
               p.eval(expr),
               sleep(8000).then(() => ({ __timeout: true })),
             ]);
-            return { ms: Date.now() - t0, res };
+            const after = freeBytesNow();
+            return { ms: Date.now() - t0, before, after, res };
           };
           const st = await timed('getState', `chrome.runtime.sendMessage({ type: 'getState' })`);
           const un = await timed('unlock', `chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(aResp.password)}, stayDuration: '4h' })`);
           const lk = await timed('lock', `chrome.runtime.sendMessage({ type: 'lock' })`);
           const so = await timed('signOut', `chrome.runtime.sendMessage({ type: 'signOut' })`);
           const rs = await timed('resetLocal', `chrome.runtime.sendMessage({ type: 'resetLocal' })`);
-          const trace = await Promise.race([
-            p.eval(`chrome.runtime.sendMessage({ type: '__qaTrace' })`),
-            sleep(2000).then(() => ({ ok: false, err: 'trace_timeout' })),
-          ]).catch((e) => ({ ok: false, err: String(e) }));
+          let trace = null;
+          if (useTrace) {
+            trace = await Promise.race([
+              p.eval(`chrome.runtime.sendMessage({ type: '__qaTrace' })`),
+              sleep(2000).then(() => ({ ok: false, err: 'trace_timeout' })),
+            ]).catch((e) => ({ ok: false, err: String(e) }));
+          }
           freeSmallDisk();
-          log(`${label} timings: st=${st.ms}ms(${st.res?.ok ?? st.res?.__timeout}) un=${un.ms}ms(${un.res?.ok ?? un.res?.__timeout}:${un.res?.error || ''}) lk=${lk.ms}ms(${lk.res?.ok ?? lk.res?.__timeout}) so=${so.ms}ms(${so.res?.ok ?? so.res?.__timeout}) rs=${rs.ms}ms(${rs.res?.ok ?? rs.res?.__timeout})`);
-          log(`${label} trace: ${JSON.stringify(trace?.ev ? trace.ev.slice(-40) : trace)}`);
+          log(`${label} timings: st=${st.ms}ms(b=${st.before},a=${st.after},ok=${st.res?.ok ?? st.res?.__timeout}) un=${un.ms}ms(b=${un.before},a=${un.after},ok=${un.res?.ok ?? un.res?.__timeout},err=${un.res?.error || ''}) lk=${lk.ms}ms(ok=${lk.res?.ok ?? lk.res?.__timeout}) so=${so.ms}ms(ok=${so.res?.ok ?? so.res?.__timeout}) rs=${rs.ms}ms(ok=${rs.res?.ok ?? rs.res?.__timeout})`);
+          if (useTrace) {
+            const evs = trace?.ev || [];
+            const unIdx = evs.findIndex((e) => e.op === 'MARK' && e.info === 'unlock');
+            log(`${label} unlock trace: ${JSON.stringify(unIdx >= 0 ? evs.slice(unIdx, unIdx + 45) : evs.slice(-45))}`);
+          }
           for (const [name, out] of [['getState', st], ['unlock', un], ['lock', lk], ['signOut', so], ['resetLocal', rs]]) {
             expect(!out.res?.__timeout && out.ms < 6000, `${label} ${name} hung or too slow: ${out.ms}ms`);
           }

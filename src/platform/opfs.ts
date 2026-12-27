@@ -15,9 +15,9 @@ export const OPFS_ALL_FILES = [
 ] as const;
 
 // Bounded waits for OPFS calls inside the extension write queue.
-// Metadata calls (open/createWritable/move/remove) are O(1); backup data transfers scale up to 12 MB+.
+// Measured in Actions on a 12 MB vault: metadata 0-2 ms, write 34-39 ms, close 1-2 ms, read 19-22 ms, full heal 565 ms.
 export const OPFS_SHORT_TIMEOUT_MS = 2000;
-export const OPFS_BACKUP_TIMEOUT_MS = 10000;
+export const OPFS_BACKUP_TIMEOUT_MS = 3000;
 
 export type OpfsClearStatus = 'ok' | 'leftover' | 'unavailable';
 

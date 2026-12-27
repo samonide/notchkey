@@ -216,6 +216,7 @@ export function createBackgroundController(
   // Kept in memory and in the session, so it also outlives a stopped background part.
   let unsaved: Unsaved | null = null;
   let reloadedThisSession = false;
+  let stuckDisabledReason: LockReason | null = null;
   let highestEpoch = 0;
   let disabledLockSeq = 0;
   let sessionGen = 0;
@@ -388,6 +389,7 @@ export function createBackgroundController(
     }
     const cleared = gone === null ? opOk : gone;
     if (cleared) {
+      stuckDisabledReason = null;
       await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
     }
     return cleared;
@@ -398,8 +400,12 @@ export function createBackgroundController(
     return ext.storage.local.get(LOCAL_RELOAD_ATTEMPT).then((r) => r[LOCAL_RELOAD_ATTEMPT] === true, () => null);
   }
   async function clearReloadMark(): Promise<void> {
-    reloadedThisSession = false;
-    await ext.storage.local.remove(LOCAL_RELOAD_ATTEMPT).catch(() => {});
+    await enqueueWrite(async () => {
+      reloadedThisSession = false;
+      await ext.storage.local.remove(LOCAL_RELOAD_ATTEMPT).catch(async () => {
+        if (healer.enabled) await healer.markDamaged();
+      });
+    });
   }
   // Last step inside enqueueWrite. Separate storage.local mark (no vault data); skips reload if mark fails.
   async function reloadIfSessionStuckInQueue(wasReloaded?: boolean): Promise<void> {
@@ -470,11 +476,7 @@ export function createBackgroundController(
         }
       }
     }
-    if (
-      sessionUserKey &&
-      raw[LOCAL_LOCK_REASON] &&
-      (kept ? !kept.lockReason : (raw[LOCAL_LOCK_REASON] as LockReason).kind !== 'disabled')
-    ) {
+    if (sessionUserKey && raw[LOCAL_LOCK_REASON] && !stuckDisabledReason) {
       await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
         if (healer.enabled) await healer.markDamaged();
       });
@@ -554,16 +556,17 @@ export function createBackgroundController(
       cleared = await clearSessionRaw();
     }
     let nextReason = reason;
-    if (!wasOpen || reason.kind === 'manual') {
+    if (!wasOpen) {
       const diskReason = await ext.storage.local
         .get(LOCAL_LOCK_REASON)
         .then((r) => (r[LOCAL_LOCK_REASON] as LockReason | undefined) ?? null)
         .catch(() => null);
-      // If kept exists without lockReason, the vault opened on a full disk since the old reason.
-      const existing = kept ? (kept.lockReason ?? null) : diskReason;
-      // Preserve disabled when already locked or when a previous disabled lock never opened again.
+      const existing = kept?.lockReason ?? diskReason;
+      // Preserve an existing disabled reason when already locked (e.g. Lock in a second popup).
       if (existing?.kind === 'disabled') nextReason = existing;
     }
+    if (stuckDisabledReason && reason.kind === 'manual') nextReason = stuckDisabledReason;
+    if (!cleared && nextReason.kind === 'disabled') stuckDisabledReason = nextReason;
     await saveOrRemember({
       epoch: (await readEpochRaw()) + 1,
       lockReason: nextReason,
@@ -1155,6 +1158,7 @@ export function createBackgroundController(
         await ext.storage.session.remove(SESSION_NOTE);
         await ext.storage.session.set({ [SESSION_SIGN_IN]: req.signInId ?? null });
         sessionGen++;
+        stuckDisabledReason = null;
         await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
         return { ok: true, state: await buildSnapshotInQueue() };
       });
@@ -1511,6 +1515,7 @@ export function createBackgroundController(
           [SESSION_SIGN_IN]: req.signInId ?? null,
         });
         sessionGen++;
+        stuckDisabledReason = null;
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
         return { aborted: false as const, nextEpoch, openedSessionGen: sessionGen, updatedAccount };
       });
@@ -1742,7 +1747,7 @@ export function createBackgroundController(
         let wasOpen = false;
         const disabledSeqAtRequest = disabledLockSeq;
         try {
-          wasOpen = Boolean((await readSessionRaw().catch(() => null))?.userKey);
+          wasOpen = Boolean((await readSessionRaw().catch(() => null))?.userKey) && !stuckDisabledReason;
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;

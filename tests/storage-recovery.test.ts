@@ -2701,91 +2701,95 @@ describe('Chrome post-ENOSPC storage recovery', () => {
   });
 
   it('re-enabled account with refused lockReason removal at unlock (normal disk or post-recovery) locks as manual and opens offline', async () => {
-    for (const mode of ['normal-disk', 'after-unsaved-forgotten'] as const) {
-      const fx = await makeFixture();
-      let disabled = false;
-      let offline = false;
-      let failRemoveOnce = false;
-      let failRemoveUntilRead = false;
-      const base = makeFetch(fx);
-      const fetchImpl: typeof fetch = async (input, init) => {
-        if (offline) throw new TypeError('Failed to fetch');
-        const url = String(input);
-        if (disabled && url.endsWith('/identity/connect/token')) {
-          return new Response(JSON.stringify({ message: 'This user has been disabled' }), {
-            status: 400,
-            headers: { 'content-type': 'application/json' },
-          });
-        }
-        return base(input, init);
-      };
-      const mock = createMockExt({
-        origin: 'chrome',
-        hooks: {
-          onLocalRemove: (keys) => {
-            const list = Array.isArray(keys) ? keys : [keys];
-            if (!list.includes('lockReason')) return;
-            if (failRemoveOnce) {
-              failRemoveOnce = false;
-              throw new Error('transient remove failure');
-            }
-            if (failRemoveUntilRead) throw new Error('disk remove blocked');
+    for (const origin of ['firefox', 'chrome'] as const) {
+      for (const mode of ['normal-disk', 'after-unsaved-forgotten'] as const) {
+        const fx = await makeFixture();
+        let disabled = false;
+        let offline = false;
+        let failRemoveOnce = false;
+        let failRemoveUntilRead = false;
+        const base = makeFetch(fx);
+        const fetchImpl: typeof fetch = async (input, init) => {
+          if (offline) throw new TypeError('Failed to fetch');
+          const url = String(input);
+          if (disabled && url.endsWith('/identity/connect/token')) {
+            return new Response(JSON.stringify({ message: 'This user has been disabled' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return base(input, init);
+        };
+        const mock = createMockExt({
+          origin,
+          hooks: {
+            onLocalRemove: (keys) => {
+              const list = Array.isArray(keys) ? keys : [keys];
+              if (!list.includes('lockReason')) return;
+              if (failRemoveOnce) {
+                failRemoveOnce = false;
+                throw new Error('transient remove failure');
+              }
+              if (failRemoveUntilRead) throw new Error('disk remove blocked');
+            },
           },
-        },
-      });
-      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
-        const ctrl = createBackgroundController(mock.api, fetchImpl);
-        await ctrl.handleMessage({
-          type: 'connect',
-          serverUrl: TEST_URL,
-          email: TEST_EMAIL,
-          masterPassword: TEST_PW,
-          stayDuration: '4h',
         });
-        await ctrl.handleMessage({ type: 'sync' });
-        await ctrl.handleMessage({ type: 'lock' });
+        await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+          const ctrl = createBackgroundController(mock.api, fetchImpl);
+          await ctrl.handleMessage({
+            type: 'connect',
+            serverUrl: TEST_URL,
+            email: TEST_EMAIL,
+            masterPassword: TEST_PW,
+            stayDuration: '4h',
+          });
+          await ctrl.handleMessage({ type: 'sync' });
+          await ctrl.handleMessage({ type: 'lock' });
 
-        // Account disabled -> lockReason 'disabled' written to disk.
-        disabled = true;
-        const ref = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
-        assert.equal(ref.ok, false);
-        assert.equal((mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled');
-
-        // Re-enable account; lockReason removal fails once at unlock (no unsaved record left).
-        disabled = false;
-        if (mode === 'normal-disk') {
-          failRemoveOnce = true;
-          const opened = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
-          assert.equal(opened.ok, true);
+          // Account disabled -> lockReason 'disabled' written to disk.
+          disabled = true;
+          const ref = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+          assert.equal(ref.ok, false);
           assert.equal((mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled');
-        } else {
-          // Simulate full-disk unlock followed by disk freeing where unsaved is forgotten before remove succeeds.
-          failRemoveUntilRead = true;
-          const opened = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
-          assert.equal(opened.ok, true);
+
+          // Re-enable account; lockReason removal fails at unlock (no unsaved record left).
+          disabled = false;
+          if (mode === 'normal-disk') {
+            failRemoveOnce = true;
+            const opened = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+            assert.equal(opened.ok, true);
+          } else {
+            failRemoveUntilRead = true;
+            const opened = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+            assert.equal(opened.ok, true);
+            await ctrl.handleMessage({ type: 'getState' });
+            assert.equal(mock.sessionData.has('unsaved'), false, 'unsaved record should be forgotten after local.set succeeded');
+            assert.equal((mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled');
+            failRemoveUntilRead = false;
+          }
+
+          // Next read removes the stale disabled reason; manual Lock writes manual.
           await ctrl.handleMessage({ type: 'getState' });
-          assert.equal(mock.sessionData.has('unsaved'), false, 'unsaved record should be forgotten after local.set succeeded');
-          assert.equal((mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled');
-          failRemoveUntilRead = false;
-        }
+          assert.equal(mock.localData.has('lockReason'), false, `${origin}/${mode}: open read must remove stale disabled`);
+          const locked = await ctrl.handleMessage({ type: 'lock' });
+          assert.equal(locked.ok, true);
+          assert.equal(locked.state?.lockReason?.kind, 'manual', `${origin}/${mode}: manual Lock must save manual`);
 
-        // Next read removes the stale disabled reason; manual Lock writes manual.
-        await ctrl.handleMessage({ type: 'getState' });
-        assert.equal(mock.localData.has('lockReason'), false, `${mode}: open read must remove stale disabled`);
-        const locked = await ctrl.handleMessage({ type: 'lock' });
-        assert.equal(locked.ok, true);
-        assert.equal(locked.state?.lockReason?.kind, 'manual', `${mode}: manual Lock must save manual`);
-
-        // Restart browser and unlock offline -> stays manual and opens offline.
-        mock.sessionData.clear();
-        const c2 = createBackgroundController(mock.api, fetchImpl);
-        const afterRestart = await c2.handleMessage({ type: 'getState' });
-        assert.equal(afterRestart.state?.lockReason?.kind, 'manual', `${mode}: restart must keep manual`);
-        offline = true;
-        const off = await c2.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
-        assert.equal(off.ok, true, `${mode}: re-enabled account must unlock offline after manual lock`);
-        assert.equal(off.state?.screen, 'unlocked');
-      });
+          // Restart browser and unlock offline -> never disabled again, opens offline.
+          mock.sessionData.clear();
+          const c2 = createBackgroundController(mock.api, fetchImpl);
+          const afterRestart = await c2.handleMessage({ type: 'getState' });
+          assert.equal(
+            afterRestart.state?.lockReason?.kind,
+            origin === 'firefox' ? 'manual' : 'restart',
+            `${origin}/${mode}: restart must not restore disabled`,
+          );
+          offline = true;
+          const off = await c2.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+          assert.equal(off.ok, true, `${origin}/${mode}: re-enabled account must unlock offline`);
+          assert.equal(off.state?.screen, 'unlocked');
+        });
+      }
     }
   });
 });

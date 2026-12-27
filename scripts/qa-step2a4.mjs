@@ -389,6 +389,11 @@ if (globalThis.navigator?.storage) {
   } else if (extraMode === 'sc-always-fail' && traceUrl) {
     parts.push(`(() => {
   const api = globalThis.browser ?? globalThis.chrome;
+  const origAdd = api.runtime.onMessage.addListener.bind(api.runtime.onMessage);
+  api.runtime.onMessage.addListener = (fn) => origAdd((msg, sender, sendResponse) => {
+    if (msg?.type === 'lock' || msg?.type === 'signOut' || msg?.type === 'resetLocal') __qaTrace('sc_msg_' + msg.type);
+    return fn(msg, sender, sendResponse);
+  });
   const origReload = api.runtime.reload?.bind(api.runtime);
   if (origReload) api.runtime.reload = () => { __qaTrace('reload_called'); return origReload(); };
   const shouldFail = () => fetch(${JSON.stringify(traceUrl)} + '/flag?k=failSc').then((r) => r.json()).then((j) => Boolean(j.v)).catch(() => true);
@@ -547,8 +552,33 @@ async function restartClean(session) {
   return IS_FF ? session.popup : await session.openPopup();
 }
 async function reopenAfterReload(session) {
-  await sleep(900);
-  if (!IS_FF) return await session.openPopup();
+  await sleep(1000);
+  if (!IS_FF) {
+    // Wait for the reloaded extension's service worker to come back (and retry popup open past chrome-error://).
+    let swBack = false;
+    let lastTargets = [];
+    for (let i = 0; i < 40 && !swBack; i++) {
+      try {
+        const { targetInfos } = await session.cdp.send('Target.getTargets');
+        lastTargets = targetInfos.map((t) => ({ type: t.type, url: String(t.url || '').slice(0, 80) }));
+        swBack = targetInfos.some((t) => t.type === 'service_worker' && String(t.url || '').includes(session.extId));
+      } catch {}
+      if (!swBack) await sleep(200);
+    }
+    let lastPage = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        lastPage = await session.openPopup();
+        return lastPage;
+      } catch (e) {
+        if (attempt === 3) {
+          throw new Error(`Chrome popup did not recover after runtime.reload(): swBack=${swBack} targets=${JSON.stringify(lastTargets)} err=${e.message}`);
+        }
+        await sleep(600);
+      }
+    }
+    return lastPage;
+  }
   let found = null;
   for (let i = 0; i < 60 && !found; i++) {
     try {
@@ -1837,8 +1867,17 @@ async function run() {
       await check('sc-b-always-fail-lock', () => withFresh(async ({ session, popup }) => {
         await connectViaUi(popup, proxy.url, acctBL);
         trace.setFlag('failSc', true);
+        await popup.waitForSelector('.foot [data-act=lock]', 10000);
         await popup.click('.foot [data-act=lock]');
-        await trace.waitFor((r) => r.e === 'reload_called', 15000);
+        try {
+          await trace.waitFor((r) => r.e === 'reload_called', 12000);
+        } catch (e) {
+          const evs = trace.events.map((x) => x.e);
+          const txt = await bodyText(popup).catch(() => 'ERR');
+          const keys = await getLocalKeys(popup).catch(() => []);
+          const st = await getState(popup).catch(() => null);
+          throw new Error(`No reload_called on lock! events=${JSON.stringify(evs)} localKeys=${JSON.stringify(keys)} screen=${st?.state?.screen} txt="${txt.slice(0, 140)}"`);
+        }
         let p = await reopenAfterReload(session);
         await p.waitForSelector('#uf', 15000);
         const key1 = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);

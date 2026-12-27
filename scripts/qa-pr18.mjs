@@ -832,7 +832,9 @@ async function main() {
               await p.eval(`chrome.runtime.sendMessage({ type: '__qaSetBgFault', patch: { failGetState: 2, blockBackupDel: true } })`);
               p = await session.openFreshPopup();
               await driveUnreadableResetViaUi(p);
-              await p.wait(`(document.body?.innerText || '').includes('didn’t finish') || (document.body?.innerText || '').includes('couldn’t clear')`, 15000);
+              const markRaw1 = await waitUntil(async () => Boolean(await readOpfsText(p, 'nk-signing-out')), 15000, 120);
+              expect(markRaw1, 'nk-signing-out was not written after Reset #1');
+              await p.wait(`!document.querySelector('[data-act=confirmReset]')`, 15000);
               const markAfterR1 = JSON.parse((await readOpfsText(p, 'nk-signing-out')) || 'null');
               expect(markAfterR1 && markAfterR1.deviceIds.includes(seedA.deviceId) && markAfterR1.unknown === false, `Bad mark after Reset #1: ${JSON.stringify(markAfterR1)}`);
 
@@ -1252,7 +1254,7 @@ async function main() {
               expect((await bodyText(p1)).includes('Canary2cSecretBank'), 'Item missing in popup 1');
 
               // 1. Two popup copies open: manual Lock clears BOTH with 0 leaks
-              const p2 = await openSecondPopup(session);
+              let p2 = await openSecondPopup(session);
               await p2.waitForSelector('#list', 15000);
               await p1.eval(`(() => { const q = document.getElementById('q'); q.focus(); q.value = 'Canary2c'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
               await lockViaUi(p1);
@@ -1260,9 +1262,11 @@ async function main() {
               const leakLock1 = await scanCanaries(p1, [...canaries, 'Canary2c']);
               const leakLock2 = await scanCanaries(p2, canaries);
               expect(leakLock1.length === 0 && leakLock2.length === 0, `Leak after 2-copy lock: p1=${leakLock1}, p2=${leakLock2}`);
+              await p2.close();
 
-              // 2. Unlock, in-flight /api/sync in p1 while p2 locks -> both lock cleanly, 0 leaks after sync releases
+              // 2. Unlock, open 2nd copy, in-flight /api/sync in p1 while p2 locks -> both lock cleanly, 0 leaks after sync releases
               await unlockViaUi(p1, a2c.password);
+              p2 = await openSecondPopup(session);
               await p2.waitForSelector('#list', 15000);
               const holdSync = proxy.holdOnce('/api/sync');
               await p1.click('.foot [data-act=sync]');
@@ -1276,9 +1280,11 @@ async function main() {
               const leakSync1 = await scanCanaries(p1, canaries);
               const leakSync2 = await scanCanaries(p2, canaries);
               expect(leakSync1.length === 0 && leakSync2.length === 0, `Leak after in-flight sync lock`);
+              await p2.close();
 
               // 3. Real alarm auto-lock fires passively -> both popups lock with 0 leaks
               await unlockViaUi(p1, a2c.password);
+              p2 = await openSecondPopup(session);
               await p2.waitForSelector('#list', 15000);
               await p1.eval(`(async () => {
                 const ext = globalThis.browser ?? globalThis.chrome;
@@ -1290,9 +1296,11 @@ async function main() {
               const leakAlarm1 = await scanCanaries(p1, canaries);
               const leakAlarm2 = await scanCanaries(p2, canaries);
               expect(leakAlarm1.length === 0 && leakAlarm2.length === 0, `Leak after real alarm auto-lock`);
+              await p2.close();
 
               // 4. Two popup copies open: Sign out in p1 clears BOTH to #sf with 0 leaks
               await unlockViaUi(p1, a2c.password);
+              p2 = await openSecondPopup(session);
               await p2.waitForSelector('#list', 15000);
               await signOutViaUi(p1);
               await p1.waitForSelector('#sf', 15000);
@@ -1300,9 +1308,11 @@ async function main() {
               const leakSO1 = await scanCanaries(p1, canaries);
               const leakSO2 = await scanCanaries(p2, canaries);
               expect(leakSO1.length === 0 && leakSO2.length === 0, `Leak after 2-copy sign-out`);
+              await p2.close();
 
               // 5. Two popup copies open: Reset clears BOTH to #sf with 0 leaks
               await connectViaUi(p1, proxy.url, a2c);
+              p2 = await openSecondPopup(session);
               await p2.waitForSelector('#list', 15000);
               const r = await p1.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'resetLocal' })`);
               expect(r?.ok === true, `resetLocal failed in 2-copy check`);

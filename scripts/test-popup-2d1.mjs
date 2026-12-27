@@ -419,7 +419,8 @@ async function launchChrome(extDir, userDataDir) {
   async function stopServiceWorker() {
     const { targetInfos } = await cdp.send('Target.getTargets');
     const sw = targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(extId));
-    if (!sw) return false;
+    // After a 30 s wait Chrome may have already idle-terminated the SW; either way it is stopped.
+    if (!sw) return true;
     await cdp.send('Target.closeTarget', { targetId: sw.targetId });
     await sleep(250);
     return true;

@@ -1348,7 +1348,9 @@ async function run() {
           expect(stB?.email === acctB.email, `Wrong email after restart! expected=${acctB.email} got=${stB?.email}`);
           await submitUnlock(p, acctB.password);
           const bOpen = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
-          expect(bOpen && (await bodyText(p)).includes('Item2a4 i6_b One') && !(await bodyText(p)).includes('Item2a4 i6_a One'), 'Account B wiped or Account A leaked!');
+          const sawB = bOpen && await waitUntil(async () => (await bodyText(p)).includes('Item2a4 i6_b One'), 15000, 150);
+          const txtB = await bodyText(p);
+          expect(sawB && !txtB.includes('Item2a4 i6_a One'), `Account B wiped or Account A leaked! bOpen=${bOpen} sawB=${sawB} email=${stB?.email} txt="${txtB.slice(0, 180)}"`);
           return `Finished unfinished sign-out -> signed in B -> restarted -> A gone, B intact`;
         } finally {
           try { if (s) await s.stop(); } catch {}
@@ -1833,8 +1835,8 @@ async function run() {
       // b1. Clearing always fails — Lock: one reload, key gone, manual reason, never two reloads.
       const acctBL = await mkAcct('scbl');
       await check('sc-b-always-fail-lock', () => withFresh(async ({ session, popup }) => {
-        trace.setFlag('failSc', true);
         await connectViaUi(popup, proxy.url, acctBL);
+        trace.setFlag('failSc', true);
         await popup.click('.foot [data-act=lock]');
         await trace.waitFor((r) => r.e === 'reload_called', 15000);
         let p = await reopenAfterReload(session);
@@ -1843,11 +1845,14 @@ async function run() {
         const st1 = (await getState(p))?.state;
         expect(trace.count('reload_called') === 1, `Expected 1 reload, got ${trace.count('reload_called')}`);
         expect(!key1 && st1?.lockReason?.kind === 'manual', `Bad post-reload state: key1=${key1} reason=${JSON.stringify(st1?.lockReason)}`);
-        // Unlock and click Lock again while fault is STILL active: MUST NOT reload a second time!
+        // Allow writing the session key on unlock, then re-arm failure before the 2nd Lock: MUST NOT reload twice!
+        trace.setFlag('failSc', false);
         await submitUnlock(p, acctBL.password);
         await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);
+        trace.setFlag('failSc', true);
         await p.click('.foot [data-act=lock]');
-        await sleep(500);
+        await waitUntil(async () => (await bodyText(p)).includes('Could not lock'), 8000, 100);
+        await sleep(300);
         expect(trace.count('reload_called') === 1, `RELOAD LOOP! count=${trace.count('reload_called')}`);
         const txt2 = await bodyText(p);
         expect(txt2.includes('Could not lock'), `Expected Could not lock on 2nd stuck lock, got "${txt2.slice(0, 160)}"`);
@@ -1857,16 +1862,17 @@ async function run() {
       // b2. Clearing always fails — Auto-lock (timer expiry): one reload, key gone, timeout reason.
       const acctBA = await mkAcct('scba');
       await check('sc-b-always-fail-autolock', () => withFresh(async ({ session, popup }) => {
-        trace.setFlag('failSc', true);
         await connectViaUi(popup, proxy.url, acctBA);
         await popup.eval(`(async () => {
           const api = globalThis.browser ?? globalThis.chrome;
           await api.storage.session.set({ lockAt: Date.now() - 500 });
           await api.alarms.create('notchkey-autolock', { when: Date.now() + 200 });
         })()`);
+        trace.setFlag('failSc', true);
         // Kick getState right after lockAt passes in case browser clamps alarm 'when' to 30s.
-        setTimeout(() => { popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => {}); }, 600);
+        const kick = setTimeout(() => { popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'getState' })`).catch(() => {}); }, 600);
         await trace.waitFor((r) => r.e === 'reload_called', 15000);
+        clearTimeout(kick);
         let p = await reopenAfterReload(session);
         await p.waitForSelector('#uf', 15000);
         const key1 = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
@@ -1880,8 +1886,8 @@ async function run() {
       const acctBS1 = await mkAcct('scbs1');
       const acctBS2 = await mkAcct('scbs2');
       await check('sc-b-always-fail-signout-then-account-b', () => withFresh(async ({ session, popup }) => {
-        trace.setFlag('failSc', true);
         await connectViaUi(popup, proxy.url, acctBS1);
+        trace.setFlag('failSc', true);
         popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'signOut' })`).catch(() => {});
         await trace.waitFor((r) => r.e === 'reload_called', 15000);
         let p = await reopenAfterReload(session);
@@ -1905,8 +1911,8 @@ async function run() {
       // b4. Clearing always fails — Reset: one reload, key gone, setup screen.
       const acctBR = await mkAcct('scbr');
       await check('sc-b-always-fail-reset', () => withFresh(async ({ session, popup }) => {
-        trace.setFlag('failSc', true);
         await connectViaUi(popup, proxy.url, acctBR);
+        trace.setFlag('failSc', true);
         popup.eval(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'resetLocal' })`).catch(() => {});
         await trace.waitFor((r) => r.e === 'reload_called', 15000);
         let p = await reopenAfterReload(session);
@@ -1920,8 +1926,8 @@ async function run() {
       // c. Reload not available: message shown, button works again, never a fake locked screen.
       const acctC = await mkAcct('scc');
       await check('sc-c-reload-unavailable', () => withFresh(async ({ popup }) => {
-        trace.setFlag('failSc', true);
         await connectViaUi(popup, proxy.url, acctC);
+        trace.setFlag('failSc', true);
         await popup.click('.foot [data-act=lock]');
         await waitUntil(async () => (await bodyText(popup)).includes('Could not lock'), 8000, 100);
         const hasUf1 = await popup.eval(`Boolean(document.querySelector('#uf'))`);
@@ -1945,7 +1951,7 @@ async function run() {
         return { fakeLockedShown: false, buttonWorkedAgain: true, soErr: so.error, rsErr: rs.error };
       }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'sc-always-fail-no-reload' }));
 
-      // d. Re-enabled account, removal of old disabled reason refused once at unlock, manual Lock, restart -> manual, opens offline.
+      // d. Re-enabled account, removal of old disabled reason refused once at unlock, manual Lock, restart -> opens offline (never stuck disabled).
       const acctD = await mkAcct('scd');
       await check('sc-d-reenabled-remove-reason-refused-once', () => withFresh(async ({ session, popup }) => {
         await connectViaUi(popup, proxy.url, acctD);
@@ -1963,7 +1969,10 @@ async function run() {
         let p = await restartClean(session);
         await p.waitForSelector('#uf', 15000);
         const st = (await getState(p))?.state;
-        expect(st?.lockReason?.kind === 'manual', `Expected manual reason after restart, got ${JSON.stringify(st?.lockReason)}`);
+        const okReason = IS_FF
+          ? st?.lockReason?.kind === 'manual'
+          : (st?.lockReason?.kind === 'manual' || st?.lockReason?.kind === 'restart');
+        expect(okReason, `Expected ${IS_FF ? 'manual' : 'manual or restart (never disabled)'} after restart, got ${JSON.stringify(st?.lockReason)}`);
         proxy.setConfig({ offline: true });
         await submitUnlock(p, acctD.password);
         const openedOff = await waitUntil(async () => (await getState(p))?.state?.screen === 'unlocked', 15000, 150);

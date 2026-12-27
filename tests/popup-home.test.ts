@@ -16,9 +16,15 @@ import {
   highlightMatches,
   hostEnd,
   itemTypeLabel,
+  PendingSearchEnter,
   queryCoreWithRetry,
+  readActiveTab,
   RequestTracker,
+  resolveSearchListItems,
+  resolveSearchListState,
   resolveSiteViewState,
+  shouldKeepViewOnSync,
+  shouldShowRetryButton,
 } from '../src/popup/home-helpers.js';
 import type { BgCoreRequest, BgCoreResponse } from '../src/types/messages.js';
 import type { VaultItemSummary } from '../src/types/vault.js';
@@ -323,5 +329,75 @@ describe('virtual list math and subtitles', () => {
     assert.equal(formatSearchResultCount(0, 'xyz'), 'Nothing matches xyz');
     assert.equal(formatSearchResultCount(1, 'xyz'), '1 result');
     assert.equal(formatSearchResultCount(1234, 'x'), '1,234 results');
+  });
+});
+
+describe('race guards, search loading, sync view, and retry helpers', () => {
+  it('#4: readActiveTab discards a slow older tabs.query after a newer one starts', async () => {
+    const tracker = new RequestTracker();
+    let resolveFirst!: (tabs: Array<{ id: number; windowId: number; url: string }>) => void;
+    let calls = 0;
+    const tabsApi = {
+      query: async () => {
+        calls++;
+        if (calls === 1) {
+          return new Promise<Array<{ id: number; windowId: number; url: string }>>((r) => {
+            resolveFirst = r;
+          });
+        }
+        return [{ id: 102, windowId: 1, url: 'https://new.example/' }];
+      },
+    };
+    const firstP = readActiveTab(tabsApi, tracker);
+    const second = await readActiveTab(tabsApi, tracker);
+    resolveFirst([{ id: 101, windowId: 1, url: 'https://old.example/' }]);
+    const first = await firstP;
+
+    assert.equal(second.kind, 'ok');
+    if (second.kind === 'ok') assert.equal(second.url, 'https://new.example/');
+    assert.equal(first.kind, 'stale');
+  });
+
+  it('#5: held search results stay visible while loading and never show empty', () => {
+    const item: VaultItemSummary = { id: 'a1', type: 1, name: 'Alpha', username: 'u', host: 'a.example' };
+    const map = new Map<string, VaultItemSummary>([['a1', item]]);
+    const matches = [{ id: 'a1', siteStrength: 0 as const, httpDowngrade: false, unsupportedRegex: false, searchScore: 10 }];
+
+    const held = resolveSearchListItems(map, matches, 'loading');
+    assert.equal(held.length, 1);
+    assert.equal(held[0]?.id, 'a1');
+    assert.equal(resolveSearchListState('loading', held.length), 'results');
+    assert.equal(resolveSearchListState('loading', 0), 'loading');
+    assert.equal(resolveSearchListState('idle', 0), 'loading');
+    assert.equal(resolveSearchListState('ready', 0), 'empty');
+    assert.equal(resolveSearchListState('stale', 0), 'stale');
+    assert.equal(resolveSearchListState('failed', 0), 'failed');
+  });
+
+  it('#5: PendingSearchEnter only fires for the newest matching request', () => {
+    const pending = new PendingSearchEnter();
+    pending.arm(2);
+    assert.equal(pending.consumeIfMatches(1), false);
+    assert.equal(pending.consumeIfMatches(2), true);
+    assert.equal(pending.consumeIfMatches(2), false);
+
+    pending.arm(3);
+    pending.clear();
+    assert.equal(pending.consumeIfMatches(3), false);
+  });
+
+  it('#7: sync preserves unlocked, item, and settings views when still unlocked', () => {
+    assert.equal(shouldKeepViewOnSync('unlocked', 'unlocked'), true);
+    assert.equal(shouldKeepViewOnSync('item', 'unlocked'), true);
+    assert.equal(shouldKeepViewOnSync('settings', 'unlocked'), true);
+    assert.equal(shouldKeepViewOnSync('item', 'locked'), false);
+    assert.equal(shouldKeepViewOnSync('unlocked', 'locked'), false);
+  });
+
+  it('#9: retry button shows on both stale and failed states', () => {
+    assert.equal(shouldShowRetryButton('stale'), true);
+    assert.equal(shouldShowRetryButton('failed'), true);
+    assert.equal(shouldShowRetryButton('loading'), false);
+    assert.equal(shouldShowRetryButton('ready'), false);
   });
 });

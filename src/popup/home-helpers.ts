@@ -187,6 +187,107 @@ export async function queryCoreWithRetry(
 
 export type SiteCoreStatus = 'idle' | 'loading' | 'ready' | 'stale' | 'failed';
 
+export type TabReadResult =
+  | { kind: 'ok'; tabId: number | null; windowId: number | null; url: string | null }
+  | { kind: 'stale' }
+  | { kind: 'error' };
+
+/**
+ * Reads the active tab with monotonic request numbering so a slow older
+ * `tabs.query` response can never overwrite a newer tab address.
+ */
+export async function readActiveTab(
+  tabsApi: { query(info: { active?: boolean; currentWindow?: boolean }): Promise<Array<{ id?: number; windowId?: number; url?: string }>> },
+  tracker: RequestTracker,
+): Promise<TabReadResult> {
+  const reqId = tracker.next();
+  try {
+    const tabs = await tabsApi.query({ active: true, currentWindow: true });
+    if (!tracker.isLatest(reqId)) return { kind: 'stale' };
+    const active = tabs[0];
+    return {
+      kind: 'ok',
+      tabId: typeof active?.id === 'number' ? active.id : null,
+      windowId: typeof active?.windowId === 'number' ? active.windowId : null,
+      url: typeof active?.url === 'string' ? active.url : null,
+    };
+  } catch {
+    if (!tracker.isLatest(reqId)) return { kind: 'stale' };
+    return { kind: 'error' };
+  }
+}
+
+export type SearchListView = 'loading' | 'stale' | 'failed' | 'empty' | 'results';
+
+/**
+ * Maps search core status + visible count to a list state.
+ * Never reports 'empty' while loading, stale, or failed.
+ */
+export function resolveSearchListState(
+  status: SiteCoreStatus,
+  visibleCount: number,
+): SearchListView {
+  if (status === 'stale') return 'stale';
+  if (status === 'failed') return 'failed';
+  if (status === 'idle' || status === 'loading') {
+    return visibleCount > 0 ? 'results' : 'loading';
+  }
+  return visibleCount > 0 ? 'results' : 'empty';
+}
+
+/**
+ * Keeps held search results visible while a newer search is loading so
+ * returning from an item or settings never flashes a false "Nothing matches".
+ */
+export function resolveSearchListItems(
+  itemsById: Map<string, VaultItemSummary>,
+  matches: CoreMatchResultItem[],
+  status: SiteCoreStatus,
+): VaultItemSummary[] {
+  if (status === 'stale' || status === 'failed') return [];
+  const out: VaultItemSummary[] = [];
+  for (const m of matches) {
+    const item = itemsById.get(m.id);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Tracks Enter pressed while a search query is in flight so it opens
+ * the first result of that exact newest search and never an older one.
+ */
+export class PendingSearchEnter {
+  private targetReqId = 0;
+
+  arm(reqId: number): void {
+    this.targetReqId = reqId > 0 ? reqId : 0;
+  }
+
+  consumeIfMatches(reqId: number): boolean {
+    if (this.targetReqId > 0 && this.targetReqId === reqId) {
+      this.targetReqId = 0;
+      return true;
+    }
+    return false;
+  }
+
+  clear(): void {
+    this.targetReqId = 0;
+  }
+}
+
+export function shouldKeepViewOnSync(view: string, nextScreen: string): boolean {
+  return (
+    nextScreen === 'unlocked' &&
+    (view === 'unlocked' || view === 'item' || view === 'settings')
+  );
+}
+
+export function shouldShowRetryButton(status: SiteCoreStatus): boolean {
+  return status === 'stale' || status === 'failed';
+}
+
 export type SiteViewState =
   | { kind: 'not_site' }
   | { kind: 'loading'; host: string }

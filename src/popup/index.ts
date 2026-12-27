@@ -27,9 +27,15 @@ import {
   highlightMatches,
   hostEnd,
   itemTypeLabel,
+  PendingSearchEnter,
   queryCoreWithRetry,
+  readActiveTab,
   RequestTracker,
+  resolveSearchListItems,
+  resolveSearchListState,
   resolveSiteViewState,
+  shouldKeepViewOnSync,
+  shouldShowRetryButton,
   type HomeTab,
   type SiteCoreStatus,
   type VirtualEntry,
@@ -102,6 +108,7 @@ const ui = {
   searchCoreStatus: 'idle' as SiteCoreStatus,
   searchMatches: [] as CoreMatchResultItem[],
   searchTotal: 0,
+  activeSearchReqId: 0,
   itemsById: new Map<string, VaultItemSummary>(),
   virtualEntries: [] as VirtualEntry[],
   virtualTotalHeight: 0,
@@ -111,8 +118,10 @@ const ui = {
   homeMounted: false,
 };
 
+const tabTracker = new RequestTracker();
 const siteTracker = new RequestTracker();
 const searchTracker = new RequestTracker();
+const pendingSearchEnter = new PendingSearchEnter();
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 let scrollRaf = 0;
 
@@ -123,8 +132,11 @@ let visit = 0;
 let signInId = '';
 
 function clearHomeMemory(): void {
+  tabTracker.invalidate();
   siteTracker.invalidate();
   searchTracker.invalidate();
+  pendingSearchEnter.clear();
+  ui.activeSearchReqId = 0;
   ui.query = '';
   ui.isComposing = false;
   ui.cur = -1;
@@ -140,6 +152,7 @@ function clearHomeMemory(): void {
   ui.searchCoreStatus = 'idle';
   ui.searchMatches = [];
   ui.searchTotal = 0;
+  ui.itemsById.clear();
   ui.virtualEntries = [];
   ui.virtualTotalHeight = 0;
   ui.virtualShowLetters = false;
@@ -538,13 +551,7 @@ function getVisibleListItems(): VaultItemSummary[] {
   const st = ui.state;
   if (!st || st.items.length === 0) return [];
   if (isSearching()) {
-    if (ui.searchCoreStatus !== 'ready') return [];
-    const out: VaultItemSummary[] = [];
-    for (const m of ui.searchMatches) {
-      const item = ui.itemsById.get(m.id);
-      if (item) out.push(item);
-    }
-    return out;
+    return resolveSearchListItems(ui.itemsById, ui.searchMatches, ui.searchCoreStatus);
   }
   const groups = groupItemsByTab(st.items);
   if (ui.tab === 'other' && groups.other.length === 0) {
@@ -563,7 +570,7 @@ function mountHomeShell(): void {
     <div class="top">
       <label class="search">
         ${icon('search')}
-        <input id="q" type="text" placeholder="${esc(searchPlaceholder(ui.state?.items.length ?? 0))}" aria-label="Search the vault" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-controls="list" aria-expanded="true">
+        <input id="q" type="text" placeholder="${esc(searchPlaceholder(ui.state?.items.length ?? 0))}" aria-label="Search the vault" aria-describedby="sr-status" autocomplete="off" spellcheck="false">
         <button type="button" class="ib" id="q-clear" data-act="clear" aria-label="Clear search" title="Clear search" hidden>${icon('x')}</button>
       </label>
     </div>
@@ -693,7 +700,10 @@ function updateHomePlate(): void {
   if (siteState.kind === 'failed') {
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
-    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><div class="site-err" role="status"><span>Search and site matching aren’t working right now.</span></div></div>`;
+    const retryBtn = shouldShowRetryButton('failed')
+      ? '<button type="button" class="btn tint" data-act="retryCore">Try again</button>'
+      : '';
+    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><div class="site-err" role="status"><span>Search and site matching aren’t working right now.</span>${retryBtn}</div></div>`;
     edgeSlot.innerHTML = plateEdge(siteState.host, 400, { blank: true });
     return;
   }
@@ -727,8 +737,19 @@ function updateHomePlate(): void {
     })
     .join('');
 
+  const prevSiteFocus = (() => {
+    const active = document.activeElement as HTMLElement | null;
+    return siteSlot.contains(active) && active?.dataset?.act === 'open'
+      ? active.dataset.x ?? null
+      : null;
+  })();
   siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${warnHtml}`;
   edgeSlot.innerHTML = plateEdge(siteState.host, 400);
+  if (prevSiteFocus) {
+    siteSlot
+      .querySelector<HTMLElement>(`[data-x="${CSS.escape(prevSiteFocus)}"]`)
+      ?.focus({ preventScroll: true });
+  }
 }
 
 function updateHomeNotes(): void {
@@ -815,7 +836,7 @@ function renderListRow(item: VaultItemSummary, navIndex: number, query: string):
     : query
       ? highlightMatches(subtitle, query)
       : esc(subtitle);
-  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}">${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block${item.error ? ';color:var(--bad)' : ''}">${subHtml}</span></span></button></div>`;
+  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block${item.error ? ';color:var(--bad)' : ''}">${subHtml}</span></span></button></div>`;
 }
 
 function renderVirtualSlice(force: boolean): void {
@@ -849,6 +870,12 @@ function renderVirtualSlice(force: boolean): void {
   if (!force && sliceKey === ui.renderedSliceKey) return;
   ui.renderedSliceKey = sliceKey;
 
+  const activeEl = document.activeElement as HTMLElement | null;
+  const focusedItemId =
+    sliceEl.contains(activeEl) && activeEl?.dataset?.act === 'open'
+      ? activeEl.dataset.x ?? null
+      : null;
+
   const firstY = entries[start]!.y;
   let html = '';
   for (let i = start; i < end; i++) {
@@ -861,6 +888,16 @@ function renderVirtualSlice(force: boolean): void {
   }
   sliceEl.style.transform = `translateY(${firstY}px)`;
   sliceEl.innerHTML = html;
+
+  if (focusedItemId) {
+    const btn = sliceEl.querySelector<HTMLElement>(
+      `[data-item-id="${CSS.escape(focusedItemId)}"] .open`,
+    );
+    if (btn) {
+      btn.setAttribute('tabindex', '0');
+      btn.focus({ preventScroll: true });
+    }
+  }
 }
 
 function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }): void {
@@ -894,16 +931,18 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
   }
 
   if (searching) {
-    if (ui.searchCoreStatus === 'loading' || ui.searchCoreStatus === 'idle') {
-      if (ui.searchMatches.length === 0) {
-        ui.virtualEntries = [];
-        ui.virtualTotalHeight = 0;
-        ui.virtualShowLetters = false;
-        if (pinEl) pinEl.hidden = true;
-        listEl.innerHTML = `<div class="empty" role="status"><p>Searching…</p></div>`;
-        return;
-      }
-    } else if (ui.searchCoreStatus === 'stale') {
+    const listView = resolveSearchListState(
+      ui.searchCoreStatus,
+      getVisibleListItems().length,
+    );
+    if (listView === 'loading') {
+      ui.virtualEntries = [];
+      ui.virtualTotalHeight = 0;
+      ui.virtualShowLetters = false;
+      if (pinEl) pinEl.hidden = true;
+      listEl.innerHTML = `<div class="empty" role="status"><p>Searching…</p></div>`;
+      return;
+    } else if (listView === 'stale') {
       ui.virtualEntries = [];
       ui.virtualTotalHeight = 0;
       ui.virtualShowLetters = false;
@@ -915,15 +954,15 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
       </div>`;
       updateSrStatus('Vault updated while searching. Try again.');
       return;
-    } else if (ui.searchCoreStatus === 'failed') {
+    } else if (listView === 'failed') {
       ui.virtualEntries = [];
       ui.virtualTotalHeight = 0;
       ui.virtualShowLetters = false;
       if (pinEl) pinEl.hidden = true;
       listEl.innerHTML = `<div class="empty" role="status">
         <h2>Search isn’t working right now</h2>
-        <p>Search and site matching aren’t working right now. Clear the search box to browse your vault.</p>
-        <div class="btns"><button type="button" class="btn quiet" data-act="clear">Clear search</button></div>
+        <p>Search and site matching aren’t working right now. Try again, or clear the search box to browse your vault.</p>
+        <div class="btns"><button type="button" class="btn quiet" data-act="retryCore">${icon('refresh', 16)}Try again</button><button type="button" class="btn bare" data-act="clear">Clear search</button></div>
       </div>`;
       updateSrStatus('Search is not working right now.');
       return;
@@ -987,15 +1026,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
 }
 
 function updateActiveDescendant(): void {
-  const qEl = document.getElementById('q') as HTMLInputElement | null;
-  if (!qEl) return;
-  if (ui.cur < 0) {
-    qEl.removeAttribute('aria-activedescendant');
-    return;
-  }
-  const siteCount = isSearching() ? 0 : getVisibleSiteMatches().length;
-  const activeId = ui.cur < siteCount ? `site-opt-${ui.cur}` : `list-opt-${ui.cur}`;
-  qEl.setAttribute('aria-activedescendant', activeId);
+  // Plain search input (no combobox/listbox roles), so no aria-activedescendant is attached.
 }
 
 function refreshSelectionVisuals(scrollToActive: boolean): void {
@@ -1349,6 +1380,7 @@ async function querySiteMatches(): Promise<void> {
 async function refreshCurrentTab(): Promise<void> {
   const tabsApi = ext.tabs;
   if (!tabsApi) {
+    tabTracker.invalidate();
     ui.activeTabId = null;
     ui.activeWindowId = null;
     ui.currentPageUrl = null;
@@ -1359,24 +1391,24 @@ async function refreshCurrentTab(): Promise<void> {
   }
 
   const prevUrl = ui.currentPageUrl;
-  try {
-    const tabs = await tabsApi.query({ active: true, currentWindow: true });
-    const active = tabs[0];
-    const nextUrl = typeof active?.url === 'string' ? active.url : null;
-    ui.activeTabId = typeof active?.id === 'number' ? active.id : null;
-    ui.activeWindowId = typeof active?.windowId === 'number' ? active.windowId : null;
-    ui.currentPageUrl = nextUrl;
-    if (nextUrl !== prevUrl || ui.siteCoreStatus === 'idle' || ui.siteCoreStatus === 'loading') {
-      ui.siteMatches = [];
-      void querySiteMatches();
-    }
-  } catch {
+  const result = await readActiveTab(tabsApi, tabTracker);
+  if (result.kind === 'stale') return;
+  if (result.kind === 'error') {
     ui.activeTabId = null;
     ui.activeWindowId = null;
     ui.currentPageUrl = null;
     ui.siteMatches = [];
     ui.siteCoreStatus = 'ready';
     if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) updateHomePlate();
+    return;
+  }
+
+  ui.activeTabId = result.tabId;
+  ui.activeWindowId = result.windowId;
+  ui.currentPageUrl = result.url;
+  if (result.url !== prevUrl || ui.siteCoreStatus === 'idle' || ui.siteCoreStatus === 'loading') {
+    ui.siteMatches = [];
+    void querySiteMatches();
   }
 }
 
@@ -1389,6 +1421,8 @@ function handleSearchInput(raw: string): void {
 
   if (!nowSearching) {
     searchTracker.invalidate();
+    pendingSearchEnter.clear();
+    ui.activeSearchReqId = 0;
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'idle';
@@ -1403,6 +1437,7 @@ function handleSearchInput(raw: string): void {
     return;
   }
 
+  pendingSearchEnter.clear();
   if (!wasSearching) {
     const listEl = document.getElementById('list');
     if (listEl) ui.homeScrollTop = listEl.scrollTop;
@@ -1417,6 +1452,7 @@ async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): P
   if (!st || st.screen !== 'unlocked' || !trimmed) return;
 
   const reqId = searchTracker.next();
+  ui.activeSearchReqId = reqId;
   ui.searchCoreStatus = 'loading';
   if (transitionedToSearch) {
     updateHomePlate();
@@ -1437,11 +1473,13 @@ async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): P
   }
 
   if (result.status === 'stale') {
+    pendingSearchEnter.clear();
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'stale';
     ui.cur = -1;
   } else if (result.status === 'failed') {
+    pendingSearchEnter.clear();
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'failed';
@@ -1450,7 +1488,12 @@ async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): P
     ui.searchMatches = result.matches;
     ui.searchTotal = result.totalMatched;
     ui.searchCoreStatus = 'ready';
-    ui.cur = getVisibleListItems().length > 0 ? 0 : -1;
+    const visible = getVisibleListItems();
+    ui.cur = visible.length > 0 ? 0 : -1;
+    if (pendingSearchEnter.consumeIfMatches(reqId) && ui.view === 'unlocked' && visible[0]) {
+      openItem(visible[0].id, 'row');
+      return;
+    }
   }
 
   if (ui.view === 'unlocked' && ui.homeMounted) {
@@ -1469,6 +1512,7 @@ function clearSearch(): void {
 
 function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   if (!ui.itemsById.has(itemId)) return;
+  pendingSearchEnter.clear();
   if (ui.view === 'unlocked' && !isSearching()) {
     const listEl = document.getElementById('list');
     if (listEl) ui.homeScrollTop = listEl.scrollTop;
@@ -1914,9 +1958,9 @@ app.addEventListener('click', (e) => {
     void send({ type: 'sync' }).then((res) => {
       if (started !== visit) return;
       if (res.ok) {
-        const keepHome = ui.view === 'unlocked' && res.state.screen === 'unlocked';
-        applySnapshot(res.state, ui.view === 'settings' || keepHome);
-        if (keepHome) {
+        const keepView = shouldKeepViewOnSync(ui.view, res.state.screen);
+        applySnapshot(res.state, keepView);
+        if (ui.view === 'unlocked' && res.state.screen === 'unlocked') {
           // Keep query, focus, tab, and scroll intact while refreshing data.
           updateSearchInputChrome();
           updateHomeNotes();
@@ -1929,6 +1973,9 @@ app.addEventListener('click', (e) => {
             updateHomeList();
           }
           if (!res.state.serverNote) flashStatus('Up to date');
+        } else if (ui.view === 'item' && res.state.screen === 'unlocked') {
+          if (!res.state.serverNote) flashStatus('Up to date', '[data-act=sync]');
+          else render('[data-act=sync]');
         } else if (!res.state.serverNote) {
           flashStatus('Up to date', '[data-act=sync]');
         } else {
@@ -1943,6 +1990,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'settings') {
+    pendingSearchEnter.clear();
     ui.saveError = '';
     if (ui.view === 'unlocked' && !isSearching()) {
       const listEl = document.getElementById('list');
@@ -2196,6 +2244,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   const onNavArea = onSearch || onSiteRow || onListRow || active === app;
 
   if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && onNavArea && !ui.isComposing) {
+    pendingSearchEnter.clear();
     const total = activeNavCount();
     if (total === 0) return;
     e.preventDefault();
@@ -2209,6 +2258,12 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
 
   if (onSearch && e.key === 'Enter' && !ui.isComposing) {
     const searching = isSearching();
+    if (searching && (ui.searchCoreStatus === 'loading' || ui.searchCoreStatus === 'idle')) {
+      // Never open an older search's result; wait for the newest search response.
+      e.preventDefault();
+      if (ui.activeSearchReqId > 0) pendingSearchEnter.arm(ui.activeSearchReqId);
+      return;
+    }
     const siteMatches = searching ? [] : getVisibleSiteMatches();
     const listItems = getVisibleListItems();
     if (ui.cur >= 0) {
@@ -2292,6 +2347,7 @@ function handleTabActivated(activeInfo: { tabId: number; windowId: number }): vo
   if (ui.activeWindowId !== null && activeInfo.windowId !== ui.activeWindowId) return;
   if (ui.activeTabId !== null && activeInfo.tabId === ui.activeTabId) return;
   // Never keep the previous tab's logins on screen.
+  tabTracker.invalidate();
   siteTracker.invalidate();
   ui.siteMatches = [];
   ui.currentPageUrl = null;
@@ -2313,6 +2369,7 @@ function handleTabUpdated(
 
   if (changeInfo.url !== undefined) {
     if (changeInfo.url === ui.currentPageUrl) return;
+    tabTracker.invalidate();
     siteTracker.invalidate();
     ui.siteMatches = [];
     ui.currentPageUrl = changeInfo.url;
@@ -2322,6 +2379,7 @@ function handleTabUpdated(
 
   if (changeInfo.status === 'loading') {
     // Cross-origin navigation may drop activeTab URL visibility; clear old logins at once.
+    tabTracker.invalidate();
     siteTracker.invalidate();
     ui.siteMatches = [];
     ui.currentPageUrl = null;
@@ -2338,6 +2396,7 @@ function handleTabUpdated(
 function handleTabRemoved(tabId: number): void {
   if (ui.state?.screen !== 'unlocked') return;
   if (ui.activeTabId === null || tabId !== ui.activeTabId) return;
+  tabTracker.invalidate();
   siteTracker.invalidate();
   ui.siteMatches = [];
   ui.currentPageUrl = null;

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
@@ -16,34 +17,39 @@ if (SCREENSHOT_DIR) fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 const browserIdx = args.indexOf('--browser');
 const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
 
-// Bundle our crypto helpers for the local mock Vaultwarden server
-const helperOut = path.join(ROOT, 'out', 'test-crypto-helper.mjs');
-fs.mkdirSync(path.dirname(helperOut), { recursive: true });
-await esbuild.build({
-  stdin: {
-    contents: `
-      export * from './src/crypto/bytes.ts';
-      export * from './src/crypto/kdf.ts';
-      export * from './src/crypto/enc-v1.ts';
-      export * from './src/crypto/cose.ts';
-    `,
-    resolveDir: ROOT,
-    loader: 'ts',
-  },
-  bundle: true,
-  format: 'esm',
-  platform: 'node',
-  target: 'node20',
-  packages: 'external',
-  outfile: helperOut,
-});
-const cryptoHelper = await import(helperOut);
+const IS_MAIN = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+let cryptoHelper = null;
+
+async function loadCryptoHelper() {
+  // Bundle our crypto helpers for the local mock Vaultwarden server
+  const helperOut = path.join(ROOT, 'out', 'test-crypto-helper.mjs');
+  fs.mkdirSync(path.dirname(helperOut), { recursive: true });
+  await esbuild.build({
+    stdin: {
+      contents: `
+        export * from './src/crypto/bytes.ts';
+        export * from './src/crypto/kdf.ts';
+        export * from './src/crypto/enc-v1.ts';
+        export * from './src/crypto/cose.ts';
+      `,
+      resolveDir: ROOT,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    packages: 'external',
+    outfile: helperOut,
+  });
+  cryptoHelper = await import(helperOut);
+}
 
 function assert(cond, msg) {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 }
 
-function sleep(ms) {
+export function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
@@ -55,11 +61,11 @@ function findBrowser(candidates, envVar) {
   return null;
 }
 
-const CHROME_BIN = findBrowser(
+export const CHROME_BIN = findBrowser(
   ['/usr/bin/chromium', '/usr/bin/google-chrome', '/usr/bin/chromium-browser'],
   'CHROME_BIN',
 );
-const FIREFOX_BIN = findBrowser(['/usr/bin/firefox', '/usr/bin/firefox-esr'], 'FIREFOX_BIN');
+export const FIREFOX_BIN = findBrowser(['/usr/bin/firefox', '/usr/bin/firefox-esr'], 'FIREFOX_BIN');
 
 // 1. Verify shipped manifests strictly use optional host permissions
 function checkShippedManifests() {
@@ -582,7 +588,7 @@ async function startMockServer() {
 }
 
 // --- Chromium CDP harness ---
-class CDP {
+export class CDP {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
     this.id = 0;
@@ -639,7 +645,14 @@ class CDP {
   }
 }
 
-async function launchChrome(extDir, userDataDir) {
+async function launchChrome(extDir, userDataDir, opts = {}) {
+  if (opts.devMode) {
+    fs.mkdirSync(path.join(userDataDir, 'Default'), { recursive: true });
+    fs.writeFileSync(
+      path.join(userDataDir, 'Default', 'Preferences'),
+      JSON.stringify({ extensions: { ui: { developer_mode: true } } }),
+    );
+  }
   const proc = spawn(
     CHROME_BIN,
     [
@@ -812,7 +825,7 @@ async function launchChrome(extDir, userDataDir) {
 }
 
 // --- Firefox WebDriver BiDi harness ---
-class BiDi {
+export class BiDi {
   constructor(wsUrl) {
     this.ws = new WebSocket(wsUrl);
     this.id = 0;
@@ -913,10 +926,15 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
   }
 
   async function openPopup() {
+    if (popupContext) {
+      try {
+        await bidi.send('browsingContext.reload', { context: popupContext, wait: 'complete' });
+      } catch {
+        popupContext = null;
+      }
+    }
     if (!popupContext) {
       popupContext = await findPopupContext();
-    } else {
-      await bidi.send('browsingContext.reload', { context: popupContext, wait: 'complete' });
     }
     return pageIn(popupContext);
   }
@@ -1026,7 +1044,7 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
   return { openPopup, openTab, permissionWarnings, stopServiceWorker, stop };
 }
 
-function unwrapBiDiValue(v) {
+export function unwrapBiDiValue(v) {
   if (!v) return undefined;
   if (v.type === 'undefined') return undefined;
   if (v.type === 'null') return null;
@@ -2711,6 +2729,192 @@ async function runRecoveryScreenSuite(browserName, launchFn, extCopy) {
   }
 }
 
+async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock) {
+  const MSG = 'Could not lock the open session. Close the browser to clear it.';
+  const profile1 = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-sc1-${browserName}-`));
+  const inst = await launchFn(extCopy, profile1);
+  try {
+    const popup = await inst.openPopup();
+    const click = (act) => popup.evalJs(`document.querySelector('[data-act="${act}"]')?.click()`);
+    const shot = async (name) => {
+      if (browserName !== 'chrome') return;
+      for (const theme of ['light', 'dark']) {
+        await popup.evalJs(`document.documentElement.dataset.theme = '${theme}'`);
+        await sleep(60);
+        await popup.screenshot(`${name}-${theme}`);
+      }
+      await popup.evalJs(`document.documentElement.dataset.theme = 'light'`);
+    };
+    const injectFailOnce = (type) =>
+      popup.evalJs(`(() => {
+        const api = globalThis.browser || globalThis.chrome;
+        if (!window.__origSend) window.__origSend = api.runtime.sendMessage.bind(api.runtime);
+        let armed = true;
+        api.runtime.sendMessage = (msg, ...rest) => {
+          if (armed && msg && msg.type === ${JSON.stringify(type)}) {
+            armed = false;
+            return Promise.resolve({ ok: false, error: ${JSON.stringify(MSG)} });
+          }
+          return window.__origSend(msg, ...rest);
+        };
+      })()`);
+
+    await waitForSelector(popup.evalJs, '#sf');
+    await popup.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'v1argon@example.test';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#list');
+
+    // 1. Failed lock shows alert on unlocked screen, keeps lock clickable, and clears on retry.
+    await injectFailOnce('lock');
+    await click('lock');
+    await waitForSelector(popup.evalJs, '.note[role="alert"]');
+    const lockErr = await popup.evalJs(`document.querySelector('.note[role="alert"]')?.innerText || ''`);
+    assert(lockErr.includes(MSG), `${browserName}: missing lock failure message: ${lockErr}`);
+    assert(
+      await popup.evalJs(`Boolean(document.querySelector('#list'))`),
+      `${browserName}: must stay on unlocked screen after failed lock`,
+    );
+    await shot('27-lock-failed');
+    await click('lock');
+    await waitForSelector(popup.evalJs, '#uf');
+    assert(
+      !(await popup.evalJs(`document.body.innerText`)).includes(MSG),
+      `${browserName}: lock error must clear after successful retry`,
+    );
+
+    // 2. Failed signOut from Settings shows alert, keeps Sign out clickable, and clears on retry.
+    await popup.evalJs(`
+      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('uf').requestSubmit();
+    `);
+    await waitForSelector(popup.evalJs, '#list');
+    await click('settings');
+    await waitForSelector(popup.evalJs, '[data-act="signOut"]');
+    await injectFailOnce('signOut');
+    await click('signOut');
+    await waitForSelector(popup.evalJs, '.note[role="alert"]');
+    const soErr = await popup.evalJs(`document.querySelector('.note[role="alert"]')?.innerText || ''`);
+    assert(soErr.includes(MSG), `${browserName}: missing signOut failure message: ${soErr}`);
+    await click('signOut');
+    await waitForSelector(popup.evalJs, '#sf');
+    assert(
+      !(await popup.evalJs(`document.body.innerText`)).includes(MSG),
+      `${browserName}: signOut error must clear after successful retry`,
+    );
+    console.log(`  [ok] ${browserName}: failed lock & signOut show alert and clear on second click`);
+  } finally {
+    await inst.stop().catch(() => {});
+    fs.rmSync(profile1, { recursive: true, force: true });
+  }
+
+  // 3. Failed resetLocal on unreadable screen shows alert with exact message.
+  const brokenCopy = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-resetfail-${browserName}-`));
+  fs.cpSync(extCopy, brokenCopy, { recursive: true });
+  const popupJsPath = path.join(brokenCopy, 'popup.js');
+  const patch = `(() => {
+    const a = globalThis.browser ?? globalThis.chrome;
+    const o = a.runtime.sendMessage.bind(a.runtime);
+    let getN = 4;
+    let failReset = true;
+    a.runtime.sendMessage = (m) => {
+      if (m?.type === 'getState' && getN-- > 0) return Promise.resolve(undefined);
+      if (m?.type === 'resetLocal' && failReset) {
+        failReset = false;
+        return Promise.resolve({ ok: false, error: ${JSON.stringify(MSG)} });
+      }
+      return o(m);
+    };
+  })();\n`;
+  fs.writeFileSync(popupJsPath, patch + fs.readFileSync(popupJsPath, 'utf8'));
+  const profile2 = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-sc2-${browserName}-`));
+  const inst2 = await launchFn(brokenCopy, profile2);
+  try {
+    const p2 = await inst2.openPopup();
+    await waitForSelector(p2.evalJs, '[data-act="retryInit"]');
+    await p2.evalJs(`document.querySelector('[data-act="retryInit"]').click()`);
+    await waitForSelector(p2.evalJs, '[data-act="armReset"]');
+    await p2.evalJs(`document.querySelector('[data-act="armReset"]').click()`);
+    await waitForSelector(p2.evalJs, '[data-act="confirmReset"]');
+    await p2.evalJs(`document.querySelector('[data-act="confirmReset"]').click()`);
+    await waitForSelector(p2.evalJs, '.fine[role="alert"]');
+    const rErr = await p2.evalJs(`document.querySelector('.fine[role="alert"]')?.innerText || ''`);
+    assert(rErr.includes(MSG), `${browserName}: missing reset failure message: ${rErr}`);
+    console.log(`  [ok] ${browserName}: failed resetLocal shows exact alert`);
+  } finally {
+    await inst2.stop().catch(() => {});
+    fs.rmSync(brokenCopy, { recursive: true, force: true });
+    fs.rmSync(profile2, { recursive: true, force: true });
+  }
+
+  // 4. Real runtime.reload() clears a stuck session key in both Chrome (dev mode on) and Firefox.
+  const reloadCopy = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-reload-${browserName}-`));
+  fs.cpSync(extCopy, reloadCopy, { recursive: true });
+  const bgPath = path.join(reloadCopy, 'background.js');
+  const bgShim = `(() => {
+    const a = globalThis.browser ?? globalThis.chrome;
+    const origClear = a.storage.session.clear.bind(a.storage.session);
+    const origRemove = a.storage.session.remove.bind(a.storage.session);
+    const origSet = a.storage.session.set.bind(a.storage.session);
+    const shouldFail = async () => Boolean((await a.storage.local.get('__testFailClear')).__testFailClear);
+    a.storage.session.clear = async () => { if (await shouldFail()) throw new Error('clear stuck'); return origClear(); };
+    a.storage.session.remove = async (k) => { if (await shouldFail()) throw new Error('remove stuck'); return origRemove(k); };
+    a.storage.session.set = async (v) => {
+      if (v && ('userKeyB64' in v || 'userKeyVersion' in v || 'accessToken' in v) && (await shouldFail())) {
+        throw new Error('set stuck');
+      }
+      return origSet(v);
+    };
+  })();\n`;
+  fs.writeFileSync(bgPath, bgShim + fs.readFileSync(bgPath, 'utf8'));
+  const profile3 = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-sc3-${browserName}-`));
+  const inst3 =
+    browserName === 'chrome'
+      ? await launchFn(reloadCopy, profile3, { devMode: true })
+      : await launchFn(reloadCopy, profile3);
+  try {
+    const p3 = await inst3.openPopup();
+    await waitForSelector(p3.evalJs, '#sf');
+    await p3.evalJs(`
+      document.getElementById('srv').value = ${JSON.stringify(mock.url)};
+      document.getElementById('em').value = 'v1argon@example.test';
+      document.getElementById('mp').value = 'Argon-V1-Password!';
+      document.getElementById('sf').requestSubmit();
+    `);
+    await waitForSelector(p3.evalJs, '#list');
+    await p3.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.set({ __testFailClear: true })`);
+    await p3.evalJs(`document.querySelector('[data-act="lock"]')?.click()`).catch(() => {});
+    await sleep(1800);
+    let pAfter = null;
+    for (let i = 0; i < 15 && !pAfter; i++) {
+      try {
+        pAfter = await inst3.openPopup();
+      } catch {
+        await sleep(300);
+      }
+    }
+    assert(pAfter, `${browserName}: could not reopen popup after runtime.reload()`);
+    await waitForSelector(pAfter.evalJs, '#uf');
+    const bodyText = await pAfter.evalJs(`document.body.innerText`);
+    assert(
+      bodyText.includes('You locked the vault at'),
+      `${browserName}: expected manual lock reason after reload, got: ${bodyText}`,
+    );
+    const sessionAfter = await pAfter.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.session.get(['userKeyB64', 'userKeyVersion'])`);
+    assert(!sessionAfter?.userKeyB64 && !sessionAfter?.userKeyVersion, `${browserName}: session key must be gone after runtime.reload()`);
+    const markAfter = await pAfter.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('reloadAttempted')`);
+    assert(markAfter?.reloadAttempted === true, `${browserName}: reloadAttempted mark must survive reload`);
+    console.log(`  [ok] ${browserName}: stuck session clear triggers runtime.reload(), clears key, keeps manual reason`);
+  } finally {
+    await inst3.stop().catch(() => {});
+    fs.rmSync(reloadCopy, { recursive: true, force: true });
+    fs.rmSync(profile3, { recursive: true, force: true });
+  }
+}
+
 // Every suite runs, so one run shows all failures
 async function runSuites(...suites) {
   const errors = [];
@@ -2719,6 +2923,8 @@ async function runSuites(...suites) {
 }
 
 // Main
+if (IS_MAIN) {
+await loadCryptoHelper();
 checkShippedManifests();
 const mock = await startMockServer();
 const chromeExtCopy = makeHeadlessExtCopy(DIST_CHROME, 'chrome');
@@ -2734,6 +2940,7 @@ try {
       () => runLargeVaultSuite(...run),
       () => runFullDiskSuite(...run),
       () => runRecoveryScreenSuite('chrome', launchChrome, chromeExtCopy),
+      () => runSessionClearFailureSuite(...run),
     );
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
@@ -2744,6 +2951,7 @@ try {
       () => runInterruptionSuite(...run),
       () => runLargeVaultSuite(...run),
       () => runFullDiskSuite(...run),
+      () => runSessionClearFailureSuite(...run),
     );
   }
   console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);
@@ -2752,4 +2960,5 @@ try {
   mock.other.close();
   fs.rmSync(chromeExtCopy, { recursive: true, force: true });
   fs.rmSync(firefoxExtCopy, { recursive: true, force: true });
+}
 }

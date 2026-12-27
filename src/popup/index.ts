@@ -337,14 +337,18 @@ function renderLocked(st: PopupStateSnapshot): string {
     </div>
   </form>`;
   return `<section class="plate hue own gate">
-    <div class="who">
+    ${
+      st.email || st.serverHost
+        ? `<div class="who">
       ${tile('v', '', { own: true, size: 30, inverted: true })}
       <div style="min-width:0;line-height:1.3">
         <div class="trunc" style="font-weight:600">${esc(st.email || '')}</div>
         <div class="trunc soft" style="font-size:13px">${esc(st.serverHost || '')}</div>
       </div>
-    </div>
-    <h1 style="margin-top:44px;display:flex;align-items:center;gap:11px">${icon('lock', 32)}Locked</h1>
+    </div>`
+        : ''
+    }
+    <h1 style="margin-top:${st.email || st.serverHost ? '44px' : '16px'};display:flex;align-items:center;gap:11px">${icon('lock', 32)}${!st.email && st.signOutNote ? 'Sign-out unfinished' : 'Locked'}</h1>
     <p class="soft" style="font-size:15px;padding-bottom:12px" id="lock-reason">${esc(reasonText)}</p>
     ${plateEdge('', 400, { own: true })}
   </section>
@@ -405,6 +409,7 @@ function renderSyncing(st: PopupStateSnapshot): string {
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
+  ${renderSaveError(st)}
   ${
     st.syncing
       ? `<div class="scroll under">
@@ -497,7 +502,7 @@ function renderUnreadable(): string {
   let extra = '';
   if (ui.readFailedCount >= 2) {
     if (ui.resetFailed) {
-      extra = `<p class="fine" role="alert" style="margin-top:16px">notchkey couldn’t clear its data on this computer. Remove and add the extension in your browser to start fresh. Your vault on the server isn’t touched.</p>`;
+      extra = `<p class="fine" role="alert" style="margin-top:16px">${esc(ui.error || 'notchkey couldn’t clear its data on this computer. Remove and add the extension in your browser to start fresh. Your vault on the server isn’t touched.')}</p>`;
     } else if (ui.resetArmed) {
       extra = `<p class="fine" role="alert" style="margin-top:16px">This removes notchkey’s saved data on this computer only. Your vault on the server isn’t touched.</p>
       <div class="btns" style="margin-top:10px">
@@ -520,7 +525,7 @@ function renderUnreadable(): string {
   <div class="scroll under">
     <div class="empty" role="alert" aria-labelledby="urt">
       <h2 id="urt">notchkey can’t read its saved data</h2>
-      <p id="urd">Free up some disk space, then restart your browser.</p>
+      <p id="urd">${esc(ui.error && !ui.resetFailed ? ui.error : 'Free up some disk space, then restart your browser.')}</p>
       <div class="btns">
         <button type="button" class="btn solid" data-act="retryInit" aria-describedby="urd" ${ui.busy ? 'disabled' : ''}>${icon('refresh', 16)}${ui.busy ? 'Checking…' : 'Try again'}</button>
       </div>
@@ -946,9 +951,13 @@ app.addEventListener('click', (e) => {
     void send({ type: 'lock' }).then((res) => {
       if (res.ok) {
         ui.error = '';
+        ui.saveError = '';
         ui.reveal = false;
         applySnapshot(res.state);
         render();
+      } else {
+        ui.saveError = res.error;
+        render('[data-act=lock]');
       }
     });
     return;
@@ -1008,15 +1017,23 @@ app.addEventListener('click', (e) => {
     leaveScreen();
     void send({ type: 'signOut' }).then((res) => {
       if (!res.ok) {
-        // The data could not be removed. The Locked screen says so.
-        ui.error = '';
-        if (res.state) applySnapshot(res.state);
-        render('[data-act=switchAccount]');
+        if (res.state) {
+          // The data could not be removed. The Locked screen says so.
+          ui.error = '';
+          ui.saveError = '';
+          applySnapshot(res.state);
+          render('[data-act=switchAccount]');
+        } else {
+          ui.error = res.error;
+          ui.saveError = res.error;
+          render(act === 'signOut' ? '[data-act=signOut]' : '[data-act=switchAccount]');
+        }
       } else {
         ui.pending2fa = null;
         ui.pendingWeak = null;
         ui.error = '';
         ui.errorField = '';
+        ui.saveError = '';
         ui.reveal = false;
         ui.setupDraft = { serverUrl: '', email: '', stayDuration: '12h' };
         applySnapshot(res.state);
@@ -1170,10 +1187,12 @@ async function handleLocalReset(): Promise<void> {
     // Background did not answer at all: clear directly and bump stateEpoch so a later wakeup cannot restore data.
     try {
       await clearLocalFallback(ext);
+      ui.error = '';
       ui.resetArmed = false;
       ui.resetFailed = false;
       await loadInitialState();
     } catch {
+      ui.error = '';
       ui.busy = false;
       ui.resetArmed = false;
       ui.resetFailed = true;
@@ -1183,12 +1202,14 @@ async function handleLocalReset(): Promise<void> {
   }
   ui.busy = false;
   if (res.ok) {
+    ui.error = '';
     ui.readFailedCount = 0;
     ui.resetArmed = false;
     ui.resetFailed = false;
     applySnapshot(res.state);
     render();
   } else {
+    ui.error = res.error;
     ui.resetArmed = false;
     ui.resetFailed = true;
     render('[data-act=retryInit]');
@@ -1201,6 +1222,7 @@ async function loadInitialState(): Promise<void> {
   const res = await send({ type: 'getState' });
   ui.busy = false;
   if (res.ok) {
+    ui.error = '';
     ui.readFailedCount = 0;
     ui.resetArmed = false;
     ui.resetFailed = false;
@@ -1210,6 +1232,7 @@ async function loadInitialState(): Promise<void> {
       void triggerInitialSync();
     }
   } else {
+    ui.error = res.errorCode === 'interrupted' ? '' : res.error;
     ui.readFailedCount++;
     ui.view = 'unreadable';
     render();
@@ -1226,6 +1249,9 @@ async function init(): Promise<void> {
       if (!res?.ok || ui.busy) return;
       const prevScreen = ui.state?.screen;
       if (res.state.screen !== prevScreen) {
+        ui.error = '';
+        ui.errorField = '';
+        ui.saveError = '';
         applySnapshot(res.state);
         render();
       } else if (ui.view === 'unlocked') {

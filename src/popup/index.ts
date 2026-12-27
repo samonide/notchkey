@@ -337,14 +337,18 @@ function renderLocked(st: PopupStateSnapshot): string {
     </div>
   </form>`;
   return `<section class="plate hue own gate">
-    <div class="who">
+    ${
+      st.email || st.serverHost
+        ? `<div class="who">
       ${tile('v', '', { own: true, size: 30, inverted: true })}
       <div style="min-width:0;line-height:1.3">
         <div class="trunc" style="font-weight:600">${esc(st.email || '')}</div>
         <div class="trunc soft" style="font-size:13px">${esc(st.serverHost || '')}</div>
       </div>
-    </div>
-    <h1 style="margin-top:44px;display:flex;align-items:center;gap:11px">${icon('lock', 32)}Locked</h1>
+    </div>`
+        : ''
+    }
+    <h1 style="margin-top:${st.email || st.serverHost ? '44px' : '16px'};display:flex;align-items:center;gap:11px">${icon('lock', 32)}${!st.email && st.signOutNote ? 'Sign-out unfinished' : 'Locked'}</h1>
     <p class="soft" style="font-size:15px;padding-bottom:12px" id="lock-reason">${esc(reasonText)}</p>
     ${plateEdge('', 400, { own: true })}
   </section>
@@ -497,7 +501,7 @@ function renderUnreadable(): string {
   let extra = '';
   if (ui.readFailedCount >= 2) {
     if (ui.resetFailed) {
-      extra = `<p class="fine" role="alert" style="margin-top:16px">notchkey couldn’t clear its data on this computer. Remove and add the extension in your browser to start fresh. Your vault on the server isn’t touched.</p>`;
+      extra = `<p class="fine" role="alert" style="margin-top:16px">${esc(ui.error || 'notchkey couldn’t clear its data on this computer. Remove and add the extension in your browser to start fresh. Your vault on the server isn’t touched.')}</p>`;
     } else if (ui.resetArmed) {
       extra = `<p class="fine" role="alert" style="margin-top:16px">This removes notchkey’s saved data on this computer only. Your vault on the server isn’t touched.</p>
       <div class="btns" style="margin-top:10px">
@@ -1189,6 +1193,7 @@ async function handleLocalReset(): Promise<void> {
     applySnapshot(res.state);
     render();
   } else {
+    ui.error = res.error;
     ui.resetArmed = false;
     ui.resetFailed = true;
     render('[data-act=retryInit]');

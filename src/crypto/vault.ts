@@ -78,6 +78,7 @@ export interface LoginItemDetail {
   username: string;
   host: string;
   uris: LoginDetailUri[];
+  omittedUriCount: number;
   notes: string;
   fields: LoginCustomFieldMeta[];
   hasPassword: boolean;
@@ -511,6 +512,7 @@ export async function decryptLoginDetailMeta(
       username,
       host,
       uris,
+      omittedUriCount: 0,
       notes,
       fields,
       hasPassword,
@@ -528,6 +530,7 @@ export async function decryptLoginDetailMeta(
   const notes = await decryptEncText(cipher.notes, itemKey);
   let username = '';
   const uris: LoginDetailUri[] = [];
+  let omittedUriCount = 0;
   let hasPassword = false;
   let hasTotp = false;
   let hasPasskey = false;
@@ -547,7 +550,10 @@ export async function decryptLoginDetailMeta(
         const uri = (await decryptEncText(u.uri, itemKey)).trim();
         if (!uri) continue;
         const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey);
-        if (!checksumOk) continue;
+        if (!checksumOk) {
+          omittedUriCount++;
+          continue;
+        }
         uris.push({ uri, missingHttps: isMissingHttps(uri) });
       }
     }
@@ -608,6 +614,7 @@ export async function decryptLoginDetailMeta(
     username,
     host,
     uris,
+    omittedUriCount,
     notes,
     fields,
     hasPassword,

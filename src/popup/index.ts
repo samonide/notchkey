@@ -1336,15 +1336,24 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
 
   const secondaryParts: string[] = [];
 
-  if (detail.uris.length > 0) {
+  if (detail.uris.length > 0 || detail.omittedUriCount > 0) {
     const rows = detail.uris
       .map(
         (u) =>
           `<div class="detail-uri-row"><span class="detail-uri-text" dir="auto">${esc(u.uri)}</span>${u.missingHttps ? '<span class="detail-http-tag">No HTTPS</span>' : ''}</div>`,
       )
       .join('');
+    const omittedNote =
+      detail.omittedUriCount > 0
+        ? `<p class="detail-totp-err" style="margin-top:${detail.uris.length > 0 ? '4px' : '0'}">${
+            detail.omittedUriCount === 1
+              ? 'An address was left out because it may have been changed.'
+              : `${detail.omittedUriCount} addresses were left out because they may have been changed.`
+          }</p>`
+        : '';
+    const heading = detail.uris.length > 1 || detail.omittedUriCount > 1 ? 'Websites' : 'Website';
     secondaryParts.push(
-      `<div class="f"><div class="b"><div class="k">${detail.uris.length === 1 ? 'Website' : 'Websites'}</div><div class="detail-uris">${rows}</div></div></div>`,
+      `<div class="f"><div class="b"><div class="k">${heading}</div><div class="detail-uris">${rows}${omittedNote}</div></div></div>`,
     );
   }
 
@@ -1579,6 +1588,26 @@ function render(focusSelector?: string | null): void {
   target.focus({ preventScroll: true });
 }
 
+function updateFooterInPlace(): void {
+  const st = ui.state;
+  if (!st) return;
+  const oldFoot = app.querySelector('footer.foot');
+  if (!oldFoot) return;
+  const active = document.activeElement as HTMLElement | null;
+  const inFooter = Boolean(active && oldFoot.contains(active));
+  const activeAct = inFooter ? (active?.dataset?.act ?? '') : '';
+  const tpl = document.createElement('template');
+  tpl.innerHTML = renderFooter(st).trim();
+  const nextFoot = tpl.content.firstElementChild;
+  if (!nextFoot) return;
+  oldFoot.replaceWith(nextFoot);
+  if (inFooter && activeAct) {
+    nextFoot
+      .querySelector<HTMLElement>(`[data-act="${CSS.escape(activeAct)}"]:not(:disabled)`)
+      ?.focus({ preventScroll: true });
+  }
+}
+
 function flashStatus(msg: string, refocusSelector?: string): void {
   ui.statusMsg = msg;
   if (statusTimer) clearTimeout(statusTimer);
@@ -1589,6 +1618,8 @@ function flashStatus(msg: string, refocusSelector?: string): void {
         preventScroll: true,
       });
     }
+  } else if (ui.view === 'item') {
+    updateFooterInPlace();
   } else {
     render(refocusSelector ?? null);
   }
@@ -1597,6 +1628,8 @@ function flashStatus(msg: string, refocusSelector?: string): void {
     ui.statusMsg = '';
     if (ui.view === 'unlocked' && ui.homeMounted) {
       updateHomeFooter();
+    } else if (ui.view === 'item') {
+      updateFooterInPlace();
     } else {
       render(activeAct ? `[data-act=${CSS.escape(activeAct)}]` : (refocusSelector ?? null));
     }
@@ -1879,10 +1912,52 @@ function clearSearch(): void {
 }
 
 function renderItemPreservingScroll(focusSelector?: string | null): void {
+  if (ui.view !== 'item') return;
   const sc = document.getElementById('detail-scroll')?.scrollTop ?? 0;
-  render(focusSelector);
+  const rmpBefore = document.getElementById('rmp') as HTMLInputElement | null;
+  const rmpVal = rmpBefore ? rmpBefore.value : null;
+  const rmpSelStart = rmpBefore ? rmpBefore.selectionStart : null;
+  const rmpSelEnd = rmpBefore ? rmpBefore.selectionEnd : null;
+
+  const active = document.activeElement as HTMLElement | null;
+  const activeInApp = Boolean(active && app.contains(active));
+  const activeId = activeInApp ? (active?.id ?? '') : '';
+  const activeAct = activeInApp ? (active?.dataset?.act ?? '') : '';
+  const activeX = activeInApp ? (active?.dataset?.x ?? '') : '';
+
+  render(null);
+
   const nextSc = document.getElementById('detail-scroll');
   if (nextSc) nextSc.scrollTop = sc;
+
+  const rmpAfter = document.getElementById('rmp') as HTMLInputElement | null;
+  if (rmpAfter && rmpVal !== null) {
+    rmpAfter.value = rmpVal;
+  }
+
+  let target: HTMLElement | null = null;
+  if (typeof focusSelector === 'string' && focusSelector) {
+    target = app.querySelector<HTMLElement>(`${focusSelector}:not(:disabled)`);
+  } else if (activeId === 'rmp' && rmpAfter && !rmpAfter.disabled) {
+    target = rmpAfter;
+  } else if (activeAct) {
+    const sel =
+      activeX !== ''
+        ? `[data-act="${CSS.escape(activeAct)}"][data-x="${CSS.escape(activeX)}"]:not(:disabled)`
+        : `[data-act="${CSS.escape(activeAct)}"]:not(:disabled)`;
+    target = app.querySelector<HTMLElement>(sel);
+  } else if (activeId) {
+    target = app.querySelector<HTMLElement>(`#${CSS.escape(activeId)}:not(:disabled)`);
+  }
+  if (!target) {
+    target = app.querySelector<HTMLElement>('[data-act=back]:not(:disabled)') || app;
+  }
+  target.focus({ preventScroll: true });
+  if (target === rmpAfter && rmpSelStart !== null && rmpSelEnd !== null) {
+    try {
+      rmpAfter.setSelectionRange(rmpSelStart, rmpSelEnd);
+    } catch {}
+  }
 }
 
 async function sendItemRequest<T extends BgItemResponse>(req: BgItemRequest): Promise<T | null> {
@@ -2031,27 +2106,40 @@ async function loadTotp(itemId: string, visitSeq: number, silentTurn = false): P
 
 async function loadLoginDetail(
   itemId: string,
-  opts?: { preserveScroll?: boolean; focusSelector?: string | null },
+  opts?: { preserveScroll?: boolean; focusSelector?: string | null; silent?: boolean },
 ): Promise<void> {
   const visitSeq = ++detailState.visitSeq;
-  hideRevealedSecretsOnly();
-  stopTotpTimers();
-  detailState.itemId = itemId;
-  detailState.status = 'loading';
-  detailState.errorKind = '';
-  detailState.errorMsg = '';
-  detailState.totpStatus = 'idle';
-  detailState.totpCode = null;
-  detailState.totpError = '';
-  detailState.totpReason = '';
-  detailState.repromptOpen = false;
-  detailState.repromptPending = null;
-  detailState.repromptError = '';
+  const hadShownSecrets =
+    detailState.shownPassword !== null || detailState.shownFields.size > 0;
+  const prevDetail =
+    opts?.silent && detailState.itemId === itemId ? detailState.detail : null;
 
-  if (opts?.preserveScroll) {
-    renderItemPreservingScroll(opts.focusSelector ?? null);
+  hideRevealedSecretsOnly();
+  detailState.itemId = itemId;
+
+  if (opts?.silent && prevDetail) {
+    // Keep the current page, scroll, focus, and any open reprompt prompt until the fresh answer arrives.
+    if (hadShownSecrets) {
+      renderItemPreservingScroll(null);
+    }
   } else {
-    render(opts?.focusSelector ?? '[data-act=back]');
+    stopTotpTimers();
+    detailState.status = 'loading';
+    detailState.errorKind = '';
+    detailState.errorMsg = '';
+    detailState.detail = null;
+    detailState.totpStatus = 'idle';
+    detailState.totpCode = null;
+    detailState.totpError = '';
+    detailState.totpReason = '';
+    detailState.repromptOpen = false;
+    detailState.repromptPending = null;
+    detailState.repromptError = '';
+    if (opts?.preserveScroll) {
+      renderItemPreservingScroll(opts.focusSelector ?? null);
+    } else {
+      render(opts?.focusSelector ?? '[data-act=back]');
+    }
   }
 
   const res = await sendItemRequest<BgItemDetailResponse>({ type: 'getItemDetail', itemId });
@@ -2059,6 +2147,13 @@ async function loadLoginDetail(
     return;
   }
   if (!res) {
+    stopTotpTimers();
+    hideRevealedSecretsOnly();
+    detailState.detail = null;
+    detailState.repromptGranted = false;
+    detailState.repromptOpen = false;
+    detailState.repromptPending = null;
+    detailState.repromptError = '';
     detailState.status = 'error';
     detailState.errorKind = 'failed';
     detailState.errorMsg = 'Couldn’t reach the vault background. Try again.';
@@ -2070,6 +2165,13 @@ async function loadLoginDetail(
       void handleLockedFromItem();
       return;
     }
+    stopTotpTimers();
+    hideRevealedSecretsOnly();
+    detailState.detail = null;
+    detailState.repromptGranted = false;
+    detailState.repromptOpen = false;
+    detailState.repromptPending = null;
+    detailState.repromptError = '';
     detailState.status = 'error';
     detailState.errorKind =
       res.reason === 'not_found' ||
@@ -2083,19 +2185,34 @@ async function loadLoginDetail(
     return;
   }
 
+  const unchanged =
+    prevDetail !== null && JSON.stringify(prevDetail) === JSON.stringify(res.detail);
   detailState.status = 'ready';
   detailState.detail = res.detail;
   detailState.repromptGranted = res.repromptGranted;
+  if (!unchanged) {
+    detailState.repromptOpen = false;
+    detailState.repromptPending = null;
+    detailState.repromptError = '';
+  }
   if (res.detail.hasTotp) {
     if (res.detail.reprompt && !res.repromptGranted) {
+      stopTotpTimers();
+      detailState.totpCode = null;
       detailState.totpStatus = 'locked_reprompt';
-    } else {
+    } else if (!unchanged || detailState.totpStatus !== 'ok') {
       detailState.totpStatus = 'loading';
     }
+  } else {
+    stopTotpTimers();
+    detailState.totpCode = null;
+    detailState.totpStatus = 'idle';
   }
   renderItemPreservingScroll(null);
   if (res.detail.hasTotp && (!res.detail.reprompt || res.repromptGranted)) {
-    void loadTotp(itemId, visitSeq, false);
+    if (!unchanged || detailState.totpStatus !== 'ok') {
+      void loadTotp(itemId, visitSeq, Boolean(opts?.silent && detailState.totpCode !== null));
+    }
   }
 }
 
@@ -2328,10 +2445,10 @@ function refreshOpenItemAfterSync(): void {
     return;
   }
   if (item.type === 1 && !item.error) {
-    void loadLoginDetail(item.id, { preserveScroll: true, focusSelector: null });
+    void loadLoginDetail(item.id, { preserveScroll: true, focusSelector: null, silent: true });
   } else {
     clearDetailMemory({ notifyBackground: true });
-    render(null);
+    renderItemPreservingScroll(null);
   }
 }
 
@@ -2852,6 +2969,8 @@ app.addEventListener('click', (e) => {
       ui.state = { ...ui.state, syncing: true };
       if (ui.view === 'unlocked' && ui.homeMounted) {
         updateHomeFooter();
+      } else if (ui.view === 'item') {
+        updateFooterInPlace();
       } else {
         render('[data-act=sync]');
       }
@@ -2877,8 +2996,8 @@ app.addEventListener('click', (e) => {
           if (!res.state.serverNote) flashStatus('Up to date');
         } else if (ui.view === 'item' && res.state.screen === 'unlocked') {
           refreshOpenItemAfterSync();
-          if (!res.state.serverNote) flashStatus('Up to date', '[data-act=sync]');
-          else render('[data-act=sync]');
+          if (!res.state.serverNote) flashStatus('Up to date');
+          else updateFooterInPlace();
         } else if (!res.state.serverNote) {
           flashStatus('Up to date', '[data-act=sync]');
         } else {

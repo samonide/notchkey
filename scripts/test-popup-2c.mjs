@@ -332,7 +332,7 @@ async function startServers() {
 
 // Create disposable temp extension copy. When stubTabs is true, injects a test-only
 // stub script ONLY into the temp copy in os.tmpdir() — never into dist/.
-function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
+function makeTempExtCopy(srcDir, target, { stubTabs = false, perfProbe = false } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-2c-${target}-`));
   fs.cpSync(srcDir, tmpDir, { recursive: true });
   const mPath = path.join(tmpDir, 'manifest.json');
@@ -356,6 +356,7 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
   let coreWaiters = [];
   let holdQueryUrl = null;
   let queryWaiters = [];
+  let failQueryOnce = false;
   const log = [];
   const pushLog = (e) => { log.push(e); if (log.length > 50) log.shift(); };
   window.addEventListener('error', (ev) => pushLog('winErr:' + (ev.message || 'err')));
@@ -385,6 +386,16 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
       pushLog('emitComplete:' + url + '|site=' + siteNow + '|lis=' + updatedListeners.length);
       for (const fn of updatedListeners) fn(tab.id, { status: 'complete' }, { id: tab.id, windowId: 1 });
     },
+    emitTabRemoved(nextUrl = 'about:blank', nextId = 102) {
+      const removedId = tab.id;
+      tab = { id: nextId, windowId: 1, url: nextUrl };
+      pushLog('remove:' + removedId + '->' + nextId + ':' + nextUrl);
+      for (const fn of removedListeners) fn(removedId);
+    },
+    failNextQuery() {
+      failQueryOnce = true;
+      pushLog('failQueryOnce');
+    },
     holdNextQueryFor(url) {
       const siteNow = document.getElementById('site-slot')?.textContent?.slice(0, 40) || '';
       pushLog('hold:' + url + '|site=' + siteNow);
@@ -413,6 +424,11 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
   const origTabs = api.tabs;
   const stubTabs = Object.freeze({
     query: async () => {
+      if (failQueryOnce) {
+        failQueryOnce = false;
+        pushLog('query:throw');
+        throw new Error('tabs query failed');
+      }
       const snap = { ...tab };
       pushLog('query:' + snap.url);
       if (holdQueryUrl && snap.url === holdQueryUrl) {
@@ -442,6 +458,7 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
 
   api.runtime.sendMessage = async (msg) => {
     const t = msg && typeof msg === 'object' ? msg.type : 'unknown';
+    const perfT0 = globalThis.__nk2cPerf ? performance.now() : 0;
     if (t === 'queryCore') {
       pushLog('send:qC:' + (msg.pageUrl ?? 'null').slice(0, 24) + '|q=' + (msg.query ?? '') + '|po=' + Boolean(msg.pageOnly));
     }
@@ -470,6 +487,74 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
       }
     }
     const res = await origSend(msg);
+    if (globalThis.__nk2cPerf) {
+      const rtMs = Math.round((performance.now() - perfT0) * 10) / 10;
+      if (t === 'getState' && res?.ok && Array.isArray(res.state?.items)) {
+        const items = res.state.items;
+        const entry = {
+          tStart: Math.round(perfT0 * 10) / 10,
+          rtMs,
+          itemCount: items.length,
+          toQMs: null,
+          toRafMs: null,
+          microIndexMs: null,
+          microGroupMs: null,
+          microEntriesMs: null,
+        };
+        globalThis.__nk2cPerf.getStates.push(entry);
+        const tAfter = performance.now();
+        const mo = new MutationObserver(() => {
+          if (document.getElementById('q')) {
+            entry.toQMs = Math.round((performance.now() - tAfter) * 10) / 10;
+            mo.disconnect();
+            requestAnimationFrame(() => {
+              entry.toRafMs = Math.round((performance.now() - tAfter) * 10) / 10;
+              setTimeout(() => {
+                const ti0 = performance.now();
+                const map = new Map();
+                for (const it of items) map.set(it.id, it);
+                entry.microIndexMs = Math.round((performance.now() - ti0) * 10) / 10;
+                const tg0 = performance.now();
+                const logins = [], fav = [], cards = [], notes = [], other = [];
+                for (const it of items) {
+                  if (it.favorite) fav.push(it);
+                  if (it.type === 1) logins.push(it);
+                  else if (it.type === 2) notes.push(it);
+                  else if (it.type === 3) cards.push(it);
+                  else other.push(it);
+                }
+                entry.microGroupMs = Math.round((performance.now() - tg0) * 10) / 10;
+                const te0 = performance.now();
+                const entries = [];
+                let y = 0, lastL = '';
+                for (let i = 0; i < logins.length; i++) {
+                  const it = logins[i];
+                  const nm = it.name.trim();
+                  const cp = nm ? nm.codePointAt(0) : undefined;
+                  const l = cp === undefined ? '#' : String.fromCodePoint(cp).toUpperCase();
+                  if (l !== lastL) { lastL = l; entries.push({ kind: 'letter', letter: l, y, h: 28 }); y += 28; }
+                  entries.push({ kind: 'row', item: it, index: i, letter: l, y, h: 48 });
+                  y += 48;
+                }
+                entry.microEntriesMs = Math.round((performance.now() - te0) * 10) / 10;
+                entry.microCounts = { map: map.size, logins: logins.length, fav: fav.length, cards: cards.length, notes: notes.length, other: other.length, entries: entries.length };
+              }, 0);
+            });
+          }
+        });
+        mo.observe(document.documentElement, { childList: true, subtree: true });
+      } else if (t === 'queryCore') {
+        globalThis.__nk2cPerf.queryCores.push({
+          tStart: Math.round(perfT0 * 10) / 10,
+          rtMs,
+          pageUrl: msg.pageUrl ?? null,
+          pageOnly: Boolean(msg.pageOnly),
+          query: msg.query ?? '',
+          coreAvailable: Boolean(res?.coreAvailable),
+          matched: res?.matches?.length ?? 0,
+        });
+      }
+    }
     if (t === 'queryCore') {
       pushLog('res:qC:' + (msg.pageUrl ?? 'null').slice(0, 18) + ':' + (res?.coreAvailable ? 'ok:' + (res?.matches?.length ?? 0) : 'na:' + (res?.reason ?? 'none')));
     } else {
@@ -479,13 +564,104 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
   };
 })();
 `;
-    fs.writeFileSync(path.join(tmpDir, 'test-tab-stub.js'), stubJs);
+    const perfInitJs = perfProbe
+      ? `globalThis.__nk2cPerf = { initAt: Math.round(performance.now() * 10) / 10, getStates: [], queryCores: [] };\n`
+      : '';
+    fs.writeFileSync(path.join(tmpDir, 'test-tab-stub.js'), perfInitJs + stubJs);
     const htmlPath = path.join(tmpDir, 'popup.html');
     const html = fs.readFileSync(htmlPath, 'utf8');
     fs.writeFileSync(
       htmlPath,
       html.replace('<script type="module" src="popup.js"></script>', '<script src="test-tab-stub.js"></script>\n  <script type="module" src="popup.js"></script>'),
     );
+  }
+
+  if (perfProbe) {
+    const bgPath = path.join(tmpDir, 'background.js');
+    const bgOrig = fs.readFileSync(bgPath, 'utf8');
+    const bgProbe = `(() => {
+  const api = globalThis.browser ?? globalThis.chrome;
+  const p = { decryptCalls: 0, decryptSumMs: 0, decryptWallMs: 0, decryptActive: 0, decryptSpanStart: 0, storageGetCalls: 0, storageGetMs: 0, getStateBg: [], queryCoreBg: [] };
+  const reset = () => { p.decryptCalls = 0; p.decryptSumMs = 0; p.decryptWallMs = 0; p.decryptActive = 0; p.decryptSpanStart = 0; p.storageGetCalls = 0; p.storageGetMs = 0; p.getStateBg = []; p.queryCoreBg = []; };
+  const origDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+  crypto.subtle.decrypt = async (...args) => {
+    const t0 = performance.now();
+    if (p.decryptActive === 0) p.decryptSpanStart = t0;
+    p.decryptActive++;
+    p.decryptCalls++;
+    try {
+      return await origDecrypt(...args);
+    } finally {
+      const t1 = performance.now();
+      p.decryptSumMs += t1 - t0;
+      p.decryptActive--;
+      if (p.decryptActive === 0) p.decryptWallMs += t1 - p.decryptSpanStart;
+    }
+  };
+  try {
+    const origGet = api.storage.local.get.bind(api.storage.local);
+    api.storage.local.get = async (...args) => {
+      const t0 = performance.now();
+      p.storageGetCalls++;
+      try {
+        return await origGet(...args);
+      } finally {
+        p.storageGetMs += performance.now() - t0;
+      }
+    };
+  } catch {}
+  const origAdd = api.runtime.onMessage.addListener.bind(api.runtime.onMessage);
+  const wrapListener = (fn) => origAdd((msg, sender, sendResponse) => {
+    if (msg && msg.type === '__perfReset') { reset(); sendResponse({ ok: true }); return true; }
+    if (msg && msg.type === '__perfRead') {
+      sendResponse({
+        ok: true,
+        stats: {
+          decryptCalls: p.decryptCalls,
+          decryptSumMs: Math.round(p.decryptSumMs * 10) / 10,
+          decryptWallMs: Math.round(p.decryptWallMs * 10) / 10,
+          storageGetCalls: p.storageGetCalls,
+          storageGetMs: Math.round(p.storageGetMs * 10) / 10,
+          getStateBg: p.getStateBg,
+          queryCoreBg: p.queryCoreBg,
+        },
+      });
+      return true;
+    }
+    const t = msg && typeof msg === 'object' ? msg.type : '';
+    if (t === 'getState' || t === 'queryCore') {
+      const t0 = performance.now();
+      const d0 = p.decryptSumMs;
+      const dc0 = p.decryptCalls;
+      const s0 = p.storageGetMs;
+      const wrap = (res) => {
+        const entry = {
+          ms: Math.round((performance.now() - t0) * 10) / 10,
+          decryptSumMs: Math.round((p.decryptSumMs - d0) * 10) / 10,
+          decryptCalls: p.decryptCalls - dc0,
+          storageGetMs: Math.round((p.storageGetMs - s0) * 10) / 10,
+        };
+        if (t === 'queryCore') {
+          entry.pageUrl = msg.pageUrl ?? null;
+          entry.pageOnly = Boolean(msg.pageOnly);
+          entry.query = msg.query ?? '';
+          p.queryCoreBg.push(entry);
+        } else {
+          p.getStateBg.push(entry);
+        }
+        sendResponse(res);
+      };
+      return fn(msg, sender, wrap);
+    }
+    return fn(msg, sender, sendResponse);
+  });
+  try {
+    api.runtime.onMessage.addListener = wrapListener;
+  } catch {
+    try { Object.defineProperty(api.runtime.onMessage, 'addListener', { configurable: true, value: wrapListener }); } catch {}
+  }
+})();\n`;
+    fs.writeFileSync(bgPath, bgProbe + bgOrig);
   }
 
   if (target === 'firefox' && stubTabs) {
@@ -1037,6 +1213,28 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`globalThis.__nk2c.setTab('http://secure-login.example/login')`);
     await waitForSelector(popup.evalJs, '.site-warn');
     assert(/not secure|isn’t secure/i.test(await popup.evalJs('document.querySelector(".site-warn").textContent')));
+    const httpRow = await popup.evalJs(`(() => {
+      const btn = document.querySelector('#site-accts .acct');
+      const user = btn?.querySelector(':scope > .trunc');
+      const tag = btn?.querySelector('.http-tag');
+      const range = document.createRange();
+      if (tag) range.selectNodeContents(tag);
+      const tagLines = tag ? range.getClientRects().length : 0;
+      const btnR = btn?.getBoundingClientRect();
+      const tagR = tag?.getBoundingClientRect();
+      return {
+        tagLines,
+        tagH: tagR ? Math.round(tagR.height * 10) / 10 : 0,
+        userFull: user ? user.scrollWidth <= user.clientWidth + 1 : false,
+        userScrollW: user?.scrollWidth ?? 0,
+        userClientW: user?.clientWidth ?? 0,
+        fitsBtn: Boolean(btnR && tagR && tagR.right <= btnR.right + 1),
+      };
+    })()`);
+    assert(
+      httpRow.tagLines === 1 && httpRow.tagH <= 24 && httpRow.userFull && httpRow.fitsBtn,
+      `${browserName}: HTTP downgrade row cramped: ${JSON.stringify(httpRow)}`,
+    );
     await shot(popup, 'site-http-downgrade');
 
     // Long host
@@ -1060,6 +1258,115 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`globalThis.__nk2c.emitLoadingWithoutUrl()`);
     await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 0`, 'old logins cleared on loading');
     console.log(`  [ok] ${browserName}: 8-login scroll, HTTP warning, long host, live tab change clears old logins`);
+
+    // Stale selection & wrong row on Enter after page change:
+    // 2 -> 0, 2 -> non-website, 0 -> 2, and early returns (no URL, tabs error, tab removed).
+    async function selectSecondListRowFromTwoSite(tabId = 101) {
+      await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/', ${tabId})`);
+      await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, 'two.example 2 logins');
+      await popup.evalJs(`document.getElementById('q')?.focus()`);
+      for (let i = 0; i < 4; i++) await popup.key('ArrowDown', 'ArrowDown');
+      await waitFor(
+        popup.evalJs,
+        `document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') === '3'`,
+        'cur on list row 1 (nav index 3) for 2-login site',
+      );
+    }
+
+    async function assertNoStaleSelectionAndEnterSafe(label) {
+      const snap = await popup.evalJs(`({
+        firstNavI: document.querySelector('#list [data-nav-i]')?.getAttribute('data-nav-i') ?? null,
+        hasCurRow: Boolean(document.querySelector('#list .row.cur')),
+        hasSiteCur: Boolean(document.querySelector('#site-accts .acct.cur')),
+      })`);
+      assert(snap.firstNavI === '0', `${browserName}: ${label} left stale first data-nav-i=${snap.firstNavI}`);
+      assert(!snap.hasCurRow && !snap.hasSiteCur, `${browserName}: ${label} left stale .cur selection: ${JSON.stringify(snap)}`);
+      await popup.evalJs(`document.getElementById('q')?.focus()`);
+      await popup.key('Enter', 'Enter');
+      await sleep(100);
+      assert(
+        Boolean(await popup.evalJs(`document.getElementById('q')`)),
+        `${browserName}: ${label} Enter opened wrong item!`,
+      );
+    }
+
+    // 2 -> 0
+    await selectSecondListRowFromTwoSite();
+    await popup.evalJs(`globalThis.__nk2c.setTab('https://empty.example/', 101)`);
+    await waitForSelector(popup.evalJs, '.site-none');
+    await waitFor(popup.evalJs, `!document.querySelector('#list .row.cur')`, '2->0 clears stale .cur', 1500);
+    await assertNoStaleSelectionAndEnterSafe('2->0');
+
+    // 2 -> non-website
+    await selectSecondListRowFromTwoSite();
+    await popup.evalJs(`globalThis.__nk2c.setTab('about:blank', 101)`);
+    await waitFor(popup.evalJs, `!document.querySelector('#site-slot .site')`, '2->non-website plate cleared');
+    await waitFor(popup.evalJs, `!document.querySelector('#list .row.cur')`, '2->non-website clears stale .cur', 1500);
+    await assertNoStaleSelectionAndEnterSafe('2->non-website');
+
+    // 0 -> 2
+    await popup.evalJs(`globalThis.__nk2c.setTab('https://empty.example/', 101)`);
+    await waitForSelector(popup.evalJs, '.site-none');
+    await popup.evalJs(`document.getElementById('q')?.focus()`);
+    await popup.key('ArrowDown', 'ArrowDown');
+    await popup.key('ArrowDown', 'ArrowDown');
+    await waitFor(popup.evalJs, `document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') === '1'`, 'cur on list row 1 for 0-login site');
+    await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/', 101)`);
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, '0->2 logins loaded');
+    await waitFor(
+      popup.evalJs,
+      `document.querySelector('#list [data-nav-i]')?.getAttribute('data-nav-i') === '2' && !document.querySelector('#site-accts .acct.cur') && !document.querySelector('#list .row.cur')`,
+      '0->2 resets selection and shifts nav indices',
+      1500,
+    );
+    await popup.evalJs(`document.getElementById('q')?.focus()`);
+    await popup.key('Enter', 'Enter');
+    await waitFor(popup.evalJs, `/^Two Site$/.test(document.querySelector('h1')?.textContent?.trim() || '')`, '0->2 Enter opens first site login');
+    await popup.key('Escape', 'Escape');
+    await waitForSelector(popup.evalJs, '#q');
+
+    // Early return: no URL
+    await selectSecondListRowFromTwoSite();
+    await popup.evalJs(`globalThis.__nk2c.emitCompleteWithoutUrl(undefined)`);
+    await waitFor(popup.evalJs, `!document.querySelector('#site-slot .site')`, 'no-URL plate cleared');
+    await assertNoStaleSelectionAndEnterSafe('no-URL');
+
+    // Early return: tabs.query error
+    await selectSecondListRowFromTwoSite();
+    await popup.evalJs(`globalThis.__nk2c.failNextQuery()`);
+    await popup.evalJs(`globalThis.__nk2c.emitCompleteWithoutUrl('https://empty.example/')`);
+    await waitFor(popup.evalJs, `!document.querySelector('#site-slot .site')`, 'tabs-error plate cleared');
+    await assertNoStaleSelectionAndEnterSafe('tabs-error');
+
+    // Early return: active tab removed (next query returns empty URL/non-website)
+    // After tabs.query error cleared activeTabId, simulate activating tab 102 before removing it.
+    await selectSecondListRowFromTwoSite(102);
+    await popup.evalJs(`globalThis.__nk2c.emitTabRemoved('about:blank', 103)`);
+    await waitFor(popup.evalJs, `!document.querySelector('#site-slot .site')`, 'tab-removed plate cleared');
+    await assertNoStaleSelectionAndEnterSafe('tab-removed');
+
+    // Sync on same page keeps selection and focus intact
+    await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/', 103)`);
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, 'two.example restored');
+    await popup.evalJs(`document.getElementById('q')?.focus()`);
+    for (let i = 0; i < 4; i++) await popup.key('ArrowDown', 'ArrowDown');
+    await waitFor(popup.evalJs, `document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') === '3'`, 'cur=3 before same-page sync');
+    await popup.evalJs(`window.__itemIdBeforeSamePageSync = document.querySelector('#list .row.cur')?.getAttribute('data-item-id') ?? null; document.getElementById('q')?.focus(); document.querySelector('[data-act="sync"]')?.click();`);
+    await waitFor(popup.evalJs, `/Up to date/.test(document.body.innerText)`, 'same-page sync finished');
+    const afterSamePageSync = await popup.evalJs(`({
+      itemId: document.querySelector('#list .row.cur')?.getAttribute('data-item-id') ?? null,
+      navI: document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') ?? null,
+      siteCount: document.querySelectorAll('#site-accts .acct').length,
+      focusId: document.activeElement?.id ?? null,
+    })`);
+    assert(
+      afterSamePageSync.itemId === await popup.evalJs(`window.__itemIdBeforeSamePageSync`)
+        && afterSamePageSync.navI === '3'
+        && afterSamePageSync.siteCount === 2
+        && afterSamePageSync.focusId === 'q',
+      `${browserName}: same-page sync disturbed selection or focus: ${JSON.stringify(afterSamePageSync)}`,
+    );
+    console.log(`  [ok] ${browserName}: page-change selection reset & list redraw (2->0, 2->non-site, 0->2, no-URL, tabs error, tab removed, same-page sync)`);
 
     // Other tab screenshot
     await popup.evalJs(`globalThis.__nk2c.setTab('about:blank')`);
@@ -1323,7 +1630,7 @@ async function runPopup2cSuite(browserName, servers) {
 async function runPopupPerf(browserName, servers) {
   console.log(`\nRunning ${browserName} popup UI timing (1,000 & 10,000 items)...`);
   const srcDir = browserName === 'chrome' ? DIST_CHROME : DIST_FIREFOX;
-  const extCopy = makeTempExtCopy(srcDir, browserName, { stubTabs: true });
+  const extCopy = makeTempExtCopy(srcDir, browserName, { stubTabs: true, perfProbe: true });
 
   for (const [label, email, password, targetUrl, searchWord, expectedName] of [
     ['1,000 items', 'p1k@example.test', 'Perf1k-Pass!', 'https://svc999.example/login', 'service 00999', 'Service 00999'],
@@ -1338,6 +1645,8 @@ async function runPopupPerf(browserName, servers) {
       let popup = await inst.openPopupAsTab();
       await waitForSelector(popup.evalJs, '#sf');
       await connectViaRuntime(popup.evalJs, servers.vwUrl, email, password);
+      // Reset background probe counters so only the cold reopen is measured.
+      await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: '__perfReset' })`);
       await popup.close();
 
       // Reopen cold popup and measure open + first site match
@@ -1345,11 +1654,33 @@ async function runPopupPerf(browserName, servers) {
       popup = await inst.openPopupAsTab();
       await waitForSelector(popup.evalJs, '#q');
       const openMs = Date.now() - tOpen0;
+      await waitFor(
+        popup.evalJs,
+        `(globalThis.__nk2cPerf?.getStates?.length || 0) > 0 && globalThis.__nk2cPerf.getStates[0].microEntriesMs !== null`,
+        'open perf micro-timings',
+        2000,
+      ).catch(() => {});
+      const openProbe = await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        const bg = await api.runtime.sendMessage({ type: '__perfRead' });
+        return { popup: globalThis.__nk2cPerf, bg: bg?.stats ?? null };
+      })()`);
 
       const tFirst0 = Date.now();
       await popup.evalJs(`globalThis.__nk2c.setTab(${JSON.stringify(targetUrl)})`);
       await waitForSelector(popup.evalJs, '#site-accts .acct', 30000);
       const firstResultMs = Date.now() - tFirst0;
+      const firstProbe = await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        const bg = await api.runtime.sendMessage({ type: '__perfRead' });
+        return { popup: globalThis.__nk2cPerf?.queryCores ?? [], bg: bg?.stats ?? null };
+      })()`);
+      console.log(
+        `  [perf-2c-breakdown] ${browserName} | ${label} | open=${openMs}ms | openProbe=${JSON.stringify(openProbe)}`,
+      );
+      console.log(
+        `  [perf-2c-breakdown] ${browserName} | ${label} | first_result=${firstResultMs}ms | firstProbe=${JSON.stringify(firstProbe)}`,
+      );
 
       const keySamples = [];
       for (let i = 0; i < 5; i++) {

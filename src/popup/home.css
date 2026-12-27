@@ -14,12 +14,14 @@
 /* Scroll cap when a site has more than 3 logins: keeps vault tabs and list visible below */
 .site-accts{display:flex;flex-direction:column;gap:2px;max-height:126px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:color-mix(in oklch,var(--plate-ink) 32%,transparent) transparent;overscroll-behavior:contain}
 .site-accts .acct{flex:none;height:40px;padding:0 12px!important;font-size:var(--t-md)!important}
+.site-accts .acct>.trunc{flex:1 1 auto;min-width:0}
 .site-accts .acct .sub{font-size:var(--t-xs);font-weight:400;opacity:.78;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .site-accts .acct.on .sub{opacity:.82}
 .site-accts .acct.on .i{opacity:.85}
 .site-accts .acct.cur:not(.on){box-shadow:inset 0 0 0 2px var(--plate-ink)}
-.site-accts .acct .meta{display:flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0;max-width:48%;margin-left:auto}
-.site-accts .acct .http-tag{font-size:var(--t-xs);font-weight:600;padding:1px 6px;border-radius:var(--r-sm);background:color-mix(in oklch,var(--plate-ink) 14%,transparent)}
+.site-accts .acct .meta{display:flex;align-items:center;gap:6px;flex:0 1000 auto;min-width:0;margin-left:auto}
+.site-accts .acct .http-tag{flex:none;white-space:nowrap;font-size:var(--t-xs);font-weight:600;padding:1px 6px;border-radius:var(--r-sm);background:color-mix(in oklch,var(--plate-ink) 14%,transparent)}
+.site-accts .acct.on .http-tag{background:color-mix(in oklch,var(--on-plate-ink) 16%,transparent)}
 
 /* Plain warning when https login matches an http page */
 .site-warn{display:flex;align-items:center;gap:7px;margin-top:8px;padding:6px 9px;border-radius:var(--r-sm);background:var(--warn-bg);color:var(--ink);font-size:var(--t-xs);line-height:1.35;font-weight:500}

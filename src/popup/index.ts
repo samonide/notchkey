@@ -105,6 +105,7 @@ const ui = {
   currentPageUrl: null as string | null,
   siteCoreStatus: 'idle' as SiteCoreStatus,
   siteMatches: [] as CoreMatchResultItem[],
+  drawnSiteCount: 0,
   searchCoreStatus: 'idle' as SiteCoreStatus,
   searchMatches: [] as CoreMatchResultItem[],
   searchTotal: 0,
@@ -149,6 +150,7 @@ function clearHomeMemory(): void {
   ui.currentPageUrl = null;
   ui.siteCoreStatus = 'idle';
   ui.siteMatches = [];
+  ui.drawnSiteCount = 0;
   ui.searchCoreStatus = 'idle';
   ui.searchMatches = [];
   ui.searchTotal = 0;
@@ -888,6 +890,7 @@ function renderVirtualSlice(force: boolean): void {
   }
   sliceEl.style.transform = `translateY(${firstY}px)`;
   sliceEl.innerHTML = html;
+  ui.drawnSiteCount = siteCount;
 
   if (focusedItemId) {
     const btn = sliceEl.querySelector<HTMLElement>(
@@ -918,6 +921,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
   listEl.style.paddingTop = searching ? '8px' : '';
 
   if (st.items.length === 0) {
+    ui.drawnSiteCount = 0;
     ui.virtualEntries = [];
     ui.virtualTotalHeight = 0;
     ui.virtualShowLetters = false;
@@ -936,6 +940,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
       getVisibleListItems().length,
     );
     if (listView === 'loading') {
+      ui.drawnSiteCount = 0;
       ui.virtualEntries = [];
       ui.virtualTotalHeight = 0;
       ui.virtualShowLetters = false;
@@ -943,6 +948,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
       listEl.innerHTML = `<div class="empty" role="status"><p>Searching…</p></div>`;
       return;
     } else if (listView === 'stale') {
+      ui.drawnSiteCount = 0;
       ui.virtualEntries = [];
       ui.virtualTotalHeight = 0;
       ui.virtualShowLetters = false;
@@ -955,6 +961,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
       updateSrStatus('Vault updated while searching. Try again.');
       return;
     } else if (listView === 'failed') {
+      ui.drawnSiteCount = 0;
       ui.virtualEntries = [];
       ui.virtualTotalHeight = 0;
       ui.virtualShowLetters = false;
@@ -971,6 +978,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
 
   const items = getVisibleListItems();
   if (items.length === 0) {
+    ui.drawnSiteCount = 0;
     ui.virtualEntries = [];
     ui.virtualTotalHeight = 0;
     ui.virtualShowLetters = false;
@@ -1335,6 +1343,24 @@ async function send(req: BgRequest): Promise<BgResponse> {
 
 // --- Active tab reading (activeTab only, no URL override or test hook) ---
 
+function resetSelectionForSiteChange(): void {
+  if (!isSearching() && ui.cur !== -1) {
+    ui.cur = -1;
+    if (ui.view === 'unlocked' && ui.homeMounted) {
+      refreshSelectionVisuals(false);
+    }
+  }
+}
+
+function syncHomeAfterSiteChange(): void {
+  if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
+  updateHomePlate();
+  if (getVisibleSiteMatches().length !== ui.drawnSiteCount) {
+    updateHomeList();
+  }
+  updateActiveDescendant();
+}
+
 async function querySiteMatches(): Promise<void> {
   const st = ui.state;
   if (!st || st.screen !== 'unlocked' || st.items.length === 0) return;
@@ -1343,14 +1369,13 @@ async function querySiteMatches(): Promise<void> {
   if (!ui.currentPageUrl) {
     ui.siteMatches = [];
     ui.siteCoreStatus = 'ready';
-    if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) updateHomePlate();
+    syncHomeAfterSiteChange();
     return;
   }
 
   ui.siteCoreStatus = 'loading';
   if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) updateHomePlate();
 
-  const prevSiteCount = ui.siteMatches.length;
   const pageUrl = ui.currentPageUrl;
   const result = await queryCoreWithRetry(
     trySendCore,
@@ -1375,25 +1400,21 @@ async function querySiteMatches(): Promise<void> {
     ui.siteCoreStatus = 'ready';
   }
 
-  if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) {
-    updateHomePlate();
-    if (ui.siteMatches.length !== prevSiteCount) {
-      updateHomeList();
-    }
-    updateActiveDescendant();
-  }
+  syncHomeAfterSiteChange();
 }
 
 async function refreshCurrentTab(): Promise<void> {
   const tabsApi = ext.tabs;
   if (!tabsApi) {
     tabTracker.invalidate();
+    siteTracker.invalidate();
     ui.activeTabId = null;
     ui.activeWindowId = null;
     ui.currentPageUrl = null;
     ui.siteMatches = [];
     ui.siteCoreStatus = 'ready';
-    if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) updateHomePlate();
+    resetSelectionForSiteChange();
+    syncHomeAfterSiteChange();
     return;
   }
 
@@ -1401,19 +1422,27 @@ async function refreshCurrentTab(): Promise<void> {
   const result = await readActiveTab(tabsApi, tabTracker);
   if (result.kind === 'stale') return;
   if (result.kind === 'error') {
+    siteTracker.invalidate();
     ui.activeTabId = null;
     ui.activeWindowId = null;
     ui.currentPageUrl = null;
     ui.siteMatches = [];
     ui.siteCoreStatus = 'ready';
-    if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) updateHomePlate();
+    resetSelectionForSiteChange();
+    syncHomeAfterSiteChange();
     return;
   }
 
   ui.activeTabId = result.tabId;
   ui.activeWindowId = result.windowId;
   ui.currentPageUrl = result.url;
-  if (result.url !== prevUrl || ui.siteCoreStatus === 'idle' || ui.siteCoreStatus === 'loading') {
+  if (result.url !== prevUrl) {
+    resetSelectionForSiteChange();
+    ui.siteMatches = [];
+    ui.siteCoreStatus = 'loading';
+    syncHomeAfterSiteChange();
+    void querySiteMatches();
+  } else if (ui.siteCoreStatus === 'idle' || ui.siteCoreStatus === 'loading') {
     ui.siteMatches = [];
     void querySiteMatches();
   }
@@ -2361,9 +2390,8 @@ function handleTabActivated(activeInfo: { tabId: number; windowId: number }): vo
   ui.activeTabId = activeInfo.tabId;
   ui.activeWindowId = activeInfo.windowId;
   ui.siteCoreStatus = 'loading';
-  if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) {
-    updateHomePlate();
-  }
+  resetSelectionForSiteChange();
+  syncHomeAfterSiteChange();
   void refreshCurrentTab();
 }
 
@@ -2380,6 +2408,9 @@ function handleTabUpdated(
     siteTracker.invalidate();
     ui.siteMatches = [];
     ui.currentPageUrl = changeInfo.url;
+    ui.siteCoreStatus = 'loading';
+    resetSelectionForSiteChange();
+    syncHomeAfterSiteChange();
     void querySiteMatches();
     return;
   }
@@ -2391,9 +2422,8 @@ function handleTabUpdated(
     ui.siteMatches = [];
     ui.currentPageUrl = null;
     ui.siteCoreStatus = 'loading';
-    if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) {
-      updateHomePlate();
-    }
+    resetSelectionForSiteChange();
+    syncHomeAfterSiteChange();
     void refreshCurrentTab();
   } else if (changeInfo.status === 'complete') {
     void refreshCurrentTab();
@@ -2408,6 +2438,9 @@ function handleTabRemoved(tabId: number): void {
   ui.siteMatches = [];
   ui.currentPageUrl = null;
   ui.activeTabId = null;
+  ui.siteCoreStatus = 'loading';
+  resetSelectionForSiteChange();
+  syncHomeAfterSiteChange();
   void refreshCurrentTab();
 }
 

@@ -1,0 +1,21 @@
+{
+  "blood": {
+    "version": "0.0.23",
+    "commit": "f3fc22cb0beab5bef698feaf274a7d472deb61af",
+    "url": "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz",
+    "sha256": "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+  },
+  "wasm": {
+    "maxBytes": 65536,
+    "maxMemoryPages": 512,
+    "exports": [
+      "memory",
+      "__wasm_call_ctors",
+      "blood_alloc",
+      "blood_free",
+      "__blood_last_trap_ptr",
+      "nk_version",
+      "nk_root"
+    ]
+  }
+}

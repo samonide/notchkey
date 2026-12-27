@@ -1,0 +1,15 @@
+/// notchkey WebAssembly core (Stage A toolchain proof).
+namespace notchkey.core
+
+@export("nk_version")
+pub fn nk_version() -> u32 {
+    1u32
+}
+
+@export("nk_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4E4B_4331u32 {
+        let _ = nk_version()
+    }
+    0x4E4B_4331u32
+}

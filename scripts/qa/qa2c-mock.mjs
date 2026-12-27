@@ -64,38 +64,38 @@ export function makeCipher(acct, opts) {
   const id = opts.id || crypto.randomUUID();
   const type = opts.type ?? 1;
   const base = {
-    Id: id,
-    Type: type,
-    Name: enc(opts.name ?? 'Untitled'),
-    Favorite: Boolean(opts.favorite),
-    DeletedDate: null,
-    RevisionDate: '2026-01-01T00:00:00.000Z',
+    id,
+    type,
+    name: enc(opts.name ?? 'Untitled'),
+    favorite: Boolean(opts.favorite),
+    deletedDate: null,
+    revisionDate: '2026-01-01T00:00:00.000Z',
   };
   if (type === 1) {
-    base.Login = {
-      Username: opts.username != null ? enc(opts.username) : null,
-      Password: opts.password != null ? enc(opts.password) : enc('demo-pass-' + id.slice(0, 6)),
-      Uris: (opts.uris || []).map((u) =>
+    base.login = {
+      username: opts.username != null ? enc(opts.username) : null,
+      password: opts.password != null ? enc(opts.password) : enc('demo-pass-' + id.slice(0, 6)),
+      uris: (opts.uris || []).map((u) =>
         typeof u === 'string'
-          ? { Uri: enc(u), Match: null }
-          : { Uri: enc(u.uri), Match: u.match ?? null },
+          ? { uri: enc(u), match: null }
+          : { uri: enc(u.uri), match: u.match ?? null },
       ),
     };
   } else if (type === 2) {
-    base.Notes = enc(opts.notes ?? 'Demo note body');
+    base.notes = enc(opts.notes ?? 'Demo note body');
   } else if (type === 3) {
-    base.Card = {
-      Brand: enc(opts.brand ?? 'Visa'),
-      Number: enc(opts.number ?? '4111111111111111'),
+    base.card = {
+      brand: enc(opts.brand ?? 'Visa'),
+      number: enc(opts.number ?? '4111111111111111'),
     };
   } else if (type === 4) {
-    base.Identity = {
-      FirstName: enc(opts.firstName ?? 'Alex'),
-      LastName: enc(opts.lastName ?? 'Example'),
+    base.identity = {
+      firstName: enc(opts.firstName ?? 'Alex'),
+      lastName: enc(opts.lastName ?? 'Example'),
     };
   } else if (type === 5) {
-    base.SshKey = {
-      PublicKey: enc(opts.publicKey ?? 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKey'),
+    base.sshKey = {
+      publicKey: enc(opts.publicKey ?? 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKey'),
     };
   }
   return base;
@@ -298,11 +298,11 @@ export async function startMockServer(initialAccounts = []) {
         await g.promise;
       }
       sendJson(res, 200, {
-        Profile: {
-          Email: acct.email,
-          Key: acct.wrappedUserKey,
+        profile: {
+          email: acct.email,
+          key: acct.wrappedUserKey,
         },
-        Ciphers: acct.ciphers,
+        ciphers: acct.ciphers,
       });
       return;
     }

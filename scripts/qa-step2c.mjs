@@ -295,7 +295,7 @@ async function groupSiteSafety(browser, results) {
 
   // Update toolbar localhost cipher with exact port
   acct.ciphers = acct.ciphers.map((c) =>
-    c.Id === 'item-local-toolbar'
+    c.id === 'item-local-toolbar'
       ? makeCipher(acct, {
           id: 'item-local-toolbar',
           name: 'Toolbar Local Site',

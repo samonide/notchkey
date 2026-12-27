@@ -2154,19 +2154,16 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         stayDuration: '4h',
       });
 
-      // 1. Failure on lock: alarm must NOT be cleared; must reschedule ~60s later.
+      // 1. Failure on lock: auto-lock alarm must NOT be cleared or replaced by a retry alarm.
       blockSession = true;
       alarmCleared = 0;
       alarmCreates.length = 0;
-      const before = Date.now();
       const failedLock = await ctrl.handleMessage({ type: 'lock' });
       assert.equal(failedLock.ok, false);
       assert.equal(alarmCleared, 0, 'alarm must not be cleared when session key stays');
-      assert.ok(alarmCreates.length >= 1, 'alarm must be rescheduled when session key stays');
-      const delay = (alarmCreates[alarmCreates.length - 1]!.when ?? 0) - before;
-      assert.ok(delay >= 45_000 && delay <= 90_000, `expected ~60s retry alarm, got ${delay} ms`);
+      assert.equal(alarmCreates.length, 0, 'must not schedule a retry alarm');
 
-      // 2. Auto-lock alarm when session cannot be cleared: must NOT notifyStateChanged().
+      // 2. Auto-lock alarm when session cannot be cleared: must NOT notifyStateChanged() or schedule a retry alarm.
       mock.sessionData.set('lockAt', Date.now() - 1000);
       stateChangedMsgs = 0;
       alarmCleared = 0;
@@ -2174,7 +2171,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       await ctrl.handleAlarm('notchkey-autolock');
       assert.equal(stateChangedMsgs, 0, 'failed auto-lock must not send stateChanged');
       assert.equal(alarmCleared, 0, 'failed auto-lock must keep alarm scheduled');
-      assert.ok(alarmCreates.length >= 1, 'failed auto-lock must reschedule retry alarm');
+      assert.equal(alarmCreates.length, 0, 'failed auto-lock must not schedule a retry alarm');
 
       // 3. Recovery: next lock succeeds and clears the alarm.
       blockSession = false;
@@ -2420,14 +2417,21 @@ describe('Chrome post-ENOSPC storage recovery', () => {
     }
   });
 
-  it('failed clear keeps original auto-lock alarm, retries pending lock/disabled/signOut/reset across restart, and clears on new unlock', async () => {
+  it('failed clear finishes the job, calls runtime.reload once without looping, preserves disabled, and handles unreadable local on expiry', async () => {
     const fx = await makeFixture();
 
-    function makeAlarmMock(opts: {
+    function makeReloadMock(opts: {
       isBlocked: () => boolean;
-      blockPendingNote?: () => boolean;
+      blockReloadMark?: () => boolean;
+      blockLocalRead?: () => boolean;
+      onReload?: () => void;
+      clearOnReload?: boolean;
+      throwOnReload?: boolean;
+      omitReload?: boolean;
     }) {
       const alarms = new Map<string, number>();
+      const events: string[] = [];
+      let reloads = 0;
       let changedMsgs = 0;
       const mock = createMockExt({
         origin: 'chrome',
@@ -2438,12 +2442,23 @@ describe('Chrome post-ENOSPC storage recovery', () => {
             if (opts.isBlocked() && ('userKeyB64' in items || 'userKeyVersion' in items)) {
               throw new Error('set boom');
             }
-            if (opts.blockPendingNote?.() && 'pendingLock' in items) {
-              throw new Error('pending note refused');
+          },
+          onLocalSet: (items) => {
+            if ('lockReason' in items) events.push(`lockReason:${(items.lockReason as { kind?: string })?.kind}`);
+            if ('signingOut' in items) events.push('signingOut');
+            if ('reloadAttempted' in items) {
+              events.push('reloadMark');
+              if (opts.blockReloadMark?.()) throw new Error('disk full');
             }
           },
+          onLocalClear: () => { events.push('localClear'); },
         },
       });
+      const origLocalGet = mock.api.storage.local.get.bind(mock.api.storage.local);
+      mock.api.storage.local.get = async (keys) => {
+        if (opts.blockLocalRead?.()) throw new Error('local read boom');
+        return origLocalGet(keys);
+      };
       mock.api.alarms.create = (name, info) => {
         if (typeof info.when === 'number') alarms.set(name, info.when);
       };
@@ -2454,13 +2469,29 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         }
         return undefined as never;
       };
-      return { mock, alarms, getChanged: () => changedMsgs, resetChanged: () => { changedMsgs = 0; } };
+      if (!opts.omitReload) {
+        (mock.api.runtime as { reload?: () => void }).reload = () => {
+          reloads++;
+          events.push('reload');
+          if (opts.throwOnReload) throw new Error('reload boom');
+          if (opts.clearOnReload) mock.sessionData.clear();
+          opts.onReload?.();
+        };
+      }
+      return {
+        mock,
+        alarms,
+        events,
+        getReloads: () => reloads,
+        getChanged: () => changedMsgs,
+        resetChanged: () => { changedMsgs = 0; },
+      };
     }
 
-    // 1. Manual Lock fails with 4 h left -> original auto-lock alarm untouched; retry alarm fires -> locked with reason 'manual' + stateChanged.
+    // 1. Failed manual lock: writes lockReason BEFORE reload, keeps original auto-lock alarm, reloads once, no second reload.
     {
       let block = false;
-      const h = makeAlarmMock({ isBlocked: () => block });
+      const h = makeReloadMock({ isBlocked: () => block });
       await withMockNavigatorOpfs(createMockOpfs().root, async () => {
         const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
         await ctrl.handleMessage({
@@ -2472,78 +2503,57 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         });
         const origWhen = h.alarms.get('notchkey-autolock');
         assert.ok(typeof origWhen === 'number' && origWhen > Date.now() + 3 * 3600_000);
+        const origGen = h.mock.localData.get(LOCAL_STORAGE_GEN);
+        const origAcct = h.mock.localData.get(LOCAL_ACCOUNT);
 
+        h.events.length = 0;
         block = true;
-        const lockRes = await ctrl.handleMessage({ type: 'lock' });
-        assert.equal(lockRes.ok, false);
-        // Original auto-lock alarm must NOT have been replaced with a 60 s alarm.
+        const r1 = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(r1.ok, false);
+        assert.equal(h.getReloads(), 1, 'lock must call runtime.reload() once when key stays');
+        assert.equal(h.alarms.size, 1, 'ALARM_AUTOLOCK must be the only alarm (no retry alarm)');
         assert.equal(h.alarms.get('notchkey-autolock'), origWhen, 'original auto-lock alarm must stay intact');
-        const retryName = [...h.alarms.keys()].find((k) => k !== 'notchkey-autolock');
-        assert.ok(retryName, 'a separate retry alarm must be scheduled');
+        const reasonIdx = h.events.indexOf('lockReason:manual');
+        const reloadIdx = h.events.indexOf('reload');
+        assert.ok(reasonIdx >= 0 && reloadIdx > reasonIdx, `lockReason must be saved before reload: ${h.events.join(',')}`);
+        assert.equal(h.mock.localData.get(LOCAL_STORAGE_GEN), origGen, 'reload mark must not bump storageGen');
+        assert.deepEqual(h.mock.localData.get(LOCAL_ACCOUNT), origAcct, 'reload mark must not touch account');
 
-        // Still failing at original end time -> tries again there without losing the alarm.
-        h.mock.sessionData.set('lockAt', Date.now() - 1000);
-        h.resetChanged();
-        await ctrl.handleAlarm('notchkey-autolock');
-        assert.equal(h.getChanged(), 0);
-        assert.equal(h.mock.sessionData.has('userKeyB64'), true);
-
-        // Space/session recovers -> retry alarm locks with reason 'manual' and notifies popup.
-        h.mock.sessionData.set('lockAt', origWhen);
-        block = false;
-        h.resetChanged();
-        await ctrl.handleAlarm(retryName!);
-        assert.equal(h.mock.sessionData.has('userKeyB64'), false);
-        assert.equal(h.getChanged(), 1, 'successful retry must send stateChanged');
-        const st = await ctrl.handleMessage({ type: 'getState' });
-        assert.equal(st.state?.screen, 'locked');
-        assert.equal(st.state?.lockReason?.kind, 'manual', 'retry must keep original manual reason');
-        assert.equal(h.alarms.size, 0, 'successful retry must clear all lock/retry alarms');
-
-        // Unlock again with new 4 h duration -> new time stands and firing retry alarm does NOT lock it.
-        const re = await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
-        assert.equal(re.ok, true);
-        const newWhen = h.alarms.get('notchkey-autolock');
-        assert.ok(typeof newWhen === 'number' && newWhen > Date.now() + 3 * 3600_000);
-        await ctrl.handleAlarm(retryName!);
-        const stAfter = await ctrl.handleMessage({ type: 'getState' });
-        assert.equal(stAfter.state?.screen, 'unlocked', 'old retry alarm must not lock a newly unlocked vault');
+        // Reload didn't help (key still present) -> second attempt after restart must NOT reload again.
+        const c2 = createBackgroundController(h.mock.api, makeFetch(fx));
+        const r2 = await c2.handleMessage({ type: 'lock' });
+        assert.equal(r2.ok, false);
+        assert.match((r2 as { error: string }).error, /close the browser/i);
+        assert.equal(h.getReloads(), 1, 'must not reload a second time in the same browser session');
       });
     }
 
-    // 2. Failed Lock, background stopped in between (even with pendingLock write refused), retry alarm fires -> locked with reason 'manual'.
+    // 2. Failed timer (handleAlarm) -> writes timeout reason, reloads once, no second reload.
     {
       let block = false;
-      const h = makeAlarmMock({ isBlocked: () => block, blockPendingNote: () => true });
+      const h = makeReloadMock({ isBlocked: () => block });
       await withMockNavigatorOpfs(createMockOpfs().root, async () => {
-        const c1 = createBackgroundController(h.mock.api, makeFetch(fx));
-        await c1.handleMessage({
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
           type: 'connect',
           serverUrl: TEST_URL,
           email: TEST_EMAIL,
           masterPassword: TEST_PW,
           stayDuration: '4h',
         });
+        h.events.length = 0;
         block = true;
-        const lockRes = await c1.handleMessage({ type: 'lock' });
-        assert.equal(lockRes.ok, false);
-        const retryName = [...h.alarms.keys()].find((k) => k !== 'notchkey-autolock');
-        assert.ok(retryName, 'separate retry alarm must exist across restart');
-
-        // Stop background (new controller) and recover session storage.
-        block = false;
-        h.resetChanged();
-        const c2 = createBackgroundController(h.mock.api, makeFetch(fx));
-        await c2.handleAlarm(retryName!);
-        assert.equal(h.mock.sessionData.has('userKeyB64'), false, 'retry after restart must lock even without pending note');
-        assert.equal(h.getChanged(), 1);
-        const st = await c2.handleMessage({ type: 'getState' });
-        assert.equal(st.state?.screen, 'locked');
-        assert.equal(st.state?.lockReason?.kind, 'manual');
+        h.mock.sessionData.set('lockAt', Date.now() - 1000);
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(h.getReloads(), 1, 'expired alarm must reload once when key stays');
+        assert.equal((h.mock.localData.get('lockReason') as { kind?: string })?.kind, 'timeout');
+        assert.equal(h.getChanged(), 0);
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(h.getReloads(), 1, 'expired alarm must not reload a second time');
       });
     }
 
-    // 3. Failed disabled lock -> retry alarm keeps reason 'disabled'.
+    // 3. Failed disabled lock -> writes disabled reason, reloads once; subsequent manual lock does NOT replace disabled with manual.
     {
       let block = false;
       let disabled = false;
@@ -2561,7 +2571,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         }
         return base(input, init);
       };
-      const h = makeAlarmMock({ isBlocked: () => block });
+      const h = makeReloadMock({ isBlocked: () => block });
       await withMockNavigatorOpfs(createMockOpfs().root, async () => {
         const ctrl = createBackgroundController(h.mock.api, fetchImpl);
         await ctrl.handleMessage({
@@ -2574,23 +2584,76 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         disabled = true;
         block = true;
         await ctrl.handleMessage({ type: 'sync' });
-        const retryName = [...h.alarms.keys()].find((k) => k !== 'notchkey-autolock');
-        assert.ok(retryName, 'failed disabled lock must schedule retry alarm');
+        assert.equal(h.getReloads(), 1, 'disabled lock must reload once when key stays');
+        assert.equal((h.mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled');
 
+        // Manual lock while vault never opened in between (even after restart) must preserve disabled and not reload again.
+        const c2 = createBackgroundController(h.mock.api, fetchImpl);
+        await c2.handleMessage({ type: 'lock' });
+        assert.equal(h.getReloads(), 1, 'must not reload twice after disabled lock');
+        assert.equal((h.mock.localData.get('lockReason') as { kind?: string })?.kind, 'disabled', 'manual lock must not overwrite disabled');
         block = false;
-        h.resetChanged();
-        await ctrl.handleAlarm(retryName!);
-        assert.equal(h.mock.sessionData.has('userKeyB64'), false);
-        assert.equal(h.getChanged(), 1);
-        const st = await ctrl.handleMessage({ type: 'getState' });
-        assert.equal(st.state?.lockReason?.kind, 'disabled', 'retry must preserve disabled reason');
+        const st = await c2.handleMessage({ type: 'lock' });
+        assert.equal(st.ok, true);
+        assert.equal(st.state?.lockReason?.kind, 'disabled', 'disabled must survive until vault actually opens');
       });
     }
 
-    // 4. Failed signOut and resetLocal -> retry alarm finishes sign-out (not a plain lock).
+    // 4. Failed signOut and resetLocal -> erase account BEFORE reload, reload once, no second reload; new account after reload is untouched.
     for (const act of ['signOut', 'resetLocal'] as const) {
       let block = false;
-      const h = makeAlarmMock({ isBlocked: () => block });
+      const h = makeReloadMock({ isBlocked: () => block, clearOnReload: false });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        h.events.length = 0;
+        block = true;
+        const r1 = await ctrl.handleMessage({ type: act });
+        assert.equal(r1.ok, false);
+        assert.equal(h.getReloads(), 1, `${act}: must call runtime.reload() once when key stays`);
+        assert.equal(h.mock.localData.has(LOCAL_ACCOUNT), false, `${act}: account must be erased before reload`);
+        assert.ok(h.events.indexOf('localClear') < h.events.indexOf('reload'), `${act}: clear must finish before reload`);
+
+        // Second attempt must not reload again.
+        const r2 = await ctrl.handleMessage({ type: act });
+        assert.equal(r2.ok, false);
+        assert.equal(h.getReloads(), 1, `${act}: must not reload twice`);
+        assert.equal(h.alarms.size, 1, `${act}: no retry alarm may be scheduled`);
+
+        // Recover, sign in to a new account, and fire the old auto-lock alarm before end time -> new account stays untouched.
+        block = false;
+        const c2 = createBackgroundController(h.mock.api, makeFetch(fx));
+        h.mock.sessionData.clear();
+        const conn = await c2.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        assert.equal(conn.ok, true);
+        await c2.handleAlarm('notchkey-autolock');
+        const st = await c2.handleMessage({ type: 'getState' });
+        assert.equal(st.state?.screen, 'unlocked', `${act}: new account must never be touched by old failure`);
+        assert.equal(h.mock.localData.has(LOCAL_ACCOUNT), true);
+      });
+    }
+
+    // 5. Mark write failure, missing reload, and throwing reload all skip/handle reload and return honest error.
+    for (const mode of ['markFail', 'omitReload', 'throwOnReload'] as const) {
+      let block = false;
+      const h = makeReloadMock({
+        isBlocked: () => block,
+        blockReloadMark: () => mode === 'markFail',
+        omitReload: mode === 'omitReload',
+        throwOnReload: mode === 'throwOnReload',
+      });
       await withMockNavigatorOpfs(createMockOpfs().root, async () => {
         const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
         await ctrl.handleMessage({
@@ -2601,19 +2664,33 @@ describe('Chrome post-ENOSPC storage recovery', () => {
           stayDuration: '4h',
         });
         block = true;
-        const r = await ctrl.handleMessage({ type: act });
-        assert.equal(r.ok, false);
-        const retryName = [...h.alarms.keys()].find((k) => k !== 'notchkey-autolock');
-        assert.ok(retryName, `${act}: must schedule retry alarm`);
+        const r = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(r.ok, false, `${mode}: must return ok: false`);
+        assert.match((r as { error: string }).error, /close the browser/i);
+        if (mode === 'markFail') {
+          assert.equal(h.getReloads(), 0, 'must not reload if reload mark cannot be written');
+        }
+      });
+    }
 
-        block = false;
-        h.resetChanged();
-        await ctrl.handleAlarm(retryName!);
-        assert.equal(h.mock.sessionData.has('userKeyB64'), false);
-        assert.equal(h.mock.localData.has(LOCAL_ACCOUNT), false, `${act}: retry must finish erasing account`);
-        assert.equal(h.getChanged(), 1);
-        const st = await ctrl.handleMessage({ type: 'getState' });
-        assert.equal(st.state?.screen, 'setup', `${act}: retry must finish as setup, not plain lock`);
+    // 6. Local storage unreadable when auto-lock alarm fires -> still locks and clears session key.
+    {
+      let blockLocalRead = false;
+      const h = makeReloadMock({ isBlocked: () => false, blockLocalRead: () => blockLocalRead });
+      await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+        const ctrl = createBackgroundController(h.mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        h.mock.sessionData.set('lockAt', Date.now() - 1000);
+        blockLocalRead = true;
+        await ctrl.handleAlarm('notchkey-autolock');
+        assert.equal(h.mock.sessionData.has('userKeyB64'), false, 'alarm must still clear session key when local storage is unreadable');
+        assert.equal(h.getChanged(), 1, 'alarm must notify popup when session key was cleared');
       });
     }
   });

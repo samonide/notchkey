@@ -1099,9 +1099,12 @@ describe('Review-9 #2: WASM trap reports reason failed (not locked), including w
     };
     assert.ok(eng && eng.exports);
 
-    // Force a real WASM trap inside eng.query()
-    eng.exports.nk_query = () => {
-      throw new WebAssembly.RuntimeError('unreachable');
+    // Force a real WASM trap inside eng.query() (WebAssembly.Instance.exports is frozen, so clone it)
+    eng.exports = {
+      ...eng.exports,
+      nk_query: () => {
+        throw new WebAssembly.RuntimeError('unreachable');
+      },
     };
 
     const [r1, r2] = await Promise.all([

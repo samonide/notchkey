@@ -13,7 +13,7 @@ import {
 
 interface CoreExports {
   memory: WebAssembly.Memory;
-  blood_alloc(size: number): number;
+  blood_alloc(size: number, align: number): number;
   blood_free(ptr: number, size: number): void;
   nk_version(): number;
   nk_psl_validate(pslPtr: number, pslLen: number): number;
@@ -110,8 +110,8 @@ export class CoreEngine {
   private alloc(size: number): number {
     if (!this.exports) throw new Error('CoreEngine is closed');
     const allocSize = Math.max(1, size);
-    const ptr = this.exports.blood_alloc(allocSize);
-    if (ptr === 0) throw new Error(`WASM blood_alloc(${allocSize}) returned null`);
+    const ptr = this.exports.blood_alloc(allocSize, 4);
+    if (ptr === 0) throw new Error(`WASM blood_alloc(${allocSize}, 4) returned null`);
     return ptr;
   }
 

@@ -357,7 +357,9 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
   let holdQueryUrl = null;
   let queryWaiters = [];
   const log = [];
-  const pushLog = (e) => { log.push(e); if (log.length > 25) log.shift(); };
+  const pushLog = (e) => { log.push(e); if (log.length > 50) log.shift(); };
+  window.addEventListener('error', (ev) => pushLog('winErr:' + (ev.message || 'err')));
+  window.addEventListener('unhandledrejection', (ev) => pushLog('rej:' + String(ev.reason?.message || ev.reason)));
 
   globalThis.__nk2c = {
     getLog: () => [...log],
@@ -379,11 +381,13 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
     },
     emitCompleteWithoutUrl(url) {
       tab = { ...tab, url };
-      pushLog('emitComplete:' + url);
+      const siteNow = document.getElementById('site-slot')?.textContent?.slice(0, 40) || '';
+      pushLog('emitComplete:' + url + '|site=' + siteNow + '|lis=' + updatedListeners.length);
       for (const fn of updatedListeners) fn(tab.id, { status: 'complete' }, { id: tab.id, windowId: 1 });
     },
     holdNextQueryFor(url) {
-      pushLog('hold:' + url);
+      const siteNow = document.getElementById('site-slot')?.textContent?.slice(0, 40) || '';
+      pushLog('hold:' + url + '|site=' + siteNow);
       holdQueryUrl = url;
     },
     heldQueryCount() {
@@ -427,6 +431,9 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
 
   api.runtime.sendMessage = async (msg) => {
     const t = msg && typeof msg === 'object' ? msg.type : 'unknown';
+    if (t === 'queryCore') {
+      pushLog('send:qC:' + (msg.pageUrl ?? 'null').slice(0, 24) + '|q=' + (msg.query ?? '') + '|po=' + Boolean(msg.pageOnly));
+    }
     if (msg && msg.type === 'queryCore' && coreOverride) {
       pushLog('send:' + t + ':' + coreOverride.mode);
       if (coreOverride.mode === 'hang') {
@@ -453,7 +460,7 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
     }
     const res = await origSend(msg);
     if (t === 'queryCore') {
-      pushLog('res:qC:' + (res?.coreAvailable ? 'ok:' + (res?.matches?.length ?? 0) : 'na:' + (res?.reason ?? 'none')));
+      pushLog('res:qC:' + (msg.pageUrl ?? 'null').slice(0, 18) + ':' + (res?.coreAvailable ? 'ok:' + (res?.matches?.length ?? 0) : 'na:' + (res?.reason ?? 'none')));
     } else {
       pushLog('res:' + t + ':' + (res?.state?.screen ?? (res?.ok ? 'ok' : 'err')));
     }
@@ -768,6 +775,7 @@ async function waitFor(evalJs, expr, desc, timeoutMs = 10000) {
   const diag = await evalJs(`({
     site: document.getElementById('site-slot')?.textContent?.slice(0, 200) || '',
     siteHtml: document.getElementById('site-slot')?.innerHTML?.slice(0, 200) || '',
+    plateCls: document.getElementById('home-plate')?.className || '',
     list: document.getElementById('list')?.textContent?.slice(0, 200) || '',
     qVal: document.getElementById('q')?.value ?? null,
     active: document.activeElement?.id || document.activeElement?.tagName || '',

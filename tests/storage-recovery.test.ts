@@ -2979,4 +2979,207 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       assert.equal(opfs.files.has('nk-clean'), true, 'timeout must not touch OPFS to remove nk-clean');
     });
   });
+
+  it('announces stateChanged once after storing lock, expiry, signOut, and resetLocal without vault data or loops', async () => {
+    const fx = await makeFixture();
+    let blockSession = false;
+    const notifications: Array<{ keys: string[]; lockReasonAtNotify: unknown; accountAtNotify: unknown }> = [];
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onSessionClear: () => { if (blockSession) throw new Error('clear boom'); },
+        onSessionRemove: () => { if (blockSession) throw new Error('remove boom'); },
+        onSessionSet: (items) => {
+          if (blockSession && ('userKeyB64' in items || 'userKeyVersion' in items)) {
+            throw new Error('set boom');
+          }
+        },
+      },
+    });
+    mock.api.runtime.sendMessage = async (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+        notifications.push({
+          keys: Object.keys(msg as Record<string, unknown>),
+          lockReasonAtNotify: mock.localData.get('lockReason'),
+          accountAtNotify: mock.localData.get('account'),
+        });
+      }
+      return undefined as never;
+    };
+
+    await withMockNavigatorOpfs(createMockOpfs().root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      const conn = await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(conn.ok, true);
+
+      // 1. Manual lock announces once after storing lockReason, with no vault data and no loop on getState.
+      notifications.length = 0;
+      const locked = await ctrl.handleMessage({ type: 'lock' });
+      assert.equal(locked.ok, true);
+      assert.equal(notifications.length, 1, 'manual lock must announce stateChanged once');
+      assert.deepEqual(notifications[0]?.keys, ['type'], 'stateChanged must carry no vault data');
+      assert.equal(
+        (notifications[0]?.lockReasonAtNotify as { kind?: string } | undefined)?.kind,
+        'manual',
+        'lockReason must be stored before stateChanged is sent',
+      );
+      await ctrl.handleMessage({ type: 'getState' });
+      assert.equal(notifications.length, 1, 'follow-up getState must not loop stateChanged');
+
+      // 2. Expiry discovered by getState announces once after storing lockReason, no loop.
+      const u1 = await ctrl.handleMessage({
+        type: 'unlock',
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(u1.ok, true);
+      mock.sessionData.set('lockAt', Date.now() - 1000);
+      notifications.length = 0;
+      const stExp = await ctrl.handleMessage({ type: 'getState' });
+      assert.equal(stExp.ok, true);
+      if (stExp.ok) assert.equal(stExp.state.screen, 'locked');
+      assert.equal(notifications.length, 1, 'expiry found by getState must announce stateChanged once');
+      assert.equal(
+        (notifications[0]?.lockReasonAtNotify as { kind?: string } | undefined)?.kind,
+        'timeout',
+      );
+      await ctrl.handleMessage({ type: 'getState' });
+      assert.equal(notifications.length, 1, 'second getState after expiry must not re-announce');
+
+      // 3. Expiry via alarm announces exactly once (not twice).
+      const u2 = await ctrl.handleMessage({
+        type: 'unlock',
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(u2.ok, true);
+      mock.sessionData.set('lockAt', Date.now() - 1000);
+      notifications.length = 0;
+      await ctrl.handleAlarm('notchkey-autolock');
+      assert.equal(notifications.length, 1, 'alarm expiry must announce stateChanged exactly once');
+
+      // 4. signOut announces once after clearing account; refused session clear does not announce.
+      const u3 = await ctrl.handleMessage({
+        type: 'unlock',
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(u3.ok, true);
+      blockSession = true;
+      notifications.length = 0;
+      const stuckSignOut = await ctrl.handleMessage({ type: 'signOut' });
+      assert.equal(stuckSignOut.ok, false);
+      assert.equal(notifications.length, 0, 'stuck signOut must not announce stateChanged');
+
+      blockSession = false;
+      notifications.length = 0;
+      const okSignOut = await ctrl.handleMessage({ type: 'signOut' });
+      assert.equal(okSignOut.ok, true);
+      assert.equal(notifications.length, 1, 'signOut must announce stateChanged once');
+      assert.equal(notifications[0]?.accountAtNotify, undefined, 'account must be cleared before stateChanged');
+
+      // 5. resetLocal announces once after clearing account.
+      const conn2 = await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(conn2.ok, true);
+      notifications.length = 0;
+      const okReset = await ctrl.handleMessage({ type: 'resetLocal' });
+      assert.equal(okReset.ok, true);
+      assert.equal(notifications.length, 1, 'resetLocal must announce stateChanged once');
+      assert.equal(notifications[0]?.accountAtNotify, undefined, 'account must be cleared before stateChanged');
+    });
+  });
+
+  it('proves getState after failed-backup signOut has an empty clear->set gap, restores signingOut, and never loops stateChanged', async () => {
+    const fx = await makeFixture();
+    let failBackupDelete = false;
+    let armPauseOnClear = false;
+    let pauseNextSet = false;
+    let releaseSet!: () => void;
+    let keysDuringGap: string[] | null = null;
+    let stateChangedCount = 0;
+
+    const opfs = createMockOpfs({
+      onRemove: async (name) => {
+        if (failBackupDelete && name === 'nk-backup.json') {
+          throw new Error('injected delete failure');
+        }
+      },
+    });
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onLocalClear: () => {
+          if (armPauseOnClear) {
+            armPauseOnClear = false;
+            pauseNextSet = true;
+          }
+        },
+        onLocalSet: async () => {
+          if (pauseNextSet) {
+            pauseNextSet = false;
+            keysDuringGap = [...mock.localData.keys()];
+            await new Promise<void>((r) => { releaseSet = r; });
+          }
+        },
+      },
+    });
+    mock.api.runtime.sendMessage = async (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+        stateChangedCount++;
+      }
+      return undefined as never;
+    };
+
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      const conn = await ctrl.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(conn.ok, true);
+
+      // Put a backup file that can never be deleted, then sign out.
+      opfs.files.set('nk-backup.json', JSON.stringify({ v: 1, gen: 1, data: {} }));
+      failBackupDelete = true;
+      stateChangedCount = 0;
+      const so = await ctrl.handleMessage({ type: 'signOut' });
+      assert.equal(so.ok, false);
+      assert.equal(stateChangedCount, 1, 'signOut announces stateChanged once');
+      assert.equal(mock.localData.get('signingOut'), true);
+
+      // Simulate the popup's follow-up getState triggered by stateChanged, pausing between clear() and set().
+      armPauseOnClear = true;
+      const getStateP = ctrl.handleMessage({ type: 'getState' });
+      const deadline = Date.now() + 2000;
+      while (keysDuringGap === null && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.deepEqual(keysDuringGap, [], 'storage.local is empty between eraseAccount clear() and set()');
+
+      // Release set(): signingOut is restored, account/syncCache stay gone, and stateChanged does NOT loop.
+      releaseSet();
+      const st = await getStateP;
+      assert.equal(st.ok, true);
+      if (st.ok) assert.equal(Boolean(st.state.signOutNote), true);
+      assert.equal(mock.localData.get('account'), undefined);
+      assert.equal(mock.localData.get('syncCache'), undefined);
+      assert.equal(mock.localData.get('signingOut'), true);
+      assert.equal(stateChangedCount, 1, 'follow-up getState with undeletable backup must not loop stateChanged');
+    });
+  });
 });

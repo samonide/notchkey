@@ -606,6 +606,7 @@ export function createBackgroundController(
       signingOut: kept?.signingOut,
     });
     if (!cleared) await reloadIfSessionStuckInQueue();
+    if (cleared) notifyStateChanged();
     return cleared;
   }
 
@@ -746,6 +747,7 @@ export function createBackgroundController(
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
     }
+    notifyStateChanged();
     return res !== 'ok' ? { ok: false, error: signOutNoteFor(res, res === 'storage') } : { ok: true };
   }
 
@@ -823,6 +825,7 @@ export function createBackgroundController(
       if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
         return { ok: false, error: SESSION_CLEAR_ERROR };
       }
+      notifyStateChanged();
       const error = storageGone
         ? signOutNoteFor(reason, false)
         : 'Could not clear saved data on this computer.';
@@ -840,6 +843,7 @@ export function createBackgroundController(
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR };
     }
+    notifyStateChanged();
     let state: PopupStateSnapshot;
     try {
       state = await buildSnapshotInQueue();
@@ -1633,10 +1637,10 @@ export function createBackgroundController(
               if (!sameSession) return;
               if (err instanceof AccountDisabledError) {
                 lastSyncOffline = false;
-                changed = await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+                await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
               } else if (err instanceof SessionEndedError) {
                 lastSyncOffline = false;
-                changed = await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+                await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
                 // Strip dead refresh token best-effort after locking.
                 await saveLocal({
                   [LOCAL_ACCOUNT]: { ...cur.account, encryptedRefreshToken: null },
@@ -1891,6 +1895,7 @@ export function createBackgroundController(
           } catch {
             // Re-check whether the session key is actually gone before reporting locked.
             cleared = (await checkSessionKeyGone()) === true;
+            if (cleared) notifyStateChanged();
           }
           if (!cleared) return { ok: false, error: SESSION_CLEAR_ERROR };
           try {
@@ -1979,8 +1984,7 @@ export function createBackgroundController(
         stayDuration: null,
       }));
       let loc;
-      try { loc = await readLocalOrLockExpired(session); } catch (err) {
-        if (err instanceof ReadExpiredLocked) notifyStateChanged();
+      try { loc = await readLocalOrLockExpired(session); } catch {
         return;
       }
       const resolved = resolveSessionStatus({
@@ -1992,13 +1996,11 @@ export function createBackgroundController(
       });
 
       if (loc.signingOut) {
-        const res = await signOutInQueue();
-        if (res.ok || !res.sessionStuck) notifyStateChanged();
+        await signOutInQueue();
         return;
       }
       if (resolved.expiredNow && resolved.lockReason) {
-        const cleared = await lockWithReasonInQueue(resolved.lockReason);
-        if (cleared) notifyStateChanged();
+        await lockWithReasonInQueue(resolved.lockReason);
       }
     });
   }

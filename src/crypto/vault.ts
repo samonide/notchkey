@@ -28,12 +28,14 @@ export interface VaultCoreItem {
   name: string;
   username: string;
   uris: DecryptedUriEntry[];
+  favorite: boolean;
   failed: boolean;
 }
 
 export interface RawCipher {
   id: string;
   type: number;
+  favorite?: boolean | null;
   key?: string | null;
   data?: string | null;
   name?: string | null;
@@ -171,7 +173,15 @@ async function decryptSingleCipherForCore(
           }
         }
       }
-      return { id: cipher.id, type: cipher.type, name, username, uris, failed: false };
+      return {
+        id: cipher.id,
+        type: cipher.type,
+        name,
+        username,
+        uris,
+        favorite: Boolean(cipher.favorite),
+        failed: false,
+      };
     }
   }
 
@@ -192,7 +202,15 @@ async function decryptSingleCipherForCore(
       }
     }
   }
-  return { id: cipher.id, type: cipher.type, name, username, uris, failed: false };
+  return {
+    id: cipher.id,
+    type: cipher.type,
+    name,
+    username,
+    uris,
+    favorite: Boolean(cipher.favorite),
+    failed: false,
+  };
 }
 
 /**
@@ -217,6 +235,7 @@ export async function decryptVaultForCore(
         name: 'Can’t read this item',
         username: 'It may be damaged. Nothing was changed.',
         uris: [],
+        favorite: Boolean(cipher.favorite),
         failed: true,
       });
     }
@@ -237,6 +256,7 @@ export async function decryptVaultItems(
         name: it.name,
         username: it.username,
         host: '',
+        favorite: it.favorite,
         error: 'Can’t read this item',
       };
     }
@@ -254,6 +274,7 @@ export async function decryptVaultItems(
       name: it.name,
       username: it.username,
       host,
+      favorite: it.favorite,
     };
   });
   results.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));

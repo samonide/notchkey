@@ -82,8 +82,8 @@ function checkShippedManifests() {
   assert(fm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Firefox CSP: ${fm.content_security_policy?.extension_pages}`);
   assert(!cm.web_accessible_resources, 'Chrome manifest must not expose WASM via web_accessible_resources');
   assert(!fm.web_accessible_resources, 'Firefox manifest must not expose WASM via web_accessible_resources');
-  assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);
-  assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
+  assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);
+  assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
   console.log('  [ok] Shipped manifests use per-server optional host permissions, wasm-unsafe-eval CSP only, and no web_accessible_resources');
 }
 
@@ -1274,9 +1274,9 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     assert(listText.includes('alice@acme.example'), `Missing decrypted V2 username; got: ${listText}`);
     assert(listText.includes('Code Forge'), `Missing decrypted V1 compat item; got: ${listText}`);
     assert(listText.includes('Can’t read this item'), `Missing isolated error row for corrupt item; got: ${listText}`);
-    // D1: focus after unlock must land on #app, not Lock button
+    // Step 2c: focus after unlock must land on the search input #q
     const activeId = await popup.evalJs('document.activeElement?.id || ""');
-    assert(activeId === 'app', `D1: expected focus on #app after unlock, got: ${activeId}`);
+    assert(activeId === 'q', `Expected focus on #q after unlock, got: ${activeId}`);
     await setThemeAndShot(popup, '04-unlocked');
     console.log(`  [ok] ${browserName}: V2 + TOTP 2FA + first sync + D1 focus + D10 damaged item`);
 
@@ -2236,7 +2236,7 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
   console.log(`\nRunning ${browserName} large vault checks...`);
   const failures = [];
   const password = 'Big-Vault-Password!';
-  const last = `[data-item-id="big-item-${BIG_ITEMS - 1}"]`;
+  const last = `[data-item-id="big-item-0"]`;
   // A small disk, made by the workflow, so the browser can really run out of room
   const smallDisk = process.env.SMALL_DISK;
   const say = (text) => console.log(`  [info] ${browserName}: ${text}`);
@@ -2312,6 +2312,7 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
       const warnings = await inst.permissionWarnings(permissions);
       say(`${permissions.join(', ')} gives ${warnings.length} warnings`);
       assert(permissions.includes('unlimitedStorage'), 'unlimitedStorage is not requested');
+      assert(permissions.includes('activeTab'), 'activeTab is not requested');
       assert(warnings.length === 0, `warnings: ${warnings.join(' | ')}`);
       // Proves that this check can see a warning at all
       const known = await inst.permissionWarnings([...permissions, 'tabs']);
@@ -2359,7 +2360,9 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
         await unlock(popup);
         await until(popup, list, 'the big vault');
         const count = await popup.evalJs(`document.querySelectorAll('[data-item-id]').length`);
-        assert(count === BIG_ITEMS, `${count} items shown`);
+        assert(count > 0 && count < 100, `expected virtualized window (<100 rows), got ${count}`);
+        const totalText = await popup.evalJs(`document.getElementById('q')?.placeholder || ''`);
+        assert(totalText.includes('4,500'), `expected search placeholder with 4,500 items, got: ${totalText}`);
         assert(/Can’t reach/.test(await text(popup, '.note')), 'no offline note');
         assert((await saved(popup)).items === BIG_ITEMS, 'the saved vault changed');
       });

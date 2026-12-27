@@ -124,7 +124,8 @@ function buildManifest(target) {
       },
     },
     // unlimitedStorage: Chrome stops an extension at 10 MB without it. No warning at install.
-    permissions: ['storage', 'unlimitedStorage', 'alarms'],
+    // activeTab: reads the current tab address only while the user opens the popup from the toolbar. No warning at install.
+    permissions: ['storage', 'unlimitedStorage', 'alarms', 'activeTab'],
     content_security_policy: {
       extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
     },
@@ -178,6 +179,7 @@ function copyDesignAssets(outDir) {
   for (const file of ['tokens.css', 'components.css', 'popup.css']) {
     fs.copyFileSync(path.join(DESIGN, 'css', file), path.join(cssDir, file));
   }
+  fs.copyFileSync(path.join(ROOT, 'src', 'popup', 'home.css'), path.join(cssDir, 'home.css'));
   for (const file of ['next.woff2', 'mono.woff2']) {
     fs.copyFileSync(path.join(DESIGN, 'fonts', file), path.join(fontsDir, file));
   }

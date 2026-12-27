@@ -56,6 +56,7 @@ import type {
 } from '../types/vault.js';
 
 export const ALARM_AUTOLOCK = 'notchkey-autolock';
+export const ALARM_RETRY_CLEAR = 'notchkey-clear-retry';
 
 const SESSION_KEY_B64 = 'userKeyB64';
 const SESSION_KEY_VER = 'userKeyVersion';
@@ -65,6 +66,12 @@ const SESSION_STAY = 'stayDuration';
 const SESSION_NOTE = 'serverNote';
 const SESSION_SIGN_IN = 'signInId';
 const SESSION_UNSAVED = 'unsaved';
+const SESSION_PENDING_LOCK = 'pendingLock';
+
+interface PendingLock {
+  reason: LockReason;
+  signingOut?: boolean;
+}
 
 /** What locking or signing out could not write to disk, for example because it is full. */
 interface Unsaved {
@@ -214,6 +221,7 @@ export function createBackgroundController(
 
   // Kept in memory and in the session, so it also outlives a stopped background part.
   let unsaved: Unsaved | null = null;
+  let pendingLock: PendingLock | null = null;
   let highestEpoch = 0;
   let disabledLockSeq = 0;
   let sessionGen = 0;
@@ -353,6 +361,7 @@ export function createBackgroundController(
     SESSION_NOTE,
     SESSION_SIGN_IN,
     SESSION_UNSAVED,
+    SESSION_PENDING_LOCK,
   ];
   const SESSION_CLEAR_ERROR = 'Could not lock the open session. Close the browser to clear it.';
 
@@ -386,14 +395,36 @@ export function createBackgroundController(
     }
     const cleared = gone === null ? opOk : gone;
     if (cleared) {
+      pendingLock = null;
       await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
+      await ext.alarms.clear(ALARM_RETRY_CLEAR).catch(() => {});
     } else {
-      // Retry in ~1 minute instead of clearing the timer while the session key is still present.
+      // Keep ALARM_AUTOLOCK at the original end time and retry on a separate alarm in ~1 minute.
       try {
-        await ext.alarms.create(ALARM_AUTOLOCK, { when: Date.now() + 60_000 });
+        await ext.alarms.create(ALARM_RETRY_CLEAR, { when: Date.now() + 60_000 });
       } catch {}
     }
     return cleared;
+  }
+
+  async function savePendingLock(next: PendingLock): Promise<void> {
+    pendingLock = next;
+    await ext.storage.session.set({ [SESSION_PENDING_LOCK]: next }).catch(() => {});
+  }
+
+  async function readPendingLock(): Promise<PendingLock | null> {
+    if (pendingLock) return pendingLock;
+    try {
+      const raw = await ext.storage.session.get(SESSION_PENDING_LOCK);
+      pendingLock = (raw[SESSION_PENDING_LOCK] as PendingLock | undefined) ?? null;
+    } catch {}
+    return pendingLock;
+  }
+
+  async function clearPendingLock(): Promise<void> {
+    pendingLock = null;
+    await ext.storage.session.remove(SESSION_PENDING_LOCK).catch(() => {});
+    await ext.alarms.clear(ALARM_RETRY_CLEAR).catch(() => {});
   }
 
   async function readLocalAndRecoverRaw(sessionUserKey: UnwrappedUserKey | null): Promise<{
@@ -539,6 +570,9 @@ export function createBackgroundController(
       // Preserve an existing disabled reason when already locked (e.g. Lock in a second popup).
       if (existing?.kind === 'disabled') nextReason = existing;
     }
+    if (!cleared) {
+      await savePendingLock({ reason: nextReason, signingOut: kept?.signingOut });
+    }
     await saveOrRemember({
       epoch: (await readEpochRaw()) + 1,
       lockReason: nextReason,
@@ -661,6 +695,9 @@ export function createBackgroundController(
     lastSyncOffline = false;
     keyRotationWarning = false;
     const res = await eraseAccount(epoch, prefs);
+    if (!cleared) {
+      await savePendingLock({ reason: { kind: 'manual', at: Date.now() }, signingOut: true });
+    }
     if (res !== 'ok') {
       await markUnfinishedSignOut(epoch, res);
       return cleared
@@ -740,7 +777,10 @@ export function createBackgroundController(
     } else if (!gone) {
       const reason = !storageGone ? 'storage' : backupStatus === 'unavailable' ? 'opfs' : 'backup';
       await markUnfinishedSignOut(nextEpoch, reason);
-      if (!cleared) return { ok: false, error: SESSION_CLEAR_ERROR };
+      if (!cleared) {
+        await savePendingLock({ reason: { kind: 'manual', at: Date.now() }, signingOut: true });
+        return { ok: false, error: SESSION_CLEAR_ERROR };
+      }
       const error = storageGone
         ? signOutNoteFor(reason, false)
         : 'Could not clear saved data on this computer.';
@@ -755,7 +795,10 @@ export function createBackgroundController(
       await saveOrRemember({ epoch: nextEpoch });
       await forgetUnsaved().catch(() => {});
     }
-    if (!cleared) return { ok: false, error: SESSION_CLEAR_ERROR };
+    if (!cleared) {
+      await savePendingLock({ reason: { kind: 'manual', at: Date.now() }, signingOut: true });
+      return { ok: false, error: SESSION_CLEAR_ERROR };
+    }
     let state: PopupStateSnapshot;
     try {
       state = await buildSnapshotInQueue();
@@ -1109,6 +1152,7 @@ export function createBackgroundController(
         await ext.storage.session.remove(SESSION_NOTE);
         await ext.storage.session.set({ [SESSION_SIGN_IN]: req.signInId ?? null });
         sessionGen++;
+        await clearPendingLock();
         await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
         return { ok: true, state: await buildSnapshotInQueue() };
       });
@@ -1465,6 +1509,7 @@ export function createBackgroundController(
           [SESSION_SIGN_IN]: req.signInId ?? null,
         });
         sessionGen++;
+        await clearPendingLock();
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
         return { aborted: false as const, nextEpoch, openedSessionGen: sessionGen, updatedAccount };
       });
@@ -1782,9 +1827,15 @@ export function createBackgroundController(
   }
 
   async function handleAlarm(alarmName: string): Promise<void> {
-    if (alarmName !== ALARM_AUTOLOCK) return;
+    if (alarmName !== ALARM_AUTOLOCK && alarmName !== ALARM_RETRY_CLEAR) return;
     await enqueueWrite(async () => {
-      const session = await readSessionRaw();
+      const session = await readSessionRaw().catch(() => ({
+        userKey: null,
+        accessToken: null,
+        lockAt: null,
+        stayDuration: null,
+      }));
+      const pending = await readPendingLock();
       const loc = await readLocalAndRecoverRaw(session.userKey);
       const resolved = resolveSessionStatus({
         hasAccount: Boolean(loc.account),
@@ -1793,9 +1844,32 @@ export function createBackgroundController(
         stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
         storedLockReason: loc.lockReason,
       });
+
+      if (loc.signingOut || pending?.signingOut) {
+        const res = await signOutInQueue();
+        if (res.ok || !res.sessionStuck) notifyStateChanged();
+        return;
+      }
+      if (pending) {
+        const cleared = await lockWithReasonInQueue(pending.reason);
+        if (cleared) notifyStateChanged();
+        return;
+      }
       if (resolved.expiredNow && resolved.lockReason) {
         const cleared = await lockWithReasonInQueue(resolved.lockReason);
         if (cleared) notifyStateChanged();
+        return;
+      }
+      if (alarmName === ALARM_RETRY_CLEAR && session.userKey) {
+        // Retry alarm fired after a stop without a saved note: treat it as still due when
+        // the account is gone or a lock reason is still recorded (ignore stale fire after unlock).
+        if (!loc.account) {
+          const res = await signOutInQueue();
+          if (res.ok || !res.sessionStuck) notifyStateChanged();
+        } else if (loc.lockReason) {
+          const cleared = await lockWithReasonInQueue(loc.lockReason);
+          if (cleared) notifyStateChanged();
+        }
       }
     });
   }

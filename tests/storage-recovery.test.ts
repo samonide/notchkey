@@ -238,8 +238,8 @@ function createMockExt(opts: { origin?: 'chrome' | 'firefox'; hooks?: LocalHooks
   return { api, localData, sessionData, calls, hooks };
 }
 
-async function makeFixture() {
-  const mk = await deriveMasterKey(TEST_PW, TEST_EMAIL, TEST_KDF);
+async function makeFixture(email: string = TEST_EMAIL) {
+  const mk = await deriveMasterKey(TEST_PW, email, TEST_KDF);
   const stretched = await stretchMasterKey(mk);
   const passwordHash = await hashMasterPassword(mk, TEST_PW);
   const rawUserKey = crypto.getRandomValues(new Uint8Array(64));
@@ -3181,5 +3181,1142 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       assert.equal(mock.localData.get('signingOut'), true);
       assert.equal(stateChangedCount, 1, 'follow-up getState with undeletable backup must not loop stateChanged');
     });
+  });
+
+  for (const action of ['signOut', 'resetLocal'] as const) {
+    it(`kill right after storage wipe during ${action} with leftover backup never restores account and finishes sign-out`, async () => {
+      const fx = await makeFixture();
+      let blockDelete = true;
+      let killed = false;
+      let notifyKilled!: () => void;
+      const killedPromise = new Promise<void>((r) => {
+        notifyKilled = r;
+      });
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+        },
+      });
+      let snapshotAfterWipe: Map<string, unknown> | null = null;
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalClear: () => {
+            if (!killed) {
+              killed = true;
+              snapshotAfterWipe = new Map();
+              notifyKilled();
+            }
+          },
+          onLocalRemove: (keys) => {
+            if (!killed) {
+              const list = Array.isArray(keys) ? keys : [keys];
+              if (list.includes(LOCAL_ACCOUNT)) {
+                killed = true;
+                snapshotAfterWipe = new Map(mock.localData);
+                for (const k of list) snapshotAfterWipe.delete(k);
+                notifyKilled();
+              }
+            }
+          },
+          onLocalGet: () => (killed ? new Promise<void>(() => {}) : undefined),
+          onLocalSet: () => (killed ? new Promise<void>(() => {}) : undefined),
+          onSessionClear: () => (killed ? new Promise<void>(() => {}) : undefined),
+          onSessionSet: () => (killed ? new Promise<void>(() => {}) : undefined),
+        },
+      });
+
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+
+        void ctrl1.handleMessage({ type: action });
+        await killedPromise;
+        assert.ok(snapshotAfterWipe, `${action}: expected storage wipe to run`);
+
+        blockDelete = false;
+        const mockAfterKill = createMockExt({ origin: 'chrome' });
+        for (const [k, v] of snapshotAfterWipe) {
+          mockAfterKill.localData.set(k, structuredClone(v));
+        }
+
+        const ctrl2 = createBackgroundController(mockAfterKill.api, makeFetch(fx));
+        const st2 = await ctrl2.handleMessage({ type: 'getState' });
+        assert.equal(
+          mockAfterKill.localData.has(LOCAL_ACCOUNT),
+          false,
+          `${action}: signed-out account must not come back from backup after kill`,
+        );
+        assert.equal(
+          st2.state?.screen,
+          'setup',
+          `${action}: sign-out must finish to setup on fresh start after kill`,
+        );
+        assert.equal(
+          opfs.files.has('nk-backup.json'),
+          false,
+          `${action}: leftover backup must be deleted when sign-out finishes`,
+        );
+        assert.equal(
+          opfs.files.has('nk-signing-out'),
+          false,
+          `${action}: nk-signing-out must be removed once backup is gone and epoch is saved`,
+        );
+      });
+    });
+  }
+
+  it('nk-signing-out handles kills before mark, between mark and clear, after set, and while removing mark', async () => {
+    const fx = await makeFixture();
+    for (const action of ['signOut', 'resetLocal'] as const) {
+      // (a) Kill before nk-signing-out is written (LOCAL_SIGNING_OUT is already on disk)
+      {
+        const opfs = createMockOpfs();
+        const mock = createMockExt({ origin: 'chrome' });
+        await withMockNavigatorOpfs(opfs.root, async () => {
+          const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+          await ctrl1.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+          const snap = Object.fromEntries(mock.localData);
+          opfs.files.set('nk-backup.json', makeEnvelope(snap, { gen: 1, epoch: 1 }));
+          // Simulate state right after writeSigningOutMark(2) and failed clearBackupsChecked(), before markSigningOut(2)
+          mock.localData.set(LOCAL_SIGNING_OUT, true);
+          mock.localData.set(LOCAL_EPOCH, 2);
+          mock.sessionData.clear();
+          const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+          const st2 = await ctrl2.handleMessage({ type: 'getState' });
+          assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `${action} kill-before-mark: account must not remain`);
+          assert.equal(st2.state?.screen, 'setup');
+          assert.equal(opfs.files.has('nk-backup.json'), false);
+          assert.equal(opfs.files.has('nk-signing-out'), false);
+        });
+      }
+
+      // (b) Kill between nk-signing-out write and clear()
+      {
+        const opfs = createMockOpfs();
+        const mock = createMockExt({ origin: 'chrome' });
+        await withMockNavigatorOpfs(opfs.root, async () => {
+          const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+          await ctrl1.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+          const snap = Object.fromEntries(mock.localData);
+          opfs.files.set('nk-backup.json', makeEnvelope(snap, { gen: 1, epoch: 1 }));
+          opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 2, deviceIds: [], unknown: true }));
+          mock.localData.set(LOCAL_SIGNING_OUT, true);
+          mock.localData.set(LOCAL_EPOCH, 2);
+          mock.sessionData.clear();
+          const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+          const st2 = await ctrl2.handleMessage({ type: 'getState' });
+          assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `${action} kill-between-mark-and-clear`);
+          assert.equal(st2.state?.screen, 'setup');
+          assert.equal(opfs.files.has('nk-backup.json'), false);
+          assert.equal(opfs.files.has('nk-signing-out'), false);
+        });
+      }
+
+      // (c) Kill after set() / markUnfinishedSignOut() (backup still present, then removable on restart)
+      {
+        let blockDelete = true;
+        const opfs = createMockOpfs({
+          onRemove: (name) => {
+            if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+          },
+        });
+        const mock = createMockExt({ origin: 'chrome' });
+        await withMockNavigatorOpfs(opfs.root, async () => {
+          const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+          await ctrl1.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+          opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+          const r1 = await ctrl1.handleMessage({ type: action });
+          assert.equal(r1.ok, false);
+          assert.equal(opfs.files.has('nk-signing-out'), true, `${action}: nk-signing-out must be written when backup delete fails`);
+          mock.sessionData.clear();
+          blockDelete = false;
+          const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+          const st2 = await ctrl2.handleMessage({ type: 'getState' });
+          assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `${action} kill-after-set`);
+          assert.equal(st2.state?.screen, 'setup');
+          assert.equal(opfs.files.has('nk-backup.json'), false);
+          assert.equal(opfs.files.has('nk-signing-out'), false);
+        });
+      }
+
+      // (d) Kill while removing nk-signing-out (backup already gone, epoch already saved)
+      {
+        let blockMarkRemove = true;
+        const opfs = createMockOpfs({
+          onRemove: (name) => {
+            if (blockMarkRemove && name === 'nk-signing-out') throw new Error('busy');
+          },
+        });
+        const mock = createMockExt({ origin: 'chrome' });
+        await withMockNavigatorOpfs(opfs.root, async () => {
+          const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+          await ctrl1.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+          opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 2, deviceIds: [], unknown: true }));
+          const r1 = await ctrl1.handleMessage({ type: action });
+          assert.equal(r1.ok, true);
+          assert.equal(opfs.files.has('nk-signing-out'), true, `${action}: mark stayed when remove threw`);
+          const savedEpoch = mock.localData.get(LOCAL_EPOCH) as number;
+          assert.ok(savedEpoch >= 2, `${action}: saved epoch must be >= mark epoch`);
+
+          mock.sessionData.clear();
+          blockMarkRemove = false;
+          const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+          const st2 = await ctrl2.handleMessage({ type: 'getState' });
+          assert.equal(st2.state?.screen, 'setup', `${action} kill-while-removing-mark`);
+          assert.equal(opfs.files.has('nk-signing-out'), false, `${action}: stale mark cleaned up on next start`);
+        });
+      }
+    }
+  });
+
+  it('damaged Chrome storage rollback before clear() still finishes sign-out via nk-signing-out', async () => {
+    const fx = await makeFixture();
+    const opfs = createMockOpfs();
+    const mock = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+      await ctrl1.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+      // Simulate damaged LevelDB: pre-clear LOCAL_SIGNING_OUT/LOCAL_EPOCH write rolled back on kill,
+      // leaving old account (epoch 1) in storage.local + nk-backup.json (epoch 1) + nk-signing-out (epoch 2).
+      const snap = Object.fromEntries(mock.localData);
+      opfs.files.set('nk-backup.json', makeEnvelope(snap, { gen: 1, epoch: 1 }));
+      opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 2, deviceIds: [], unknown: true }));
+      mock.sessionData.clear();
+
+      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+      const st2 = await ctrl2.handleMessage({ type: 'getState' });
+      assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, 'rolled-back account must be erased via nk-signing-out');
+      assert.equal(st2.state?.screen, 'setup');
+      assert.equal(opfs.files.has('nk-backup.json'), false);
+      assert.equal(opfs.files.has('nk-signing-out'), false);
+      assert.ok((mock.localData.get(LOCAL_EPOCH) as number) >= 2);
+    });
+  });
+
+  it('full disk or OPFS timeout when writing nk-signing-out never blocks clear() or fails sign-out', { timeout: 10000 }, async () => {
+    const fx = await makeFixture();
+    // (a) Full disk: nk-signing-out write throws QuotaExceededError, clear() still runs and removes account.
+    for (const action of ['signOut', 'resetLocal'] as const) {
+      let blockDelete = true;
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+        },
+        onWrite: (name) => {
+          if (name === 'nk-signing-out') throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+        },
+      });
+      const mock = createMockExt({ origin: 'chrome' });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+        const res = await ctrl.handleMessage({ type: action });
+        assert.equal(res.ok, false, `${action}: still reports unfinished sign-out because backup remained`);
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `${action}: clear() must still erase account on full disk`);
+        assert.equal(mock.localData.has(LOCAL_SYNC_CACHE), false);
+      });
+    }
+
+    // (b) OPFS timeout during nk-signing-out write: clear() still runs after bounded timeout without hanging.
+    const opfsTimeout = createMockOpfs({
+      onRemove: (name) => {
+        if (name === 'nk-backup.json') throw new Error('busy');
+      },
+      onWrite: async (name) => {
+        if (name === 'nk-signing-out') await new Promise<void>(() => {});
+      },
+    });
+    const mockTimeout = createMockExt({ origin: 'chrome' });
+    await withMockNavigatorOpfs(opfsTimeout.root, async () => {
+      const ctrl = createBackgroundController(mockTimeout.api, makeFetch(fx));
+      await ctrl.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+      opfsTimeout.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mockTimeout.localData), { gen: 1, epoch: 1 }));
+      const t0 = Date.now();
+      const res = await ctrl.handleMessage({ type: 'signOut' });
+      const elapsed = Date.now() - t0;
+      assert.equal(res.ok, false);
+      assert.equal(mockTimeout.localData.has(LOCAL_ACCOUNT), false, 'clear() must still run after nk-signing-out timeout');
+      assert.ok(elapsed < 6000, `signOut must not hang on OPFS timeout (${elapsed}ms)`);
+    });
+  });
+
+  it('broken or unreadable nk-signing-out blocks restoring over empty storage but keeps healthy account usable', async () => {
+    const fx = await makeFixture();
+    for (const mode of ['corrupt', 'unreadable'] as const) {
+      // (a) Empty storage + backup + broken/unreadable mark -> must NOT restore over empty storage.
+      {
+        const opfs = createMockOpfs({
+          onRead: (name) => {
+            if (mode === 'unreadable' && name === 'nk-signing-out') throw new Error('EIO');
+          },
+        });
+        const mock = createMockExt({ origin: 'chrome' });
+        await withMockNavigatorOpfs(opfs.root, async () => {
+          const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+          await ctrl1.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+          opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+          opfs.files.set(
+            'nk-signing-out',
+            mode === 'corrupt' ? 'not-a-number' : JSON.stringify({ epoch: 2, deviceIds: [], unknown: true }),
+          );
+          mock.localData.clear();
+          mock.sessionData.clear();
+
+          const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+          await assert.rejects(
+            () => ctrl2.handleMessage({ type: 'getState' }),
+            /Could not restore saved storage backup/,
+            `${mode}: empty storage with broken mark and backup must refuse to restore`,
+          );
+          assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `${mode}: must not restore backup over empty storage`);
+        });
+      }
+
+      // (b) Complete healthy account already in storage.local -> stays usable.
+      {
+        const opfs = createMockOpfs({
+          onRead: (name) => {
+            if (mode === 'unreadable' && name === 'nk-signing-out') throw new Error('EIO');
+          },
+        });
+        const mock = createMockExt({ origin: 'chrome' });
+        await withMockNavigatorOpfs(opfs.root, async () => {
+          const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+          await ctrl1.handleMessage({ type: 'connect', serverUrl: TEST_URL, email: TEST_EMAIL, masterPassword: TEST_PW, stayDuration: '4h' });
+          opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+          opfs.files.set(
+            'nk-signing-out',
+            mode === 'corrupt' ? '' : JSON.stringify({ epoch: 2, deviceIds: [], unknown: true }),
+          );
+          mock.sessionData.clear();
+
+          const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+          const st2 = await ctrl2.handleMessage({ type: 'getState' });
+          assert.equal(st2.ok, true, `${mode}: healthy account must stay usable`);
+          assert.equal(st2.state?.screen, 'locked');
+          const un = await ctrl2.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+          assert.equal(un.ok, true, `${mode}: healthy account must still unlock`);
+        });
+      }
+    }
+  });
+
+  it('re-sign-in as same or another account with leftover nk-signing-out still restores a later good heal backup', async () => {
+    const fx1 = await makeFixture(TEST_EMAIL);
+    const otherEmail = 'other-user@example.test';
+    const fx2 = await makeFixture(otherEmail);
+    for (const [label, secondEmail, secondFx] of [
+      ['same-account', TEST_EMAIL, fx1],
+      ['other-account', otherEmail, fx2],
+    ] as const) {
+      let blockMarkRemove = true;
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (blockMarkRemove && name === 'nk-signing-out') throw new Error('locked');
+        },
+      });
+      const mock = createMockExt({ origin: 'chrome' });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl1 = createBackgroundController(mock.api, makeFetch(fx1));
+        await ctrl1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        // Seed an old nk-signing-out mark (epoch 5) that refuses to be removed on sign-out.
+        const oldMark = JSON.stringify({ epoch: 5, deviceIds: [], unknown: true });
+        opfs.files.set('nk-signing-out', oldMark);
+        const so = await ctrl1.handleMessage({ type: 'signOut' });
+        assert.equal(so.ok, true);
+        assert.equal(opfs.files.get('nk-signing-out'), oldMark);
+
+        // Restart with empty session, sign in again as same or another account while old mark is still on disk.
+        mock.sessionData.clear();
+        const ctrl2 = createBackgroundController(mock.api, makeFetch(secondFx));
+        const stBefore = await ctrl2.handleMessage({ type: 'getState' });
+        assert.equal(stBefore.state?.screen, 'setup');
+        const conn = await ctrl2.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: secondEmail,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        assert.equal(conn.ok, true, `${label}: re-sign-in must succeed`);
+        const newEpoch = mock.localData.get(LOCAL_EPOCH) as number;
+        assert.ok(newEpoch > 5, `${label}: new account epoch (${newEpoch}) must exceed old nk-signing-out (5)`);
+        assert.equal(opfs.files.get('nk-signing-out'), oldMark, `${label}: old mark still on disk`);
+
+        // Simulate a real interrupted heal of the new account: backup written with newEpoch > 5,
+        // storage.local cleared, browser killed before restore.
+        const newSnap = Object.fromEntries(mock.localData);
+        const newGen = (mock.localData.get(LOCAL_STORAGE_GEN) as number) || 1;
+        opfs.files.set('nk-backup.json', makeEnvelope(newSnap, { gen: newGen, epoch: newEpoch }));
+        mock.localData.clear();
+        mock.sessionData.clear();
+        blockMarkRemove = false;
+
+        // Fresh start: good backup MUST restore!
+        const ctrl3 = createBackgroundController(mock.api, makeFetch(secondFx));
+        const st3 = await ctrl3.handleMessage({ type: 'getState' });
+        assert.equal(st3.ok, true, `${label}: good backup must restore even with old nk-signing-out`);
+        assert.equal(st3.state?.screen, 'locked');
+        assert.equal((mock.localData.get(LOCAL_ACCOUNT) as StoredAccount | undefined)?.email, secondEmail);
+        assert.equal(opfs.files.has('nk-backup.json'), false, `${label}: backup removed after restore`);
+        assert.equal(opfs.files.has('nk-signing-out'), false, `${label}: old mark cleaned up after restore`);
+      });
+    }
+  });
+
+  it('Firefox stays unchanged and never touches OPFS on signOut or resetLocal', async () => {
+    const fx = await makeFixture();
+    let opfsTouched = 0;
+    const mock = createMockExt({ origin: 'firefox' });
+    await withMockNavigatorGetDirectory(async () => {
+      opfsTouched++;
+      throw new Error('Firefox must not call OPFS');
+    }, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      for (const action of ['signOut', 'resetLocal'] as const) {
+        const c = await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        assert.equal(c.ok, true);
+        const r = await ctrl.handleMessage({ type: action });
+        assert.equal(r.ok, true);
+        assert.equal(r.state?.screen, 'setup');
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false);
+      }
+    });
+    assert.equal(opfsTouched, 0, 'Firefox must never call OPFS');
+  });
+
+  it('old nk-signing-out mark never wipes a new sign-in after OPFS was unavailable (getRoot fails twice or OPFS off for session), with or without leftover backup, and later interrupted heal still restores', { timeout: 20000 }, async () => {
+    const fx1 = await makeFixture(TEST_EMAIL);
+    const otherEmail = 'second-user@example.test';
+    const fx2 = await makeFixture(otherEmail);
+
+    for (const opfsOutage of ['getRoot-fails-twice', 'opfs-off-whole-session'] as const) {
+      for (const backupPresent of [true, false] as const) {
+        let blockBackupDel = true;
+        let getRootMode: 'ok' | 'fail' | 'hang' = 'ok';
+        const opfs = createMockOpfs({
+          onRemove: (name) => {
+            if (blockBackupDel && name === 'nk-backup.json') throw new Error('busy');
+          },
+        });
+        const mock = createMockExt({ origin: 'chrome' });
+
+        await withMockNavigatorGetDirectory(async () => {
+          if (getRootMode === 'hang') return await new Promise<FileSystemDirectoryHandle>(() => {});
+          if (getRootMode === 'fail') throw new Error('transient getRoot failure');
+          return opfs.root;
+        }, async () => {
+          // 1. Initial sign-in (account 1) at epoch 5, backup exists at epoch 5.
+          const ctrl1 = createBackgroundController(mock.api, makeFetch(fx1));
+          await ctrl1.handleMessage({
+            type: 'connect',
+            serverUrl: TEST_URL,
+            email: TEST_EMAIL,
+            masterPassword: TEST_PW,
+            stayDuration: '4h',
+          });
+          mock.localData.set(LOCAL_EPOCH, 5);
+          const snap1 = Object.fromEntries(mock.localData);
+          opfs.files.set('nk-backup.json', makeEnvelope(snap1, { gen: 1, epoch: 5 }));
+
+          // Sign-out cannot delete backup -> writes nk-signing-out with epoch 6 + deviceId1, then clear().
+          // Simulate browser kill right after clear(): storage.local and storage.session are empty.
+          const so = await ctrl1.handleMessage({ type: 'signOut' });
+          assert.equal(so.ok, false);
+          assert.equal(opfs.files.has('nk-signing-out'), true);
+          mock.localData.clear();
+          mock.sessionData.clear();
+          if (!backupPresent) opfs.files.delete('nk-backup.json');
+
+          // 2. Next start: OPFS fails (either getRoot fails twice on empty storage, or times out
+          // so OPFS is off for the whole session). User signs in as a new account and gets epoch 1 (< 6).
+          blockBackupDel = false;
+          getRootMode = opfsOutage === 'getRoot-fails-twice' ? 'fail' : 'hang';
+
+          const ctrl2 = createBackgroundController(mock.api, makeFetch(fx2));
+          const st2 = await ctrl2.handleMessage({ type: 'getState' });
+          assert.equal(st2.state?.screen, 'setup', `${opfsOutage}/${backupPresent}: empty storage opens setup`);
+          const conn2 = await ctrl2.handleMessage({
+            type: 'connect',
+            serverUrl: TEST_URL,
+            email: otherEmail,
+            masterPassword: TEST_PW,
+            stayDuration: '4h',
+          });
+          assert.equal(conn2.ok, true, `${opfsOutage}/${backupPresent}: new sign-in must succeed`);
+          const acct2 = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+          assert.equal(acct2.email, otherEmail);
+          assert.equal(mock.localData.get(LOCAL_EPOCH), 1, `${opfsOutage}/${backupPresent}: new sign-in got epoch 1`);
+
+          // 3. Start after that: OPFS works again!
+          // The new account (different deviceId) MUST NOT be wiped; old backup deleted; epoch >= 6 saved; mark removed.
+          getRootMode = 'ok';
+          mock.sessionData.clear();
+          const ctrl3 = createBackgroundController(mock.api, makeFetch(fx2));
+          const st3 = await ctrl3.handleMessage({ type: 'getState' });
+          assert.equal(st3.ok, true, `${opfsOutage}/${backupPresent}: getState must succeed`);
+          assert.equal(st3.state?.screen, 'locked', `${opfsOutage}/${backupPresent}: new account must NOT be wiped`);
+          assert.equal(
+            (mock.localData.get(LOCAL_ACCOUNT) as StoredAccount | undefined)?.deviceId,
+            acct2.deviceId,
+            `${opfsOutage}/${backupPresent}: new account deviceId must remain`,
+          );
+          assert.equal(opfs.files.has('nk-backup.json'), false, `${opfsOutage}/${backupPresent}: old backup must be deleted`);
+          assert.ok(
+            (mock.localData.get(LOCAL_EPOCH) as number) >= 6,
+            `${opfsOutage}/${backupPresent}: saved epoch must be >= mark epoch 6`,
+          );
+          assert.equal(opfs.files.has('nk-signing-out'), false, `${opfsOutage}/${backupPresent}: old mark must be removed`);
+
+          // 4. Interrupted heal of the new account MUST still restore!
+          const newEpoch = mock.localData.get(LOCAL_EPOCH) as number;
+          const newGen = (mock.localData.get(LOCAL_STORAGE_GEN) as number) || 1;
+          opfs.files.set(
+            'nk-backup.json',
+            makeEnvelope(Object.fromEntries(mock.localData), { gen: newGen, epoch: newEpoch, deviceId: acct2.deviceId }),
+          );
+          mock.localData.clear();
+          mock.sessionData.clear();
+          const ctrl4 = createBackgroundController(mock.api, makeFetch(fx2));
+          const st4 = await ctrl4.handleMessage({ type: 'getState' });
+          assert.equal(st4.ok, true, `${opfsOutage}/${backupPresent}: interrupted heal of new account must restore`);
+          assert.equal(st4.state?.screen, 'locked');
+          assert.equal((mock.localData.get(LOCAL_ACCOUNT) as StoredAccount | undefined)?.deviceId, acct2.deviceId);
+          assert.equal(opfs.files.has('nk-backup.json'), false);
+        });
+      }
+    }
+  });
+
+  it('nk-signing-out finishes sign-out on same-deviceId rollback and when mark has no deviceId', async () => {
+    const fx = await makeFixture(TEST_EMAIL);
+
+    // (a) Same deviceId with lower epoch = damaged-storage rollback -> finish sign-out.
+    {
+      const opfs = createMockOpfs();
+      const mock = createMockExt({ origin: 'chrome' });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        const acct = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+        mock.localData.set(LOCAL_EPOCH, 2);
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 2 }));
+        opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 6, deviceIds: [acct.deviceId], unknown: false }));
+        mock.sessionData.clear();
+
+        const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+        const st2 = await ctrl2.handleMessage({ type: 'getState' });
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, 'same-deviceId rollback must be erased');
+        assert.equal(st2.state?.screen, 'setup');
+        assert.equal(opfs.files.has('nk-backup.json'), false);
+        assert.equal(opfs.files.has('nk-signing-out'), false);
+      });
+    }
+
+    // (b) Mark without deviceId (e.g. Reset on unreadable data) with lower epoch -> finish sign-out.
+    {
+      const opfs = createMockOpfs();
+      const mock = createMockExt({ origin: 'chrome' });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl1 = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        mock.localData.set(LOCAL_EPOCH, 1);
+        opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 6, deviceIds: [], unknown: true }));
+        mock.sessionData.clear();
+
+        const ctrl2 = createBackgroundController(mock.api, makeFetch(fx));
+        const st2 = await ctrl2.handleMessage({ type: 'getState' });
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, 'mark without deviceId must finish sign-out');
+        assert.equal(st2.state?.screen, 'setup');
+        assert.equal(opfs.files.has('nk-signing-out'), false);
+      });
+    }
+  });
+
+  it('interrupted repair of new account with low epoch (< markEpoch) restores new account and never old account', async () => {
+    const fx1 = await makeFixture(TEST_EMAIL);
+    const otherEmail = 'third-user@example.test';
+    const fx2 = await makeFixture(otherEmail);
+
+    let blockBackupDel = true;
+    let opfsOff = false;
+    const opfs = createMockOpfs({
+      onRemove: (name) => {
+        if (blockBackupDel && name === 'nk-backup.json') throw new Error('busy');
+      },
+    });
+    const mock = createMockExt({ origin: 'chrome' });
+
+    await withMockNavigatorGetDirectory(async () => {
+      if (opfsOff) throw new Error('OPFS unavailable');
+      return opfs.root;
+    }, async () => {
+      // 1. Old account (dev-1) at epoch 5 with undeletable backup; sign-out writes mark { epoch: 6, deviceId: dev-1 }.
+      const ctrl1 = createBackgroundController(mock.api, makeFetch(fx1));
+      await ctrl1.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      const acct1 = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+      mock.localData.set(LOCAL_EPOCH, 5);
+      opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 5 }));
+      const so = await ctrl1.handleMessage({ type: 'signOut' });
+      assert.equal(so.ok, false);
+      mock.localData.clear();
+      mock.sessionData.clear();
+
+      // 2. OPFS off during sign-in -> new account (dev-2) signed in with epoch 1.
+      opfsOff = true;
+      const ctrl2 = createBackgroundController(mock.api, makeFetch(fx2));
+      const conn2 = await ctrl2.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: otherEmail,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      assert.equal(conn2.ok, true);
+      const acct2 = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+      assert.notEqual(acct2.deviceId, acct1.deviceId);
+      assert.equal(mock.localData.get(LOCAL_EPOCH), 1);
+
+      // 3. OPFS returns, old backup delete still fails (so epoch stays 1 and mark stays).
+      opfsOff = false;
+      mock.sessionData.clear();
+      const ctrl3 = createBackgroundController(mock.api, makeFetch(fx2));
+      const st3 = await ctrl3.handleMessage({ type: 'getState' });
+      assert.equal(st3.state?.screen, 'locked');
+      assert.equal(mock.localData.get(LOCAL_EPOCH), 1, 'epoch stayed 1 because old backup could not be deleted');
+      assert.equal(opfs.files.has('nk-signing-out'), true);
+
+      // 4. Repair of new account (dev-2) writes backup with low epoch 1 and is killed right after clear().
+      const newSnap = Object.fromEntries(mock.localData);
+      const newGen = (mock.localData.get(LOCAL_STORAGE_GEN) as number) || 1;
+      opfs.files.set('nk-backup.json', makeEnvelope(newSnap, { gen: newGen, epoch: 1, deviceId: acct2.deviceId }));
+      mock.localData.clear();
+      mock.sessionData.clear();
+      blockBackupDel = false;
+
+      // 5. Fresh start: backup has different deviceId (dev-2 !== dev-1) -> MUST restore new account,
+      // raise saved epoch >= 6, and remove nk-signing-out.
+      const ctrl4 = createBackgroundController(mock.api, makeFetch(fx2));
+      const st4 = await ctrl4.handleMessage({ type: 'getState' });
+      assert.equal(st4.ok, true, 'interrupted repair of new account with low epoch must restore');
+      assert.equal(st4.state?.screen, 'locked');
+      assert.equal((mock.localData.get(LOCAL_ACCOUNT) as StoredAccount | undefined)?.deviceId, acct2.deviceId);
+      assert.ok((mock.localData.get(LOCAL_EPOCH) as number) >= 6, 'restored new account epoch must be raised >= mark epoch');
+      assert.equal(opfs.files.has('nk-backup.json'), false);
+      assert.equal(opfs.files.has('nk-signing-out'), false);
+
+      // 6. Control: backup with same deviceId (dev-1) or null deviceId at low epoch 1 < 6 is NEVER restored.
+      for (const badDeviceId of [acct1.deviceId, null] as const) {
+        opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 6, deviceIds: [acct1.deviceId], unknown: false }));
+        opfs.files.set('nk-backup.json', makeEnvelope(newSnap, { gen: 1, epoch: 1, deviceId: badDeviceId }));
+        mock.localData.clear();
+        mock.sessionData.clear();
+        const ctrlBad = createBackgroundController(mock.api, makeFetch(fx1));
+        const stBad = await ctrlBad.handleMessage({ type: 'getState' });
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `backup with deviceId=${badDeviceId} must not restore`);
+        assert.equal(stBad.state?.screen, 'setup');
+      }
+    });
+  });
+
+  it('clearLocalFallback writes bounded nk-signing-out with deviceId (or null), survives kill after clear(), handles mark write failure, cleans old mark only after epoch save, and preserves later new sign-in', async () => {
+    const fx1 = await makeFixture(TEST_EMAIL);
+    const otherEmail = 'fallback-new@example.test';
+    const fx2 = await makeFixture(otherEmail);
+
+    // (a) Kill between clear() and set() in clearLocalFallback with undeletable backup + readable deviceId:
+    // account must NOT come back on fresh start and sign-out must finish.
+    {
+      let blockDelete = true;
+      let killed = false;
+      let notifyKilled!: () => void;
+      const killedPromise = new Promise<void>((r) => { notifyKilled = r; });
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+        },
+      });
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalClear: () => {
+            if (!killed) {
+              killed = true;
+              notifyKilled();
+            }
+          },
+          onLocalGet: () => (killed ? new Promise<void>(() => {}) : undefined),
+          onLocalSet: () => (killed ? new Promise<void>(() => {}) : undefined),
+        },
+      });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl1 = createBackgroundController(mock.api, makeFetch(fx1));
+        await ctrl1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        const acct1 = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+
+        void clearLocalFallback(mock.api).catch(() => {});
+        await killedPromise;
+        assert.equal(opfs.files.has('nk-signing-out'), true, 'fallback must write nk-signing-out before clear()');
+        const markParsed = JSON.parse(opfs.files.get('nk-signing-out')!) as { epoch: number; deviceIds: string[]; unknown: boolean };
+        assert.deepEqual(markParsed.deviceIds, [acct1.deviceId], 'fallback mark must include readable deviceId');
+        assert.equal(markParsed.unknown, false);
+
+        // Fresh start with empty storage.local and empty storage.session; backup delete now succeeds.
+        blockDelete = false;
+        const mockAfter = createMockExt({ origin: 'chrome' });
+        const ctrl2 = createBackgroundController(mockAfter.api, makeFetch(fx1));
+        const st2 = await ctrl2.handleMessage({ type: 'getState' });
+        assert.equal(mockAfter.localData.has(LOCAL_ACCOUNT), false, 'fallback kill after clear() must not restore account');
+        assert.equal(st2.state?.screen, 'setup');
+        assert.equal(opfs.files.has('nk-backup.json'), false);
+        assert.equal(opfs.files.has('nk-signing-out'), false);
+      });
+    }
+
+    // (b) Mark write failing in clearLocalFallback must never block clear(), and unreadable deviceId stores null.
+    {
+      let failGetBeforeClear = false;
+      let failMarkWrite = true;
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (name === 'nk-backup.json') throw new Error('busy');
+        },
+        onWrite: (name) => {
+          if (failMarkWrite && name === 'nk-signing-out') {
+            throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+          }
+        },
+      });
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalGet: (keys) => {
+            if (failGetBeforeClear && Array.isArray(keys) && keys.includes(LOCAL_EPOCH)) {
+              throw new Error('storage unreadable');
+            }
+          },
+        },
+      });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx1));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+        failGetBeforeClear = true;
+        // 1) Mark write fails -> clear() still runs and erases account.
+        await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, 'mark write failure must not block clear()');
+
+        // 2) Mark write succeeds, deviceId unreadable before clear() -> stores deviceId: null.
+        failMarkWrite = false;
+        mock.localData.set(LOCAL_ACCOUNT, { deviceId: 'ignored-unreadable' });
+        await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+        const markParsed = JSON.parse(opfs.files.get('nk-signing-out')!) as { epoch: number; deviceIds: string[]; unknown: boolean };
+        assert.equal(markParsed.unknown, true, 'unreadable account must set unknown: true');
+        failGetBeforeClear = false;
+      });
+    }
+
+    // (c) Clean fallback Reset removes old nk-signing-out ONLY after backups are gone and epoch is saved.
+    {
+      const events: string[] = [];
+      let failEpochSet = true;
+      const opfs = createMockOpfs({
+        onRemove: (name) => { events.push(`opfs.remove:${name}`); },
+      });
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalClear: () => { events.push('local.clear'); },
+          onLocalSet: (items) => {
+            if (LOCAL_EPOCH in items) {
+              events.push('local.set:epoch');
+              if (failEpochSet) throw new Error('QuotaExceededError');
+            }
+          },
+        },
+      });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        // When epoch save fails, old mark must stay.
+        opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 5, deviceIds: ['old-dev'], unknown: false }));
+        await clearLocalFallback(mock.api);
+        assert.equal(opfs.files.has('nk-signing-out'), true, 'old mark must stay if epoch save failed');
+
+        // When epoch save succeeds, mark is removed AFTER backups and AFTER local.set:epoch.
+        events.length = 0;
+        failEpochSet = false;
+        opfs.files.set('nk-backup.json', makeEnvelope({}, { gen: 1, epoch: 1 }));
+        await clearLocalFallback(mock.api);
+        assert.equal(opfs.files.has('nk-signing-out'), false, 'clean fallback Reset must leave no old mark');
+        const bakIdx = events.indexOf('opfs.remove:nk-backup.json');
+        const clearIdx = events.indexOf('local.clear');
+        const setIdx = events.indexOf('local.set:epoch');
+        const markIdx = events.indexOf('opfs.remove:nk-signing-out');
+        assert.ok(bakIdx >= 0 && bakIdx < clearIdx && clearIdx < setIdx && setIdx < markIdx, `wrong order: ${JSON.stringify(events)}`);
+      });
+    }
+
+    // (d) New sign-in after a fallback Reset (with OPFS off during sign-in) stays intact when OPFS returns.
+    {
+      let blockDelete = true;
+      let opfsOff = false;
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+        },
+      });
+      const mock = createMockExt({ origin: 'chrome' });
+      await withMockNavigatorGetDirectory(async () => {
+        if (opfsOff) throw new Error('OPFS unavailable');
+        return opfs.root;
+      }, async () => {
+        const ctrl1 = createBackgroundController(mock.api, makeFetch(fx1));
+        await ctrl1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+        await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+        // Simulate kill right after clear() -> empty storage.local, OPFS has mark with dev-1 + old backup.
+        mock.localData.clear();
+        mock.sessionData.clear();
+
+        // User signs in as new account while OPFS is unavailable -> gets epoch 1 (< Date.now() mark).
+        opfsOff = true;
+        blockDelete = false;
+        const ctrl2 = createBackgroundController(mock.api, makeFetch(fx2));
+        const conn2 = await ctrl2.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: otherEmail,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        assert.equal(conn2.ok, true);
+        const acct2 = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+
+        // OPFS returns -> new sign-in must stay intact, old backup deleted, mark cleaned!
+        opfsOff = false;
+        mock.sessionData.clear();
+        const ctrl3 = createBackgroundController(mock.api, makeFetch(fx2));
+        const st3 = await ctrl3.handleMessage({ type: 'getState' });
+        assert.equal(st3.ok, true);
+        assert.equal(st3.state?.screen, 'locked', 'new sign-in after fallback Reset must stay intact');
+        assert.equal((mock.localData.get(LOCAL_ACCOUNT) as StoredAccount | undefined)?.deviceId, acct2.deviceId);
+        assert.equal(opfs.files.has('nk-backup.json'), false);
+        assert.equal(opfs.files.has('nk-signing-out'), false);
+      });
+    }
+  });
+
+  it('Case 1: repeat Reset after empty storage never loses signed-out deviceId and preserves later new sign-in (background & popup fallback)', async () => {
+    const fxA = await makeFixture(TEST_EMAIL);
+    const emailB = 'case1-b@example.test';
+    const fxB = await makeFixture(emailB);
+
+    for (const pathKind of ['background', 'popup-fallback'] as const) {
+      let blockDelete = true;
+      let opfsOff = false;
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+        },
+      });
+      const mock = createMockExt({ origin: 'chrome' });
+
+      await withMockNavigatorGetDirectory(async () => {
+        if (opfsOff) throw new Error('OPFS unavailable');
+        return opfs.root;
+      }, async () => {
+        const ctrl1 = createBackgroundController(mock.api, makeFetch(fxA));
+        await ctrl1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        mock.localData.set(LOCAL_EPOCH, 5);
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 5 }));
+
+        // Reset #1 (account A present) -> fails because backup is undeletable.
+        if (pathKind === 'background') {
+          const r1 = await ctrl1.handleMessage({ type: 'resetLocal' });
+          assert.equal(r1.ok, false);
+          // Reset #2 (account A is now absent from storage.local).
+          const r2 = await ctrl1.handleMessage({ type: 'resetLocal' });
+          assert.equal(r2.ok, false);
+        } else {
+          await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+          await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+        }
+
+        // Simulate kill after clear(): empty storage.local, empty session, OPFS off for B's sign-in.
+        mock.localData.clear();
+        mock.sessionData.clear();
+        opfsOff = true;
+        blockDelete = false;
+
+        const ctrl2 = createBackgroundController(mock.api, makeFetch(fxB));
+        const connB = await ctrl2.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: emailB,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        assert.equal(connB.ok, true);
+        const acctB = mock.localData.get(LOCAL_ACCOUNT) as StoredAccount;
+
+        // Next start: OPFS returns -> account B MUST stay intact!
+        opfsOff = false;
+        mock.sessionData.clear();
+        const ctrl3 = createBackgroundController(mock.api, makeFetch(fxB));
+        const st3 = await ctrl3.handleMessage({ type: 'getState' });
+        assert.equal(st3.ok, true, `${pathKind}: getState must succeed`);
+        assert.equal(st3.state?.screen, 'locked', `${pathKind}: new account B must NOT be erased after repeat Reset`);
+        assert.equal((mock.localData.get(LOCAL_ACCOUNT) as StoredAccount | undefined)?.deviceId, acctB.deviceId);
+        assert.equal(opfs.files.has('nk-backup.json'), false);
+        assert.equal(opfs.files.has('nk-signing-out'), false);
+      });
+    }
+  });
+
+  it('Case 2: sign out A (backup A undeletable), sign in B, sign out B + kill after clear() never restores signed-out A (background & popup fallback)', async () => {
+    const fxA = await makeFixture(TEST_EMAIL);
+    const emailB = 'case2-b@example.test';
+    const fxB = await makeFixture(emailB);
+
+    for (const pathKind of ['background', 'popup-fallback'] as const) {
+      let blockDelete = true;
+      let opfsOff = false;
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+        },
+      });
+      const mock = createMockExt({ origin: 'chrome' });
+
+      await withMockNavigatorGetDirectory(async () => {
+        if (opfsOff) throw new Error('OPFS unavailable');
+        return opfs.root;
+      }, async () => {
+        // 1. Sign in A (epoch 5), seed undeletable backup A (epoch 5, deviceId A).
+        const ctrl1 = createBackgroundController(mock.api, makeFetch(fxA));
+        await ctrl1.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        mock.localData.set(LOCAL_EPOCH, 5);
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 5 }));
+
+        // 2. Sign out / Reset A -> mark includes A, backup A stays.
+        if (pathKind === 'background') {
+          const rA = await ctrl1.handleMessage({ type: 'signOut' });
+          assert.equal(rA.ok, false);
+        } else {
+          await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+        }
+        mock.localData.clear();
+        mock.sessionData.clear();
+
+        // 3. Sign in B while OPFS is off (backup A still undeletable).
+        opfsOff = true;
+        const ctrl2 = createBackgroundController(mock.api, makeFetch(fxB));
+        const connB = await ctrl2.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: emailB,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        assert.equal(connB.ok, true);
+
+        // 4. OPFS works again, backup A STILL undeletable -> sign out / Reset B, then kill right after clear().
+        opfsOff = false;
+        mock.sessionData.clear();
+        const ctrl3 = createBackgroundController(mock.api, makeFetch(fxB));
+        if (pathKind === 'background') {
+          const rB = await ctrl3.handleMessage({ type: 'signOut' });
+          assert.equal(rB.ok, false);
+        } else {
+          await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+        }
+        // Kill right after clear(): storage.local and storage.session empty; backup A now deletable on next start.
+        mock.localData.clear();
+        mock.sessionData.clear();
+        blockDelete = false;
+
+        // 5. Next start: signed-out A MUST NEVER come back!
+        const ctrl4 = createBackgroundController(mock.api, makeFetch(fxA));
+        const st4 = await ctrl4.handleMessage({ type: 'getState' });
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, `${pathKind}: signed-out account A must NEVER return`);
+        assert.equal(st4.state?.screen, 'setup', `${pathKind}: sign-out must finish to setup`);
+        assert.equal(opfs.files.has('nk-backup.json'), false);
+        assert.equal(opfs.files.has('nk-signing-out'), false);
+      });
+    }
+  });
+
+  it('nk-signing-out sets unknown on read failure/timeout, handles hanging local.get in fallback, preserves epoch on clock rollback, and removes mark on clean sign-out/Reset', { timeout: 15000 }, async () => {
+    const fx = await makeFixture(TEST_EMAIL);
+
+    // (a) unknown via backup read failure in background signOut + unknown via hanging storage.local.get in fallback.
+    {
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (name === 'nk-backup.json') throw new Error('busy');
+        },
+        onRead: (name) => {
+          if (name === 'nk-backup.json') throw new Error('EIO');
+        },
+      });
+      const mock = createMockExt({ origin: 'chrome' });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        opfs.files.set('nk-backup.json', makeEnvelope(Object.fromEntries(mock.localData), { gen: 1, epoch: 1 }));
+        const r = await ctrl.handleMessage({ type: 'signOut' });
+        assert.equal(r.ok, false);
+        const parsed = JSON.parse(opfs.files.get('nk-signing-out')!) as { epoch: number; deviceIds: string[]; unknown: boolean };
+        assert.equal(parsed.unknown, true, 'unreadable leftover backup must set unknown: true');
+      });
+    }
+
+    // (b) Hanging storage.local.get in clearLocalFallback times out cleanly, sets unknown: true, and still reaches clear().
+    {
+      let hangLocalGet = true;
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (name === 'nk-backup.json') throw new Error('busy');
+        },
+      });
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalGet: (keys) => {
+            if (hangLocalGet && Array.isArray(keys) && keys.includes(LOCAL_EPOCH)) {
+              return new Promise<void>(() => {});
+            }
+          },
+        },
+      });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        mock.localData.set(LOCAL_ACCOUNT, { deviceId: 'dev-hang' });
+        opfs.files.set('nk-backup.json', makeEnvelope({ [LOCAL_ACCOUNT]: { deviceId: 'dev-hang' } }, { gen: 1, epoch: 1, deviceId: 'dev-hang' }));
+        const t0 = Date.now();
+        await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+        const elapsed = Date.now() - t0;
+        assert.equal(mock.localData.has(LOCAL_ACCOUNT), false, 'hanging storage.local.get must still reach clear()');
+        assert.ok(elapsed < 6000, `fallback must not hang (${elapsed}ms)`);
+        const parsed = JSON.parse(opfs.files.get('nk-signing-out')!) as { epoch: number; deviceIds: string[]; unknown: boolean };
+        assert.equal(parsed.unknown, true, 'timed-out storage.local.get must set unknown: true');
+        assert.ok(parsed.deviceIds.includes('dev-hang'), 'readable backup deviceId still merged');
+        hangLocalGet = false;
+      });
+    }
+
+    // (c) Clock moved back never lowers existing nk-signing-out epoch in clearLocalFallback.
+    {
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (name === 'nk-backup.json') throw new Error('busy');
+        },
+      });
+      const mock = createMockExt({ origin: 'chrome' });
+      const futureEpoch = Date.now() + 86_400_000;
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        opfs.files.set('nk-signing-out', JSON.stringify({ epoch: futureEpoch, deviceIds: ['dev-old'], unknown: false }));
+        opfs.files.set('nk-backup.json', makeEnvelope({}, { gen: 1, epoch: 100, deviceId: 'dev-old' }));
+        await assert.rejects(() => clearLocalFallback(mock.api), /Data still present/);
+        const parsed = JSON.parse(opfs.files.get('nk-signing-out')!) as { epoch: number; deviceIds: string[]; unknown: boolean };
+        assert.equal(parsed.epoch, futureEpoch, 'clock rollback must never lower nk-signing-out epoch');
+        assert.deepEqual(parsed.deviceIds, ['dev-old']);
+        assert.equal(parsed.unknown, false);
+      });
+    }
+
+    // (d) Clean sign-out and clean Reset still remove an existing nk-signing-out mark.
+    for (const action of ['signOut', 'resetLocal'] as const) {
+      const opfs = createMockOpfs();
+      const mock = createMockExt({ origin: 'chrome' });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        await ctrl.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        opfs.files.set('nk-signing-out', JSON.stringify({ epoch: 1, deviceIds: ['stale'], unknown: false }));
+        const r = await ctrl.handleMessage({ type: action });
+        assert.equal(r.ok, true, `${action}: clean action must succeed`);
+        assert.equal(opfs.files.has('nk-signing-out'), false, `${action}: clean action must remove mark`);
+      });
+    }
   });
 });

@@ -2907,6 +2907,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         }
       },
     });
+    const { createStorageHealer } = await import('../src/background/storage-heal.js');
     const mock = createMockExt({ origin: 'chrome' });
     await withMockNavigatorOpfs(opfs.root, async () => {
       const healer = createStorageHealer(mock.api);
@@ -2963,6 +2964,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         if (timedOut) opsAfterTimeout++;
       },
     });
+    const { createStorageHealer } = await import('../src/background/storage-heal.js');
     const mock = createMockExt({ origin: 'chrome' });
     await withMockNavigatorOpfs(opfs.root, async () => {
       const healer = createStorageHealer(mock.api);

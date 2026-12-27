@@ -24,10 +24,29 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
   - Signing out removes the account and vault, then checks that they are gone, because Firefox can report success without removing anything. If single entries can’t be deleted, the whole extension storage is wiped, which Chrome allows on a full disk. If the data is still there, the Locked screen says so, the vault can’t be unlocked, and notchkey tries again each time it is used.
   - Chrome can keep refusing to write after there is room again, until it restarts. The message says to try that.
 - **Plain vault list and theme:** Shows decrypted item names and usernames in light or dark mode, usable by keyboard.
+- **Blood WebAssembly core (site matching and search):** A reproducible Blood `0.0.23` WebAssembly module (`notchkey_core.wasm`) with zero host imports and bounded linear memory (maximum 512 pages / 32 MiB) answers site-matching and search queries over the unlocked vault in background memory.
+
+## Site matching and search core
+
+- **URL parsing boundary:** Raw URL parsing is always performed by the browser's own WHATWG `URL` parser in TypeScript (`src/core/url-parts.ts`) for both the active page and saved vault addresses. Blood never parses raw URLs; it receives normalized scheme, lowercase ASCII host, normalized port, path+query, and fragment parts.
+- **Page and saved-address rules:** Only `http:` and `https:` pages can match. Non-HTTP(S) pages (`about:`, `file:`, extension pages, `data:`, `blob:`, opaque) produce no matches, and `user:password@` credentials in URLs are ignored. Saved addresses without a scheme are interpreted as `https:`; other schemes (`androidapp://`, `ssh://`, etc.) and unparseable values never match and never throw. Trailing-dot hosts only match when both sides have the same trailing-dot form.
+- **Per-address match settings:**
+  - `0` / `null` (**Base domain**): same registrable domain according to the bundled, pinned Public Suffix List (both ICANN and private sections, so `a.github.io` and `b.github.io` are distinct sites; wildcard and exception rules supported). IP addresses (IPv4/IPv6), `localhost`, single-label hosts, and hosts that are themselves public suffixes match exact host only.
+  - `1` (**Host**): same host and same port (default ports `80`/`443` normalized).
+  - `2` (**Starts with**): same scheme, host, and port, and the page's path+query starts with the saved path+query (stricter than plain prefix string matching so `https://github.com` can never match `https://github.com.evil.test`).
+  - `3` (**Exact**): entire normalized address (scheme, host, port, path+query, fragment) equal.
+  - `4` (**Regular expression**): not matched; reported as unsupported (`unsupportedRegex`).
+  - `5` (**Never**) or unknown values: never matches.
+  - An item matches if any of its addresses matches (`Never` on one address does not block another address). Results include match strength (`exact`, `host`, `base domain`) and an `httpDowngrade` flag when an `https` login (including missing-scheme logins) is matched on an `http` page.
+  - Server "equivalent domains" are not supported yet (fewer matches, never wrong ones).
+- **Search:** Case-insensitive multi-word search (all words must match) over item name, username, and parsed URI hosts, supporting non-Latin scripts (such as Bangla), accented characters, and emoji. Ranking prefers name start, then word start in name, then inside name, then username, then host; ties break deterministically by lowercased name then ID. Empty search returns all items in name order; page matches can be ordered first. Queries are capped at 256 UTF-8 bytes and 16 words. Items in the bin or that failed to decrypt never match a site.
+- **Where the index lives and lifecycle:** The WASM instance and prepared index live **only in the background worker's memory**, built lazily on the first query so unlock and lock are never slowed down. Keeping the index in the background serves both the upcoming popup UI and Step 3 on-page autofill (which runs when the popup is closed) while keeping full URI/match decryption inside the single background security boundary without widening `VaultItemSummary`.
+- **Secret isolation and wiping:** Only numeric item IDs, names, usernames, and parsed URI parts are passed to Blood—never passwords, notes, 2FA secrets, or cryptographic keys. On lock, auto-lock, sign-out, account switch, or reset, the background synchronously overwrites the entire WASM linear memory with zeros and drops the instance reference (wrapped so a core error can never delay or block locking). Session-generation checks prevent a late-finishing lazy build from restoring an index after a lock. After a sync, the index is replaced as a whole. Note: while WASM linear memory is explicitly zeroed, strings created transiently in JavaScript cannot be deterministically wiped due to JavaScript garbage-collection semantics.
+- **Failure isolation:** If `notchkey_core.wasm` fails to load or traps, the instance is dropped immediately, site matching returns no matches, the vault still opens with its plain list, and notchkey never silently falls back to a second matcher. Manifest CSP adds only `'wasm-unsafe-eval'` to `script-src`, with no new permissions and no `web_accessible_resources`.
 
 ## What is not built yet
 
-- Search, site matching, login detail view, clipboard copy, 2FA code display, and password generator (Step 2)
+- Popup search UI, login detail view, clipboard copy, 2FA code display, and password generator (Step 2c–2e)
 - On-page autofill suggestions and filling (Step 3)
 - Save and update prompts (Step 4)
 - Writing or modifying items on the server (Step 1 is strictly read-only)
@@ -60,10 +79,12 @@ Redirects are never followed, not even on the same host. Following one could han
 
 ## Module layout
 
+- `core/`: Blood `0.0.23` WebAssembly core (`core.blood`, `package.blood`), pinned toolchain and PSL checksums (`toolchain.json`), and pinned Public Suffix List (`psl/public_suffix_list.dat`)
+- `src/core/`: TypeScript WHATWG `URL` parsing boundary (`url-parts.ts`), binary wire encoder/decoder (`wire.ts`), and zero-import WASM host wrapper (`engine.ts`)
 - `src/crypto/`: WebCrypto KDF (`kdf.ts`), V1 EncType 2 encrypt-then-MAC (`enc-v1.ts`), V2 CBOR/COSE XAES-256-GCM and A256GCM (`cose.ts`), and vault decryption with per-item isolation (`vault.ts`)
 - `src/api/`: HTTPS URL validation (`url.ts`) and read-only Vaultwarden HTTP client (`client.ts`)
 - `src/lock/`: Pure lock and session state machine (`state.ts`)
-- `src/background/`: MV3 service worker / event page (`index.ts`)
+- `src/background/`: MV3 service worker / event page (`index.ts`, `controller.ts`, `core-index.ts`, `security.ts`, `storage-heal.ts`)
 - `src/popup/`: Step 1 popup UI using `design/css/` tokens and components verbatim (`index.ts`, `keycut.ts`, `icons.ts`)
 - `scripts/`: Build (`build.mjs`), unit tests (`test-unit.mjs`), and browser tests (`test-browsers.mjs`)
 

@@ -627,7 +627,15 @@ async function growVaultTo12Mb(page) {
 
 
 
-function replaceExtInPlace(extDir, srcDir, { opfsMode = null, traceUrl = null, extraMode = null, manifestVersion = null } = {}) {
+function clearSwCache(profileDir) {
+  // Chrome caches unpacked extension background.js across restarts even when manifest.version changes.
+  // Clearing Default/Service Worker forces Chrome to load the updated background.js while keeping
+  // Local Extension Settings (storage.local), Extension State, and File System (OPFS) intact.
+  const swDir = path.join(profileDir, 'Default', 'Service Worker');
+  try { fs.rmSync(swDir, { recursive: true, force: true }); } catch {}
+}
+
+function replaceExtInPlace(extDir, srcDir, { opfsMode = null, traceUrl = null, extraMode = null, manifestVersion = null, profileDir = null } = {}) {
   for (const name of fs.readdirSync(extDir)) {
     fs.rmSync(path.join(extDir, name), { recursive: true, force: true });
   }
@@ -642,6 +650,7 @@ function replaceExtInPlace(extDir, srcDir, { opfsMode = null, traceUrl = null, e
     const bg = path.join(extDir, 'background.js');
     fs.writeFileSync(bg, patch + fs.readFileSync(bg, 'utf8'));
   }
+  if (profileDir) clearSwCache(profileDir);
 }
 
 async function triggerNotchkeySeenDamage(page, acct) {
@@ -1094,9 +1103,9 @@ async function run() {
             const cachedSwWithoutBump = !swCheckSameVer?.patch;
             let swActive = swCheckSameVer;
             if (cachedSwWithoutBump) {
-              // Force reload with a bumped manifest version so the OPFS fault is provably active before judging.
+              // Chrome cached the unpatched SW despite version bump; clear SW script cache (keeping storage.local & OPFS) and reload.
               await stopClean(s);
-              replaceExtInPlace(extDir, distDir, { opfsMode: mode, manifestVersion: '99.0.1' });
+              replaceExtInPlace(extDir, distDir, { opfsMode: mode, manifestVersion: '99.0.1', profileDir });
               await s.launch();
               p = await s.openPopup();
               await p.wait(`Boolean(document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
@@ -1147,7 +1156,7 @@ async function run() {
             // Req 4: sign in works on fresh profile with OPFS refused/hanging, then OPFS works again after restart.
             await connectViaUi(p, proxy.url, acctFresh);
             await stopClean(s);
-            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.0.2' });
+            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.0.2', profileDir });
             await s.launch();
             p = await s.openPopup();
             await p.waitForSelector('#uf', 15000);
@@ -1194,7 +1203,7 @@ async function run() {
           await stopClean(s);
 
           // Restart with clean OPFS so user can finish sign-out
-          replaceExtInPlace(extDir, distDir);
+          replaceExtInPlace(extDir, distDir, { profileDir });
           await s.launch();
           p = await s.openPopup();
           await p.waitForSelector('#sf', 15000);
@@ -1288,7 +1297,7 @@ async function run() {
           name: 'WpNewLogin', username: 'wp@example.test', password: 'Pw!', uri: 'https://wp.example.test',
         });
         await submitUnlock(p, acct.password);
-        const saw2 = await waitUntil(async () => (await p.eval(`document.querySelectorAll('#list .row').length`)) === 2, 15000, 150);
+        const saw2 = await waitUntil(async () => (await p.eval(`document.querySelectorAll('#list .row').length`)) >= 2 && (await bodyText(p)).includes('WpNewLogin'), 15000, 150);
         expect(saw2, 'Did not sync WpNewLogin after R1');
         await p.eval(`chrome.storage.local.set({ qaWpProbe: 'after' })`);
         p = await restartClean(session);
@@ -1416,7 +1425,7 @@ async function run() {
             await stopKill(s);
 
             // Restart with OPFS failing.
-            replaceExtInPlace(extDir, distDir, { opfsMode: failMode, manifestVersion: '99.1.0' });
+            replaceExtInPlace(extDir, distDir, { opfsMode: failMode, manifestVersion: '99.1.0', profileDir });
             await s.launch();
             p = await s.openPopup();
             await p.wait(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
@@ -1433,7 +1442,7 @@ async function run() {
             await stopClean(s);
 
             // OPFS back, restart: B must stay, A must never return, backup must be gone.
-            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.1.1' });
+            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.1.1', profileDir });
             await s.launch();
             p = await s.openPopup();
             await p.waitForSelector('#uf', 15000);
@@ -1504,11 +1513,16 @@ async function run() {
             expect(Object.keys(opfsMid.files || {}).includes('nk-backup.json'), `Expected leftover nk-backup.json! opfs=${JSON.stringify(Object.keys(opfsMid.files || {}))}`);
             await stopClean(s);
 
-            // Restart with normal OPFS.
-            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.2.0' });
+            // Restart with normal OPFS (clear SW cache so Chrome drops refuse-backup-remove + swallow-reset).
+            replaceExtInPlace(extDir, distDir, { manifestVersion: '99.2.0', profileDir });
             await s.launch();
             p = await s.openPopup();
-            await p.wait(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('[data-act=retryInit]'))`, 15000);
+            await p.wait(`Boolean(document.querySelector('#sf') || document.querySelector('#uf') || document.querySelector('[data-act=switchAccount]') || document.querySelector('[data-act=retryInit]'))`, 15000);
+            const stInit = (await getState(p))?.state;
+            if (stInit?.signOutNote) {
+              await p.click('[data-act=switchAccount]');
+              await p.waitForSelector('#sf', 15000);
+            }
             if (withNewAcct) {
               const firstScreen = await p.eval(`document.querySelector('#sf') ? 'setup' : document.querySelector('#uf') ? 'locked' : 'unreadable'`);
               if (firstScreen !== 'setup') {
@@ -1534,38 +1548,42 @@ async function run() {
         });
       }
 
-      // Req 7: sync answering disabled while Lock is waiting -> stays shut offline.
-      const acctDl = await mkAcct('edge_sync_dis_lock');
-      await check('edge-sync-disabled-while-lock-waiting', () => withFresh(async ({ session, popup }) => {
-        await connectViaUi(popup, proxy.url, acctDl);
-        // Make /api/sync return 401 -> refreshAccessToken held 400ms -> returns AccountDisabledError.
-        proxy.setConfig({
-          failSync401: true,
-          delayTokenMs: 400,
-          tokenRefusal: { status: 400, body: { error: 'invalid_grant', error_description: 'This account is disabled.' } },
-        });
-        trace.clear();
-        // Hold enqueueWrite briefly via setTheme, fire sync, then fire lock while setTheme holds the queue.
-        const themeP = popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`).catch(() => null);
-        await trace.waitFor((r) => r.e === 'queue_held_start', 10000);
-        const syncP = popup.eval(`chrome.runtime.sendMessage({ type: 'sync' })`).catch(() => null);
-        await sleep(50);
-        const lockP = popup.eval(`chrome.runtime.sendMessage({ type: 'lock' })`).catch(() => null);
-        await Promise.all([themeP, lockP, syncP]);
-        const stAfter = (await getState(popup))?.state;
+      // Req 7: sync answering disabled while Lock is waiting -> stays shut offline (both orders).
+      for (const order of ['disabled-before-lock', 'disabled-after-lock']) {
+        const acctDl = await mkAcct(`edge_sync_dis_${order.replace(/-/g, '')}`);
+        await check(`edge-sync-disabled-while-lock-waiting-${order}`, () => withFresh(async ({ session, popup }) => {
+          await connectViaUi(popup, proxy.url, acctDl);
+          const delayTokenMs = order === 'disabled-before-lock' ? 500 : 1900;
+          proxy.setConfig({
+            failSync401: true,
+            delayTokenMs,
+            tokenRefusal: { status: 400, body: { error: 'invalid_grant', error_description: 'This account is disabled.' } },
+          });
+          trace.clear();
+          // Start sync FIRST so handleSync's prep runs and /identity/connect/token is genuinely in flight!
+          const syncP = popup.eval(`chrome.runtime.sendMessage({ type: 'sync' })`).catch(() => null);
+          const sawTok = await waitUntil(() => proxy.requests.some((r) => r.path.includes('/identity/connect/token')), 10000, 20);
+          expect(sawTok, 'Sync did not reach /identity/connect/token');
+          // Now hold enqueueWrite via setTheme for 1,500 ms and fire Lock while setTheme holds the queue.
+          const themeP = popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`).catch(() => null);
+          await trace.waitFor((r) => r.e === 'queue_held_start', 10000);
+          const lockP = popup.eval(`chrome.runtime.sendMessage({ type: 'lock' })`).catch(() => null);
+          await Promise.all([themeP, lockP, syncP]);
+          const stAfter = (await getState(popup))?.state;
 
-        // Now go offline and try unlocking: MUST stay shut!
-        proxy.reset();
-        proxy.setConfig({ offline: true });
-        let p = await restartClean(session);
-        await p.waitForSelector('#uf', 15000);
-        await submitUnlock(p, acctDl.password);
-        const stOff = (await getState(p))?.state;
-        const keyLeaked = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
-        expect(stOff?.screen === 'locked' && stOff?.lockReason?.kind === 'disabled' && !keyLeaked,
-          `Vault DID NOT stay shut offline after sync answered disabled while Lock waited! after=${JSON.stringify(stAfter?.lockReason)} offline=${JSON.stringify(stOff?.lockReason)} keyLeaked=${keyLeaked}`);
-        return { afterReason: stAfter?.lockReason, offlineReason: stOff?.lockReason, keyLeaked };
-      }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'delay-queue-for-lock' }));
+          // Now go offline, restart, and try unlocking: MUST stay shut!
+          proxy.reset();
+          proxy.setConfig({ offline: true });
+          let p = await restartClean(session);
+          await p.waitForSelector('#uf', 15000);
+          await submitUnlock(p, acctDl.password);
+          const stOff = (await getState(p))?.state;
+          const keyLeaked = Boolean((await getSess(p, ['userKeyB64'])).userKeyB64);
+          expect(stOff?.screen === 'locked' && stOff?.lockReason?.kind === 'disabled' && !keyLeaked,
+            `Vault DID NOT stay shut offline (${order})! after=${JSON.stringify(stAfter?.lockReason)} offline=${JSON.stringify(stOff?.lockReason)} keyLeaked=${keyLeaked}`);
+          return { order, delayTokenMs, afterReason: stAfter?.lockReason, offlineReason: stOff?.lockReason, keyLeaked };
+        }, { useSmallDisk: false, traceUrl: trace.url, extraMode: 'delay-queue-for-lock' }));
+      }
     }
 
     // -----------------------------------------------------------------------

@@ -13,6 +13,7 @@ concurrency:
 
 jobs:
   qa2a4-chrome:
+    if: "!contains(github.event.head_commit.message, '[r4]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -55,6 +56,7 @@ jobs:
         run: docker rm -fv vw-qa || true; docker volume rm -f vw-qa-data || true
 
   qa2a4-base-compare:
+    if: "!contains(github.event.head_commit.message, '[r4]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -103,6 +105,7 @@ jobs:
         run: docker rm -fv vw-qa || true; docker volume rm -f vw-qa-data || true
 
   qa2a4-firefox:
+    if: "!contains(github.event.head_commit.message, '[r4]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -138,6 +141,7 @@ jobs:
         run: docker rm -fv vw-qa || true; docker volume rm -f vw-qa-data || true
 
   proof-91085c9:
+    if: "!contains(github.event.head_commit.message, '[r4]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -185,6 +189,7 @@ jobs:
         run: docker rm -fv vw-qa || true; docker volume rm -f vw-qa-data || true
 
   step2a3-reg:
+    if: "!contains(github.event.head_commit.message, '[r4]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:

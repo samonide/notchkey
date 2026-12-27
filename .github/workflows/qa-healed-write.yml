@@ -10,29 +10,69 @@ permissions:
   contents: read
 
 jobs:
+  unit-main-vs-fix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dbd17b048e9e7ea76583ca1e0ebd627a9ef887ce
+          path: main-src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2afe555ba68830a93c8ed395e7bedd5f23a70cbb
+          path: fix-src
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: fix-src/package-lock.json
+      - name: Prove new unit tests FAIL on main dbd17b0
+        run: |
+          cp fix-src/tests/storage-recovery.test.ts main-src/tests/storage-recovery.test.ts
+          cd main-src && npm ci
+          if npm test; then
+            echo "ERROR: new unit tests unexpectedly passed on main"
+            exit 1
+          else
+            echo "CONFIRMED: new unit tests FAIL on main dbd17b0"
+          fi
+      - name: Prove typecheck, full unit suite, and build PASS on fix 2afe555
+        run: |
+          cd fix-src && npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
   ext-repro:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: main
+          - label: fix-16k-s1
+            ref: 2afe555ba68830a93c8ed395e7bedd5f23a70cbb
+            trials: 20
+            free_bytes: "16384"
+          - label: fix-16k-s2
+            ref: 2afe555ba68830a93c8ed395e7bedd5f23a70cbb
+            trials: 20
+            free_bytes: "16384"
+          - label: fix-16k-s3
+            ref: 2afe555ba68830a93c8ed395e7bedd5f23a70cbb
+            trials: 20
+            free_bytes: "16384"
+          - label: fix-sweep
+            ref: 2afe555ba68830a93c8ed395e7bedd5f23a70cbb
+            trials: 6
+            free_bytes: "0,4096,16384,65536,262144"
+          - label: main-16k
             ref: dbd17b048e9e7ea76583ca1e0ebd627a9ef887ce
-            shard: 1
-            build_blood: false
-          - target: main
-            ref: dbd17b048e9e7ea76583ca1e0ebd627a9ef887ce
-            shard: 2
-            build_blood: false
-          - target: pr13
-            ref: b9701f42fdb1f923024c19bcb99b0567084835cf
-            shard: 1
-            build_blood: true
-          - target: pr13
-            ref: b9701f42fdb1f923024c19bcb99b0567084835cf
-            shard: 2
-            build_blood: true
+            trials: 20
+            free_bytes: "16384"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,19 +86,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Download and verify pinned Blood toolchain (pr13 only)
-        if: matrix.build_blood
-        run: |
-          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('target-src/core/toolchain.json','utf8')).blood.url)")
-          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('target-src/core/toolchain.json','utf8')).blood.sha256)")
-          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
-          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/blood"
-          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
-          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
-          test -x "$BLOOD_BIN"
-          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
-          "$BLOOD_BIN" --version
       - name: Install harness deps and build target commit
         run: |
           npm ci
@@ -88,22 +115,23 @@ jobs:
         run: |
           sudo mkdir -p /mnt/small
           sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
-      - name: Run 10 trials (${{ matrix.target }} shard ${{ matrix.shard }})
+      - name: Run trials (${{ matrix.label }})
         env:
           VAULTWARDEN_URL: http://127.0.0.1:18080
           SMALL_DISK: /mnt/small
         run: |
           node scripts/qa/repro-healed-write.mjs \
             --mode ext \
-            --label ${{ matrix.target }}-s${{ matrix.shard }} \
+            --label ${{ matrix.label }} \
             --dist "$GITHUB_WORKSPACE/target-src/dist/chrome" \
-            --trials 10 \
-            --report "qa-evidence/repro-${{ matrix.target }}-s${{ matrix.shard }}.json"
+            --trials ${{ matrix.trials }} \
+            --free-bytes "${{ matrix.free_bytes }}" \
+            --report "qa-evidence/repro-${{ matrix.label }}.json"
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-healed-write-${{ matrix.target }}-s${{ matrix.shard }}
+          name: qa-healed-write-${{ matrix.label }}
           path: qa-evidence/
           retention-days: 7
           if-no-files-found: warn
@@ -113,37 +141,64 @@ jobs:
           docker rm -fv vw-rw || true
           docker volume rm -f vw-rw-data || true
 
-  plain-control:
+  kill-new-steps:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2afe555ba68830a93c8ed395e7bedd5f23a70cbb
+          path: fix-src
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
-      - name: Install harness deps
-        run: npm ci
-      - name: Mount small 300 MB tmpfs at /mnt/small
+      - name: Install harness deps and build fix
         run: |
-          sudo mkdir -p /mnt/small
-          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
-      - name: Run plain extension control (15 trials per scenario)
+          npm ci
+          (cd fix-src && npm ci && npm run build)
+      - name: Start throwaway Vaultwarden 1.38.0
+        run: |
+          docker run -d --name vw-kn \
+            -p 18080:80 \
+            -v vw-kn-data:/data \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-kn || true
+          exit 1
+      - name: Run kill-at-new-steps proof on fix 2afe555
         env:
-          SMALL_DISK: /mnt/small
+          VAULTWARDEN_URL: http://127.0.0.1:18080
         run: |
-          node scripts/qa/repro-healed-write.mjs \
-            --mode control \
-            --label plain-ctrl \
-            --trials 15 \
-            --report qa-evidence/repro-control.json
+          node scripts/qa/test-kill-new-steps.mjs \
+            --dist "$GITHUB_WORKSPACE/fix-src/dist/chrome" \
+            --report qa-evidence/kill-new-steps.json
       - name: Upload report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qa-healed-write-control
+          name: qa-kill-new-steps
           path: qa-evidence/
           retention-days: 7
           if-no-files-found: warn
+      - name: Remove throwaway Vaultwarden
+        if: always()
+        run: |
+          docker rm -fv vw-kn || true
+          docker volume rm -f vw-kn-data || true

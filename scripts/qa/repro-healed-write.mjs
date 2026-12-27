@@ -26,6 +26,10 @@ const MODE = arg('--mode', 'ext'); // ext | control
 const LABEL = arg('--label', 'main');
 const DIST_DIR = arg('--dist', path.join(process.cwd(), 'dist', 'chrome'));
 const TRIALS = Number.parseInt(arg('--trials', '10'), 10);
+const FREE_BYTES_LIST = arg('--free-bytes', '16384')
+  .split(',')
+  .map((s) => Number.parseInt(s.trim(), 10))
+  .filter((n) => Number.isFinite(n) && n >= 0);
 const REPORT_PATH = arg('--report', `qa-evidence/repro-${LABEL}.json`);
 const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:18080').replace(/\/+$/, '');
 const SMALL_DISK = process.env.SMALL_DISK || '';
@@ -519,140 +523,159 @@ async function runExtensionTrials() {
   const outcomes = [];
 
   try {
-    for (let i = 1; i <= TRIALS; i++) {
-      currentTrace = [];
-      logT0 = Date.now();
-      const acct = await createOneAccount(app, {
-        email: `qa.rw.${i}.${tag}@example.test`,
-        password: `QaRw-${i}-Pw-2026!`,
-        items: [{ name: `RwItem ${i}`, username: `u.${i}@example.test`, password: `Ip-${i}!`, uri: `https://rw-${i}.example.test` }],
-      });
-      let rec;
-      try {
-        rec = await withBrowser(traceExtDir, async ({ session, popup }) => {
-        // Phase 1: exact 16kb-trace preamble (connect, damage, delete nk-clean, restart at 16KB free, responsive calls)
-        await connectViaUi(popup, proxy.url, acct);
-        await fillUntilRefused(popup);
-        await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' }).catch(() => null)`);
-        freeSmallDisk();
-        await popup.eval(`(async () => { const r = await navigator.storage.getDirectory(); await r.removeEntry('nk-clean').catch(() => {}); })()`);
-        const stop1 = await restartTracked(session, `t${i}-r1`);
-        leaveFreeBytes(16 * 1024);
-        const p = await session.openFreshPopup();
-        const opResults = {};
-        for (const [name, expr] of [
-          ['getState', `chrome.runtime.sendMessage({ type: 'getState' })`],
-          ['unlock', `chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(acct.password)}, stayDuration: '4h' })`],
-          ['lock', `chrome.runtime.sendMessage({ type: 'lock' })`],
-          ['signOut', `chrome.runtime.sendMessage({ type: 'signOut' })`],
-          ['resetLocal', `chrome.runtime.sendMessage({ type: 'resetLocal' })`],
-        ]) {
-          opResults[name] = await Promise.race([
-            p.eval(expr).then((r) => ({ ok: r?.ok ?? null, err: r?.error || '' })),
-            sleep(6000).then(() => ({ ok: false, err: 'TIMEOUT' })),
-          ]);
-        }
-        freeSmallDisk();
-
-        // Phase 2: exact heal-after-damage sequence with full probes
-        const stop2 = await restartTracked(session, `t${i}-r2`);
-        let p2 = await session.openFreshPopup();
-        await p2.waitForSelector('#sf', 15000);
-        await connectViaUi(p2, proxy.url, acct);
-        const probeAfterConnect = await readProbe(p2);
-
-        const traceMarkPreDamage = currentTrace.length;
-        const pads = await fillUntilRefused(p2);
-        const dmgWriteRes = await p2.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' }).catch((e) => ({ ok: false, error: String(e) }))`);
-        freeSmallDisk();
-        const probeAfterDamage = await readProbe(p2);
-
-        const stop3 = await restartTracked(session, `t${i}-r3-after-damage`);
-        p2 = await session.openFreshPopup();
-        await p2.waitForSelector('#uf', 15000);
-        const probeAfterR3 = await readProbe(p2);
-
-        const traceMarkPreHealWrite = currentTrace.length;
-        const wr = await p2.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
-        const probeAfterHealWrite = await readProbe(p2);
-
-        const stop4 = await restartTracked(session, `t${i}-r4-after-heal-write`);
-        const p3 = await session.openFreshPopup();
-        const probeAfterR4BeforeGetState = await readProbe(p3);
-        const st3Resp = await getState(p3);
-        const st3Theme = st3Resp?.state?.theme ?? null;
-        const probeAfterR4AfterGetState = await readProbe(p3);
-
-        const survived = st3Theme === 'dark';
-        let followUp = null;
-        if (!survived) {
-          const traceMarkFollowUp = currentTrace.length;
-          const fuRes = await p3.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
-          const probeAfterFollowUp = await readProbe(p3);
-          const fuTrace = currentTrace.slice(traceMarkFollowUp);
-          followUp = { fuRes, probeAfterFollowUp, didClearOnFollowUp: fuTrace.some((l) => l.includes('START local.clear')), fuTrace };
-        }
-
-        const damageTrace = currentTrace.slice(traceMarkPreDamage, traceMarkPreHealWrite);
-        const healWriteAndR4Trace = currentTrace.slice(traceMarkPreHealWrite);
-        const damageHadQuotaErr = damageTrace.some((l) => l.includes('ERR w.write nk-gen') && l.includes('QuotaExceededError'));
-        const damageHadLocalSetErr = damageTrace.some((l) => l.includes('ERR local.set'));
-        const healWriteDidClear = healWriteAndR4Trace.slice(0, healWriteAndR4Trace.findIndex((l) => l.includes('SW_BOOT')) >= 0 ? healWriteAndR4Trace.findIndex((l) => l.includes('SW_BOOT')) : healWriteAndR4Trace.length).some((l) => l.includes('START local.clear'));
-
-        return {
-          trial: i,
-          survived,
-          st3Theme,
-          pads,
-          dmgWriteOk: dmgWriteRes?.ok ?? null,
-          wrOk: wr?.ok ?? null,
-          damageHadQuotaErr,
-          damageHadLocalSetErr,
-          healWriteDidClear,
-          probeAfterConnect,
-          probeAfterDamage,
-          probeAfterR3,
-          probeAfterHealWrite,
-          probeAfterR4BeforeGetState,
-          probeAfterR4AfterGetState,
-          stop1, stop2, stop3, stop4,
-          opResults,
-          followUp,
-          damageTrace: survived ? undefined : damageTrace,
-          healWriteAndR4Trace: survived ? undefined : healWriteAndR4Trace,
-        };
+    for (let t = 0; t < FREE_BYTES_LIST.length; t++) {
+      const freeBytes = FREE_BYTES_LIST[t];
+      for (let j = 1; j <= TRIALS; j++) {
+        const i = t * TRIALS + j;
+        currentTrace = [];
+        logT0 = Date.now();
+        const acct = await createOneAccount(app, {
+          email: `qa.rw.${i}.${tag}@example.test`,
+          password: `QaRw-${i}-Pw-2026!`,
+          items: [{ name: `RwItem ${i}`, username: `u.${i}@example.test`, password: `Ip-${i}!`, uri: `https://rw-${i}.example.test` }],
         });
-      } catch (err) {
-        outcomes.push({ trial: i, survived: null, error: String(err?.message || err) });
-        log(`trial #${i}: ERROR ${err?.message || err}`);
+        let rec;
+        try {
+          rec = await withBrowser(traceExtDir, async ({ session, popup }) => {
+            // Phase 1: exact 16kb-trace preamble (varied freeBytes), plus healthy lock/unlock timing
+            await connectViaUi(popup, proxy.url, acct);
+            const tLock0 = Date.now();
+            await popup.eval(`chrome.runtime.sendMessage({ type: 'lock' })`);
+            const lockMs = Date.now() - tLock0;
+            const tUnlock0 = Date.now();
+            const unHealthy = await popup.eval(`chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(acct.password)}, stayDuration: '4h' })`);
+            const unlockMs = Date.now() - tUnlock0;
+            expect(unHealthy?.ok === true, 'healthy unlock timing probe failed');
+
+            await fillUntilRefused(popup);
+            await popup.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' }).catch(() => null)`);
+            freeSmallDisk();
+            await popup.eval(`(async () => { const r = await navigator.storage.getDirectory(); await r.removeEntry('nk-clean').catch(() => {}); })()`);
+            const stop1 = await restartTracked(session, `t${i}-r1`);
+            leaveFreeBytes(freeBytes);
+            if (freeBytes === 0) keepFullTimer ??= setInterval(topUpSmallDisk, 10);
+            const p = await session.openFreshPopup();
+            const opResults = {};
+            for (const [name, expr] of [
+              ['getState', `chrome.runtime.sendMessage({ type: 'getState' })`],
+              ['unlock', `chrome.runtime.sendMessage({ type: 'unlock', masterPassword: ${JSON.stringify(acct.password)}, stayDuration: '4h' })`],
+              ['lock', `chrome.runtime.sendMessage({ type: 'lock' })`],
+              ['signOut', `chrome.runtime.sendMessage({ type: 'signOut' })`],
+              ['resetLocal', `chrome.runtime.sendMessage({ type: 'resetLocal' })`],
+            ]) {
+              opResults[name] = await Promise.race([
+                p.eval(expr).then((r) => ({ ok: r?.ok ?? null, err: r?.error || '' })),
+                sleep(6000).then(() => ({ ok: false, err: 'TIMEOUT' })),
+              ]);
+            }
+            freeSmallDisk();
+
+            // Phase 2: exact heal-after-damage sequence with full probes
+            const stop2 = await restartTracked(session, `t${i}-r2`);
+            let p2 = await session.openFreshPopup();
+            await p2.waitForSelector('#sf', 15000);
+            await connectViaUi(p2, proxy.url, acct);
+            const probeAfterConnect = await readProbe(p2);
+
+            const traceMarkPreDamage = currentTrace.length;
+            const pads = await fillUntilRefused(p2);
+            const dmgWriteRes = await p2.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' }).catch((e) => ({ ok: false, error: String(e) }))`);
+            freeSmallDisk();
+            const probeAfterDamage = await readProbe(p2);
+
+            const stop3 = await restartTracked(session, `t${i}-r3-after-damage`);
+            p2 = await session.openFreshPopup();
+            await p2.waitForSelector('#uf', 15000);
+            const probeAfterR3 = await readProbe(p2);
+
+            const traceMarkPreHealWrite = currentTrace.length;
+            const wr = await p2.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'dark' })`);
+            const probeAfterHealWrite = await readProbe(p2);
+
+            const stop4 = await restartTracked(session, `t${i}-r4-after-heal-write`);
+            const p3 = await session.openFreshPopup();
+            const probeAfterR4BeforeGetState = await readProbe(p3);
+            const st3Resp = await getState(p3);
+            const st3Theme = st3Resp?.state?.theme ?? null;
+            const probeAfterR4AfterGetState = await readProbe(p3);
+
+            const survived = st3Theme === 'dark';
+            let followUp = null;
+            if (!survived) {
+              const traceMarkFollowUp = currentTrace.length;
+              const fuRes = await p3.eval(`chrome.runtime.sendMessage({ type: 'setTheme', theme: 'light' })`);
+              const probeAfterFollowUp = await readProbe(p3);
+              const fuTrace = currentTrace.slice(traceMarkFollowUp);
+              followUp = { fuRes, probeAfterFollowUp, didClearOnFollowUp: fuTrace.some((l) => l.includes('START local.clear')), fuTrace };
+            }
+
+            const damageTrace = currentTrace.slice(traceMarkPreDamage, traceMarkPreHealWrite);
+            const healWriteAndR4Trace = currentTrace.slice(traceMarkPreHealWrite);
+            const damageHadQuotaErr = damageTrace.some((l) => l.includes('ERR w.write nk-gen') && l.includes('QuotaExceededError'));
+            const damageHadLocalSetErr = damageTrace.some((l) => l.includes('ERR local.set'));
+            const damageRemovedClean = damageTrace.some((l) => l.includes('START removeEntry nk-clean'));
+            const swBootIdx = healWriteAndR4Trace.findIndex((l) => l.includes('SW_BOOT'));
+            const healWriteDidClear = healWriteAndR4Trace.slice(0, swBootIdx >= 0 ? swBootIdx : healWriteAndR4Trace.length).some((l) => l.includes('START local.clear'));
+            const dmgLocalOkAndGenOk = dmgWriteRes?.ok === true && !damageHadQuotaErr;
+            const dmgLogRolledBackAfterR3 = probeAfterDamage.storageGen !== null && probeAfterR3.storageGen !== null && probeAfterR3.storageGen < probeAfterDamage.storageGen;
+
+            return {
+              trial: i,
+              freeBytes,
+              lockMs,
+              unlockMs,
+              survived,
+              st3Theme,
+              pads,
+              dmgWriteOk: dmgWriteRes?.ok ?? null,
+              wrOk: wr?.ok ?? null,
+              damageHadQuotaErr,
+              damageHadLocalSetErr,
+              damageRemovedClean,
+              dmgLocalOkAndGenOk,
+              dmgLogRolledBackAfterR3,
+              healWriteDidClear,
+              probeAfterConnect,
+              probeAfterDamage,
+              probeAfterR3,
+              probeAfterHealWrite,
+              probeAfterR4BeforeGetState,
+              probeAfterR4AfterGetState,
+              stop1, stop2, stop3, stop4,
+              opResults,
+              followUp,
+              damageTrace: survived ? undefined : damageTrace,
+              healWriteAndR4Trace: survived ? undefined : healWriteAndR4Trace,
+            };
+          });
+        } catch (err) {
+          outcomes.push({ trial: i, freeBytes, survived: null, error: String(err?.message || err) });
+          log(`trial #${i} (${freeBytes}B): ERROR ${err?.message || err}`);
+          proxy.reset();
+          freeSmallDisk();
+          continue;
+        }
+        outcomes.push(rec);
+        log(
+          `trial #${i} (${freeBytes}B): survived=${rec.survived} st3Theme=${rec.st3Theme} ` +
+          `lockMs=${rec.lockMs} unlockMs=${rec.unlockMs} ` +
+          `dmgOk=${rec.dmgWriteOk} dmgQuota=${rec.damageHadQuotaErr} dmgRmClean=${rec.damageRemovedClean} ` +
+          `rolledBack=${rec.dmgLogRolledBackAfterR3} ` +
+          `postDmg[g=${rec.probeAfterDamage.storageGen},nk=${rec.probeAfterDamage.nkGen},cl=${rec.probeAfterDamage.hasClean}] ` +
+          `postR3[g=${rec.probeAfterR3.storageGen},nk=${rec.probeAfterR3.nkGen},cl=${rec.probeAfterR3.hasClean}] ` +
+          `healClear=${rec.healWriteDidClear} ` +
+          `postR4[g=${rec.probeAfterR4AfterGetState.storageGen},nk=${rec.probeAfterR4AfterGetState.nkGen},t=${rec.probeAfterR4AfterGetState.theme}]` +
+          (rec.followUp ? ` fuClear=${rec.followUp.didClearOnFollowUp}` : ''),
+        );
+        if (!rec.survived) {
+          log(`--- FAIL TRACE #${i} damageTrace ---`);
+          for (const l of rec.damageTrace || []) log(`  ${l}`);
+          log(`--- FAIL TRACE #${i} healWriteAndR4Trace ---`);
+          for (const l of rec.healWriteAndR4Trace || []) log(`  ${l}`);
+        }
         proxy.reset();
         freeSmallDisk();
-        continue;
       }
-      outcomes.push(rec);
-      log(
-        `trial #${i}: survived=${rec.survived} st3Theme=${rec.st3Theme} ` +
-        `dmgQuotaErr=${rec.damageHadQuotaErr} dmgLocalErr=${rec.damageHadLocalSetErr} ` +
-        `postDmg[gen=${rec.probeAfterDamage.storageGen},nkGen=${rec.probeAfterDamage.nkGen},clean=${rec.probeAfterDamage.hasClean}] ` +
-        `postR3[gen=${rec.probeAfterR3.storageGen},nkGen=${rec.probeAfterR3.nkGen},clean=${rec.probeAfterR3.hasClean}] ` +
-        `healClear=${rec.healWriteDidClear} ` +
-        `postWr[gen=${rec.probeAfterHealWrite.storageGen},nkGen=${rec.probeAfterHealWrite.nkGen},theme=${rec.probeAfterHealWrite.theme}] ` +
-        `stop4=${rec.stop4.cdpStatus}/${rec.stop4.usedSigkill ? 'SIGKILL' : 'clean'}/${rec.stop4.totalMs}ms ` +
-        `postR4[gen=${rec.probeAfterR4AfterGetState.storageGen},nkGen=${rec.probeAfterR4AfterGetState.nkGen},theme=${rec.probeAfterR4AfterGetState.theme},clean=${rec.probeAfterR4AfterGetState.hasClean}]` +
-        (rec.followUp ? ` fuClear=${rec.followUp.didClearOnFollowUp}` : ''),
-      );
-      if (!rec.survived) {
-        log(`--- FAIL TRACE #${i} damageTrace ---`);
-        for (const l of rec.damageTrace || []) log(`  ${l}`);
-        log(`--- FAIL TRACE #${i} healWriteAndR4Trace ---`);
-        for (const l of rec.healWriteAndR4Trace || []) log(`  ${l}`);
-        if (rec.followUp) {
-          log(`--- FAIL TRACE #${i} followUpTrace ---`);
-          for (const l of rec.followUp.fuTrace || []) log(`  ${l}`);
-        }
-      }
-      proxy.reset();
-      freeSmallDisk();
     }
   } finally {
     logSrv.close();
@@ -660,25 +683,40 @@ async function runExtensionTrials() {
     try { fs.rmSync(traceExtDir, { recursive: true, force: true }); } catch {}
   }
 
+  const okOutcomes = outcomes.filter((o) => o.survived !== null);
   const fail = outcomes.filter((o) => o.survived === false).length;
   const err = outcomes.filter((o) => o.survived === null).length;
+  const median = (arr) => {
+    if (!arr.length) return null;
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  const dmgOkGenOk = okOutcomes.filter((o) => o.dmgLocalOkAndGenOk);
   const summary = {
     mode: 'ext',
     label: LABEL,
-    total: TRIALS,
-    pass: TRIALS - fail - err,
+    total: outcomes.length,
+    pass: okOutcomes.length - fail,
     fail,
     err,
+    medianLockMs: median(okOutcomes.map((o) => o.lockMs)),
+    medianUnlockMs: median(okOutcomes.map((o) => o.unlockMs)),
     failWithDmgQuotaErr: outcomes.filter((o) => o.survived === false && o.damageHadQuotaErr).length,
     failWithHealClear: outcomes.filter((o) => o.survived === false && o.healWriteDidClear).length,
     failWithFollowUpClear: outcomes.filter((o) => o.survived === false && o.followUp?.didClearOnFollowUp).length,
     passWithDmgQuotaErr: outcomes.filter((o) => o.survived === true && o.damageHadQuotaErr).length,
+    passWithDmgQuotaErrAndRmClean: outcomes.filter((o) => o.survived === true && o.damageHadQuotaErr && o.damageRemovedClean).length,
     passWithHealClear: outcomes.filter((o) => o.survived === true && o.healWriteDidClear).length,
+    dmgLocalOkAndGenOkTotal: dmgOkGenOk.length,
+    dmgLocalOkAndGenOkRolledBack: dmgOkGenOk.filter((o) => o.dmgLogRolledBackAfterR3).length,
+    dmgLocalOkAndGenOkLostFirstWrite: dmgOkGenOk.filter((o) => o.survived === false).length,
+    dmgLocalOkAndGenOkDidNotHeal: dmgOkGenOk.filter((o) => !o.healWriteDidClear).length,
     outcomes,
   };
   log(`SUMMARY ${LABEL}: pass=${summary.pass}/${summary.total} fail=${summary.fail} err=${summary.err} ` +
-      `failDmgQuota=${summary.failWithDmgQuotaErr} failHealClear=${summary.failWithHealClear} ` +
-      `failFuClear=${summary.failWithFollowUpClear} passDmgQuota=${summary.passWithDmgQuotaErr} passHealClear=${summary.passWithHealClear}`);
+      `medianLockMs=${summary.medianLockMs} medianUnlockMs=${summary.medianUnlockMs} ` +
+      `failDmgQuota=${summary.failWithDmgQuotaErr} passDmgQuota=${summary.passWithDmgQuotaErr} (rmClean=${summary.passWithDmgQuotaErrAndRmClean}) ` +
+      `dmgOkGenOk=${summary.dmgLocalOkAndGenOkTotal} (rolledBack=${summary.dmgLocalOkAndGenOkRolledBack}, noHeal=${summary.dmgLocalOkAndGenOkDidNotHeal}, lost=${summary.dmgLocalOkAndGenOkLostFirstWrite})`);
   fs.mkdirSync(path.dirname(REPORT_PATH), { recursive: true });
   fs.writeFileSync(REPORT_PATH, JSON.stringify(summary, null, 2));
 }

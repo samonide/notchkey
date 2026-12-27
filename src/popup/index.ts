@@ -1350,6 +1350,7 @@ async function querySiteMatches(): Promise<void> {
   ui.siteCoreStatus = 'loading';
   if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) updateHomePlate();
 
+  const prevSiteCount = ui.siteMatches.length;
   const pageUrl = ui.currentPageUrl;
   const result = await queryCoreWithRetry(
     trySendCore,
@@ -1376,7 +1377,9 @@ async function querySiteMatches(): Promise<void> {
 
   if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) {
     updateHomePlate();
-    updateHomeList();
+    if (ui.siteMatches.length !== prevSiteCount) {
+      updateHomeList();
+    }
     updateActiveDescendant();
   }
 }

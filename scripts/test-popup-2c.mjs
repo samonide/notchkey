@@ -356,11 +356,16 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
   let coreWaiters = [];
   let holdQueryUrl = null;
   let queryWaiters = [];
+  const log = [];
+  const pushLog = (e) => { log.push(e); if (log.length > 25) log.shift(); };
 
   globalThis.__nk2c = {
+    getLog: () => [...log],
+    getTab: () => ({ ...tab, listeners: updatedListeners.length, waiters: queryWaiters.length }),
     setTab(url, id = 101) {
       const prevId = tab.id;
       tab = { id, windowId: 1, url };
+      pushLog('setTab:' + url);
       if (id !== prevId) {
         for (const fn of activatedListeners) fn({ tabId: id, windowId: 1 });
       } else {
@@ -369,19 +374,23 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
     },
     emitLoadingWithoutUrl() {
       tab = { ...tab, url: undefined };
+      pushLog('emitLoading');
       for (const fn of updatedListeners) fn(tab.id, { status: 'loading' }, { id: tab.id, windowId: 1 });
     },
     emitCompleteWithoutUrl(url) {
       tab = { ...tab, url };
+      pushLog('emitComplete:' + url);
       for (const fn of updatedListeners) fn(tab.id, { status: 'complete' }, { id: tab.id, windowId: 1 });
     },
     holdNextQueryFor(url) {
+      pushLog('hold:' + url);
       holdQueryUrl = url;
     },
     heldQueryCount() {
       return queryWaiters.length;
     },
     releaseHeldQueries() {
+      pushLog('release:' + queryWaiters.length);
       const w = queryWaiters;
       queryWaiters = [];
       for (const r of w) r();
@@ -402,8 +411,10 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
     value: {
       query: async () => {
         const snap = { ...tab };
+        pushLog('query:' + snap.url);
         if (holdQueryUrl && snap.url === holdQueryUrl) {
           holdQueryUrl = null;
+          pushLog('queryHeld:' + snap.url);
           await new Promise((r) => queryWaiters.push(r));
         }
         return [snap];
@@ -752,6 +763,8 @@ async function waitFor(evalJs, expr, desc, timeoutMs = 10000) {
     list: document.getElementById('list')?.textContent?.slice(0, 200) || '',
     qVal: document.getElementById('q')?.value ?? null,
     active: document.activeElement?.id || document.activeElement?.tagName || '',
+    tab: globalThis.__nk2c?.getTab?.() ?? null,
+    log: globalThis.__nk2c?.getLog?.() ?? [],
   })`).catch(() => ({}));
   throw new Error(`Timed out waiting for ${desc}. Diag: ${JSON.stringify(diag)}`);
 }

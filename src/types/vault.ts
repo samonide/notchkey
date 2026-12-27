@@ -19,6 +19,7 @@ export interface VaultItemSummary {
   name: string;
   username: string;
   host: string;
+  favorite?: boolean;
   error?: string;
 }
 

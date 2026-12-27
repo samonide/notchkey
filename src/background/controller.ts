@@ -51,6 +51,7 @@ import {
   type CoreAssetLoader,
 } from './core-index.js';
 import { createStorageHealer } from './storage-heal.js';
+import type { StorageAccountHint } from '../platform/opfs.js';
 import type { WebExtApi } from '../platform/ext.js';
 import type {
   BgCoreRequest,
@@ -527,13 +528,11 @@ export function createBackgroundController(
     // R2 crash recovery: finish a sign-out that the browser stopped or refused before.
     if (signingOut) {
       const acct = raw[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined;
-      const acctDeviceId =
-        typeof acct?.deviceId === 'string' && acct.deviceId
-          ? acct.deviceId
-          : healer.enabled
-            ? healer.getSigningOutDeviceId()
-            : null;
-      const res = await eraseAccount(epoch, prefs, acctDeviceId);
+      const storageAccount: StorageAccountHint =
+        acct === undefined
+          ? { status: 'absent' }
+          : { status: 'present', deviceId: typeof acct?.deviceId === 'string' && acct.deviceId ? acct.deviceId : null };
+      const res = await eraseAccount(epoch, prefs, storageAccount);
       if (res === 'ok') {
         return { account: null, syncCache: null, syncStamp: null, prefs, lockReason: null, epoch, signingOut: false };
       }
@@ -657,7 +656,7 @@ export function createBackgroundController(
   async function eraseAccount(
     epoch: number,
     prefs: StoredPrefs,
-    deviceId: string | null = null,
+    storageAccount: StorageAccountHint = { status: 'absent' },
   ): Promise<'ok' | 'storage' | 'backup' | 'opfs'> {
     const isGone = async () => {
       const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
@@ -667,7 +666,7 @@ export function createBackgroundController(
     await writeSigningOutMark(epoch);
     const backupStatus = await healer.clearBackupsChecked();
     if (backupStatus !== 'ok' && healer.enabled) {
-      await healer.markSigningOut(epoch, deviceId ?? healer.getSigningOutDeviceId());
+      await healer.markSigningOut(epoch, storageAccount);
     }
     await ext.storage.local.clear().catch(async () => {
       if (healer.enabled) await healer.markDamaged();
@@ -743,33 +742,41 @@ export function createBackgroundController(
       // Clear session key FIRST. A sync that is still running stops at the new epoch.
       cleared = await clearSessionRaw();
     }
-    const raw = await ext.storage.local
-      .get([LOCAL_ACCOUNT, LOCAL_PREFS, LOCAL_EPOCH, ...(healer.enabled ? [LOCAL_STORAGE_GEN] : [])])
-      .catch(() => ({} as Record<string, unknown>));
-    if (healer.enabled) {
+    let raw: Record<string, unknown> | null = null;
+    try {
+      raw = await ext.storage.local.get([
+        LOCAL_ACCOUNT,
+        LOCAL_PREFS,
+        LOCAL_EPOCH,
+        ...(healer.enabled ? [LOCAL_STORAGE_GEN] : []),
+      ]);
+    } catch {
+      raw = null;
+    }
+    if (healer.enabled && raw) {
       const savedGen = typeof raw[LOCAL_STORAGE_GEN] === 'number' ? raw[LOCAL_STORAGE_GEN] : 0;
       storageGen = Math.max(storageGen, savedGen);
     }
-    const acct = raw[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined;
-    const deviceId =
-      typeof acct?.deviceId === 'string' && acct.deviceId
-        ? acct.deviceId
-        : healer.enabled
-          ? healer.getSigningOutDeviceId()
-          : null;
-    const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
+    const acct = raw?.[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined;
+    const storageAccount: StorageAccountHint =
+      raw === null
+        ? { status: 'error' }
+        : acct === undefined
+          ? { status: 'absent' }
+          : { status: 'present', deviceId: typeof acct?.deviceId === 'string' && acct.deviceId ? acct.deviceId : null };
+    const prefsRaw = raw?.[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',
       theme: prefsRaw?.theme ?? null,
     };
-    const savedEpoch = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
+    const savedEpoch = typeof raw?.[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
     const markEpoch = healer.enabled ? healer.getSigningOutEpoch() : 0;
     const epoch = Math.max(savedEpoch, kept?.epoch ?? 0, highestEpoch, markEpoch) + 1;
     highestEpoch = epoch;
     lastSyncOffline = false;
     keyRotationWarning = false;
     const prevReloaded = await readReloadAttempted();
-    const res = await eraseAccount(epoch, prefs, deviceId);
+    const res = await eraseAccount(epoch, prefs, storageAccount);
     if (res !== 'ok') await markUnfinishedSignOut(epoch, res);
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
@@ -821,16 +828,24 @@ export function createBackgroundController(
     keyRotationWarning = false;
 
     const prevReloaded = await readReloadAttempted();
-    const acctRaw = await ext.storage.local
-      .get(LOCAL_ACCOUNT)
-      .then((r) => r[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined)
-      .catch(() => undefined);
-    const resetDeviceId =
-      typeof acctRaw?.deviceId === 'string' && acctRaw.deviceId ? acctRaw.deviceId : null;
+    let resetStorageAccount: StorageAccountHint;
+    try {
+      const acctObj = await ext.storage.local.get(LOCAL_ACCOUNT);
+      const acctRaw = acctObj[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined;
+      resetStorageAccount =
+        acctRaw === undefined
+          ? { status: 'absent' }
+          : {
+              status: 'present',
+              deviceId: typeof acctRaw?.deviceId === 'string' && acctRaw.deviceId ? acctRaw.deviceId : null,
+            };
+    } catch {
+      resetStorageAccount = { status: 'error' };
+    }
     await writeSigningOutMark(nextEpoch);
     const backupStatus = await healer.clearBackupsChecked();
     if (backupStatus !== 'ok' && healer.enabled) {
-      await healer.markSigningOut(nextEpoch, resetDeviceId);
+      await healer.markSigningOut(nextEpoch, resetStorageAccount);
     }
     let storageGone = false;
     try {

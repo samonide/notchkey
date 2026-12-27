@@ -2,10 +2,12 @@ import type { WebExtApi } from '../platform/ext.js';
 import {
   clearOpfsFilesChecked,
   isChromeOpfsAvailable,
+  mergeAndWriteSigningOutMark,
   OPFS_ALL_FILES,
   OPFS_SHORT_TIMEOUT_MS,
   OPFS_SIGNING_OUT_FILE,
-  writeOpfsTextBounded,
+  withOpfsTimeout,
+  type StorageAccountHint,
 } from '../platform/opfs.js';
 import {
   LOCAL_ACCOUNT,
@@ -17,24 +19,38 @@ import {
 /** Popup-only fallback when the background does not answer resetLocal at all. */
 export async function clearLocalFallback(ext: WebExtApi): Promise<void> {
   await ext.storage.session.clear().catch(() => {});
-  const raw = await ext.storage.local
-    .get([LOCAL_ACCOUNT, LOCAL_EPOCH])
-    .catch(() => ({} as Record<string, unknown>));
-  const savedEpoch = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
-  const epoch = Math.max(Date.now(), savedEpoch + 1);
-  const acct = raw[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined;
-  const deviceId = typeof acct?.deviceId === 'string' && acct.deviceId ? acct.deviceId : null;
+  let savedEpoch = 0;
+  let storageAccount: StorageAccountHint;
+  try {
+    const raw = await withOpfsTimeout(
+      ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_EPOCH]),
+      OPFS_SHORT_TIMEOUT_MS,
+      'fallback:localGet',
+    );
+    savedEpoch = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
+    const acct = raw[LOCAL_ACCOUNT] as { deviceId?: unknown } | undefined;
+    storageAccount =
+      acct === undefined
+        ? { status: 'absent' }
+        : {
+            status: 'present',
+            deviceId: typeof acct?.deviceId === 'string' && acct.deviceId ? acct.deviceId : null,
+          };
+  } catch {
+    storageAccount = { status: 'error' };
+  }
+  let epoch = Math.max(Date.now(), savedEpoch + 1);
 
   const chromeOpfs = isChromeOpfsAvailable(ext);
   const opfsGone = chromeOpfs
     ? (await clearOpfsFilesChecked(OPFS_ALL_FILES)) === 'ok'
     : true;
   if (chromeOpfs && !opfsGone) {
-    await writeOpfsTextBounded(
-      OPFS_SIGNING_OUT_FILE,
-      JSON.stringify({ epoch, deviceId }),
-      OPFS_SHORT_TIMEOUT_MS,
-    );
+    const merged = await mergeAndWriteSigningOutMark({
+      epoch,
+      storageAccount,
+    });
+    if (merged.epoch > epoch) epoch = merged.epoch;
   }
   await ext.storage.local.clear();
   const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);

@@ -126,7 +126,7 @@ function buildNormalAuditPrepend(logPort) {
             if (typeof v !== 'function') return v;
             if (prop === 'getFileHandle') {
               return (name, opts) => {
-                if (String(name).includes('backup')) L('BACKUP_HANDLE:' + name);
+                if (String(name).includes('backup') && opts?.create) L('BACKUP_CREATE:' + name);
                 return v.call(t, name, opts);
               };
             }
@@ -931,13 +931,13 @@ async function runNormalDiskBench({ label, distDir, proxy, app, tag, restarts })
   }
 
   const localClearCount = auditEvents.filter((e) => e === 'LOCAL_CLEAR').length;
-  const backupHandleCount = auditEvents.filter((e) => e.startsWith('BACKUP_HANDLE:')).length;
+  const backupCreateCount = auditEvents.filter((e) => e.startsWith('BACKUP_CREATE:')).length;
   return {
     label,
     restartsCompleted: cycles.length,
-    repairRuns: localClearCount + backupHandleCount,
+    repairRuns: localClearCount + backupCreateCount,
     localClearCount,
-    backupHandleCount,
+    backupCreateCount,
     medianLockMs: median(lockTimes),
     p95LockMs: percentile(lockTimes, 95),
     medianUnlockMs: median(unlockTimes),

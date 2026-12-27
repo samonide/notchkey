@@ -300,6 +300,14 @@ describe('RFC 4226 and RFC 6238 TOTP/HOTP known-answer tests', () => {
         assert.equal(res.reason.includes(secretMarker), false);
       }
     }
+    const badB32 = await computeTotp('NOT-VALID-BASE32-0189!', 59_000);
+    assert.equal(badB32.ok, false);
+    if (!badB32.ok) {
+      assert.equal(
+        badB32.reason,
+        'The key looks incomplete or has characters that don’t belong in it.',
+      );
+    }
   });
 });
 
@@ -335,6 +343,8 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
             uris: [
               { uri: await enc('https://bank.example/signin'), match: null },
               { uri: await enc('http://legacy.bank.example/login'), match: null },
+              { uri: await enc('bank.example'), match: null },
+              { uri: await enc('androidapp://com.bank.example'), match: null },
             ],
           },
           deletedDate: null,
@@ -365,9 +375,11 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
       assert.equal(det.detail.hasPassword, true);
       assert.equal(det.detail.hasTotp, true);
       assert.equal(det.detail.hasPasskey, true);
-      assert.equal(det.detail.uris.length, 2);
+      assert.equal(det.detail.uris.length, 4);
       assert.equal(det.detail.uris[0]?.missingHttps, false);
       assert.equal(det.detail.uris[1]?.missingHttps, true);
+      assert.equal(det.detail.uris[2]?.missingHttps, false);
+      assert.equal(det.detail.uris[3]?.missingHttps, false);
       assert.equal(det.detail.passwordRevisionDate, '2025-11-11T12:00:00Z');
       assert.equal(det.detail.fields.length, 4);
       assert.equal(det.detail.fields[1]?.type, 'hidden');
@@ -594,7 +606,7 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
     assert.equal(otherBlocked.ok, false);
     if (!otherBlocked.ok) assert.equal(otherBlocked.reason, 'reprompt_required');
 
-    // Allowance expires after 60s
+    // Allowance expires after 60s (blocks both password and 2FA code)
     clock += 60_000;
     const expired = (await env.controller.handleItemMessage({
       type: 'revealItemSecret',
@@ -603,6 +615,12 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
     })) as BgRevealSecretResponse;
     assert.equal(expired.ok, false);
     if (!expired.ok) assert.equal(expired.reason, 'reprompt_required');
+    const expiredTotp = (await env.controller.handleItemMessage({
+      type: 'getItemTotp',
+      itemId: 'rep-1',
+    })) as BgTotpResponse;
+    assert.equal(expiredTotp.ok, false);
+    if (!expiredTotp.ok) assert.equal(expiredTotp.reason, 'reprompt_required');
 
     // Verify again, then clearReprompt ends it
     const okVerify2 = await env.controller.handleItemMessage({
@@ -764,11 +782,17 @@ describe('Popup detail formatting helpers', () => {
     assert.equal(formatTotpCode('12345678'), '1234 5678');
   });
 
-  it('escapes HTML, distinguishes letters/digits/symbols, and marks leading/trailing spaces', () => {
-    const html = renderPasswordHtml(' a1!<img src=x> ');
+  it('escapes HTML, distinguishes letters/digits/symbols (incl. Unicode letters), and marks leading/trailing spaces', () => {
+    const html = renderPasswordHtml(' a1żóe\u0301_.,!<img src=x> ');
     assert.equal(html.includes('<img'), false);
     assert.equal(html.includes('&lt;'), true);
     assert.equal(html.includes('<b class="d">1</b>'), true);
+    assert.equal(html.includes('<span class="s">ż</span>'), false);
+    assert.equal(html.includes('<span class="s">ó</span>'), false);
+    assert.equal(html.includes('<span class="s">\u0301</span>'), false);
+    assert.equal(html.includes('<span class="s">_</span>'), true);
+    assert.equal(html.includes('<span class="s">.</span>'), true);
+    assert.equal(html.includes('<span class="s">,</span>'), true);
     assert.equal(html.includes('<span class="s">!</span>'), true);
     assert.equal(html.startsWith('<span class="pw-sp"> </span>'), true);
     assert.equal(html.endsWith('<span class="pw-sp"> </span>'), true);

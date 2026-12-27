@@ -172,3 +172,53 @@ export async function clearOpfsFilesChecked(
   }
   return allGone ? 'ok' : 'leftover';
 }
+
+type AbortableWritable = FileSystemWritableFileStream & { abort?: () => Promise<void> };
+
+/**
+ * Writes a small OPFS text file with hard timeouts. Never throws; returns true only on clean close.
+ */
+export async function writeOpfsTextBounded(
+  name: string,
+  text: string,
+  timeoutMs: number = OPFS_SHORT_TIMEOUT_MS,
+): Promise<boolean> {
+  let root: FileSystemDirectoryHandle;
+  try {
+    root = await withOpfsTimeout(navigator.storage.getDirectory(), timeoutMs, 'getDirectory');
+  } catch {
+    return false;
+  }
+  let w: AbortableWritable | null = null;
+  try {
+    const fh = await withOpfsTimeout(
+      root.getFileHandle(name, { create: true }),
+      timeoutMs,
+      `getFileHandle:${name}`,
+    );
+    w = (await withOpfsTimeout(
+      fh.createWritable(),
+      timeoutMs,
+      `createWritable:${name}`,
+      (lateW) => {
+        const aw = lateW as AbortableWritable;
+        if (typeof aw.abort === 'function') void aw.abort().catch(() => {});
+      },
+    )) as AbortableWritable;
+    const abortLate = () => {
+      if (w && typeof w.abort === 'function') void w.abort().catch(() => {});
+    };
+    await withOpfsTimeout(w.write(text), timeoutMs, `write:${name}`, abortLate);
+    await withOpfsTimeout(w.close(), timeoutMs, `close:${name}`, abortLate);
+    return true;
+  } catch (err) {
+    if (w && typeof w.abort === 'function') {
+      if (err instanceof OpfsTimeoutError) {
+        void w.abort().catch(() => {});
+      } else {
+        await withOpfsTimeout(w.abort(), timeoutMs, `abort:${name}`).catch(() => {});
+      }
+    }
+    return false;
+  }
+}

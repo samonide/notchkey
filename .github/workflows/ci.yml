@@ -21,9 +21,25 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+      - name: Verify reproducible Blood WASM build and ABI checks
+        run: node scripts/verify-core.mjs
+      - name: Build core WASM and PSL binary for tests
+        run: node scripts/build-core.mjs && node scripts/build-psl.mjs
       - name: Type check
         run: npm run typecheck
-      - name: Unit tests (crypto known-answer vectors and lock logic)
+      - name: Unit tests (crypto, lock, PSL, and Blood core matching)
         run: npm test
       - name: Build Chrome and Firefox extensions
         run: npm run build
@@ -32,9 +48,13 @@ jobs:
           test -f dist/chrome/manifest.json
           test -f dist/chrome/background.js
           test -f dist/chrome/popup.js
+          test -f dist/chrome/notchkey_core.wasm
+          test -f dist/chrome/psl.bin
           test -f dist/firefox/manifest.json
           test -f dist/firefox/background.js
           test -f dist/firefox/popup.js
+          test -f dist/firefox/notchkey_core.wasm
+          test -f dist/firefox/psl.bin
       - name: Upload built extensions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

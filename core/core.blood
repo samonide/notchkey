@@ -1,0 +1,1299 @@
+/// notchkey WebAssembly core (PSL, site matching, multi-word search, binary index, bounds safety).
+namespace notchkey.core
+
+// ---------------------------------------------------------------------------
+// Low-level safe little-endian helpers (caller checks bounds first)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@inline
+priv fn read_u16_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() | (buf[off + 1u64].to_u32() << 8u32)
+}
+
+@inline
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+@inline
+priv fn write_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn slice_in_bounds(buf_len: u64, off: u64, len: u64) -> bool {
+    off <= buf_len && len <= buf_len - off
+}
+
+/// Strict UTF-8 validator (rejects overlong forms, surrogates, >U+10FFFF, truncated sequences).
+priv fn is_valid_utf8(buf: [u8], start: u64, end: u64) -> bool {
+    if start > end || end > buf.len { return false }
+    let i: u64 = start
+    while i < end {
+        let b0: u8 = buf[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= end { return false }
+            let b1: u8 = buf[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= end { return false }
+            let b1: u8 = buf[i + 1u64]
+            let b2: u8 = buf[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { return false } // overlong
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { return false } // UTF-16 surrogate
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= end { return false }
+            let b1: u8 = buf[i + 1u64]
+            let b2: u8 = buf[i + 2u64]
+            let b3: u8 = buf[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                return false
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 { return false } // overlong
+            if b0 == 0xF4u8 && b1 > 0x8Fu8 { return false } // > U+10FFFF
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eq_bytes(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> bool {
+    let la: u64 = a1 - a0
+    let lb: u64 = b1 - b0
+    if la != lb { return false }
+    let i: u64 = 0u64
+    while i < la {
+        if a[a0 + i] != b[b0 + i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn starts_with_bytes(hay: [u8], h0: u64, h1: u64, pre: [u8], p0: u64, p1: u64) -> bool {
+    let lh: u64 = h1 - h0
+    let lp: u64 = p1 - p0
+    if lh < lp { return false }
+    let i: u64 = 0u64
+    while i < lp {
+        if hay[h0 + i] != pre[p0 + i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Lexicographical unsigned byte comparison: returns 0 if a < b, 1 if a == b, 2 if a > b.
+priv fn cmp_bytes(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> u32 {
+    let la: u64 = a1 - a0
+    let lb: u64 = b1 - b0
+    let m: u64 = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < m {
+        let ca: u8 = a[a0 + i]
+        let cb: u8 = b[b0 + i]
+        if ca < cb { return 0u32 }
+        if ca > cb { return 2u32 }
+        i += 1u64
+    }
+    if la < lb { 0u32 } else if la > lb { 2u32 } else { 1u32 }
+}
+
+/// Lexicographical comparison where `b` is ASCII-lowercased on the fly.
+priv fn cmp_bytes_b_lc(a: [u8], a0: u64, a1: u64, b: [u8], b0: u64, b1: u64) -> u32 {
+    let la: u64 = a1 - a0
+    let lb: u64 = b1 - b0
+    let m: u64 = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < m {
+        let ca: u8 = a[a0 + i]
+        let cb: u8 = ascii_lower(b[b0 + i])
+        if ca < cb { return 0u32 }
+        if ca > cb { return 2u32 }
+        i += 1u64
+    }
+    if la < lb { 0u32 } else if la > lb { 2u32 } else { 1u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Host validation, IP/localhost detection, and Public Suffix List lookup
+// ---------------------------------------------------------------------------
+
+/// Validates a host slice `[h0, h1)` (ASCII only, <= 253 bytes, no control chars,
+/// no empty labels, at most one trailing dot, label len <= 63 unless bracketed IPv6).
+priv fn is_valid_host(buf: [u8], h0: u64, h1: u64) -> bool {
+    if h1 <= h0 || h1 > buf.len { return false }
+    let len: u64 = h1 - h0
+    if len > 253u64 { return false }
+
+    // Bracketed IPv6 literal
+    if buf[h0] == 91u8 {
+        if len < 4u64 || buf[h1 - 1u64] != 93u8 { return false }
+        let i: u64 = h0
+        while i < h1 {
+            let c: u8 = buf[i]
+            if c <= 32u8 || c >= 127u8 { return false }
+            i += 1u64
+        }
+        return true
+    }
+
+    let end: u64 = if buf[h1 - 1u64] == 46u8 { h1 - 1u64 } else { h1 }
+    if end <= h0 { return false }
+    if buf[h0] == 46u8 || buf[end - 1u64] == 46u8 { return false }
+
+    let label_len: u64 = 0u64
+    let i: u64 = h0
+    while i < end {
+        let c: u8 = buf[i]
+        if c <= 32u8 || c >= 127u8 { return false }
+        if c == 46u8 {
+            if label_len == 0u64 || label_len > 63u64 { return false }
+            label_len = 0u64
+        } else {
+            label_len += 1u64
+            if label_len > 63u64 { return false }
+        }
+        i += 1u64
+    }
+    label_len > 0u64 && label_len <= 63u64
+}
+
+/// Checks if `[h0, end)` (already stripped of optional trailing dot) is a dotted-quad IPv4.
+priv fn is_ipv4(buf: [u8], h0: u64, end: u64) -> bool {
+    let octets: u32 = 0u32
+    let val: u32 = 0u32
+    let digits: u32 = 0u32
+    let i: u64 = h0
+    while i < end {
+        let c: u8 = buf[i]
+        if c == 46u8 {
+            if digits == 0u32 || val > 255u32 { return false }
+            octets += 1u32
+            if octets > 3u32 { return false }
+            val = 0u32
+            digits = 0u32
+        } else if c >= 48u8 && c <= 57u8 {
+            if digits > 3u32 { return false }
+            val = val * 10u32 + (c - 48u8).to_u32()
+            digits += 1u32
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    octets == 3u32 && digits > 0u32 && val <= 255u32
+}
+
+/// Checks if `[h0, end)` equals "localhost" (ASCII case-insensitive).
+priv fn is_localhost(buf: [u8], h0: u64, end: u64) -> bool {
+    if end - h0 != 9u64 { return false }
+    ascii_lower(buf[h0]) == 108u8
+        && ascii_lower(buf[h0 + 1u64]) == 111u8
+        && ascii_lower(buf[h0 + 2u64]) == 99u8
+        && ascii_lower(buf[h0 + 3u64]) == 97u8
+        && ascii_lower(buf[h0 + 4u64]) == 108u8
+        && ascii_lower(buf[h0 + 5u64]) == 104u8
+        && ascii_lower(buf[h0 + 6u64]) == 111u8
+        && ascii_lower(buf[h0 + 7u64]) == 115u8
+        && ascii_lower(buf[h0 + 8u64]) == 116u8
+}
+
+/// Validates a compiled PSL binary table. Returns 0 if valid, non-zero error code otherwise.
+@export("nk_psl_validate")
+pub fn nk_psl_validate(psl: [u8]) -> u32 {
+    if psl.len < 12u64 { return 1u32 }
+    if read_u32_le(psl, 0u64) != 0x4E50_534Cu32 { return 1u32 }
+    let count: u64 = read_u32_le(psl, 4u64).to_u64()
+    let total: u64 = read_u32_le(psl, 8u64).to_u64()
+    if total != psl.len { return 2u32 }
+    if count > (psl.len - 12u64) / 8u64 { return 2u32 }
+    let str_base: u64 = 12u64 + count * 8u64
+    let i: u64 = 0u64
+    while i < count {
+        let eoff: u64 = 12u64 + i * 8u64
+        let soff: u64 = read_u32_le(psl, eoff).to_u64()
+        let slen: u64 = read_u16_le(psl, eoff + 4u64).to_u64()
+        if soff < str_base || !slice_in_bounds(psl.len, soff, slen) {
+            return 2u32
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Binary searches `key` (`buf[k0..k1)`, ASCII-lowercased on the fly) in validated `psl`.
+/// Returns rule bitmask (bit 0 exact, bit 1 wildcard, bit 2 exception), or 0 if not found.
+priv fn psl_lookup(psl: [u8], count: u64, buf: [u8], k0: u64, k1: u64) -> u8 {
+    if count == 0u64 { return 0u8 }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let eoff: u64 = 12u64 + mid * 8u64
+        let soff: u64 = read_u32_le(psl, eoff).to_u64()
+        let slen: u64 = read_u16_le(psl, eoff + 4u64).to_u64()
+        let c: u32 = cmp_bytes_b_lc(psl, soff, soff + slen, buf, k0, k1)
+        if c == 1u32 {
+            return psl[eoff + 6u64]
+        } else if c == 0u32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0u8
+}
+
+/// Computes the byte offset (within `buf`) where the registrable domain starts for host `[h0, h1)`.
+/// Returns `0xFFFF_FFFFu32` if the host is invalid, IPv4, IPv6, localhost, single-label,
+/// or itself a public suffix (exact-host-only).
+/// Caller must pass a validated `psl`.
+priv fn psl_registrable_start_inner(psl: [u8], psl_count: u64, buf: [u8], h0: u64, h1: u64) -> u32 {
+    if !is_valid_host(buf, h0, h1) { return 0xFFFF_FFFFu32 }
+    // IPv6 literal
+    if buf[h0] == 91u8 { return 0xFFFF_FFFFu32 }
+
+    let end: u64 = if buf[h1 - 1u64] == 46u8 { h1 - 1u64 } else { h1 }
+    if is_ipv4(buf, h0, end) || is_localhost(buf, h0, end) {
+        return 0xFFFF_FFFFu32
+    }
+
+    // Collect label start offsets (max 128 labels for <=253-byte hostname)
+    let starts: [u64; 128] = [0u64; 128]
+    let n_labels: u64 = 0u64
+    starts[0] = h0
+    n_labels = 1u64
+    let i: u64 = h0
+    while i < end {
+        if buf[i] == 46u8 {
+            if n_labels >= 128u64 { return 0xFFFF_FFFFu32 }
+            starts[n_labels] = i + 1u64
+            n_labels += 1u64
+        }
+        i += 1u64
+    }
+
+    // Single-label host has no registrable domain
+    if n_labels < 2u64 { return 0xFFFF_FFFFu32 }
+
+    let best_ps: u64 = 1u64 // implicit default rule "*"
+    let exc_labels: u64 = 0u64
+
+    // Check every suffix from k = 1 label up to n_labels
+    let k: u64 = 1u64
+    while k <= n_labels {
+        let s0: u64 = starts[n_labels - k]
+        let mask: u8 = psl_lookup(psl, psl_count, buf, s0, end)
+        if mask != 0u8 {
+            if (mask & 4u8) != 0u8 {
+                // Exception rule wins per PSL spec
+                if k > exc_labels { exc_labels = k }
+            }
+            if (mask & 1u8) != 0u8 {
+                if k > best_ps { best_ps = k }
+            }
+            if (mask & 2u8) != 0u8 && k < n_labels {
+                if k + 1u64 > best_ps { best_ps = k + 1u64 }
+            }
+        }
+        k += 1u64
+    }
+
+    let ps_labels: u64 = if exc_labels > 0u64 { exc_labels - 1u64 } else { best_ps }
+    if n_labels <= ps_labels {
+        // Host is itself a public suffix
+        return 0xFFFF_FFFFu32
+    }
+
+    let reg_label_idx: u64 = n_labels - (ps_labels + 1u64)
+    starts[reg_label_idx].to_u32()
+}
+
+/// Exported helper for running official PSL test vectors directly against Blood WASM.
+@export("nk_psl_registrable_start")
+pub fn nk_psl_registrable_start(psl: [u8], host: [u8]) -> u32 {
+    if nk_psl_validate(psl) != 0u32 { return 0xFFFF_FFFFu32 }
+    let psl_count: u64 = read_u32_le(psl, 4u64).to_u64()
+    psl_registrable_start_inner(psl, psl_count, host, 0u64, host.len)
+}
+
+// ---------------------------------------------------------------------------
+// Binary Index Builder (Stage B + C layout, pre-sorted by (name_lc ASC, id ASC))
+// ---------------------------------------------------------------------------
+
+/// Validates input items buffer and returns exact required byte size for `out_idx`,
+/// or 0 if `items` is malformed, truncated, has huge/mismatched counts, or invalid UTF-8.
+@export("nk_index_size")
+pub fn nk_index_size(items: [u8]) -> u32 {
+    if items.len < 16u64 { return 0u32 }
+    if read_u32_le(items, 0u64) != 0x4E4B_494Eu32 { return 0u32 }
+    if read_u32_le(items, 4u64) != 1u32 { return 0u32 }
+    let item_count: u64 = read_u32_le(items, 8u64).to_u64()
+    let uri_count: u64 = read_u32_le(items, 12u64).to_u64()
+
+    // Prevent huge-count overflow before iterating
+    if item_count > (items.len - 16u64) / 12u64 { return 0u32 }
+    if uri_count > (items.len - 16u64) / 10u64 { return 0u32 }
+
+    let pos: u64 = 16u64
+    let seen_uris: u64 = 0u64
+    let text_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < item_count {
+        if !slice_in_bounds(items.len, pos, 12u64) { return 0u32 }
+        let uri_cnt: u64 = read_u16_le(items, pos + 5u64).to_u64()
+        let name_len: u64 = read_u16_le(items, pos + 8u64).to_u64()
+        let user_len: u64 = read_u16_le(items, pos + 10u64).to_u64()
+        pos += 12u64
+
+        if !slice_in_bounds(items.len, pos, name_len) { return 0u32 }
+        if !is_valid_utf8(items, pos, pos + name_len) { return 0u32 }
+        pos += name_len
+        text_len += name_len
+
+        if !slice_in_bounds(items.len, pos, user_len) { return 0u32 }
+        if !is_valid_utf8(items, pos, pos + user_len) { return 0u32 }
+        pos += user_len
+        text_len += user_len
+
+        if uri_cnt > uri_count - seen_uris { return 0u32 }
+        let u: u64 = 0u64
+        while u < uri_cnt {
+            if !slice_in_bounds(items.len, pos, 10u64) { return 0u32 }
+            let hlen: u64 = read_u16_le(items, pos + 4u64).to_u64()
+            let pqlen: u64 = read_u16_le(items, pos + 6u64).to_u64()
+            let hashlen: u64 = read_u16_le(items, pos + 8u64).to_u64()
+            pos += 10u64
+
+            if !slice_in_bounds(items.len, pos, hlen) { return 0u32 }
+            if !is_valid_utf8(items, pos, pos + hlen) { return 0u32 }
+            pos += hlen
+            text_len += hlen
+
+            if !slice_in_bounds(items.len, pos, pqlen) { return 0u32 }
+            if !is_valid_utf8(items, pos, pos + pqlen) { return 0u32 }
+            pos += pqlen
+            text_len += pqlen
+
+            if !slice_in_bounds(items.len, pos, hashlen) { return 0u32 }
+            if !is_valid_utf8(items, pos, pos + hashlen) { return 0u32 }
+            pos += hashlen
+            text_len += hashlen
+
+            seen_uris += 1u64
+            u += 1u64
+        }
+        i += 1u64
+    }
+
+    if pos != items.len || seen_uris != uri_count { return 0u32 }
+
+    let items_off: u64 = (24u64 + text_len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let uris_off: u64 = items_off + item_count * 32u64
+    let total: u64 = uris_off + uri_count * 32u64
+    if total > 0x7FFF_FFFFu64 { return 0u32 }
+    total.to_u32()
+}
+
+/// Compares two built item records in `idx` by `(name_lc ASC, id ASC)`.
+/// Returns true if record `ra` comes before or equals `rb`.
+priv fn item_rec_le(idx: [u8], items_off: u64, ra: u64, rb: u64) -> bool {
+    let oa: u64 = items_off + ra * 32u64
+    let ob: u64 = items_off + rb * 32u64
+    let na0: u64 = read_u32_le(idx, oa + 8u64).to_u64()
+    let nal: u64 = read_u32_le(idx, oa + 12u64).to_u64()
+    let nb0: u64 = read_u32_le(idx, ob + 8u64).to_u64()
+    let nbl: u64 = read_u32_le(idx, ob + 12u64).to_u64()
+    let c: u32 = cmp_bytes(idx, na0, na0 + nal, idx, nb0, nb0 + nbl)
+    if c == 0u32 { return true }
+    if c == 2u32 { return false }
+    read_u32_le(idx, oa) <= read_u32_le(idx, ob)
+}
+
+/// Builds a prepared, sorted index into `out_idx` from `psl` and `items`.
+/// Returns bytes written (>= 24), or 0 on any validation or buffer-size error.
+@export("nk_index_build")
+pub fn nk_index_build(psl: [u8], items: [u8], mut out_idx: [u8]) -> u32 {
+    if nk_psl_validate(psl) != 0u32 { return 0u32 }
+    let needed: u64 = nk_index_size(items).to_u64()
+    if needed == 0u64 || out_idx.len < needed { return 0u32 }
+
+    let psl_count: u64 = read_u32_le(psl, 4u64).to_u64()
+    let item_count: u64 = read_u32_le(items, 8u64).to_u64()
+    let uri_count: u64 = read_u32_le(items, 12u64).to_u64()
+
+    // Compute exact text_len to locate items_off and uris_off
+    let text_pos: u64 = 24u64
+    let pos: u64 = 16u64
+    let i: u64 = 0u64
+    while i < item_count {
+        let uri_cnt: u64 = read_u16_le(items, pos + 5u64).to_u64()
+        let name_len: u64 = read_u16_le(items, pos + 8u64).to_u64()
+        let user_len: u64 = read_u16_le(items, pos + 10u64).to_u64()
+        pos += 12u64 + name_len + user_len
+        text_pos += name_len + user_len
+        let u: u64 = 0u64
+        while u < uri_cnt {
+            let hlen: u64 = read_u16_le(items, pos + 4u64).to_u64()
+            let pqlen: u64 = read_u16_le(items, pos + 6u64).to_u64()
+            let hashlen: u64 = read_u16_le(items, pos + 8u64).to_u64()
+            pos += 10u64 + hlen + pqlen + hashlen
+            text_pos += hlen + pqlen + hashlen
+            u += 1u64
+        }
+        i += 1u64
+    }
+
+    let items_off: u64 = (text_pos + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let uris_off: u64 = items_off + item_count * 32u64
+
+    // Pass 2: populate text blob, item records, and URI records with precomputed PSL reg_off
+    let tcur: u64 = 24u64
+    let ucur: u64 = 0u64
+    pos = 16u64
+    i = 0u64
+    while i < item_count {
+        let id: u32 = read_u32_le(items, pos)
+        let flags: u32 = items[pos + 4u64].to_u32()
+        let uri_cnt: u64 = read_u16_le(items, pos + 5u64).to_u64()
+        let name_len: u64 = read_u16_le(items, pos + 8u64).to_u64()
+        let user_len: u64 = read_u16_le(items, pos + 10u64).to_u64()
+        pos += 12u64
+
+        let name_off: u64 = tcur
+        let k: u64 = 0u64
+        while k < name_len {
+            out_idx[tcur + k] = ascii_lower(items[pos + k])
+            k += 1u64
+        }
+        tcur += name_len
+        pos += name_len
+
+        let user_off: u64 = tcur
+        k = 0u64
+        while k < user_len {
+            out_idx[tcur + k] = ascii_lower(items[pos + k])
+            k += 1u64
+        }
+        tcur += user_len
+        pos += user_len
+
+        let uri_start: u64 = ucur
+        let u: u64 = 0u64
+        while u < uri_cnt {
+            let scheme: u32 = items[pos].to_u32()
+            let match_type: u32 = items[pos + 1u64].to_u32()
+            let port: u32 = read_u16_le(items, pos + 2u64)
+            let hlen: u64 = read_u16_le(items, pos + 4u64).to_u64()
+            let pqlen: u64 = read_u16_le(items, pos + 6u64).to_u64()
+            let hashlen: u64 = read_u16_le(items, pos + 8u64).to_u64()
+            pos += 10u64
+
+            let host_off: u64 = tcur
+            k = 0u64
+            while k < hlen {
+                out_idx[tcur + k] = ascii_lower(items[pos + k])
+                k += 1u64
+            }
+            tcur += hlen
+            pos += hlen
+
+            let pq_off: u64 = tcur
+            k = 0u64
+            while k < pqlen {
+                out_idx[tcur + k] = items[pos + k]
+                k += 1u64
+            }
+            tcur += pqlen
+            pos += pqlen
+
+            let hash_off: u64 = tcur
+            k = 0u64
+            while k < hashlen {
+                out_idx[tcur + k] = items[pos + k]
+                k += 1u64
+            }
+            tcur += hashlen
+            pos += hashlen
+
+            let reg_off: u32 = if hlen > 0u64 {
+                psl_registrable_start_inner(psl, psl_count, out_idx, host_off, host_off + hlen)
+            } else {
+                0xFFFF_FFFFu32
+            }
+
+            let meta: u32 = (scheme & 0xFFu32) | ((match_type & 0xFFu32) << 8u32) | ((port & 0xFFFFu32) << 16u32)
+            let uoff: u64 = uris_off + ucur * 32u64
+            write_u32_le(mut out_idx, uoff, meta)
+            write_u32_le(mut out_idx, uoff + 4u64, host_off.to_u32())
+            write_u32_le(mut out_idx, uoff + 8u64, hlen.to_u32())
+            write_u32_le(mut out_idx, uoff + 12u64, reg_off)
+            write_u32_le(mut out_idx, uoff + 16u64, pq_off.to_u32())
+            write_u32_le(mut out_idx, uoff + 20u64, pqlen.to_u32())
+            write_u32_le(mut out_idx, uoff + 24u64, hash_off.to_u32())
+            write_u32_le(mut out_idx, uoff + 28u64, hashlen.to_u32())
+            ucur += 1u64
+            u += 1u64
+        }
+
+        let roff: u64 = items_off + i * 32u64
+        write_u32_le(mut out_idx, roff, id)
+        write_u32_le(mut out_idx, roff + 4u64, flags)
+        write_u32_le(mut out_idx, roff + 8u64, name_off.to_u32())
+        write_u32_le(mut out_idx, roff + 12u64, name_len.to_u32())
+        write_u32_le(mut out_idx, roff + 16u64, user_off.to_u32())
+        write_u32_le(mut out_idx, roff + 20u64, user_len.to_u32())
+        write_u32_le(mut out_idx, roff + 24u64, uri_start.to_u32())
+        write_u32_le(mut out_idx, roff + 28u64, uri_cnt.to_u32())
+        i += 1u64
+    }
+
+    // Sort item records in-place by (name_lc ASC, id ASC) via iterative O(N log N) merge sort
+    if item_count > 1u64 {
+        let order: Vec<u32> = Vec.with_capacity<u32>(item_count)
+        let tmp: Vec<u32> = Vec.with_capacity<u32>(item_count)
+        for idx_i in 0u64..item_count {
+            order.push(idx_i.to_u32())
+            tmp.push(0u32)
+        }
+        let width: u64 = 1u64
+        while width < item_count {
+            let left: u64 = 0u64
+            while left < item_count {
+                let mid: u64 = if left + width < item_count { left + width } else { item_count }
+                let right: u64 = if left + width * 2u64 < item_count { left + width * 2u64 } else { item_count }
+                let a: u64 = left
+                let b: u64 = mid
+                let dst: u64 = left
+                while a < mid && b < right {
+                    if item_rec_le(out_idx, items_off, order[a].to_u64(), order[b].to_u64()) {
+                        tmp[dst] = order[a]
+                        a += 1u64
+                    } else {
+                        tmp[dst] = order[b]
+                        b += 1u64
+                    }
+                    dst += 1u64
+                }
+                while a < mid {
+                    tmp[dst] = order[a]
+                    a += 1u64
+                    dst += 1u64
+                }
+                while b < right {
+                    tmp[dst] = order[b]
+                    b += 1u64
+                    dst += 1u64
+                }
+                left += width * 2u64
+            }
+            for cp in 0u64..item_count {
+                order[cp] = tmp[cp]
+            }
+            width *= 2u64
+        }
+
+        // Copy sorted item records into a temporary Vec<u32> (8 u32s per record) then write back
+        let sorted_words: Vec<u32> = Vec.with_capacity<u32>(item_count * 8u64)
+        for s_i in 0u64..item_count {
+            let src_off: u64 = items_off + order[s_i].to_u64() * 32u64
+            for w in 0u64..8u64 {
+                sorted_words.push(read_u32_le(out_idx, src_off + w * 4u64))
+            }
+        }
+        for s_i in 0u64..item_count {
+            let dst_off: u64 = items_off + s_i * 32u64
+            let base_w: u64 = s_i * 8u64
+            for w in 0u64..8u64 {
+                write_u32_le(mut out_idx, dst_off + w * 4u64, sorted_words[base_w + w])
+            }
+        }
+    }
+
+    write_u32_le(mut out_idx, 0u64, 0x4E4B_4958u32)
+    write_u32_le(mut out_idx, 4u64, 1u32)
+    write_u32_le(mut out_idx, 8u64, item_count.to_u32())
+    write_u32_le(mut out_idx, 12u64, uri_count.to_u32())
+    write_u32_le(mut out_idx, 16u64, items_off.to_u32())
+    write_u32_le(mut out_idx, 20u64, uris_off.to_u32())
+    needed.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Site Matching Engine (Stage B)
+// ---------------------------------------------------------------------------
+
+/// Evaluates one item's URIs against a parsed page URL.
+/// Returns `(best_strength, result_flags)`:
+///   best_strength: 0 = none, 1 = base domain, 2 = host, 3 = exact
+///   result_flags:  bit 0 = http_downgrade (https saved on http page), bit 1 = unsupported_regex
+priv fn match_item_uris(
+    idx: [u8],
+    uris_off: u64,
+    uri_start: u64,
+    uri_cnt: u64,
+    page_scheme: u32,
+    page_port: u32,
+    page_host: [u8],
+    page_host_len: u64,
+    page_reg_off: u32,
+    page_td: bool,
+    page_pq_trunc: bool,
+    page_hash_trunc: bool,
+    page_buf: [u8],
+    page_pq_off: u64,
+    page_pq_end: u64,
+    page_hash_off: u64,
+    page_hash_end: u64,
+) -> (u32, u32) {
+    let best_strength: u32 = 0u32
+    let best_downgrade: bool = false
+    let has_regex: bool = false
+
+    let u: u64 = 0u64
+    while u < uri_cnt {
+        let uoff: u64 = uris_off + (uri_start + u) * 32u64
+        let meta: u32 = read_u32_le(idx, uoff)
+        let s_scheme: u32 = meta & 0x0Fu32
+        let s_pq_trunc: bool = (meta & 0x10u32) != 0u32
+        let s_hash_trunc: bool = (meta & 0x20u32) != 0u32
+        let match_type: u32 = (meta >> 8u32) & 0xFFu32
+        let s_port: u32 = (meta >> 16u32) & 0xFFFFu32
+
+        if match_type == 4u32 {
+            has_regex = true
+            u += 1u64
+            continue
+        }
+        if match_type == 5u32 || match_type > 3u32 {
+            u += 1u64
+            continue
+        }
+        if s_scheme != 1u32 && s_scheme != 2u32 {
+            u += 1u64
+            continue
+        }
+
+        let sh_off: u64 = read_u32_le(idx, uoff + 4u64).to_u64()
+        let sh_len: u64 = read_u32_le(idx, uoff + 8u64).to_u64()
+        if sh_len == 0u64 || !is_valid_host(idx, sh_off, sh_off + sh_len) {
+            u += 1u64
+            continue
+        }
+        let sh_end: u64 = sh_off + sh_len
+
+        // Trailing-dot symmetry: no match unless both sides have the same form
+        let saved_td: bool = idx[sh_end - 1u64] == 46u8
+        if saved_td != page_td {
+            u += 1u64
+            continue
+        }
+
+        let strength: u32 = 0u32
+        if match_type == 0u32 {
+            // Base domain (default): exact host always matches as STRENGTH_HOST;
+            // otherwise both sides must have a valid PSL registrable domain and match.
+            if eq_bytes(idx, sh_off, sh_end, page_host, 0u64, page_host_len) {
+                strength = 2u32
+            } else {
+                let s_reg_off: u32 = read_u32_le(idx, uoff + 12u64)
+                if s_reg_off != 0xFFFF_FFFFu32 && page_reg_off != 0xFFFF_FFFFu32 {
+                    let s_reg_end: u64 = if saved_td { sh_end - 1u64 } else { sh_end }
+                    let p_reg_end: u64 = if page_td { page_host_len - 1u64 } else { page_host_len }
+                    if eq_bytes(
+                        idx,
+                        s_reg_off.to_u64(),
+                        s_reg_end,
+                        page_host,
+                        page_reg_off.to_u64(),
+                        p_reg_end,
+                    ) {
+                        strength = 1u32
+                    }
+                }
+            }
+        } else if match_type == 1u32 {
+            // Host: same host and same normalized port
+            if s_port == page_port && eq_bytes(idx, sh_off, sh_end, page_host, 0u64, page_host_len) {
+                strength = 2u32
+            }
+        } else if match_type == 2u32 {
+            // Starts with: same scheme, host and port, then page path+query starts with saved path+query.
+            // If any saved part was over the wire limit, fail closed. If page path+query was over
+            // the limit, starts_with_bytes only matches when saved path+query fits fully in what was compared.
+            if !s_pq_trunc
+                && !s_hash_trunc
+                && s_scheme == page_scheme
+                && s_port == page_port
+                && eq_bytes(idx, sh_off, sh_end, page_host, 0u64, page_host_len)
+            {
+                let spq_off: u64 = read_u32_le(idx, uoff + 16u64).to_u64()
+                let spq_len: u64 = read_u32_le(idx, uoff + 20u64).to_u64()
+                if starts_with_bytes(
+                    page_buf,
+                    page_pq_off,
+                    page_pq_end,
+                    idx,
+                    spq_off,
+                    spq_off + spq_len,
+                ) {
+                    strength = 3u32
+                }
+            }
+        } else if match_type == 3u32 {
+            // Exact: whole normalized address equal; never matches if either side was truncated.
+            if !s_pq_trunc
+                && !s_hash_trunc
+                && !page_pq_trunc
+                && !page_hash_trunc
+                && s_scheme == page_scheme
+                && s_port == page_port
+                && eq_bytes(idx, sh_off, sh_end, page_host, 0u64, page_host_len)
+            {
+                let spq_off: u64 = read_u32_le(idx, uoff + 16u64).to_u64()
+                let spq_len: u64 = read_u32_le(idx, uoff + 20u64).to_u64()
+                let shash_off: u64 = read_u32_le(idx, uoff + 24u64).to_u64()
+                let shash_len: u64 = read_u32_le(idx, uoff + 28u64).to_u64()
+                if eq_bytes(
+                    page_buf,
+                    page_pq_off,
+                    page_pq_end,
+                    idx,
+                    spq_off,
+                    spq_off + spq_len,
+                ) && eq_bytes(
+                    page_buf,
+                    page_hash_off,
+                    page_hash_end,
+                    idx,
+                    shash_off,
+                    shash_off + shash_len,
+                ) {
+                    strength = 3u32
+                }
+            }
+        }
+
+        if strength > 0u32 {
+            let downgrade: bool = s_scheme == 2u32 && page_scheme == 1u32
+            if strength > best_strength || (strength == best_strength && best_downgrade && !downgrade) {
+                best_strength = strength
+                best_downgrade = downgrade
+            }
+        }
+        u += 1u64
+    }
+
+    let rflags: u32 = (if best_strength > 0u32 && best_downgrade { 1u32 } else { 0u32 })
+        | (if has_regex { 2u32 } else { 0u32 })
+    (best_strength, rflags)
+}
+
+/// Validates a prepared index buffer header and all internal offsets.
+priv fn validate_index(idx: [u8]) -> bool {
+    if idx.len < 24u64 { return false }
+    if read_u32_le(idx, 0u64) != 0x4E4B_4958u32 { return false }
+    if read_u32_le(idx, 4u64) != 1u32 { return false }
+    let item_count: u64 = read_u32_le(idx, 8u64).to_u64()
+    let uri_count: u64 = read_u32_le(idx, 12u64).to_u64()
+    let items_off: u64 = read_u32_le(idx, 16u64).to_u64()
+    let uris_off: u64 = read_u32_le(idx, 20u64).to_u64()
+    if items_off < 24u64 || items_off > idx.len { return false }
+    if item_count > (idx.len - items_off) / 32u64 { return false }
+    let items_end: u64 = items_off + item_count * 32u64
+    if uris_off < items_end || uris_off > idx.len { return false }
+    if uri_count > (idx.len - uris_off) / 32u64 { return false }
+
+    // Validate item record spans
+    let i: u64 = 0u64
+    while i < item_count {
+        let roff: u64 = items_off + i * 32u64
+        let noff: u64 = read_u32_le(idx, roff + 8u64).to_u64()
+        let nlen: u64 = read_u32_le(idx, roff + 12u64).to_u64()
+        let uoff: u64 = read_u32_le(idx, roff + 16u64).to_u64()
+        let ulen: u64 = read_u32_le(idx, roff + 20u64).to_u64()
+        let ustart: u64 = read_u32_le(idx, roff + 24u64).to_u64()
+        let ucnt: u64 = read_u32_le(idx, roff + 28u64).to_u64()
+        if !slice_in_bounds(items_off, noff, nlen) { return false }
+        if !slice_in_bounds(items_off, uoff, ulen) { return false }
+        if !slice_in_bounds(uri_count, ustart, ucnt) { return false }
+        i += 1u64
+    }
+
+    // Validate URI record spans
+    let u: u64 = 0u64
+    while u < uri_count {
+        let uoff: u64 = uris_off + u * 32u64
+        let hoff: u64 = read_u32_le(idx, uoff + 4u64).to_u64()
+        let hlen: u64 = read_u32_le(idx, uoff + 8u64).to_u64()
+        let reg_off: u32 = read_u32_le(idx, uoff + 12u64)
+        let pqoff: u64 = read_u32_le(idx, uoff + 16u64).to_u64()
+        let pqlen: u64 = read_u32_le(idx, uoff + 20u64).to_u64()
+        let hashoff: u64 = read_u32_le(idx, uoff + 24u64).to_u64()
+        let hashlen: u64 = read_u32_le(idx, uoff + 28u64).to_u64()
+        if !slice_in_bounds(items_off, hoff, hlen) { return false }
+        if reg_off != 0xFFFF_FFFFu32 {
+            let ro: u64 = reg_off.to_u64()
+            if ro < hoff || ro >= hoff + hlen { return false }
+        }
+        if !slice_in_bounds(items_off, pqoff, pqlen) { return false }
+        if !slice_in_bounds(items_off, hashoff, hashlen) { return false }
+        u += 1u64
+    }
+    true
+}
+
+@inline
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@inline
+priv fn is_word_sep(b: u8) -> bool {
+    b == 32u8
+        || b == 45u8 // '-'
+        || b == 95u8 // '_'
+        || b == 46u8 // '.'
+        || b == 47u8 // '/'
+        || b == 40u8 // '('
+        || b == 91u8 // '['
+        || b == 58u8 // ':'
+}
+
+/// Checks if `hay[h0..h1)` contains `needle[n0..n1)` (exact byte match; both already lowercased).
+priv fn contains_bytes(hay: [u8], h0: u64, h1: u64, needle: [u8], n0: u64, n1: u64) -> bool {
+    let nlen: u64 = n1 - n0
+    if nlen == 0u64 { return true }
+    if h1 < h0 || (h1 - h0) < nlen { return false }
+    let first: u8 = needle[n0]
+    let limit: u64 = h1 - nlen + 1u64
+    let i: u64 = h0
+    while i < limit {
+        if hay[i] == first {
+            let k: u64 = 1u64
+            while k < nlen && hay[i + k] == needle[n0 + k] {
+                k += 1u64
+            }
+            if k == nlen { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Scores a single query word `q[w0..w1)` against an item's name, username, and URI hosts.
+/// Tiers:
+///   5 = name start
+///   4 = word start inside name (after space, '-', '_', '.', '/', '(', '[', ':')
+///   3 = inside name
+///   2 = username
+///   1 = any parsed URI host
+///   0 = no match
+priv fn score_word_on_item(
+    idx: [u8],
+    name0: u64,
+    name1: u64,
+    user0: u64,
+    user1: u64,
+    uris_off: u64,
+    uri_start: u64,
+    uri_cnt: u64,
+    q: [u8],
+    w0: u64,
+    w1: u64,
+) -> u32 {
+    let wlen: u64 = w1 - w0
+    if wlen == 0u64 { return 5u32 }
+
+    // Check name: start (5), word start (4), or inside (3)
+    if name1 >= name0 && (name1 - name0) >= wlen {
+        if starts_with_bytes(idx, name0, name1, q, w0, w1) {
+            return 5u32
+        }
+        let first: u8 = q[w0]
+        let limit: u64 = name1 - wlen + 1u64
+        let found_inside: bool = false
+        let i: u64 = name0 + 1u64
+        while i < limit {
+            if idx[i] == first {
+                let k: u64 = 1u64
+                while k < wlen && idx[i + k] == q[w0 + k] {
+                    k += 1u64
+                }
+                if k == wlen {
+                    if is_word_sep(idx[i - 1u64]) {
+                        return 4u32
+                    }
+                    found_inside = true
+                }
+            }
+            i += 1u64
+        }
+        if found_inside { return 3u32 }
+    }
+
+    // Check username (2)
+    if contains_bytes(idx, user0, user1, q, w0, w1) {
+        return 2u32
+    }
+
+    // Check URI hosts (1)
+    let u: u64 = 0u64
+    while u < uri_cnt {
+        let uoff: u64 = uris_off + (uri_start + u) * 32u64
+        let hoff: u64 = read_u32_le(idx, uoff + 4u64).to_u64()
+        let hlen: u64 = read_u32_le(idx, uoff + 8u64).to_u64()
+        if hlen >= wlen && contains_bytes(idx, hoff, hoff + hlen, q, w0, w1) {
+            return 1u32
+        }
+        u += 1u64
+    }
+
+    0u32
+}
+
+/// Evaluates all query words (AND semantics) on an item.
+/// Returns `min_tier * 1000 + sum_tiers` if all words match, or 0 if any word fails.
+priv fn score_query_on_item(
+    idx: [u8],
+    roff: u64,
+    uris_off: u64,
+    q: [u8],
+    word_starts: [u64; 16],
+    word_ends: [u64; 16],
+    word_cnt: u64,
+) -> u32 {
+    let name0: u64 = read_u32_le(idx, roff + 8u64).to_u64()
+    let name1: u64 = name0 + read_u32_le(idx, roff + 12u64).to_u64()
+    let user0: u64 = read_u32_le(idx, roff + 16u64).to_u64()
+    let user1: u64 = user0 + read_u32_le(idx, roff + 20u64).to_u64()
+    let uri_start: u64 = read_u32_le(idx, roff + 24u64).to_u64()
+    let uri_cnt: u64 = read_u32_le(idx, roff + 28u64).to_u64()
+
+    let min_tier: u32 = 99u32
+    let sum_tiers: u32 = 0u32
+    let w: u64 = 0u64
+    while w < word_cnt {
+        let t: u32 = score_word_on_item(
+            idx,
+            name0,
+            name1,
+            user0,
+            user1,
+            uris_off,
+            uri_start,
+            uri_cnt,
+            q,
+            word_starts[w],
+            word_ends[w],
+        )
+        if t == 0u32 { return 0u32 }
+        if t < min_tier { min_tier = t }
+        sum_tiers += t
+        w += 1u64
+    }
+    min_tier * 1000u32 + sum_tiers
+}
+
+/// Queries the prepared index.
+/// Flags:
+///   bit 0 (1): page_first (put page matches first)
+///   bit 1 (2): page_only  (return only page matches)
+/// Returns 0 on success, or non-zero error code:
+///   1 = bad index, 2 = bad page record, 3 = invalid UTF-8, 4 = out_results too small, 5 = bad PSL.
+@export("nk_query")
+pub fn nk_query(
+    psl: [u8],
+    idx: [u8],
+    page: [u8],
+    query: [u8],
+    flags: u32,
+    mut out_results: [u8],
+) -> u32 {
+    if out_results.len < 8u64 { return 4u32 }
+    if nk_psl_validate(psl) != 0u32 { return 5u32 }
+    if !validate_index(idx) { return 1u32 }
+    if !is_valid_utf8(query, 0u64, query.len) { return 3u32 }
+
+    let psl_count: u64 = read_u32_le(psl, 4u64).to_u64()
+    let item_count: u64 = read_u32_le(idx, 8u64).to_u64()
+    let items_off: u64 = read_u32_le(idx, 16u64).to_u64()
+    let uris_off: u64 = read_u32_le(idx, 20u64).to_u64()
+
+    // Cap & ASCII-lowercase query (UTF-8 safe truncation at 256 bytes) and split into up to 16 words
+    let q_cap: u64 = if query.len <= 256u64 { query.len } else { 256u64 }
+    while q_cap > 0u64 && q_cap < query.len && (query[q_cap] & 0xC0u8) == 0x80u8 {
+        q_cap -= 1u64
+    }
+    let q_lc: [u8; 256] = [0u8; 256]
+    let qi: u64 = 0u64
+    while qi < q_cap {
+        q_lc[qi] = ascii_lower(query[qi])
+        qi += 1u64
+    }
+    let word_starts: [u64; 16] = [0u64; 16]
+    let word_ends: [u64; 16] = [0u64; 16]
+    let word_cnt: u64 = 0u64
+    let qp: u64 = 0u64
+    while qp < q_cap && word_cnt < 16u64 {
+        while qp < q_cap && is_ascii_space(q_lc[qp]) { qp += 1u64 }
+        if qp >= q_cap { break }
+        let ws: u64 = qp
+        while qp < q_cap && !is_ascii_space(q_lc[qp]) { qp += 1u64 }
+        word_starts[word_cnt] = ws
+        word_ends[word_cnt] = qp
+        word_cnt += 1u64
+    }
+    let has_query: bool = word_cnt > 0u64
+
+    // Parse optional page record
+    let has_page: bool = page.len > 0u64
+    let page_scheme: u32 = 0u32
+    let page_port: u32 = 0u32
+    let page_host: [u8; 256] = [0u8; 256]
+    let page_host_len: u64 = 0u64
+    let page_reg_off: u32 = 0xFFFF_FFFFu32
+    let page_td: bool = false
+    let page_pq_off: u64 = 0u64
+    let page_pq_end: u64 = 0u64
+    let page_hash_off: u64 = 0u64
+    let page_hash_end: u64 = 0u64
+    let page_pq_trunc: bool = false
+    let page_hash_trunc: bool = false
+    let page_valid: bool = false
+
+    if has_page {
+        if page.len < 10u64 { return 2u32 }
+        page_scheme = page[0].to_u32() & 0x0Fu32
+        let page_flags: u32 = page[1].to_u32()
+        page_pq_trunc = (page_flags & 1u32) != 0u32
+        page_hash_trunc = (page_flags & 2u32) != 0u32
+        page_port = read_u16_le(page, 2u64)
+        let hlen: u64 = read_u16_le(page, 4u64).to_u64()
+        let pqlen: u64 = read_u16_le(page, 6u64).to_u64()
+        let hashlen: u64 = read_u16_le(page, 8u64).to_u64()
+        if !slice_in_bounds(page.len, 10u64, hlen) { return 2u32 }
+        let pq0: u64 = 10u64 + hlen
+        if !slice_in_bounds(page.len, pq0, pqlen) { return 2u32 }
+        let hash0: u64 = pq0 + pqlen
+        if !slice_in_bounds(page.len, hash0, hashlen) { return 2u32 }
+        if hash0 + hashlen != page.len { return 2u32 }
+        if !is_valid_utf8(page, 10u64, page.len) { return 3u32 }
+
+        page_pq_off = pq0
+        page_pq_end = pq0 + pqlen
+        page_hash_off = hash0
+        page_hash_end = hash0 + hashlen
+
+        if (page_scheme == 1u32 || page_scheme == 2u32) && hlen > 0u64 && hlen <= 253u64 {
+            let k: u64 = 0u64
+            while k < hlen {
+                page_host[k] = ascii_lower(page[10u64 + k])
+                k += 1u64
+            }
+            page_host_len = hlen
+            if is_valid_host(page_host, 0u64, page_host_len) {
+                page_valid = true
+                page_td = page_host[page_host_len - 1u64] == 46u8
+                page_reg_off = psl_registrable_start_inner(psl, psl_count, page_host, 0u64, page_host_len)
+            }
+        }
+    }
+
+    let page_only: bool = (flags & 2u32) != 0u32
+    let page_first: bool = (flags & 1u32) != 0u32 || page_only
+    let max_out: u64 = (out_results.len - 8u64) / 12u64
+
+    // Collect matching items in rec_idx order (already sorted by name_lc ASC, id ASC).
+    // Combine sort key into u32: (effective_strength << 24) | search_score.
+    // Because records are scanned in rec_idx ASC order, a stable sort on sort_key DESC
+    // gives exact (site_strength DESC, search_score DESC, name_lc ASC, id ASC) ordering.
+    let m_id: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let m_meta: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let m_score: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    let m_key: Vec<u32> = Vec.with_capacity<u32>(64u64)
+
+    let r: u64 = 0u64
+    while r < item_count {
+        let roff: u64 = items_off + r * 32u64
+        let id: u32 = read_u32_le(idx, roff)
+        let item_flags: u32 = read_u32_le(idx, roff + 4u64)
+        let uri_start: u64 = read_u32_le(idx, roff + 24u64).to_u64()
+        let uri_cnt: u64 = read_u32_le(idx, roff + 28u64).to_u64()
+
+        let strength: u32 = 0u32
+        let rflags: u32 = 0u32
+        if page_valid && (item_flags & 1u32) == 0u32 && uri_cnt > 0u64 {
+            let (st, rf) = match_item_uris(
+                idx,
+                uris_off,
+                uri_start,
+                uri_cnt,
+                page_scheme,
+                page_port,
+                page_host,
+                page_host_len,
+                page_reg_off,
+                page_td,
+                page_pq_trunc,
+                page_hash_trunc,
+                page,
+                page_pq_off,
+                page_pq_end,
+                page_hash_off,
+                page_hash_end,
+            )
+            strength = st
+            rflags = rf
+        }
+
+        if page_only && strength == 0u32 {
+            r += 1u64
+            continue
+        }
+
+        let s_score: u32 = 0u32
+        if has_query {
+            s_score = score_query_on_item(idx, roff, uris_off, q_lc, word_starts, word_ends, word_cnt)
+            if s_score == 0u32 {
+                r += 1u64
+                continue
+            }
+        }
+
+        let eff_str: u32 = if page_first { strength } else { 0u32 }
+        let sort_key: u32 = (eff_str << 24u32) | (s_score & 0x00FF_FFFFu32)
+        m_id.push(id)
+        m_meta.push(strength | ((rflags & 0xFFu32) << 8u32))
+        m_score.push(s_score)
+        m_key.push(sort_key)
+        r += 1u64
+    }
+
+    let total_matched: u64 = m_id.len()
+    let written: u64 = if total_matched < max_out { total_matched } else { max_out }
+
+    // Fast path: empty search and not page_first -> already in exact (name_lc ASC, id ASC) order!
+    if !has_query && !page_first {
+        for k in 0u64..written {
+            let o: u64 = 8u64 + k * 12u64
+            write_u32_le(mut out_results, o, m_id[k])
+            write_u32_le(mut out_results, o + 4u64, m_meta[k])
+            write_u32_le(mut out_results, o + 8u64, m_score[k])
+        }
+        write_u32_le(mut out_results, 0u64, total_matched.to_u32())
+        write_u32_le(mut out_results, 4u64, written.to_u32())
+        return 0u32
+    }
+
+    // Stable iterative O(N log N) merge sort by m_key DESC (ties keep original rec_idx ASC order)
+    if total_matched > 1u64 {
+        let order: Vec<u32> = Vec.with_capacity<u32>(total_matched)
+        let tmp: Vec<u32> = Vec.with_capacity<u32>(total_matched)
+        for i in 0u64..total_matched {
+            order.push(i.to_u32())
+            tmp.push(0u32)
+        }
+        let width: u64 = 1u64
+        while width < total_matched {
+            let left: u64 = 0u64
+            while left < total_matched {
+                let mid: u64 = if left + width < total_matched { left + width } else { total_matched }
+                let right: u64 = if left + width * 2u64 < total_matched { left + width * 2u64 } else { total_matched }
+                let a: u64 = left
+                let b: u64 = mid
+                let dst: u64 = left
+                while a < mid && b < right {
+                    // >= preserves stability (smaller rec_idx wins ties!)
+                    if m_key[order[a].to_u64()] >= m_key[order[b].to_u64()] {
+                        tmp[dst] = order[a]
+                        a += 1u64
+                    } else {
+                        tmp[dst] = order[b]
+                        b += 1u64
+                    }
+                    dst += 1u64
+                }
+                while a < mid {
+                    tmp[dst] = order[a]
+                    a += 1u64
+                    dst += 1u64
+                }
+                while b < right {
+                    tmp[dst] = order[b]
+                    b += 1u64
+                    dst += 1u64
+                }
+                left += width * 2u64
+            }
+            for cp in 0u64..total_matched {
+                order[cp] = tmp[cp]
+            }
+            width *= 2u64
+        }
+
+        for k in 0u64..written {
+            let idx_m: u64 = order[k].to_u64()
+            let o: u64 = 8u64 + k * 12u64
+            write_u32_le(mut out_results, o, m_id[idx_m])
+            write_u32_le(mut out_results, o + 4u64, m_meta[idx_m])
+            write_u32_le(mut out_results, o + 8u64, m_score[idx_m])
+        }
+    } else if written == 1u64 {
+        write_u32_le(mut out_results, 8u64, m_id[0])
+        write_u32_le(mut out_results, 12u64, m_meta[0])
+        write_u32_le(mut out_results, 16u64, m_score[0])
+    }
+
+    write_u32_le(mut out_results, 0u64, total_matched.to_u32())
+    write_u32_le(mut out_results, 4u64, written.to_u32())
+    0u32
+}
+
+@export("nk_wipe")
+pub fn nk_wipe(mut buf: [u8]) -> u32 {
+    let i: u64 = 0u64
+    while i < buf.len {
+        buf[i] = 0u8
+        i += 1u64
+    }
+    buf.len.to_u32()
+}
+
+@export("nk_version")
+pub fn nk_version() -> u32 {
+    1u32
+}
+
+@export("nk_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4E4B_4331u32 {
+        let b: [u8; 16] = [0u8; 16]
+        let out: [u8; 32] = [0u8; 32]
+        let _ = nk_version()
+        let _ = nk_psl_validate(b)
+        let _ = nk_psl_registrable_start(b, b)
+        let _ = nk_index_size(b)
+        let _ = nk_index_build(b, b, mut out)
+        let _ = nk_query(b, b, b, b, 0u32, mut out)
+        let _ = nk_wipe(mut out)
+    }
+    0x4E4B_4331u32
+}

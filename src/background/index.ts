@@ -1,5 +1,5 @@
 import { ext } from '../platform/ext.js';
-import type { BgRequest } from '../types/messages.js';
+import type { BgCoreRequest, BgRequest } from '../types/messages.js';
 import { createBackgroundController } from './controller.js';
 import { isAllowedSender } from './security.js';
 
@@ -19,11 +19,15 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!isAllowedSender(sender, ext.runtime.id, ext.runtime.getURL(''))) {
     return false;
   }
-  const req = message as BgRequest;
+  const req = message as BgRequest | BgCoreRequest;
   if (!req || typeof req !== 'object' || typeof req.type !== 'string') {
     return false;
   }
   // Always answer: the popup treats an empty reply as interrupted and checks the real state.
-  void controller.handleMessage(req).then(sendResponse, () => sendResponse(undefined));
+  const pending =
+    req.type === 'queryCore'
+      ? controller.handleCoreQuery(req)
+      : controller.handleMessage(req);
+  void pending.then(sendResponse, () => sendResponse(undefined));
   return true;
 });

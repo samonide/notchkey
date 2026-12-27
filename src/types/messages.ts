@@ -1,3 +1,4 @@
+import type { MatchStrength } from '../core/url-parts.js';
 import type {
   KdfParams,
   LockReason,
@@ -32,6 +33,33 @@ export interface PopupStateSnapshot {
   keyRotationWarning?: boolean;
   theme: ThemeMode | null;
   items: VaultItemSummary[];
+}
+
+export interface CoreMatchResultItem {
+  id: string;
+  siteStrength: MatchStrength;
+  httpDowngrade: boolean;
+  unsupportedRegex: boolean;
+  searchScore: number;
+}
+
+export type BgCoreRequest = {
+  type: 'queryCore';
+  pageUrl?: string | null;
+  query?: string;
+  pageFirst?: boolean;
+  pageOnly?: boolean;
+  limit?: number;
+};
+
+export type CoreUnavailableReason = 'locked' | 'stale' | 'failed';
+
+export interface BgCoreResponse {
+  ok: true;
+  coreAvailable: boolean;
+  reason?: CoreUnavailableReason;
+  totalMatched: number;
+  matches: CoreMatchResultItem[];
 }
 
 export type BgRequest =

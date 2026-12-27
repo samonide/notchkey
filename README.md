@@ -22,12 +22,13 @@ Every site gets its own cut key: a colour and a notch pattern made from its doma
 - Stay unlocked across Chrome service worker and Firefox event page restarts, with exact auto-lock deadlines (4 hours, 12 hours, 7 days, or until browser closes)
 - Open the cached encrypted vault when the server is unreachable
 - Plain list of decrypted item names and usernames in light and dark themes
+- Blood WebAssembly core (`notchkey_core.wasm`) for memory-only site matching (with the bundled Public Suffix List) and multi-word Unicode search, built reproducibly from source with zero host imports
 
-Search, login details, copying, autofill, and saving new logins are planned for later steps. See [docs/architecture.md](docs/architecture.md) for details.
+Popup search UI, login details, copying, autofill, and saving new logins are planned for later steps. See [docs/architecture.md](docs/architecture.md) for details.
 
 ## Build and test
 
-Requires Node.js 20+.
+Requires Node.js 20+ and Blood `0.0.23` (version, download URL, and SHA-256 checksum are pinned in `core/toolchain.json`).
 
 ```sh
 npm ci
@@ -36,7 +37,7 @@ npm test
 npm run build
 ```
 
-`npm run build` outputs loadable Manifest V3 extensions to:
+If Blood is not installed, `npm run build` exits with a plain message showing the exact download URL and checksum from `core/toolchain.json`. `npm run build` compiles `notchkey_core.wasm` and `psl.bin` and outputs loadable Manifest V3 extensions to:
 
 - `dist/chrome/` (Chrome / Chromium: load unpacked via `chrome://extensions`)
 - `dist/firefox/` (Firefox: load temporary add-on via `about:debugging`)

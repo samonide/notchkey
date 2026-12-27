@@ -77,7 +77,14 @@ function checkShippedManifests() {
   assert(cm.optional_host_permissions.includes('http://[::1]/*'), 'Chrome must allow http://[::1]/*');
   assert(Array.isArray(fm.optional_permissions), 'Firefox must use optional_permissions');
   assert(fm.optional_permissions.includes('http://[::1]/*'), 'Firefox must allow http://[::1]/*');
-  console.log('  [ok] Shipped manifests use per-server optional host permissions');
+  const expectedCsp = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';";
+  assert(cm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Chrome CSP: ${cm.content_security_policy?.extension_pages}`);
+  assert(fm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Firefox CSP: ${fm.content_security_policy?.extension_pages}`);
+  assert(!cm.web_accessible_resources, 'Chrome manifest must not expose WASM via web_accessible_resources');
+  assert(!fm.web_accessible_resources, 'Firefox manifest must not expose WASM via web_accessible_resources');
+  assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);
+  assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
+  console.log('  [ok] Shipped manifests use per-server optional host permissions, wasm-unsafe-eval CSP only, and no web_accessible_resources');
 }
 
 // Create a disposable test copy of dist/<target> with http://127.0.0.1/* pre-granted
@@ -349,6 +356,40 @@ async function startMockServer() {
           username: await enc(`user${i}@mail.example`),
           password: await enc(`Made-Up-Password-${i}`),
           uris: [{ uri: await enc(`https://site${i}.example`) }],
+        },
+        deletedDate: null,
+      })),
+    );
+    accounts.set(email, {
+      email,
+      password,
+      kdf,
+      loginHash: await cryptoHelper.hashMasterPassword(mk, password),
+      wrappedUserKey: await cryptoHelper.encryptV1(key, await cryptoHelper.stretchMasterKey(mk)),
+      ciphers,
+      twoFactorProviders: [],
+      v2: false,
+    });
+  }
+
+  // Performance benchmark accounts: 1,000 items and 10,000 items (V1)
+  for (const [email, password, count] of [
+    ['perf1k@example.test', 'Perf-1K-Password!', 1000],
+    ['perf10k@example.test', 'Perf-10K-Password!', 10000],
+  ]) {
+    const kdf = { kdf: 0, iterations: 600000 };
+    const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
+    const key = new Uint8Array(64).fill(count === 1000 ? 0x51 : 0x52);
+    const enc = (text) => cryptoHelper.encryptV1(cryptoHelper.utf8ToBytes(text), key);
+    const ciphers = await Promise.all(
+      Array.from({ length: count }, async (_, i) => ({
+        id: `perf-${count}-${i}`,
+        type: 1,
+        name: await enc(`Service ${i}`),
+        login: {
+          username: await enc(`user${i}@perf.example`),
+          password: await enc(`Pass-${i}`),
+          uris: [{ uri: await enc(`https://svc${i}.example/login`) }],
         },
         deletedDate: null,
       })),
@@ -1027,7 +1068,7 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
 
   async function stopServiceWorker() {
     // Wait past extensions.background.idle.timeout so the MV3 event page suspends.
-    await sleep(FIREFOX_IDLE_MS + 600);
+    await sleep(idleMs + 600);
     return true;
   }
 
@@ -1356,6 +1397,31 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     const argonText = await popup.evalJs('document.getElementById("list").textContent');
     assert(argonText.includes('Argon Mail'), `Missing decrypted V1 Argon2id item; got: ${argonText}`);
     console.log(`  [ok] ${browserName}: V1 + Argon2id account connects, syncs, and decrypts`);
+
+    // 10b. Blood WebAssembly core loads and answers in real packed extension
+    const coreCheck = await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      const siteOk = await api.runtime.sendMessage({
+        type: 'queryCore',
+        pageUrl: 'https://app.mail.example/inbox',
+        pageOnly: true,
+      });
+      const hostile = await api.runtime.sendMessage({
+        type: 'queryCore',
+        pageUrl: 'https://mail.example.evil.test/',
+        pageOnly: true,
+      });
+      const search = await api.runtime.sendMessage({
+        type: 'queryCore',
+        query: 'argon',
+      });
+      return { siteOk, hostile, search };
+    })()`);
+    assert(coreCheck?.siteOk?.coreAvailable === true, `${browserName}: Blood WASM core unavailable: ${JSON.stringify(coreCheck)}`);
+    assert(coreCheck.siteOk.matches?.length === 1 && coreCheck.siteOk.matches[0].id === 'argon-item-1', `${browserName}: unexpected site match: ${JSON.stringify(coreCheck.siteOk)}`);
+    assert(coreCheck.hostile?.coreAvailable === true && coreCheck.hostile.matches?.length === 0, `${browserName}: hostile URL matched: ${JSON.stringify(coreCheck.hostile)}`);
+    assert(coreCheck.search?.coreAvailable === true && coreCheck.search.matches?.[0]?.id === 'argon-item-1', `${browserName}: unexpected search match: ${JSON.stringify(coreCheck.search)}`);
+    console.log(`  [ok] ${browserName}: Blood WebAssembly core loads and answers site match + search`);
 
     // 11. H3 race test: slow sync + signOut mid-sync + background stop/wake must not restore account/vault
     mock.state.syncDelayMs = 900;
@@ -2915,6 +2981,191 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
   }
 }
 
+async function runCorePerfSuite(browserName, launchFn, extCopy, mock) {
+  console.log(`\nRunning ${browserName} core query timing benchmark (cold vs warm)...`);
+  const cases = [
+    {
+      label: '1,000 items',
+      email: 'perf1k@example.test',
+      password: 'Perf-1K-Password!',
+      pageUrl: 'https://svc999.example/login',
+      expectedId: 'perf-1000-999',
+      query: 'service 999',
+    },
+    {
+      label: '10,000 items',
+      email: 'perf10k@example.test',
+      password: 'Perf-10K-Password!',
+      pageUrl: 'https://svc9999.example/login',
+      expectedId: 'perf-10000-9999',
+      query: 'service 9999',
+    },
+    {
+      label: '>10 MB cache (4,500 items)',
+      email: 'big@example.test',
+      password: 'Big-Vault-Password!',
+      pageUrl: `https://site${BIG_ITEMS - 1}.example/`,
+      expectedId: `big-item-${BIG_ITEMS - 1}`,
+      query: `site ${BIG_ITEMS - 1}`,
+    },
+  ];
+
+  for (const c of cases) {
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `notchkey-perf-${browserName}-`));
+    let phase = 'launch';
+    const caseT0 = Date.now();
+    // Use Firefox's default 30 s idle timeout in the perf suite so a 10,000-item connect/sync
+    // on a slow runner does not trip the shortened 3 s test timeout (stopServiceWorker waits idleMs + 600).
+    const inst =
+      browserName === 'firefox'
+        ? await launchFn(extCopy, profileDir, { idleMs: 30_000 })
+        : await launchFn(extCopy, profileDir);
+    try {
+      const popup = await inst.openPopup();
+      await waitForSelector(popup.evalJs, '#sf');
+      // Connect directly via runtime message so we measure true sign-in + sync completion
+      // without drawing Step 1's unvirtualized 10,000-row DOM list or racing stopServiceWorker()
+      // against an in-flight handleConnect snapshot build.
+      phase = 'connect/sync';
+      const setupT0 = Date.now();
+      const connRes = await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        let phase = 'connect';
+        try {
+          let r = await api.runtime.sendMessage({
+            type: 'connect',
+            serverUrl: ${JSON.stringify(mock.url)},
+            email: ${JSON.stringify(c.email)},
+            masterPassword: ${JSON.stringify(c.password)},
+            stayDuration: '4h',
+          });
+          if (r?.ok && r.state?.screen === 'syncing') {
+            phase = 'sync';
+            r = await api.runtime.sendMessage({ type: 'sync' });
+          }
+          return { ok: Boolean(r?.ok), screen: r?.state?.screen ?? null, error: r?.error ?? null, phase };
+        } catch (err) {
+          return { ok: false, screen: null, error: String(err), phase, threw: true };
+        }
+      })()`);
+      const setupMs = Date.now() - setupT0;
+      assert(
+        connRes?.ok && connRes.screen === 'unlocked',
+        `${browserName} perf (${c.label}) [phase=${connRes?.phase ?? phase}, setup=${setupMs}ms, total=${Date.now() - caseT0}ms]: connect/sync failed: ${JSON.stringify(connRes)}`,
+      );
+      phase = 'read-syncCache';
+      const cacheInfo = JSON.parse(
+        await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.local.get('syncCache').then((r) =>
+          JSON.stringify({
+            items: r.syncCache?.ciphers?.length ?? 0,
+            bytes: r.syncCache ? JSON.stringify(r.syncCache).length : 0,
+          }))`),
+      );
+      assert(cacheInfo.items > 0, `${browserName} perf (${c.label}): syncCache empty after connect`);
+      await sleep(300);
+
+      // Stop background worker so the next queryCore is truly cold (wake + storage read + decrypt + WASM build)
+      phase = 'stopServiceWorker';
+      if (inst.stopServiceWorker) {
+        let stopped = false;
+        for (let attempt = 0; attempt < 4 && !stopped; attempt++) {
+          stopped = await inst.stopServiceWorker();
+          if (!stopped) await sleep(500);
+        }
+        assert(stopped, `${browserName} perf (${c.label}): could not stop background worker`);
+      }
+      await sleep(300);
+
+      phase = 'query';
+      const timings = await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        let qPhase = 'cold';
+        let coldTries = 0;
+        try {
+          const sendCold = async () => {
+            const t0 = performance.now();
+            let coldRes;
+            for (let tries = 0; tries < 10; tries++) {
+              coldTries = tries + 1;
+              try {
+                coldRes = await api.runtime.sendMessage({
+                  type: 'queryCore',
+                  pageUrl: ${JSON.stringify(c.pageUrl)},
+                  pageOnly: true,
+                });
+                break;
+              } catch (err) {
+                if (tries === 9 || !String(err).includes('Receiving end does not exist')) throw err;
+                await new Promise((r) => setTimeout(r, 100));
+              }
+            }
+            return { coldRes, coldMs: performance.now() - t0 };
+          };
+          const { coldRes, coldMs } = await sendCold();
+
+          qPhase = 'warm_site';
+          const warmSiteSamples = [];
+          for (let i = 0; i < 5; i++) {
+            const s0 = performance.now();
+            const r = await api.runtime.sendMessage({
+              type: 'queryCore',
+              pageUrl: ${JSON.stringify(c.pageUrl)},
+              pageOnly: true,
+            });
+            warmSiteSamples.push(performance.now() - s0);
+            if (!r?.coreAvailable || r.matches?.[0]?.id !== ${JSON.stringify(c.expectedId)}) {
+              return { error: 'warm site mismatch: ' + JSON.stringify(r), qPhase, coldTries };
+            }
+          }
+
+          qPhase = 'warm_search';
+          const warmSearchSamples = [];
+          for (let i = 0; i < 5; i++) {
+            const s0 = performance.now();
+            const r = await api.runtime.sendMessage({
+              type: 'queryCore',
+              query: ${JSON.stringify(c.query)},
+              limit: 50,
+            });
+            warmSearchSamples.push(performance.now() - s0);
+            if (!r?.coreAvailable || r.matches?.[0]?.id !== ${JSON.stringify(c.expectedId)}) {
+              return { error: 'warm search mismatch: ' + JSON.stringify(r), qPhase, coldTries };
+            }
+          }
+
+          warmSiteSamples.sort((a, b) => a - b);
+          warmSearchSamples.sort((a, b) => a - b);
+          return {
+            coldOk: coldRes?.coreAvailable === true && coldRes.matches?.[0]?.id === ${JSON.stringify(c.expectedId)},
+            coldMs: Math.round(coldMs * 10) / 10,
+            coldTries,
+            warmSiteMedianMs: Math.round(warmSiteSamples[2] * 10) / 10,
+            warmSearchMedianMs: Math.round(warmSearchSamples[2] * 10) / 10,
+          };
+        } catch (err) {
+          return { error: String(err), qPhase, coldTries };
+        }
+      })()`);
+
+      assert(
+        !timings?.error,
+        `${browserName} perf (${c.label}) [phase=${timings?.qPhase ?? phase}, coldTries=${timings?.coldTries}, total=${Date.now() - caseT0}ms]: ${timings?.error}`,
+      );
+      assert(timings?.coldOk === true, `${browserName} perf (${c.label}): cold query failed`);
+      const mb = (cacheInfo.bytes / (1024 * 1024)).toFixed(2);
+      console.log(
+        `  [perf] ${browserName} | ${c.label} (${cacheInfo.items} items, ${mb} MiB cache, setup=${setupMs}ms, coldTries=${timings.coldTries}): cold=${timings.coldMs}ms, warm_site=${timings.warmSiteMedianMs}ms, warm_search=${timings.warmSearchMedianMs}ms`,
+      );
+      await popup.close();
+    } catch (err) {
+      throw new Error(`${browserName} perf (${c.label}) failed at phase=${phase} after ${Date.now() - caseT0}ms: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      await inst.stop().catch(() => {});
+      fs.rmSync(profileDir, { recursive: true, force: true });
+    }
+  }
+}
+
 // Every suite runs, so one run shows all failures
 async function runSuites(...suites) {
   const errors = [];
@@ -2941,6 +3192,7 @@ try {
       () => runFullDiskSuite(...run),
       () => runRecoveryScreenSuite('chrome', launchChrome, chromeExtCopy),
       () => runSessionClearFailureSuite(...run),
+      () => runCorePerfSuite(...run),
     );
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
@@ -2952,6 +3204,7 @@ try {
       () => runLargeVaultSuite(...run),
       () => runFullDiskSuite(...run),
       () => runSessionClearFailureSuite(...run),
+      () => runCorePerfSuite(...run),
     );
   }
   console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);

@@ -2,6 +2,8 @@ import * as esbuild from 'esbuild';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { buildCore, DEFAULT_WASM_OUT } from './build-core.mjs';
+import { buildPslBinary, DEFAULT_PSL_BIN } from './build-psl.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DIST = path.join(ROOT, 'dist');
@@ -124,7 +126,7 @@ function buildManifest(target) {
     // unlimitedStorage: Chrome stops an extension at 10 MB without it. No warning at install.
     permissions: ['storage', 'unlimitedStorage', 'alarms'],
     content_security_policy: {
-      extension_pages: "script-src 'self'; object-src 'self';",
+      extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
     },
   };
 
@@ -214,6 +216,8 @@ async function bundleTarget(target) {
   });
 
   copyDesignAssets(outDir);
+  fs.copyFileSync(DEFAULT_WASM_OUT, path.join(outDir, 'notchkey_core.wasm'));
+  fs.copyFileSync(DEFAULT_PSL_BIN, path.join(outDir, 'psl.bin'));
   fs.writeFileSync(
     path.join(outDir, 'manifest.json'),
     JSON.stringify(buildManifest(target), null, 2) + '\n',
@@ -221,7 +225,25 @@ async function bundleTarget(target) {
 
   const bgSize = fs.statSync(path.join(outDir, 'background.js')).size;
   const popSize = fs.statSync(path.join(outDir, 'popup.js')).size;
-  console.log(`Built ${target}: background.js ${(bgSize / 1024).toFixed(1)} KB, popup.js ${(popSize / 1024).toFixed(1)} KB`);
+  const wasmSize = fs.statSync(path.join(outDir, 'notchkey_core.wasm')).size;
+  const pslSize = fs.statSync(path.join(outDir, 'psl.bin')).size;
+  console.log(
+    `Built ${target}: background.js ${(bgSize / 1024).toFixed(1)} KB, popup.js ${(popSize / 1024).toFixed(1)} KB, notchkey_core.wasm ${(wasmSize / 1024).toFixed(1)} KB, psl.bin ${(pslSize / 1024).toFixed(1)} KB`,
+  );
+}
+
+try {
+  const coreInfo = buildCore();
+  const pslInfo = buildPslBinary();
+  console.log(
+    `Built core WASM: ${coreInfo.bytes} bytes, memory ${coreInfo.memory.initial}..${coreInfo.memory.maximum} pages, sha256 ${coreInfo.sha256}`,
+  );
+  console.log(
+    `Built PSL binary: ${pslInfo.count} rules, ${pslInfo.bytes} bytes, sha256 ${pslInfo.sha256}`,
+  );
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
 }
 
 await bundleTarget('chrome');

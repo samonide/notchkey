@@ -1,11 +1,34 @@
 import type { VaultItemSummary } from '../types/vault.js';
-import { base64ToBytes, bytesToUtf8 } from './bytes.js';
+import { base64ToBytes, bytesToBase64, bytesToUtf8, utf8ToBytes } from './bytes.js';
 import { decryptV2, decryptV2LegacyKey, isV2Key, openV2Item, type CborValue } from './cose.js';
 import { decryptV1, decryptV1String, parseEncString } from './enc-v1.js';
 
 export interface UnwrappedUserKey {
   version: 1 | 2;
   rawKey: Uint8Array;
+}
+
+/**
+ * Decrypted address entry kept strictly inside the background for the Blood core index.
+ * Never sent to the popup in VaultItemSummary.
+ */
+export interface DecryptedUriEntry {
+  uri: string;
+  match: number | null;
+}
+
+/**
+ * Background-only decrypted record for building the Blood WASM index.
+ * Contains ONLY id, type, name, username, and URI addresses with match settings.
+ * Never contains passwords, notes, 2FA secrets, or keys.
+ */
+export interface VaultCoreItem {
+  id: string;
+  type: number;
+  name: string;
+  username: string;
+  uris: DecryptedUriEntry[];
+  failed: boolean;
 }
 
 export interface RawCipher {
@@ -17,7 +40,7 @@ export interface RawCipher {
   login?: {
     username?: string | null;
     password?: string | null;
-    uris?: Array<{ uri?: string | null; match?: number | null }> | null;
+    uris?: Array<{ uri?: string | null; match?: number | null; uriChecksum?: string | null }> | null;
   } | null;
   deletedDate?: string | null;
 }
@@ -80,10 +103,41 @@ function getMapString(map: Map<CborValue, CborValue> | undefined, key: string): 
   return typeof val === 'string' ? val : '';
 }
 
-async function decryptSingleCipher(
+function parseRawMatch(val: unknown): number | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 5) {
+    return val;
+  }
+  return 255;
+}
+
+function getMapMatch(map: Map<CborValue, CborValue> | undefined): number | null {
+  return parseRawMatch(map?.get('match'));
+}
+
+async function verifyV1UriChecksum(
+  uri: string,
+  encChecksum: unknown,
+  itemKey: Uint8Array,
+): Promise<boolean> {
+  if (encChecksum === undefined || encChecksum === null || encChecksum === '') {
+    return true;
+  }
+  if (typeof encChecksum !== 'string') return false;
+  try {
+    const decrypted = await decryptEncText(encChecksum, itemKey);
+    const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(utf8ToBytes(uri)));
+    const expected = bytesToBase64(new Uint8Array(digest));
+    return decrypted === expected;
+  } catch {
+    return false;
+  }
+}
+
+async function decryptSingleCipherForCore(
   cipher: RawCipher,
   userKey: UnwrappedUserKey,
-): Promise<VaultItemSummary> {
+): Promise<VaultCoreItem> {
   const itemKey = cipher.key ? await unwrapCipherKey(cipher.key, userKey) : userKey.rawKey;
 
   // V2 sealed item: data is a JSON string with format_version, wrapped_cek, envelope
@@ -103,68 +157,105 @@ async function decryptSingleCipher(
       const name = getMapString(content, 'name') || '(Unnamed)';
       const typeData = content.get('typeData');
       let username = '';
-      let host = '';
+      const uris: DecryptedUriEntry[] = [];
       if (typeData instanceof Map) {
         username = getMapString(typeData, 'username');
-        const uris = typeData.get('uris');
-        if (Array.isArray(uris)) {
-          for (const u of uris) {
+        const rawUris = typeData.get('uris');
+        if (Array.isArray(rawUris)) {
+          for (const u of rawUris) {
             if (u instanceof Map) {
-              const h = extractHost(getMapString(u, 'uri'));
-              if (h) {
-                host = h;
-                break;
-              }
+              const uri = getMapString(u, 'uri');
+              const match = getMapMatch(u);
+              if (uri) uris.push({ uri, match });
             }
           }
         }
       }
-      return { id: cipher.id, type: cipher.type, name, username, host };
+      return { id: cipher.id, type: cipher.type, name, username, uris, failed: false };
     }
   }
 
-  // V1 item: individual encrypted fields
+  // V1 item: individual encrypted fields (never decrypts password, notes, or totp)
   const name = (await decryptEncText(cipher.name, itemKey)) || '(Unnamed)';
   let username = '';
-  let host = '';
+  const uris: DecryptedUriEntry[] = [];
   if (cipher.login) {
     username = await decryptEncText(cipher.login.username, itemKey);
     if (Array.isArray(cipher.login.uris)) {
       for (const u of cipher.login.uris) {
         const uri = await decryptEncText(u.uri, itemKey);
-        const h = extractHost(uri);
-        if (h) {
-          host = h;
-          break;
-        }
+        if (!uri) continue;
+        const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey);
+        if (!checksumOk) continue;
+        const match = parseRawMatch(u.match);
+        uris.push({ uri, match });
       }
     }
   }
-  return { id: cipher.id, type: cipher.type, name, username, host };
+  return { id: cipher.id, type: cipher.type, name, username, uris, failed: false };
+}
+
+/**
+ * Decrypts vault items for the background Blood WASM index (excluding items in the bin).
+ * Extracts only id, type, name, username, and URIs with their match setting.
+ * Failed-decrypt items are marked `failed: true` so they never match any site.
+ */
+export async function decryptVaultForCore(
+  ciphers: RawCipher[],
+  userKey: UnwrappedUserKey,
+): Promise<VaultCoreItem[]> {
+  const results: VaultCoreItem[] = [];
+  for (const cipher of ciphers) {
+    if (!cipher || typeof cipher !== 'object' || !cipher.id) continue;
+    if (cipher.deletedDate) continue;
+    try {
+      results.push(await decryptSingleCipherForCore(cipher, userKey));
+    } catch {
+      results.push({
+        id: cipher.id,
+        type: cipher.type ?? 1,
+        name: 'Can’t read this item',
+        username: 'It may be damaged. Nothing was changed.',
+        uris: [],
+        failed: true,
+      });
+    }
+  }
+  return results;
 }
 
 export async function decryptVaultItems(
   ciphers: RawCipher[],
   userKey: UnwrappedUserKey,
 ): Promise<VaultItemSummary[]> {
-  const results: VaultItemSummary[] = [];
-  for (const cipher of ciphers) {
-    if (!cipher || typeof cipher !== 'object' || !cipher.id) continue;
-    if (cipher.deletedDate) continue;
-    try {
-      results.push(await decryptSingleCipher(cipher, userKey));
-    } catch {
-      // Integrity or decryption failure on one item never breaks the vault.
-      results.push({
-        id: cipher.id,
-        type: cipher.type ?? 1,
-        name: 'Can’t read this item',
-        username: 'It may be damaged. Nothing was changed.',
+  const coreItems = await decryptVaultForCore(ciphers, userKey);
+  const results: VaultItemSummary[] = coreItems.map((it) => {
+    if (it.failed) {
+      return {
+        id: it.id,
+        type: it.type,
+        name: it.name,
+        username: it.username,
         host: '',
         error: 'Can’t read this item',
-      });
+      };
     }
-  }
+    let host = '';
+    for (const u of it.uris) {
+      const h = extractHost(u.uri);
+      if (h) {
+        host = h;
+        break;
+      }
+    }
+    return {
+      id: it.id,
+      type: it.type,
+      name: it.name,
+      username: it.username,
+      host,
+    };
+  });
   results.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
   return results;
 }

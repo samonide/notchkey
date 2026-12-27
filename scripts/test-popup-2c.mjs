@@ -363,7 +363,7 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
 
   globalThis.__nk2c = {
     getLog: () => [...log],
-    getTab: () => ({ ...tab, listeners: updatedListeners.length, waiters: queryWaiters.length }),
+    getTab: () => ({ ...tab, listeners: updatedListeners.length, waiters: queryWaiters.length, sameTabs: api.tabs === stubTabs, sameQuery: api.tabs?.query === stubTabs.query }),
     setTab(url, id = 101) {
       const prevId = tab.id;
       tab = { id, windowId: 1, url };
@@ -410,24 +410,35 @@ function makeTempExtCopy(srcDir, target, { stubTabs = false } = {}) {
     },
   };
 
-  Object.defineProperty(api, 'tabs', {
-    configurable: true,
-    value: {
-      query: async () => {
-        const snap = { ...tab };
-        pushLog('query:' + snap.url);
-        if (holdQueryUrl && snap.url === holdQueryUrl) {
-          holdQueryUrl = null;
-          pushLog('queryHeld:' + snap.url);
-          await new Promise((r) => queryWaiters.push(r));
-        }
-        return [snap];
-      },
-      onUpdated: { addListener: (fn) => updatedListeners.push(fn), removeListener: () => {} },
-      onActivated: { addListener: (fn) => activatedListeners.push(fn), removeListener: () => {} },
-      onRemoved: { addListener: (fn) => removedListeners.push(fn), removeListener: () => {} },
+  const origTabs = api.tabs;
+  const stubTabs = Object.freeze({
+    query: async () => {
+      const snap = { ...tab };
+      pushLog('query:' + snap.url);
+      if (holdQueryUrl && snap.url === holdQueryUrl) {
+        holdQueryUrl = null;
+        pushLog('queryHeld:' + snap.url);
+        await new Promise((r) => queryWaiters.push(r));
+      }
+      return [snap];
     },
+    onUpdated: Object.freeze({ addListener: (fn) => updatedListeners.push(fn), removeListener: () => {} }),
+    onActivated: Object.freeze({ addListener: (fn) => activatedListeners.push(fn), removeListener: () => {} }),
+    onRemoved: Object.freeze({ addListener: (fn) => removedListeners.push(fn), removeListener: () => {} }),
   });
+  try {
+    Object.defineProperty(api, 'tabs', {
+      configurable: false,
+      enumerable: true,
+      get: () => stubTabs,
+    });
+  } catch {
+    // Fallback if the host rejects non-configurable redefinition.
+    Object.defineProperty(api, 'tabs', { configurable: true, enumerable: true, value: stubTabs });
+  }
+  if (origTabs && typeof origTabs === 'object') {
+    try { origTabs.query = stubTabs.query; } catch {}
+  }
 
   api.runtime.sendMessage = async (msg) => {
     const t = msg && typeof msg === 'object' ? msg.type : 'unknown';

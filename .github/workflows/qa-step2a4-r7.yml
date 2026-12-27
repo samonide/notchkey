@@ -1,0 +1,119 @@
+name: qa step2a4 r7
+
+on:
+  push:
+    branches: [spike/qa-step2a4]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-step2a4-r7-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  r7-reload-probe:
+    if: contains(github.event.head_commit.message, '[r7]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Check Chrome version and test runtime.reload() under Extensions.loadUnpacked vs --load-extension
+        run: |
+          CHROME=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
+          echo "CHROME=$CHROME"
+          "$CHROME" --version
+          node --input-type=module - <<'EOF'
+          import { spawn } from 'node:child_process';
+          import fs from 'node:fs';
+          import os from 'node:os';
+          import path from 'node:path';
+
+          const CHROME = ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((c) => fs.existsSync(c));
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          function makeTinyExt() {
+            const d = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-rld-'));
+            fs.writeFileSync(path.join(d, 'manifest.json'), JSON.stringify({
+              manifest_version: 3, name: 'ReloadProbe', version: '1.0.0',
+              permissions: ['storage'],
+              background: { service_worker: 'bg.js' },
+            }));
+            fs.writeFileSync(path.join(d, 'page.html'), '<!doctype html><div id="ok">ok</div>');
+            fs.writeFileSync(path.join(d, 'bg.js'), `
+              globalThis.__bootId = Math.random().toString(36).slice(2);
+              chrome.runtime.onMessage.addListener((m, s, r) => {
+                if (m.t === 'set') { chrome.storage.session.set({ k: 'SECRET' }).then(() => r({ ok: true, boot: globalThis.__bootId })); return true; }
+                if (m.t === 'get') { chrome.storage.session.get(['k']).then((v) => r({ v, boot: globalThis.__bootId })); return true; }
+                if (m.t === 'reload') { r({ ok: true }); setTimeout(() => chrome.runtime.reload(), 50); return true; }
+              });
+            `);
+            return d;
+          }
+
+          async function runMode(mode) {
+            const extDir = makeTinyExt();
+            const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-rld-p-'));
+            const flags = [
+              '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+              '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
+              '--user-data-dir=' + prof,
+              ...(mode === 'cdp' ? ['--enable-unsafe-extension-debugging'] : [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`]),
+              'about:blank',
+            ];
+            const proc = spawn(CHROME, flags, { stdio: ['ignore', 'pipe', 'pipe'] });
+            let wsUrl = '';
+            proc.stderr.on('data', (d) => { const m = d.toString().match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m) wsUrl = m[1]; });
+            for (let i = 0; i < 100 && !wsUrl; i++) await sleep(50);
+            const ws = new WebSocket(wsUrl);
+            await new Promise((r) => ws.addEventListener('open', r, { once: true }));
+            let id = 0; const pend = new Map();
+            ws.addEventListener('message', (ev) => { const m = JSON.parse(ev.data); if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); } });
+            const send = (method, params = {}, sessionId) => new Promise((res) => { const mid = ++id; pend.set(mid, res); ws.send(JSON.stringify(sessionId ? { id: mid, method, params, sessionId } : { id: mid, method, params })); });
+
+            let extId = null;
+            if (mode === 'cdp') {
+              extId = (await send('Extensions.loadUnpacked', { path: extDir })).result?.id;
+            } else {
+              for (let i = 0; i < 60 && !extId; i++) {
+                const ts = (await send('Target.getTargets')).result?.targetInfos || [];
+                const sw = ts.find((t) => t.type === 'service_worker' && t.url.includes('/bg.js'));
+                if (sw) extId = sw.url.split('/')[2];
+                else await sleep(100);
+              }
+            }
+            console.log(mode, 'initial extId=', extId);
+            if (!extId) { proc.kill('SIGKILL'); return; }
+
+            const openEval = async (expr) => {
+              const t = (await send('Target.createTarget', { url: 'about:blank' })).result.targetId;
+              const sid = (await send('Target.attachToTarget', { targetId: t, flatten: true })).result.sessionId;
+              await send('Page.enable', {}, sid);
+              await send('Runtime.enable', {}, sid);
+              await send('Page.navigate', { url: `chrome-extension://${extId}/page.html` }, sid);
+              await sleep(500);
+              const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }, sid);
+              await send('Target.closeTarget', { targetId: t });
+              return r.result?.result?.value ?? r.result?.exceptionDetails?.text ?? null;
+            };
+
+            console.log(mode, 'before:', await openEval(`(async () => { const a = await chrome.runtime.sendMessage({t:'set'}); const b = await chrome.runtime.sendMessage({t:'get'}); return { a, b, href: location.href }; })()`));
+            console.log(mode, 'trigger reload:', await openEval(`chrome.runtime.sendMessage({t:'reload'})`));
+            await sleep(2500);
+            const tsAfter = (await send('Target.getTargets')).result?.targetInfos || [];
+            console.log(mode, 'swAfter=', tsAfter.filter((t) => t.type === 'service_worker' && t.url.includes(extId)));
+            console.log(mode, 'after:', await openEval(`(async () => ({ href: location.href, hasRuntime: Boolean(chrome?.runtime?.sendMessage), get: chrome?.runtime?.sendMessage ? await chrome.runtime.sendMessage({t:'get'}).catch(e=>String(e)) : 'NO_RUNTIME' }))()`));
+            proc.kill('SIGKILL');
+            fs.rmSync(extDir, { recursive: true, force: true });
+            fs.rmSync(prof, { recursive: true, force: true });
+          }
+
+          await runMode('cdp');
+          await runMode('flag');
+          EOF

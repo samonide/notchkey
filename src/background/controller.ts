@@ -268,6 +268,7 @@ export function createBackgroundController(
   } | null = null;
   let repromptFailCount = 0;
   let repromptNextTryAt = 0;
+  let repromptInFlight = false;
 
   function clearRepromptState(): void {
     repromptAllowance = null;
@@ -2417,6 +2418,14 @@ export function createBackgroundController(
             error: 'Enter your master password.',
           };
         }
+        if (repromptInFlight) {
+          return {
+            ok: false,
+            reason: 'rate_limited',
+            retryAfterMs: 250,
+            error: 'Already checking. Wait a moment and try again.',
+          };
+        }
         const nowBefore = nowFn();
         if (nowBefore < repromptNextTryAt) {
           return {
@@ -2426,70 +2435,75 @@ export function createBackgroundController(
             error: 'Too many wrong tries. Wait a moment and try again.',
           };
         }
-        const lookup = await loadUnlockedItemInQueue(req.itemId);
-        if (lookup.status !== 'ok') return itemLookupError(lookup);
-        const { snap } = lookup;
-
-        // KDF and local key-unwrap ALWAYS run outside enqueueWrite so lock/signOut never block.
-        let matched = false;
+        repromptInFlight = true;
         try {
-          const mk = await deriveMasterKey(req.masterPassword, snap.account.email, snap.account.kdf);
-          const stretched = await stretchMasterKey(mk);
-          const unwrapped = await unwrapUserKey(snap.account.wrappedUserKey, stretched);
-          matched =
-            unwrapped.version === snap.userKey.version &&
-            constantTimeEqual(unwrapped.rawKey, snap.userKey.rawKey);
-        } catch {
-          matched = false;
-        }
+          const lookup = await loadUnlockedItemInQueue(req.itemId);
+          if (lookup.status !== 'ok') return itemLookupError(lookup);
+          const { snap } = lookup;
 
-        return enqueueWrite(async (): Promise<BgVerifyRepromptResponse> => {
-          if (!isItemSnapshotValid(snap)) {
-            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+          // KDF and local key-unwrap ALWAYS run outside enqueueWrite so lock/signOut never block.
+          let matched = false;
+          try {
+            const mk = await deriveMasterKey(req.masterPassword, snap.account.email, snap.account.kdf);
+            const stretched = await stretchMasterKey(mk);
+            const unwrapped = await unwrapUserKey(snap.account.wrappedUserKey, stretched);
+            matched =
+              unwrapped.version === snap.userKey.version &&
+              constantTimeEqual(unwrapped.rawKey, snap.userKey.rawKey);
+          } catch {
+            matched = false;
           }
-          const session = await readSessionRaw();
-          const loc = await readLocalOrLockExpired(session, { skipSyncCache: true }).catch(() => null);
-          if (!loc || !loc.account || !session.userKey) {
-            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
-          const resolved = resolveSessionStatus({
-            hasAccount: true,
-            hasSessionKey: true,
-            lockAt: session.lockAt,
-            stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
-            storedLockReason: loc.lockReason,
-            now: nowFn(),
-          });
-          if (resolved.expiredNow && resolved.lockReason) {
-            await lockWithReasonInQueue(resolved.lockReason);
-            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
-          if (resolved.state !== 'unlocked' || !isItemSnapshotValid(snap)) {
-            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
-          if (!matched) {
-            repromptFailCount++;
-            const delay =
-              repromptBackoffMs[Math.min(repromptFailCount - 1, repromptBackoffMs.length - 1)]!;
-            repromptNextTryAt = nowFn() + delay;
-            return {
-              ok: false,
-              reason: 'wrong_password',
-              error: 'That master password didn’t match.',
-              retryAfterMs: delay,
+
+          return await enqueueWrite(async (): Promise<BgVerifyRepromptResponse> => {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            const session = await readSessionRaw();
+            const loc = await readLocalOrLockExpired(session, { skipSyncCache: true }).catch(() => null);
+            if (!loc || !loc.account || !session.userKey) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            const resolved = resolveSessionStatus({
+              hasAccount: true,
+              hasSessionKey: true,
+              lockAt: session.lockAt,
+              stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+              storedLockReason: loc.lockReason,
+              now: nowFn(),
+            });
+            if (resolved.expiredNow && resolved.lockReason) {
+              await lockWithReasonInQueue(resolved.lockReason);
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            if (resolved.state !== 'unlocked' || !isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            if (!matched) {
+              repromptFailCount++;
+              const delay =
+                repromptBackoffMs[Math.min(repromptFailCount - 1, repromptBackoffMs.length - 1)]!;
+              repromptNextTryAt = nowFn() + delay;
+              return {
+                ok: false,
+                reason: 'wrong_password',
+                error: 'That master password didn’t match.',
+                retryAfterMs: delay,
+              };
+            }
+            repromptFailCount = 0;
+            repromptNextTryAt = 0;
+            const expiresAt = nowFn() + repromptTtlMs;
+            repromptAllowance = {
+              itemId: req.itemId,
+              expiresAt,
+              sessionGen: snap.sessionGen,
+              lockWipeGen: snap.lockWipeGen,
             };
-          }
-          repromptFailCount = 0;
-          repromptNextTryAt = 0;
-          const expiresAt = nowFn() + repromptTtlMs;
-          repromptAllowance = {
-            itemId: req.itemId,
-            expiresAt,
-            sessionGen: snap.sessionGen,
-            lockWipeGen: snap.lockWipeGen,
-          };
-          return { ok: true, expiresAt };
-        });
+            return { ok: true, expiresAt };
+          });
+        } finally {
+          repromptInFlight = false;
+        }
       }
     }
   }

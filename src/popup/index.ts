@@ -2482,6 +2482,10 @@ async function handleRepromptSubmit(): Promise<void> {
       return;
     }
     detailState.repromptError = res.error;
+    if (res.reason === 'wrong_password') {
+      const rmpEl = document.getElementById('rmp') as HTMLInputElement | null;
+      if (rmpEl) rmpEl.value = '';
+    }
     renderItemPreservingScroll('#rmp');
     return;
   }

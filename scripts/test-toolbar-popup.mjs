@@ -9,7 +9,7 @@
 //   shown: types a word once the popup is on screen. stream: types without a pause from the click on.
 // --type size: opens every screen and reads the popup's height from the screen.
 //   --case zoom: Chrome at 200% page zoom (or --zoom 1.1), where the popup really is short. Firefox popups do not follow page zoom.
-//   --case small: a browser window of 420 px. --case scale: everything twice as big, like a 200% display.
+//   --case small: a browser window of 420 px.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -30,7 +30,7 @@ const [WIDTH, HEIGHT] = CASE === 'small' ? [1100, 420] : [1100, 800]; // of the 
 const ZOOM = Number(opt('zoom', '2'));
 const CHOSEN = process.argv.includes('--chosen');
 const OPENS = Number(opt('opens', '20'));
-const OUT = path.resolve(opt('out', 'out/popup-focus'));
+const OUT = path.resolve(opt('out', 'out/toolbar-popup'));
 const FIELD = SCREEN === 'home' ? 'q' : 'mp';
 const STREAM = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'; // each key once, so a lost one has a name
 const WORD = 'atlas7';
@@ -165,12 +165,11 @@ async function start(server, beforeSignIn) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-focus-prof-'));
   let args;
   if (BROWSER === 'chrome') {
-    args = ['--no-sandbox', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--password-store=basic', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', `--user-data-dir=${profile}`, `--window-size=${WIDTH},${HEIGHT}`, '--window-position=0,0', ...(CASE === 'scale' ? ['--force-device-scale-factor=2'] : []), 'about:blank'];
+    args = ['--no-sandbox', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--password-store=basic', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', `--user-data-dir=${profile}`, `--window-size=${WIDTH},${HEIGHT}`, '--window-position=0,0', 'about:blank'];
   } else {
     fs.writeFileSync(path.join(profile, 'user.js'), Object.entries({
       'remote.prefs.recommended': false, // these would switch on focusmanager.testmode and fake the focus answers
       'extensions.webextensions.uuids': JSON.stringify({ [EXT_ID]: EXT_UUID }),
-      ...(CASE === 'scale' && { 'layout.css.devPixelsPerPx': '2' }),
       'xpinstall.signatures.required': false, 'browser.aboutwelcome.enabled': false, 'browser.shell.checkDefaultBrowser': false,
       'termsofuse.bypassNotification': true, 'datareporting.policy.dataSubmissionEnabled': false,
       'browser.startup.homepage_override.mstone': 'ignore', 'trailhead.firstrun.didSeeAboutWelcome': true,
@@ -276,7 +275,7 @@ function popupHeight() { // 0 while the popup is not on screen
 
 async function aimAtIcon() {
   // Closes an open popup and puts the cursor in the page, like a person
-  x('mousemove', ...(CASE === 'zoom' ? [950, 600] : [60, 330]), 'click', 1);
+  x('mousemove', ...(CASE === 'zoom' ? [1040, 710] : [60, 330]), 'click', 1);
   await sleep(500);
   let icon;
   await waitFor(async () => { icon = findIcon(); await sleep(120); return icon && String(icon) === String(findIcon()); }, 'icon standing still');
@@ -355,7 +354,7 @@ async function measure(screen, sel) {
   let height = -1;
   await waitFor(async () => { const before = height; await sleep(150); return (height = popupHeight()) === before; }, `${screen}: size stands still`);
   const page = await ask('page');
-  const shotFirst = !sizes.some((m) => m.screen === screen);
+  const shotFirst = !/again|after/.test(screen);
   const scan = await ask('scan');
   if (shotFirst) for (const theme of ['light', 'dark']) {
     await ask('theme', theme);
@@ -418,8 +417,9 @@ try {
 }
 if (TYPE === 'size') {
   fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, sizes }, null, 2));
-  // 600 px less the few that lie over the toolbar. A small window: down to its lower edge, or past it.
-  const want = CASE === 'small' ? Math.min(590, HEIGHT - strip.top - 10) : 590;
+  // 600 px, less the few that lie over the toolbar. At 200% Chrome stops at 570. A small window: down to its lower edge.
+  // (On Linux, Chrome draws popups inside its window and cuts off the rest, also for a bare page. No CSS can see that.)
+  const want = CASE === 'small' ? Math.min(590, HEIGHT - strip.top - 10) : CASE === 'zoom' ? 560 : 590;
   const bad = sizes.filter((m) => m.height < want || m.wrong.length);
   console.log(`SUMMARY ${NAME} ${sizes.map((m) => `${m.screen} ${m.height}`).join(', ')}`);
   for (const m of bad) console.error(`WRONG ${m.screen}: ${m.height} px, ${m.wrong.join('; ')}`);

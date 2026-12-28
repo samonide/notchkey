@@ -230,15 +230,18 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  browser-popup-focus:
+  browser-toolbar-popup:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 6
     needs: check
     strategy:
       fail-fast: false
       matrix:
-        browser: [chrome, firefox]
-        screen: [home, locked]
+        browser: [chrome, firefox, firefox-140]
+        check: [cursor home, cursor locked, size normal, size small]
+        include:
+          - { browser: chrome, check: size zoom }
+          - { browser: chrome, check: size zoom --zoom 1.1 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -262,17 +265,32 @@ jobs:
           done
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
-      - name: Open the real toolbar popup 20 times and type at once
-        run: scripts/test-toolbar-popup.sh --browser ${{ matrix.browser }} --screen ${{ matrix.screen }} --opens 20
+      - name: Oldest Firefox still supported by Mozilla
+        if: matrix.browser == 'firefox-140'
+        run: |
+          curl -sSfL --max-time 90 https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Open the real toolbar popup
+        env:
+          LABEL: ${{ matrix.browser }}
+          CHECK: ${{ matrix.check }}
+        run: |
+          set -- --browser "${LABEL%-140}" --label "$LABEL"
+          case "$CHECK" in
+            size*) scripts/test-toolbar-popup.sh "$@" --type size --case ${CHECK#size } ;;
+            cursor*) scripts/test-toolbar-popup.sh "$@" --screen "${CHECK#cursor }" --opens 20 ;;
+          esac
       - name: Something else that takes the cursor first keeps it
-        if: matrix.browser == 'firefox' && matrix.screen == 'locked' # home is often drawn too late to choose
-        run: scripts/test-toolbar-popup.sh --browser ${{ matrix.browser }} --screen ${{ matrix.screen }} --opens 10 --chosen --part -chosen
-      - name: Upload popup focus results
+        if: matrix.browser != 'chrome' && matrix.check == 'cursor locked' # home is often drawn too late to choose
+        env:
+          LABEL: ${{ matrix.browser }}
+        run: scripts/test-toolbar-popup.sh --browser firefox --label "$LABEL" --screen locked --opens 10 --chosen --part -chosen
+      - name: Upload toolbar popup results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: popup-focus-${{ matrix.browser }}-${{ matrix.screen }}
-          path: out/popup-focus/
+          name: toolbar-popup-${{ matrix.browser }}-${{ matrix.check }}
+          path: out/toolbar-popup/
           retention-days: 7
 
   vaultwarden-e2e:

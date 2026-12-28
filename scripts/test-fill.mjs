@@ -361,7 +361,8 @@ async function runCase(b, c, index) {
     if (c.hold?.loads || c.needsNavigation) await sleep(300);
     if (!c.noFields) {
       const fields = await b.ask('tab', 'fields', { tabId, allFrames: true }).catch((e) => {
-        if (c.id === 'O sandboxed page') return []; // older Firefox keeps every extension out of it
+        // Older Firefox keeps every extension out of it
+        if (c.id === 'O sandboxed page' && BROWSER === 'firefox' && e.message.includes('Missing host permission')) return [];
         throw e;
       });
       const wrote = fields.filter(([id, v]) => isSecret(v) && (!c.only || c.only.includes(id)));

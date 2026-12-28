@@ -64,6 +64,7 @@ export const cases = [
 
   { id: 'C other site in a frame', html: `<iframe width=500 height=300 src="{EVIL}/frame"></iframe>`, want: 'stop:sealed' },
   { id: 'C own site in a frame', html: `<iframe width=500 height=300 src="/frame"></iframe>`, want: 'stop:sealed' },
+  { id: 'C own site in a frame, form named querySelector', html: `<iframe width=500 height=300 srcdoc="<form name=querySelector>${P}</form>"></iframe>`, want: 'stop:sealed' },
   { id: 'C page login next to a frame', html: `${LOGIN}<iframe width=500 height=300 src="{EVIL}/frame"></iframe>`, want: 'done:filled', filled: both },
   { id: 'C matched site inside an unmatched page', at: '{EVIL}', html: `<iframe width=500 height=300 src="{APP}/frame"></iframe>`, want: 'stop:changed' },
 

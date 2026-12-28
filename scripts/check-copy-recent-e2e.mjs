@@ -711,11 +711,14 @@ async function runSuite(bname) {
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await waitFor(() => popup.evalJs(`Boolean(document.getElementById('hrmp'))`), 'home reprompt shown');
     // Wrong password rejected, clipboard stays Beta-Pass-2!
-    await popup.evalJs(`document.getElementById('hrmp').value = 'Wrong-Pass!'; document.getElementById('hrf').requestSubmit();`);
+    await popup.evalJs(`document.getElementById('hrmp').value = 'Wrong-Pass!';`);
+    await popup.realClick('#hrf button[type="submit"]');
     await waitFor(() => popup.evalJs(`Boolean(document.getElementById('hrmpe'))`), 'home reprompt error');
     assert((await browser.readClipboard(popup)) === DATA.siteB.password, `${bname}: wrong reprompt overwrote clipboard`);
-    // Correct master password copies siteC
-    await popup.evalJs(`document.getElementById('hrmp').value = ${JSON.stringify(DATA.acct1Pass)}; document.getElementById('hrf').requestSubmit();`);
+    // Wait past reprompt wrong-attempt cooldown, then submit correct master password via real click
+    await sleep(1300);
+    await popup.evalJs(`document.getElementById('hrmp').value = ${JSON.stringify(DATA.acct1Pass)};`);
+    await popup.realClick('#hrf button[type="submit"]');
     await waitFor(() => popup.evalJs(`!document.getElementById('hrf')`), 'home reprompt closed');
     await sleep(150);
     assert((await browser.readClipboard(popup)) === DATA.siteC.password, `${bname}: reprompt siteC password mismatch`);

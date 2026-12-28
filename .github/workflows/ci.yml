@@ -269,6 +269,9 @@ jobs:
         if: matrix.browser == 'firefox-140'
         run: |
           curl -sSfL --max-time 90 https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          # Or it updates itself to a newer version between two starts
+          mkdir -p "$RUNNER_TEMP/firefox/distribution"
+          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
       - name: Open the real toolbar popup
         env:

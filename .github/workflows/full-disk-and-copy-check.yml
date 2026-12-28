@@ -1,0 +1,135 @@
+name: full-disk-and-copy-check
+
+on:
+  push:
+    branches:
+      - spike/qa-pr23
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+      - name: Build core, PSL, wordlist, and extensions
+        run: node scripts/build-core.mjs && node scripts/build-psl.mjs && node scripts/build-wordlist.mjs && npm run build
+      - name: Public hygiene check
+        run: node scripts/check-public-hygiene.mjs
+      - name: Upload built extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-extensions-check
+          path: dist/
+          retention-days: 3
+
+  full-disk-signout-race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions-check
+          path: dist/
+      - name: Make a small disk
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run Chrome full-disk sign-out race probe (shard ${{ matrix.shard }})
+        env:
+          SMALL_DISK: /mnt/small
+        run: node scripts/check-full-disk-signout.mjs --mode race --repeats 12
+
+  full-disk-signout-order:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions-check
+          path: dist/
+      - name: Make a small disk
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run Chrome full-disk sign-out original-order probe (shard ${{ matrix.shard }})
+        env:
+          SMALL_DISK: /mnt/small
+        run: node scripts/check-full-disk-signout.mjs --mode original-order --repeats 5
+
+  copy-recent-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions-check
+          path: dist/
+      - name: Run ${{ matrix.browser }} copy and Recent end-to-end checks
+        run: node scripts/check-copy-recent-e2e.mjs --browser ${{ matrix.browser }}

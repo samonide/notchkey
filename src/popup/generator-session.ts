@@ -1,5 +1,10 @@
-import type { GeneratorOptions } from '../core/generator.js';
+import {
+  GEN_DEFAULT_LENGTH,
+  GEN_DEFAULT_WORDS,
+  type GeneratorOptions,
+} from '../core/generator.js';
 import type { BgGeneratorResponse } from '../types/messages.js';
+import { RequestTracker } from './home-helpers.js';
 
 export interface GeneratorChoices {
   kind: 'random' | 'words';
@@ -19,29 +24,78 @@ export interface GeneratorSessionDeps {
   onChange: () => void;
 }
 
+/**
+ * State behind the generator screen. The result lives only here, in popup memory:
+ * it is dropped the moment a newer one is asked for, and only the newest answer counts.
+ */
 export class GeneratorSession {
   readonly choices: GeneratorChoices = {
     kind: 'random',
-    length: 0,
-    words: 0,
-    caps: false,
-    num: false,
-    sym: false,
+    length: GEN_DEFAULT_LENGTH,
+    words: GEN_DEFAULT_WORDS,
+    caps: true,
+    num: true,
+    sym: true,
   };
   status: GeneratorStatus = 'idle';
   value = '';
+  private readonly tracker = new RequestTracker();
 
   constructor(private readonly deps: GeneratorSessionDeps) {}
 
-  async request(): Promise<void> {}
+  async request(): Promise<void> {
+    const id = this.tracker.next();
+    this.set('loading');
+    const options = this.options();
+    let res = await this.trySend(options);
+    if (!this.tracker.isLatest(id)) return;
+    if (!res) {
+      // The browser may have stopped the background part; asking again starts it.
+      res = await this.trySend(options);
+      if (!this.tracker.isLatest(id)) return;
+    }
+    if (res?.ok && res.value) this.set('ready', res.value);
+    else this.set('error');
+  }
 
-  choose(_next: Partial<GeneratorChoices>): Promise<void> {
-    return Promise.resolve();
+  choose(next: Partial<GeneratorChoices>): Promise<void> {
+    Object.assign(this.choices, next);
+    return this.request();
   }
 
   async copy(): Promise<GeneratorCopyResult> {
-    return 'dropped';
+    if (this.status !== 'ready') return 'dropped';
+    const shown = this.value;
+    let result: GeneratorCopyResult = 'copied';
+    try {
+      await this.deps.writeClipboard(shown);
+    } catch {
+      result = 'refused';
+    }
+    return this.value === shown ? result : 'dropped';
   }
 
-  close(): void {}
+  close(): void {
+    this.tracker.invalidate();
+    if (this.status !== 'idle') this.set('idle');
+  }
+
+  private options(): GeneratorOptions {
+    const { kind, length, words, caps, num, sym } = this.choices;
+    return kind === 'random' ? { kind, length, caps, num, sym } : { kind, words, caps, num };
+  }
+
+  private async trySend(options: GeneratorOptions): Promise<BgGeneratorResponse | null> {
+    try {
+      return (await this.deps.send(options)) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private set(status: GeneratorStatus, value = ''): void {
+    this.status = status;
+    this.value = value;
+    this.deps.onChange();
+  }
 }

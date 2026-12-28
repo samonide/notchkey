@@ -28,8 +28,9 @@ Every site gets its own cut key: a colour and a notch pattern made from its doma
 - Browsing tabs for Recent (newest first, up to 20, encrypted on this device with the vault key), Logins (with letter headings), Favourites (read-only), Cards, Notes, and Other (identity/SSH keys when present)
 - Full login detail view: username, password on request (auto-hides after 30 s, distinguishes letters, digits, symbols, and leading/trailing spaces), live 2FA codes (WebCrypto HMAC TOTP, key stays in background), addresses (with missing-HTTPS badge), notes, custom fields (hidden fields revealed one at a time), passkey notice, master password reprompt verified locally, and `viewPassword: false` enforcement
 - One-press copy buttons on the home plate (username, password, 2FA code) and item page (username, password, 2FA code without middle space, hidden fields, addresses, notes) using `navigator.clipboard.writeText` with no extra clipboard permissions; copied values stay on the clipboard and never read the clipboard
+- Password generator: random passwords (8 to 64 characters) or word phrases (3 to 8 words), made in the background and kept only in popup memory until you leave the screen
 
-Generator, autofill, and saving new logins are planned for later steps. See [docs/architecture.md](docs/architecture.md) for details.
+Autofill and saving new logins are planned for later steps. See [docs/architecture.md](docs/architecture.md) for details.
 
 ## Build and test
 

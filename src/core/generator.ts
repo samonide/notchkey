@@ -4,7 +4,7 @@ export const GEN_DEFAULT_LENGTH = 20;
 
 export const GEN_MIN_WORDS = 3;
 export const GEN_MAX_WORDS = 8;
-export const GEN_DEFAULT_WORDS = 4;
+export const GEN_DEFAULT_WORDS = 5;
 
 export const GEN_FLAG_LOWER = 1;
 export const GEN_FLAG_UPPER = 2;

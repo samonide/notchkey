@@ -1912,18 +1912,37 @@ function renderUnreadable(): string {
   </div>`;
 }
 
+// Firefox runs the popup before it is on screen and can drop a focus() without a word. The newest dropped one is kept
+// and tried once more when the popup gets the keyboard, unless the person already chose something.
+let focusWish: { view: View; selector: string } | null = null;
+
+const findEnabled = (selector: string) => app.querySelector<HTMLElement>(`${selector}:not(:disabled)`);
+
+window.addEventListener('focus', () => {
+  const wish = focusWish;
+  focusWish = null;
+  if (wish?.view !== ui.view || document.activeElement !== document.body) return;
+  findEnabled(wish.selector)?.focus({ preventScroll: true });
+});
+
+function focusScreen(selector: string): HTMLElement {
+  const target = findEnabled(selector) || app;
+  target.focus({ preventScroll: true });
+  focusWish = document.activeElement === target ? null : { view: ui.view, selector };
+  return target;
+}
+
 function render(focusSelector?: string | null): void {
   const st = ui.state;
   if (!st && ui.view !== 'unreadable') return;
+  if (focusWish?.view !== ui.view) focusWish = null;
 
   if (ui.view === 'unlocked') {
     updateHomeView(
       isSearching() ? undefined : { restoreScroll: ui.homeScrollTop },
     );
     if (focusSelector === null) return;
-    const sel = focusSelector || '#q';
-    const target = app.querySelector<HTMLElement>(`${sel}:not(:disabled)`) || app;
-    target.focus({ preventScroll: true });
+    const target = focusScreen(focusSelector || '#q');
     if (target.id === 'q') {
       const len = (target as HTMLInputElement).value.length;
       (target as HTMLInputElement).setSelectionRange(len, len);
@@ -1959,9 +1978,7 @@ function render(focusSelector?: string | null): void {
     generator: '[data-act=copyGen]',
     unreadable: '[data-act=retryInit]',
   };
-  const sel = focusSelector || defaultFocus[ui.view];
-  const target = (sel && app.querySelector<HTMLElement>(`${sel}:not(:disabled)`)) || app;
-  target.focus({ preventScroll: true });
+  focusScreen(focusSelector || defaultFocus[ui.view]);
 }
 
 function updateFooterInPlace(): void {

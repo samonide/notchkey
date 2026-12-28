@@ -122,9 +122,12 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 button.opt{width:100%;font-weight:400}button.opt:hover .g{text-decoration:underline;text-underline-offset:3px}
 .nv{display:flex;align-items:center;gap:11px;height:48px;padding:0 6px 0 8px;border-radius:var(--r-md)}.nv:hover{background:var(--hover)}
 
+/* A browser opens the popup tiny, measures the page and grows to fit, so below 200px the page must go on asking for
+   its 600px. Once the popup is as tall as it gets, the page must fit, or Chrome adds scrollbars of its own. */
+@media (min-height:200px) and (max-height:599.99px){html,body,#app{height:100vh}}
+
 /* Short windows: a popup at 200% zoom leaves about 300px. The whole popup scrolls; the bottom bar stays. */
 @media (max-height:480px){
- html,body,#app{height:100vh}
  #app{overflow:hidden auto;scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent}
  .scroll,.gform{flex:none;overflow:visible}
  .foot,.bar{position:sticky;bottom:0;background:var(--bg);z-index:4;margin-top:auto}

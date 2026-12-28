@@ -1128,22 +1128,23 @@ async function runBrowserSuite(bname, server) {
       inp.value = 'partial-secret';
       inp.setSelectionRange(7, 7);
     })()`);
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync redraw while home reprompt open`);
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Synced")'), `${bname}: sync redraw while home reprompt open`);
     const preserved = await popup.evalJs(`(() => {
       const inp = document.getElementById('hrmp');
       return { val: inp?.value, focused: document.activeElement === inp, pos: inp?.selectionStart };
     })()`);
     assert(preserved.val === 'partial-secret', `${bname}: home reprompt lost typed text on sync redraw (${preserved.val})`);
     assert(preserved.focused === true, `${bname}: home reprompt lost focus on sync redraw`);
+    assert(preserved.pos === 7, `${bname}: home reprompt lost cursor position on sync redraw (${preserved.pos})`);
 
     // Wrong password clears input and stays empty after a subsequent sync
     await popup.evalJs('document.getElementById("hrmp").value = "Wrong-Master-Password!"');
     await popup.realClick('#hrf button[type="submit"]');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmpe"))'), `${bname}: wrong password error shown`);
     assert((await popup.evalJs('document.getElementById("hrmp")?.value')) === '', `${bname}: wrong password must clear #hrmp`);
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync after wrong password`);
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Synced")'), `${bname}: sync after wrong password`);
     assert((await popup.evalJs('document.getElementById("hrmp")?.value')) === '', `${bname}: #hrmp must stay empty after wrong password + sync`);
 
     // Switching to a site with no logins clears open home reprompt
@@ -1202,7 +1203,7 @@ async function runBrowserSuite(bname, server) {
     await popup.realKey('ArrowDown');
     await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts .acct.on\')?.dataset.itemId === "sync-b"'), `${bname}: sync-b chosen`);
     v1SyncAcct.ciphers = v1SyncAcct.ciphers.filter((c) => c.id !== 'sync-b');
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: sync removed sync-b`);
     await assertOneSiteHighlight('sync-a', 'after removing chosen 2nd login');
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
@@ -1227,7 +1228,7 @@ async function runBrowserSuite(bname, server) {
         uris: [{ uri: await v1SyncAcct.enc('https://syncsite.example/0') }],
       },
     });
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 3'), `${bname}: sync added sync-0 above`);
     await assertOneSiteHighlight('sync-c', 'after adding login above chosen');
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
@@ -1244,7 +1245,7 @@ async function runBrowserSuite(bname, server) {
     const syncCCipher = v1SyncAcct.ciphers.find((c) => c.id === 'sync-c');
     syncCCipher.name = await v1SyncAcct.enc('Sync AAB');
     syncCCipher.login.username = await v1SyncAcct.enc('aab@syncsite.example');
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.getElementById("site-opt-2")?.dataset.itemId === "sync-a"'), `${bname}: sync reordered sync-a to slot 2`);
     await assertOneSiteHighlight('sync-a', 'after reorder');
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
@@ -1270,7 +1271,7 @@ async function runBrowserSuite(bname, server) {
     })()`);
     assert(Boolean(listRowBefore.id), `${bname}: captured highlighted list row id`);
     v1SyncAcct.ciphers = v1SyncAcct.ciphers.filter((c) => c.id !== 'sync-0');
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: site count dropped from 3 to 2`);
     const listRowAfterId = await popup.evalJs('document.querySelector(\'#list .row.cur [data-act="open"]\')?.dataset.x || ""');
     assert(listRowAfterId === listRowBefore.id, `${bname}: list row highlight shifted (before=${listRowBefore.id}, after=${listRowAfterId})`);
@@ -1288,8 +1289,8 @@ async function runBrowserSuite(bname, server) {
     const searchCurBefore = await popup.evalJs('document.querySelectorAll("#list .row")[1].dataset.itemId');
     await popup.realKey('ArrowDown', '#q');
     await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(searchCurBefore)}`), `${bname}: 2nd search result highlighted`);
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync during search`);
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Synced")'), `${bname}: sync during search`);
     await sleep(150);
     const searchCurAfter = await popup.evalJs('document.querySelector(\'#list .row.cur [data-act="open"]\')?.dataset.x || ""');
     assert(searchCurAfter === searchCurBefore, `${bname}: sync during search lost highlight (before=${searchCurBefore}, after=${searchCurAfter})`);
@@ -1465,9 +1466,9 @@ async function runBrowserSuite(bname, server) {
     extra1Cipher.name = await v1Acct.enc('Service 01 Updated');
     // Sync from popup1
     await popup.realKey('Escape');
-    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-act="sync"]\'))'), `${bname}: popup1 sync btn`);
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: popup1 sync finished`);
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'.foot [data-act="sync"]\'))'), `${bname}: popup1 sync btn`);
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Synced")'), `${bname}: popup1 sync finished`);
     await waitFor(
       () => popup2.evalJs('document.body.textContent.includes("Service 01 Updated")'),
       `${bname}: popup2 must refresh open item from cross-popup sync broadcast`,
@@ -1498,8 +1499,8 @@ async function runBrowserSuite(bname, server) {
 
     // Delete extra-22 on server -> sync prunes it from Recent
     v1Acct.ciphers = v1Acct.ciphers.filter((c) => c.id !== 'extra-22');
-    await popupRec.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popupRec.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync after delete`);
+    await popupRec.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popupRec.evalJs('document.body.textContent.includes("Synced")'), `${bname}: sync after delete`);
     const recAfterDel = await popupRec.evalJs(`(async () => {
       const api = globalThis.browser || globalThis.chrome;
       const res = await api.runtime.sendMessage({ type: 'getState' });

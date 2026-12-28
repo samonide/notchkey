@@ -1051,7 +1051,7 @@ async function runBrowserSuite(bname, server) {
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: copy sync-a after removal`);
     assert((await browser.readClipboard(popup)) === 'Pass-Sync-A!', `${bname}: Copy must use sync-a after sync-b removed`);
     await popup.realKey('Enter', '#q');
-    await waitFor(() => popup.evalJs('document.querySelector(".dh h1")?.textContent.includes("Sync Alpha")'), `${bname}: Enter must open sync-a after sync-b removed`);
+    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Alpha")'), `${bname}: Enter must open sync-a after sync-b removed`);
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from sync-a`);
 
@@ -1076,7 +1076,7 @@ async function runBrowserSuite(bname, server) {
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: copy sync-c after insert above`);
     assert((await browser.readClipboard(popup)) === 'Pass-Sync-C!', `${bname}: Copy must stay on sync-c after insert above`);
     await popup.realKey('Enter', '#q');
-    await waitFor(() => popup.evalJs('document.querySelector(".dh h1")?.textContent.includes("Sync Gamma")'), `${bname}: Enter must stay on sync-c after insert above`);
+    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Gamma")'), `${bname}: Enter must stay on sync-c after insert above`);
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from sync-c`);
 
@@ -1093,7 +1093,7 @@ async function runBrowserSuite(bname, server) {
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: copy sync-a after reorder`);
     assert((await browser.readClipboard(popup)) === 'Pass-Sync-A!', `${bname}: Copy must follow sync-a after reorder`);
     await popup.realKey('Enter', '#q');
-    await waitFor(() => popup.evalJs('document.querySelector(".dh h1")?.textContent.includes("Sync Alpha")'), `${bname}: Enter must follow sync-a after reorder`);
+    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Alpha")'), `${bname}: Enter must follow sync-a after reorder`);
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from sync-a reorder`);
 
@@ -1117,7 +1117,7 @@ async function runBrowserSuite(bname, server) {
     assert(listRowAfterId === listRowBefore.id, `${bname}: list row highlight shifted (before=${listRowBefore.id}, after=${listRowAfterId})`);
     await popup.realKey('Enter', '#q');
     await waitFor(
-      () => popup.evalJs(`document.querySelector(".dh h1")?.textContent.includes(${JSON.stringify(listRowBefore.name)})`),
+      () => popup.evalJs(`document.querySelector(".ttl h1")?.textContent.includes(${JSON.stringify(listRowBefore.name)})`),
       `${bname}: Enter must open same list row (${listRowBefore.name}) after site count change`,
     );
     await popup.realKey('Escape');

@@ -5,7 +5,7 @@ set -e
 export DISPLAY=:99
 unset WAYLAND_DISPLAY
 sleep 1
-xsetroot -solid '#00c000' # like the test page, so the end of the popup shows outside a small window too
 openbox >/dev/null 2>&1 &
 sleep 1
+xsetroot -solid '#00c000' # like the test page, so the end of the popup shows outside a small window too
 exec node "$(dirname "$0")/test-toolbar-popup.mjs" "$@"

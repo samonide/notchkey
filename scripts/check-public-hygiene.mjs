@@ -29,6 +29,10 @@ const GENERIC_HOME_USERS = new Set([
   'alice',
   'bob',
   'someone',
+  'dev',
+  'node',
+  'ubuntu',
+  'vscode',
 ]);
 
 const ALLOWED_EMAIL_DOMAINS = new Set([
@@ -44,18 +48,19 @@ const ALLOWED_EMAIL_TLDS = [
   '.localhost',
 ];
 
-const UNIX_HOME_RE = /(?:^|[\s"'`(=[\]:\/])\/(?:home|Users)\/([A-Za-z0-9._-]+)\//g;
-const WIN_HOME_RE = /(?:[A-Za-z]:\\Users\\|\/mnt\/[a-z]\/Users\/)([A-Za-z0-9._-]+)[\\/]/g;
-const REVIEW_LABEL_RE = /\b(?:P[0-3]|S[0-3])-\d+\b/g;
+const UNIX_HOME_RE = /(?:^|[\s"'`(=[\]:\/])\/(?:home|Users)\/([A-Za-z0-9._-]+)(?=[/\s"'`)\],;:]|$)/g;
+const WIN_HOME_RE = /(?:[A-Za-z]:\\Users\\|\/mnt\/[a-z]\/Users\/)([A-Za-z0-9._-]+)(?=[\\/\s"'`)\],;:]|$)/g;
+const REVIEW_LABEL_RE = /\bP[0-3]-\d+\b/gi;
 const REVIEW_ROUND_RE = /\b(?:Delta\s+Review|Review\s+Round|Design\s+Review)\s+\d+\b/gi;
-const PRIVATE_DOC_RE = /\b(?:brief|review|design-review)-[A-Za-z0-9._-]+\.md\b/gi;
+const PRIVATE_DOC_RE = /\b(?:brief|review|design-review)-\d[A-Za-z0-9._-]*\.md\b/gi;
 const CO_AUTHOR_RE = new RegExp('co-authored-' + 'by\\s*:', 'i');
-const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b/g;
+const EMAIL_RE = /\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b/g;
 
-function isAllowedEmailDomain(domain) {
-  const lower = domain.toLowerCase();
-  if (ALLOWED_EMAIL_DOMAINS.has(lower)) return true;
-  return ALLOWED_EMAIL_TLDS.some((tld) => lower.endsWith(tld));
+function isAllowedEmail(local, domain) {
+  const lowerDomain = domain.toLowerCase();
+  if (local.toLowerCase() === 'git' && lowerDomain === 'github.com') return true;
+  if (ALLOWED_EMAIL_DOMAINS.has(lowerDomain)) return true;
+  return ALLOWED_EMAIL_TLDS.some((tld) => lowerDomain.endsWith(tld));
 }
 
 export function shouldSkipFile(relPath) {
@@ -115,7 +120,7 @@ export function scanText(text, filePath = '<input>') {
 
     EMAIL_RE.lastIndex = 0;
     while ((m = EMAIL_RE.exec(line)) !== null) {
-      if (!isAllowedEmailDomain(m[1])) {
+      if (!isAllowedEmail(m[1], m[2])) {
         findings.push({ file: filePath, line: lineNo, rule: 'non-placeholder-email' });
         break;
       }
@@ -123,6 +128,17 @@ export function scanText(text, filePath = '<input>') {
   }
 
   return findings;
+}
+
+/**
+ * Scans a raw file buffer for public-repo hygiene violations.
+ * Reports NUL bytes in tracked text files instead of skipping them silently.
+ */
+export function scanBuffer(buf, filePath = '<input>') {
+  if (buf.includes(0)) {
+    return [{ file: filePath, line: 1, rule: 'nul-byte-in-text-file' }];
+  }
+  return scanText(buf.toString('utf8'), filePath);
 }
 
 function runRepoScan() {
@@ -139,8 +155,7 @@ function runRepoScan() {
     const absPath = path.join(root, relPath);
     if (!fs.existsSync(absPath)) continue;
     const buf = fs.readFileSync(absPath);
-    if (buf.includes(0)) continue;
-    const findings = scanText(buf.toString('utf8'), relPath);
+    const findings = scanBuffer(buf, relPath);
     allFindings.push(...findings);
   }
 

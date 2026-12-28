@@ -266,7 +266,7 @@ describe('Secret boundary & background lifecycle', () => {
       } as Record<string, unknown>),
     };
 
-    const coreItems = await decryptVaultForCore([cipher], userKey);
+    const coreItems = await decryptVaultForCore([cipher], userKey, userKey.version);
     assert.equal(coreItems.length, 1);
     const serializedCoreItems = JSON.stringify(coreItems);
     assert.equal(serializedCoreItems.includes(markerPassword), false);

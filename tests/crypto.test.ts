@@ -481,7 +481,7 @@ describe('Vault decryption & per-item corruption isolation', () => {
       deletedDate: null,
     };
 
-    const items = await decryptVaultItems([v2Cipher, badCipher], unwrapped);
+    const items = await decryptVaultItems([v2Cipher, badCipher], unwrapped, unwrapped.version);
     assert.equal(items.length, 2);
     const g = items.find((i) => i.id === 'c-v2');
     assert.ok(g && !g.error && g.name === 'GitHub');

@@ -283,7 +283,7 @@ describe('tabs, grouping, and other item types', () => {
         login: { username: await enc('bob'), uris: [] },
       },
     ];
-    const summaries = await decryptVaultItems(ciphers, userKey);
+    const summaries = await decryptVaultItems(ciphers, userKey, userKey.version);
     const fav = summaries.find((s) => s.id === 'fav-1')!;
     const norm = summaries.find((s) => s.id === 'norm-1')!;
     assert.equal(fav.favorite, true);

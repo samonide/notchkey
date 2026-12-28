@@ -591,9 +591,9 @@ export function createBackgroundController(
           : { status: 'present', deviceId: typeof acct?.deviceId === 'string' && acct.deviceId ? acct.deviceId : null };
       const erased = await eraseAccount(epoch, prefs, storageAccount);
       if (erased.status === 'ok') {
-        return { account: null, syncCache: null, syncStamp: null, prefs, lockReason: null, epoch: erased.epoch, signingOut: false };
+        return { account: null, syncCache: null, syncStamp: null, prefs, lockReason: null, epoch, signingOut: false };
       }
-      await markUnfinishedSignOut(erased.epoch, erased.status);
+      await markUnfinishedSignOut(epoch, erased.status);
       const after = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE, LOCAL_SYNC_STAMP]).catch(() => ({} as Record<string, unknown>));
       return {
         account: (after[LOCAL_ACCOUNT] as StoredAccount | undefined) ?? null,
@@ -601,7 +601,7 @@ export function createBackgroundController(
         syncStamp: typeof after[LOCAL_SYNC_STAMP] === 'string' ? after[LOCAL_SYNC_STAMP] : null,
         prefs,
         lockReason: null,
-        epoch: erased.epoch,
+        epoch,
         signingOut: true,
         signOutReason: erased.status,
       };

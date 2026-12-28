@@ -207,6 +207,7 @@ function buildBgHookSource(signalPort) {
   };
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === '__qaSetBgFault') {
+      cfgLoaded = true;
       Object.assign(state, msg.patch || {});
       sendResponse({ ok: true, state: { ...state } });
       return true;
@@ -221,8 +222,21 @@ function buildBgHookSource(signalPort) {
       return true;
     }
   });
+  let cfgLoaded = false;
+  async function loadFileCfg() {
+    if (cfgLoaded) return;
+    cfgLoaded = true;
+    try {
+      const res = await fetch(chrome.runtime.getURL('qa-faults.json'), { cache: 'no-store' });
+      if (res.ok) {
+        const fileCfg = await res.json();
+        if (fileCfg && typeof fileCfg === 'object') Object.assign(state, fileCfg);
+      }
+    } catch {}
+  }
   const origDir = navigator.storage.getDirectory.bind(navigator.storage);
   navigator.storage.getDirectory = async () => {
+    await loadFileCfg();
     if (state.opfsUnavailable) throw new Error('Injected OPFS unavailable');
     const r = await origDir();
     const origRm = r.removeEntry.bind(r);
@@ -316,6 +330,14 @@ function createFaultableExt(srcDir, signalPort) {
   const popupHook = buildPopupHookSource(signalPort);
 
   function configure({ bg = null, popup = null } = {}) {
+    fs.writeFileSync(
+      path.join(extDir, 'qa-faults.json'),
+      JSON.stringify({
+        blockBackupDel: Boolean(bg?.blockBackupDel),
+        opfsUnavailable: Boolean(bg?.opfsUnavailable),
+        failMarkReadCount: Number(bg?.failMarkReadCount || 0),
+      }),
+    );
     fs.writeFileSync(
       path.join(extDir, 'background.js'),
       bg ? `globalThis.__QA_BG_CFG = ${JSON.stringify(bg)};\n${bgHook}\n${origBg}` : origBg,
@@ -1403,9 +1425,9 @@ async function main() {
               const mark1 = JSON.parse((await readOpfsText(p, 'nk-signing-out')) || 'null');
 
               expect(stats1?.ok === true, `Failed to read bg fault stats: ${JSON.stringify(stats1)}`);
-              expect(stats1.state.markReadFailedCount === 1, `Expected 1 failed mark read, got ${stats1.state.markReadFailedCount}`);
-              expect(stats1.state.markReadSucceededCount >= 1, `Expected >=1 succeeding mark read, got ${stats1.state.markReadSucceededCount}`);
-              expect(stats1.state.backupDelBlockedCount >= 1, `Expected >=1 blocked backup delete, got ${stats1.state.backupDelBlockedCount}`);
+              expect(stats1.state.markReadFailedCount === 1, `Expected 1 failed mark read, got ${stats1.state.markReadFailedCount} (stats=${JSON.stringify(stats1.state)})`);
+              expect(stats1.state.markReadSucceededCount >= 1, `Expected >=1 succeeding mark read, got ${stats1.state.markReadSucceededCount} (stats=${JSON.stringify(stats1.state)})`);
+              expect(stats1.state.backupDelBlockedCount >= 1, `Expected >=1 blocked backup delete, got ${stats1.state.backupDelBlockedCount} (stats=${JSON.stringify(stats1.state)})`);
 
               expect(!left1.account && !left1.syncCache, `Old account came back during blocked recovery: ${Object.keys(left1)}`);
               expect(st1?.screen === 'locked' && st1?.email === null && Boolean(st1?.signOutNote), `Expected locked unfinished-signout screen with no email, got ${JSON.stringify({ screen: st1?.screen, email: st1?.email, signOutNote: st1?.signOutNote })}`);

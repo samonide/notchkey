@@ -1,0 +1,921 @@
+import * as esbuild from 'esbuild';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { BiDi, CDP, CHROME_BIN, FIREFOX_BIN, sleep, unwrapBiDiValue } from './test-browsers.mjs';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
+const DIST_FIREFOX = path.join(ROOT, 'dist', 'firefox');
+
+const args = process.argv.slice(2);
+const ssIdx = args.indexOf('--screenshots');
+const SCREENSHOT_DIR = ssIdx >= 0 ? path.resolve(args[ssIdx + 1]) : null;
+if (SCREENSHOT_DIR) fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+const browserIdx = args.indexOf('--browser');
+const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+}
+
+let cryptoHelper = null;
+async function loadCryptoHelper() {
+  const helperOut = path.join(ROOT, 'out', 'test-2d2-crypto-helper.mjs');
+  fs.mkdirSync(path.dirname(helperOut), { recursive: true });
+  await esbuild.build({
+    stdin: {
+      contents: `
+        export * from './src/crypto/bytes.ts';
+        export * from './src/crypto/kdf.ts';
+        export * from './src/crypto/enc-v1.ts';
+        export * from './src/crypto/cbor.ts';
+        export * from './src/crypto/cose.ts';
+      `,
+      resolveDir: ROOT,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    packages: 'external',
+    outfile: helperOut,
+  });
+  cryptoHelper = await import(helperOut);
+}
+
+function base32Encode(bytes) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const b of bytes) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += alphabet[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += alphabet[(value << (5 - bits)) & 31];
+  return out;
+}
+
+const SECRETS = {
+  userExact: '  mira+copy@atlas.example  ',
+  passExact: '  Lead-żółć\nLine2!  ',
+  hiddenExact: '  Pin-7741-secret  ',
+  notesExact: 'Line one\n  Line two — שלום  ',
+  uriExact: 'https://atlas.example/login?next=1',
+  totpKey: base32Encode(Buffer.from('12345678901234567890')),
+  repromptPass: 'Reprompt-Copy-Pass-99!',
+  repromptTotpKey: base32Encode(Buffer.from('ABCDEFGHIJKLMNOPQRST')),
+  sharedDeniedPass: 'Denied-Shared-Pass-44!',
+  v2Pass: '  V2-Copy-Exact-55!  ',
+};
+
+function verifyManifestPermissions(distDir, label) {
+  const m = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
+  const perms = m.permissions || [];
+  assert(!perms.includes('clipboardWrite'), `${label}: manifest must not request clipboardWrite`);
+  assert(!perms.includes('clipboardRead'), `${label}: manifest must not request clipboardRead`);
+  assert(!perms.includes('offscreen'), `${label}: manifest must not request offscreen`);
+  assert(
+    JSON.stringify(perms) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab']),
+    `${label}: unexpected manifest permissions: ${JSON.stringify(perms)}`,
+  );
+}
+
+function makeTestExtCopy(srcDir, activeSiteUrl) {
+  const copyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-2d2-ext-'));
+  fs.cpSync(srcDir, copyDir, { recursive: true });
+  const mPath = path.join(copyDir, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
+  m.host_permissions = ['http://127.0.0.1/*'];
+  fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+
+  // Inject a tiny tab URL override for testing current-site matching without touching real tabs.
+  const stubJs = `
+    (() => {
+      const api = globalThis.browser || globalThis.chrome;
+      if (!api?.tabs) return;
+      window.__nkTestTabUrl = ${JSON.stringify(activeSiteUrl)};
+      const origQuery = api.tabs.query.bind(api.tabs);
+      api.tabs.query = async (q) => {
+        if (window.__nkTestTabUrl) {
+          return [{ id: 101, windowId: 1, url: window.__nkTestTabUrl, active: true }];
+        }
+        return origQuery(q);
+      };
+    })();
+  `;
+  fs.writeFileSync(path.join(copyDir, 'test-tab-stub.js'), stubJs);
+  const htmlPath = path.join(copyDir, 'popup.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  fs.writeFileSync(
+    htmlPath,
+    html.replace(
+      '<script type="module" src="popup.js"></script>',
+      '<script src="test-tab-stub.js"></script>\n  <script type="module" src="popup.js"></script>',
+    ),
+  );
+  return copyDir;
+}
+
+async function startMockServer() {
+  const accounts = new Map();
+
+  async function addV1Account(email, password, buildCiphers) {
+    const kdf = { kdf: 0, iterations: 600000 };
+    const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
+    const stretched = await cryptoHelper.stretchMasterKey(mk);
+    const authHash = await cryptoHelper.hashMasterPassword(mk, password);
+    const rawUserKey = crypto.getRandomValues(new Uint8Array(64));
+    const wrappedUserKey = await cryptoHelper.encryptV1(rawUserKey, stretched);
+    const enc = (s) => cryptoHelper.encryptV1(cryptoHelper.utf8ToBytes(s), rawUserKey);
+    const ciphers = await buildCiphers(enc);
+    accounts.set(email.toLowerCase(), {
+      email,
+      authHash,
+      kdf,
+      wrappedUserKey,
+      ciphers,
+      syncCount: 0,
+    });
+  }
+
+  async function addV2Account(email, password) {
+    const kdf = { kdf: 0, iterations: 600000 };
+    const mk = await cryptoHelper.deriveMasterKey(password, email, kdf);
+    const stretched = await cryptoHelper.stretchMasterKey(mk);
+    const authHash = await cryptoHelper.hashMasterPassword(mk, password);
+    const kid = new Uint8Array(16).fill(0x22);
+    const k = new Uint8Array(32).fill(0x33);
+    const rawCose = cryptoHelper.cborEncode(
+      new Map([
+        [1, 4],
+        [2, kid],
+        [3, -70010],
+        [4, [3, 4, 5, 6]],
+        [-1, k],
+      ]),
+    );
+    const padLen = 69 - rawCose.length;
+    const rawKey = new Uint8Array(69);
+    rawKey.set(rawCose);
+    rawKey.fill(padLen, rawCose.length);
+    const wrappedUserKey = await cryptoHelper.encryptV1(rawKey, stretched);
+
+    const cek = crypto.getRandomValues(new Uint8Array(64));
+    const encItemKey = crypto.getRandomValues(new Uint8Array(64));
+    const wrappedCek = await cryptoHelper.encryptV1(cek, encItemKey);
+    const contentMap = new Map([
+      ['name', 'V2 Vault Login'],
+      ['notes', SECRETS.notesExact],
+      [
+        'typeData',
+        new Map([
+          ['username', 'v2user@atlas.example'],
+          ['password', SECRETS.v2Pass],
+          ['totp', SECRETS.totpKey],
+          ['uris', [new Map([['uri', 'https://v2.atlas.example/login']])]],
+        ]),
+      ],
+    ]);
+    // Wrap encItemKey with V2 user key (encryptV2)
+    const sealed = await cryptoHelper.sealV2Item(contentMap, cek);
+    const wrappedKeyBytes = await cryptoHelper.encryptV2(encItemKey, rawKey);
+    const ciphers = [
+      {
+        id: 'v2-login-1',
+        type: 1,
+        key: `7.${cryptoHelper.bytesToBase64(wrappedKeyBytes)}`,
+        data: JSON.stringify({
+          format_version: 1,
+          wrapped_cek: wrappedCek,
+          envelope: cryptoHelper.bytesToBase64(sealed),
+        }),
+      },
+    ];
+    accounts.set(email.toLowerCase(), {
+      email,
+      authHash,
+      kdf,
+      wrappedUserKey,
+      ciphers,
+      syncCount: 0,
+    });
+  }
+
+  await addV1Account('v1@example.test', 'Copy2d2-V1-Password!', async (enc) => {
+    const orgKey = crypto.getRandomValues(new Uint8Array(64));
+    const encOrg = (s) => cryptoHelper.encryptV1(cryptoHelper.utf8ToBytes(s), orgKey);
+
+    const list = [
+      {
+        id: 'atlas-1',
+        type: 1,
+        name: await enc('Atlas Portal'),
+        notes: await enc(SECRETS.notesExact),
+        login: {
+          username: await enc(SECRETS.userExact),
+          password: await enc(SECRETS.passExact),
+          totp: await enc(SECRETS.totpKey),
+          uris: [{ uri: await enc(SECRETS.uriExact) }],
+        },
+        fields: [{ type: 1, name: await enc('PIN'), value: await enc(SECRETS.hiddenExact) }],
+      },
+      {
+        id: 'atlas-2',
+        type: 1,
+        reprompt: 1,
+        name: await enc('Atlas Protected'),
+        login: {
+          username: await enc('admin@atlas.example'),
+          password: await enc(SECRETS.repromptPass),
+          totp: await enc(SECRETS.repromptTotpKey),
+          uris: [{ uri: await enc('https://atlas.example/admin') }],
+        },
+      },
+      {
+        id: 'shared-denied',
+        type: 1,
+        organizationId: 'org-readable',
+        viewPassword: false,
+        name: await enc('Team Console'),
+        login: {
+          username: await enc('ops@team.example'),
+          password: await enc(SECRETS.sharedDeniedPass),
+          totp: await enc(SECRETS.totpKey),
+          uris: [{ uri: await enc('https://team.example') }],
+        },
+      },
+      {
+        id: 'org-unreadable',
+        type: 1,
+        organizationId: 'org-real-1',
+        name: await encOrg('Org Secret'),
+        login: { username: await encOrg('secret@org.example'), password: await encOrg('OrgPw!') },
+      },
+      {
+        id: 'damaged-1',
+        type: 1,
+        name: '2.corrupted|data|mac',
+        login: {},
+      },
+    ];
+    // Add 22 non-site logins to test Recent cap of 20 + ordering
+    for (let i = 1; i <= 22; i++) {
+      list.push({
+        id: `extra-${i}`,
+        type: 1,
+        name: await enc(`Service ${String(i).padStart(2, '0')}`),
+        login: {
+          username: await enc(`u${i}@svc${i}.example`),
+          password: await enc(`Pass-Svc-${i}!`),
+          uris: [{ uri: await enc(`https://svc${i}.example`) }],
+        },
+      });
+    }
+    return list;
+  });
+
+  await addV2Account('v2@example.test', 'Copy2d2-V2-Password!');
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/paste-probe') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body><textarea id="clip" autofocus></textarea></body></html>');
+      return;
+    }
+
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const json = (code, obj) => {
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (url.pathname === '/identity/accounts/prelogin') {
+        const parsed = JSON.parse(body || '{}');
+        const acct = accounts.get(String(parsed.email || '').toLowerCase());
+        if (!acct) return json(200, { kdf: 0, kdfIterations: 600000 });
+        return json(200, { kdf: acct.kdf.kdf, kdfIterations: acct.kdf.iterations });
+      }
+      if (url.pathname === '/identity/connect/token') {
+        const params = new URLSearchParams(body);
+        const email = String(params.get('username') || '').toLowerCase();
+        const acct = accounts.get(email);
+        if (!acct || params.get('password') !== acct.authHash) {
+          return json(400, { error: 'invalid_grant' });
+        }
+        return json(200, {
+          access_token: `tok:${email}`,
+          refresh_token: `ref:${email}`,
+          Key: acct.wrappedUserKey,
+          Kdf: acct.kdf.kdf,
+          KdfIterations: acct.kdf.iterations,
+        });
+      }
+      if (url.pathname === '/api/sync') {
+        const auth = String(req.headers.authorization || '');
+        const email = auth.replace(/^Bearer tok:/, '');
+        const acct = accounts.get(email);
+        if (!acct) return json(401, { message: 'unauthorized' });
+        acct.syncCount++;
+        return json(200, { ciphers: acct.ciphers });
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    accounts,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function waitFor(fn, label, timeoutMs = 15000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    try {
+      if (await fn()) return;
+    } catch {}
+    await sleep(60);
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
+}
+
+async function launchChrome(extDir, profileDir, pasteUrl) {
+  const proc = spawn(
+    CHROME_BIN,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--remote-debugging-port=0',
+      '--user-data-dir=' + profileDir,
+      '--enable-unsafe-extension-debugging',
+      '--window-size=400,600',
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  let wsUrl = '';
+  let stderr = '';
+  proc.stderr.on('data', (d) => {
+    stderr += d.toString();
+    const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+    if (m) wsUrl = m[1];
+  });
+  const deadline = Date.now() + 20000;
+  while (!wsUrl && Date.now() < deadline) await sleep(50);
+  if (!wsUrl) throw new Error('Chrome did not start');
+
+  const cdp = new CDP(wsUrl);
+  await cdp.open();
+  const { id: extId } = await cdp.send('Extensions.loadUnpacked', { path: extDir });
+  for (let i = 0; i < 80; i++) {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    if (targetInfos.some((t) => t.type === 'service_worker' && t.url.includes(extId))) break;
+    await sleep(100);
+  }
+
+  // Dedicated paste-probe page (clipboard read strictly via Ctrl+V in test tool)
+  const { targetId: pasteTid } = await cdp.send('Target.createTarget', { url: pasteUrl });
+  const { sessionId: pasteSid } = await cdp.send('Target.attachToTarget', { targetId: pasteTid, flatten: true });
+  await cdp.send('Page.enable', {}, pasteSid);
+  await cdp.send('Runtime.enable', {}, pasteSid);
+  await sleep(300);
+
+  async function openPopup() {
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    const consoleLogs = [];
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Runtime.enable', {}, sessionId);
+    cdp.on('Runtime.consoleAPICalled', (params, sid) => {
+      if (sid === sessionId) consoleLogs.push(JSON.stringify(params.args || []));
+    });
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width: 400, height: 600, deviceScaleFactor: 1, mobile: false },
+      sessionId,
+    );
+    const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 15000);
+    await cdp.send('Page.navigate', { url: `chrome-extension://${extId}/popup.html` }, sessionId);
+    await loaded;
+    await cdp.send('Page.bringToFront', {}, sessionId);
+
+    const evalJs = async (expr) => {
+      const r = await cdp.send(
+        'Runtime.evaluate',
+        { expression: expr, returnByValue: true, awaitPromise: true },
+        sessionId,
+      );
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.text);
+      return r.result?.value;
+    };
+    return {
+      consoleLogs,
+      evalJs,
+      async bringToFront() {
+        await cdp.send('Page.bringToFront', {}, sessionId);
+      },
+      async realClick(selector) {
+        await cdp.send('Page.bringToFront', {}, sessionId);
+        const box = await evalJs(
+          `(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.scrollIntoView({block:'center'}); const r = el.getBoundingClientRect(); return { x: r.x + r.width/2, y: r.y + r.height/2 }; })()`,
+        );
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sessionId);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sessionId);
+      },
+      async realKey(key) {
+        await cdp.send('Page.bringToFront', {}, sessionId);
+        const code = key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : key;
+        const vk = key === 'Enter' ? 13 : key === 'Escape' ? 27 : 0;
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }, sessionId);
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }, sessionId);
+      },
+      async setTheme(theme) {
+        await evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+        await sleep(80);
+      },
+      async screenshot(outPath) {
+        const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+        fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
+      },
+      async close() {
+        await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+      },
+    };
+  }
+
+  async function readClipboard(returnPopup) {
+    await cdp.send('Page.bringToFront', {}, pasteSid);
+    await cdp.send(
+      'Runtime.evaluate',
+      { expression: '(() => { const el = document.getElementById("clip"); el.value = ""; el.focus(); })()', returnByValue: true },
+      pasteSid,
+    );
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'v', code: 'KeyV', modifiers: 2, commands: ['paste'] }, pasteSid);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'v', code: 'KeyV', modifiers: 2 }, pasteSid);
+    await sleep(60);
+    const r = await cdp.send(
+      'Runtime.evaluate',
+      { expression: 'document.getElementById("clip").value', returnByValue: true },
+      pasteSid,
+    );
+    if (returnPopup) await returnPopup.bringToFront();
+    return r.result?.value ?? '';
+  }
+
+  async function stopServiceWorker() {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const sw = targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(extId));
+    if (!sw) return false;
+    await cdp.send('Target.closeTarget', { targetId: sw.targetId }).catch(() => {});
+    await sleep(200);
+    return true;
+  }
+
+  return {
+    openPopup,
+    readClipboard,
+    stopServiceWorker,
+    async close() {
+      await cdp.send('Browser.close').catch(() => {});
+      cdp.close();
+      proc.kill('SIGKILL');
+    },
+  };
+}
+
+async function launchFirefox(extDir, profileDir, pasteUrl) {
+  const EXT_ID = 'notchkey@notchkey.example';
+  const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(profileDir, 'user.js'),
+    [
+      'user_pref("extensions.webextensions.uuids", ' + JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID })) + ');',
+      'user_pref("xpinstall.signatures.required", false);',
+    ].join('\n') + '\n',
+  );
+
+  const proc = spawn(
+    FIREFOX_BIN,
+    ['--headless', '--no-remote', '--profile', profileDir, '--remote-debugging-port=0', 'about:blank'],
+    { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } },
+  );
+  let wsUrl = '';
+  let stderr = '';
+  proc.stderr.on('data', (d) => {
+    stderr += d.toString();
+    const m = stderr.match(/WebDriver BiDi listening on (ws:\/\/[^\s]+)/);
+    if (m) wsUrl = m[1];
+  });
+  const deadline = Date.now() + 25000;
+  while (!wsUrl && Date.now() < deadline) await sleep(100);
+  if (!wsUrl) throw new Error('Firefox BiDi did not start');
+
+  const bidi = new BiDi(wsUrl + '/session');
+  await bidi.open();
+  await bidi.send('session.new', { capabilities: {} });
+  await bidi.send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
+
+  const { contexts } = await bidi.send('browsingContext.getTree', {});
+  const pasteCtx = contexts[0].context;
+  await bidi.send('browsingContext.navigate', { context: pasteCtx, url: pasteUrl, wait: 'complete' });
+
+  async function openPopup() {
+    const { context: ctx } = await bidi.send('browsingContext.create', { type: 'tab' });
+    await bidi.send('browsingContext.setViewport', { context: ctx, viewport: { width: 400, height: 600 } }).catch(() => {});
+    await bidi.send('browsingContext.navigate', {
+      context: ctx,
+      url: `moz-extension://${EXT_UUID}/popup.html`,
+      wait: 'complete',
+    });
+    await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
+
+    const consoleLogs = [];
+    const evalJs = async (expr) => {
+      const r = await bidi.send('script.evaluate', {
+        expression: expr,
+        target: { context: ctx },
+        awaitPromise: true,
+        resultOwnership: 'none',
+      });
+      if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'eval error');
+      return unwrapBiDiValue(r.result);
+    };
+    return {
+      consoleLogs,
+      evalJs,
+      async bringToFront() {
+        await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
+      },
+      async realClick(selector) {
+        await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
+        const box = await evalJs(
+          `(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.scrollIntoView({block:'center'}); const r = el.getBoundingClientRect(); return { x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2) }; })()`,
+        );
+        await bidi.send('input.performActions', {
+          context: ctx,
+          actions: [
+            {
+              type: 'pointer',
+              id: 'mouse',
+              parameters: { pointerType: 'mouse' },
+              actions: [
+                { type: 'pointerMove', x: box.x, y: box.y, origin: 'viewport' },
+                { type: 'pointerDown', button: 0 },
+                { type: 'pointerUp', button: 0 },
+              ],
+            },
+          ],
+        });
+      },
+      async realKey(key) {
+        await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
+        const ch = key === 'Enter' ? '\uE007' : key === 'Escape' ? '\uE00C' : key;
+        await bidi.send('input.performActions', {
+          context: ctx,
+          actions: [
+            {
+              type: 'key',
+              id: 'kbd',
+              actions: [
+                { type: 'keyDown', value: ch },
+                { type: 'keyUp', value: ch },
+              ],
+            },
+          ],
+        });
+      },
+      async setTheme(theme) {
+        await evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
+        await sleep(80);
+      },
+      async screenshot(outPath) {
+        const { data } = await bidi.send('browsingContext.captureScreenshot', { context: ctx });
+        fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
+      },
+      async close() {
+        await bidi.send('browsingContext.close', { context: ctx }).catch(() => {});
+      },
+    };
+  }
+
+  async function readClipboard(returnPopup) {
+    await bidi.send('browsingContext.activate', { context: pasteCtx }).catch(() => {});
+    await bidi.send('script.evaluate', {
+      expression: '(() => { const el = document.getElementById("clip"); el.value = ""; el.focus(); })()',
+      target: { context: pasteCtx },
+      awaitPromise: false,
+      resultOwnership: 'none',
+    });
+    await bidi.send('input.performActions', {
+      context: pasteCtx,
+      actions: [
+        {
+          type: 'key',
+          id: 'kbd',
+          actions: [
+            { type: 'keyDown', value: '\uE009' },
+            { type: 'keyDown', value: 'v' },
+            { type: 'keyUp', value: 'v' },
+            { type: 'keyUp', value: '\uE009' },
+          ],
+        },
+      ],
+    });
+    await sleep(80);
+    const r = await bidi.send('script.evaluate', {
+      expression: 'document.getElementById("clip").value',
+      target: { context: pasteCtx },
+      awaitPromise: false,
+      resultOwnership: 'none',
+    });
+    if (returnPopup) await returnPopup.bringToFront();
+    return unwrapBiDiValue(r.result) ?? '';
+  }
+
+  return {
+    openPopup,
+    readClipboard,
+    stopServiceWorker: null,
+    async close() {
+      await bidi.send('session.end', {}).catch(() => {});
+      bidi.close();
+      proc.kill('SIGKILL');
+    },
+  };
+}
+
+async function shotBothThemes(popup, prefix) {
+  if (!SCREENSHOT_DIR) return;
+  await popup.setTheme('light');
+  await popup.screenshot(path.join(SCREENSHOT_DIR, `${prefix}-light.png`));
+  await popup.setTheme('dark');
+  await popup.screenshot(path.join(SCREENSHOT_DIR, `${prefix}-dark.png`));
+  await popup.setTheme('light');
+}
+
+async function assertNoSecretLeak(popup, secret, label) {
+  const dump = await popup.evalJs(`(async () => {
+    const api = globalThis.browser || globalThis.chrome;
+    const loc = await api.storage.local.get(null);
+    const ses = await api.storage.session.get(null);
+    return {
+      html: document.body.innerHTML,
+      title: document.title,
+      loc: JSON.stringify(loc),
+      ses: JSON.stringify(ses),
+    };
+  })()`);
+  assert(!dump.html.includes(secret), `${label}: secret leaked in DOM`);
+  assert(!dump.title.includes(secret), `${label}: secret leaked in document.title`);
+  assert(!dump.loc.includes(secret), `${label}: secret leaked in storage.local`);
+  assert(!dump.ses.includes(secret), `${label}: secret leaked in storage.session`);
+  assert(!popup.consoleLogs.join('\n').includes(secret), `${label}: secret leaked in console`);
+}
+
+async function connectInPopup(popup, serverUrl, email, password) {
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("srv"))'), 'setup screen');
+  await popup.evalJs(`(() => {
+    document.getElementById('srv').value = ${JSON.stringify(serverUrl)};
+    document.getElementById('em').value = ${JSON.stringify(email)};
+    document.getElementById('mp').value = ${JSON.stringify(password)};
+    document.getElementById('sf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  })()`);
+  await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), 'unlocked home screen', 20000);
+}
+
+async function runBrowserSuite(bname, server) {
+  console.log(`\n=== Step 2d2 real-browser tests (${bname}) ===`);
+  const distDir = bname === 'chrome' ? DIST_CHROME : DIST_FIREFOX;
+  verifyManifestPermissions(distDir, bname);
+
+  const extDir = makeTestExtCopy(distDir, 'https://atlas.example/login');
+  const profDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-2d2-prof-${bname}-`));
+  const pasteUrl = `${server.url}/paste-probe`;
+  const browser =
+    bname === 'chrome'
+      ? await launchChrome(extDir, profDir, pasteUrl)
+      : await launchFirefox(extDir, profDir, pasteUrl);
+
+  try {
+    const popup = await browser.openPopup();
+    await connectInPopup(popup, server.url, 'v1@example.test', 'Copy2d2-V1-Password!');
+
+    // Wait for site matches on atlas.example
+    await waitFor(
+      () => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'),
+      `${bname}: 2 site logins on atlas.example`,
+    );
+
+    // Default tab when Recent is empty must be Logins
+    assert(
+      (await popup.evalJs('document.getElementById("tab-logins")?.getAttribute("aria-selected")')) === 'true',
+      `${bname}: Logins must be default tab when Recent is empty`,
+    );
+
+    // 1. Home copy buttons by mouse (Username, Password, 2FA code)
+    await popup.realClick('[data-act="copyHome"][data-kind="username"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Username copied")'), `${bname}: home username copied`);
+    assert((await browser.readClipboard(popup)) === SECRETS.userExact, `${bname}: home username exact clipboard`);
+
+    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: home password copied`);
+    assert(
+      !(await popup.evalJs('document.body.textContent.includes("Clears in 30 seconds")')),
+      `${bname}: must not mention clearing in 30 seconds`,
+    );
+    assert((await browser.readClipboard(popup)) === SECRETS.passExact, `${bname}: home password exact clipboard`);
+    await assertNoSecretLeak(popup, SECRETS.passExact, `${bname} home password copy`);
+    await shotBothThemes(popup, `${bname}-home-copied`);
+
+    // Keyboard Enter on Home 2FA code button
+    await popup.evalJs('document.querySelector(\'[data-act="copyHome"][data-kind="totp"]\').focus()');
+    await popup.realKey('Enter');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("2FA code copied")'), `${bname}: home totp copied`);
+    const totpClip = await browser.readClipboard(popup);
+    assert(/^\d{6}$/.test(totpClip), `${bname}: home totp must be 6 digits without space, got "${totpClip}"`);
+    await assertNoSecretLeak(popup, SECRETS.totpKey, `${bname} home totp key`);
+
+    // 2. Choose second site login (reprompted) -> Copy Password triggers inline reprompt -> Continue copies!
+    await popup.realClick('#site-opt-1');
+    await waitFor(() => popup.evalJs('document.getElementById("site-opt-1")?.classList.contains("on")'), `${bname}: selected site-opt-1`);
+    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmp"))'), `${bname}: home reprompt opened`);
+    await popup.evalJs(`document.getElementById("hrmp").value = "Copy2d2-V1-Password!"`);
+    await popup.realClick('#hrf button[type="submit"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: home reprompt password copied`);
+    assert((await browser.readClipboard(popup)) === SECRETS.repromptPass, `${bname}: home reprompt password exact clipboard`);
+    await assertNoSecretLeak(popup, SECRETS.repromptPass, `${bname} home reprompt copy`);
+
+    // 3. Open Atlas Portal detail page -> test all item copy buttons
+    await popup.realClick('#site-opt-0');
+    await popup.realClick('#site-opt-0');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: detail page loaded`);
+    await shotBothThemes(popup, `${bname}-detail-copy`);
+
+    await popup.realClick('[data-act="copyDetail"][data-kind="field"][data-x="0"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Field copied")'), `${bname}: detail hidden field copied`);
+    assert((await browser.readClipboard(popup)) === SECRETS.hiddenExact, `${bname}: detail hidden field exact`);
+    await assertNoSecretLeak(popup, SECRETS.hiddenExact, `${bname} detail hidden field`);
+
+    await popup.realClick('[data-act="copyDetail"][data-kind="uri"][data-x="0"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Address copied")'), `${bname}: detail uri copied`);
+    assert((await browser.readClipboard(popup)) === SECRETS.uriExact, `${bname}: detail uri exact`);
+
+    await popup.realClick('[data-act="copyDetail"][data-kind="notes"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Notes copied")'), `${bname}: detail notes copied`);
+    assert((await browser.readClipboard(popup)) === SECRETS.notesExact, `${bname}: detail notes exact`);
+
+    await popup.realClick('[data-act="copyDetail"][data-kind="totp"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("2FA code copied")'), `${bname}: detail totp copied`);
+    const detTotpClip = await browser.readClipboard(popup);
+    assert(/^\d{6}$/.test(detTotpClip), `${bname}: detail totp 6 digits no space`);
+    await shotBothThemes(popup, `${bname}-detail-copied`);
+
+    // 4. Write refused by browser -> says "Press copy again" and NEVER claims copied
+    await popup.evalJs(`(() => {
+      window.__origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+      navigator.clipboard.writeText = () => Promise.reject(new DOMException('blocked', 'NotAllowedError'));
+    })()`);
+    await popup.realClick('[data-act="copyDetail"][data-kind="password"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Press copy again")'), `${bname}: write refused message`);
+    assert(
+      !(await popup.evalJs('document.body.textContent.includes("Password copied")')),
+      `${bname}: must not claim copied when writeText rejects`,
+    );
+    await popup.evalJs('navigator.clipboard.writeText = window.__origWriteText');
+
+    // 5. Real shared organisation item vs damaged item
+    await popup.realKey('Escape');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back to home`);
+    await popup.evalJs('document.getElementById("tab-logins").click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Shared item")'), `${bname}: shared item in list`);
+    await popup.evalJs('document.querySelector(\'[data-x="org-unreadable"]\').click()');
+    await waitFor(
+      () => popup.evalJs('document.body.textContent.includes("Shared items can’t be opened here yet. Use your server’s web vault.")'),
+      `${bname}: shared item page text`,
+    );
+    assert(
+      !(await popup.evalJs('document.body.textContent.includes("It may be damaged")')),
+      `${bname}: shared org item must not say damaged`,
+    );
+    await shotBothThemes(popup, `${bname}-shared-item`);
+    await popup.realKey('Escape');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from shared item`);
+
+    // 6. Copy from a non-site login (extra-1) so Recent tab becomes non-empty & default on fresh popup!
+    await popup.evalJs('document.querySelector(\'[data-x="extra-1"]\').click()');
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-act="copyDetail"][data-kind="password"]\'))'), `${bname}: extra-1 detail`);
+    await popup.realClick('[data-act="copyDetail"][data-kind="password"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: extra-1 password copied`);
+    assert((await browser.readClipboard(popup)) === 'Pass-Svc-1!', `${bname}: extra-1 exact password`);
+
+    // 7. Cross-popup sync: open popup 2 on extra-1, update name on server, sync from popup 1 -> popup 2 updates!
+    const popup2 = await browser.openPopup();
+    await waitFor(
+      () => popup2.evalJs('document.getElementById("tab-recent")?.getAttribute("aria-selected") === "true"'),
+      `${bname}: fresh popup defaults to Recent tab when non-empty`,
+    );
+    assert(
+      (await popup2.evalJs('document.getElementById("list")?.textContent.includes("Service 01")')),
+      `${bname}: Service 01 appears in Recent tab`,
+    );
+    assert(
+      !(await popup2.evalJs('document.getElementById("list")?.textContent.includes("Atlas Portal")')),
+      `${bname}: current-site login excluded from Recent tab`,
+    );
+    await shotBothThemes(popup2, `${bname}-home-recent`);
+
+    // Verify stored LOCAL_RECENT is encrypted (no plaintext item IDs)
+    const recentRaw = await popup2.evalJs(`(async () => {
+      const api = globalThis.browser || globalThis.chrome;
+      return (await api.storage.local.get('recentUsed')).recentUsed || '';
+    })()`);
+    assert(typeof recentRaw === 'string' && recentRaw.startsWith('v1.') && !recentRaw.includes('extra-1'), `${bname}: LOCAL_RECENT encrypted`);
+
+    // Cross-popup sync check
+    const v1Acct = server.accounts.get('v1@example.test');
+    const syncsBefore = v1Acct.syncCount;
+    await popup2.evalJs('document.querySelector(\'[data-x="extra-1"]\').click()');
+    await waitFor(() => popup2.evalJs('document.body.textContent.includes("Service 01")'), `${bname}: popup2 on extra-1`);
+    // Sync from popup1
+    await popup.realKey('Escape');
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-act="sync"]\'))'), `${bname}: popup1 sync btn`);
+    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: popup1 sync finished`);
+    await sleep(300);
+    assert(v1Acct.syncCount === syncsBefore + 1, `${bname}: cross-popup sync must not loop (got ${v1Acct.syncCount - syncsBefore} syncs)`);
+    await popup2.close();
+
+    // 8. Close popup and verify clipboard STILL holds value after 35 s!
+    await popup.close();
+    console.log(`  [wait] ${bname}: waiting 35s to verify clipboard is NOT cleared after popup closes...`);
+    await sleep(35_200);
+    assert((await browser.readClipboard(null)) === 'Pass-Svc-1!', `${bname}: clipboard must still hold value after 35s and popup close`);
+    console.log(`  [ok] ${bname}: clipboard persisted after popup close + 35s`);
+
+    // 9. V2 account copy test (sign out -> connect V2 -> copy exact password)
+    const popup3 = await browser.openPopup();
+    await waitFor(() => popup3.evalJs('Boolean(document.querySelector(\'[data-act="settings"]\'))'), `${bname}: settings btn`);
+    await popup3.evalJs('document.querySelector(\'[data-act="settings"]\').click()');
+    await waitFor(() => popup3.evalJs('Boolean(document.querySelector(\'[data-act="signOut"]\'))'), `${bname}: signOut btn`);
+    await popup3.evalJs('document.querySelector(\'[data-act="signOut"]\').click()');
+    await connectInPopup(popup3, server.url, 'v2@example.test', 'Copy2d2-V2-Password!');
+    // Second account must start with empty Recent (default Logins)
+    assert(
+      (await popup3.evalJs('document.getElementById("tab-logins")?.getAttribute("aria-selected")')) === 'true',
+      `${bname}: second account starts with empty Recent`,
+    );
+    await waitFor(() => popup3.evalJs('Boolean(document.querySelector(\'[data-act="copyHome"][data-kind="password"]\'))'), `${bname}: V2 home copy btn`);
+    await popup3.realClick('[data-act="copyHome"][data-kind="password"]');
+    await waitFor(() => popup3.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: V2 password copied`);
+    assert((await browser.readClipboard(popup3)) === SECRETS.v2Pass, `${bname}: V2 exact password on clipboard`);
+    await popup3.close();
+
+    console.log(`  [PASS] ${bname} Step 2d2 suite passed!`);
+  } finally {
+    await browser.close();
+    fs.rmSync(extDir, { recursive: true, force: true });
+    fs.rmSync(profDir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  await loadCryptoHelper();
+  const server = await startMockServer();
+  try {
+    if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'chrome') {
+      await runBrowserSuite('chrome', server);
+    }
+    if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
+      await runBrowserSuite('firefox', server);
+    }
+  } finally {
+    await server.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

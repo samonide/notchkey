@@ -956,8 +956,11 @@ async function runSuite(bname) {
     await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home before 7b', 15000, popup);
     await popup.realClick('[data-act="sync"]');
     await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'siteB restored for 7b', 15000, popup);
-    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
-    await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`), 'siteB selected for 7b', 15000, popup);
+    const alreadyOnB = await popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`);
+    if (!alreadyOnB) {
+      await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+      await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`), 'siteB selected for 7b', 15000, popup);
+    }
     await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
     await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="password"]'))`), 'siteB detail open for 7b', 15000, popup);
     mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);

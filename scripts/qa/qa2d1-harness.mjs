@@ -430,7 +430,8 @@ export async function launchBrowserSession({ target, extDir, probeExtDir = null,
         proc.kill('SIGTERM');
         for (let i = 0; i < 30 && proc.exitCode === null; i++) await sleep(50);
         if (proc.exitCode === null) proc.kill('SIGKILL');
-        fs.rmSync(profileDir, { recursive: true, force: true });
+        await sleep(150);
+        try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }); } catch {}
       },
     };
   }
@@ -586,7 +587,8 @@ export async function launchBrowserSession({ target, extDir, probeExtDir = null,
       proc.kill('SIGTERM');
       for (let i = 0; i < 30 && proc.exitCode === null; i++) await sleep(50);
       if (proc.exitCode === null) proc.kill('SIGKILL');
-      fs.rmSync(profileDir, { recursive: true, force: true });
+      await sleep(150);
+      try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }); } catch {}
     },
   };
 }

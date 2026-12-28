@@ -98,15 +98,26 @@ async function signOutFromPopup(page) {
 }
 
 async function syncViaPopup(page) {
-  const res = await page.eval(`(async () => {
-    const api = globalThis.browser || globalThis.chrome;
-    return await api.runtime.sendMessage({ type: 'sync' });
-  })()`);
-  assert(res && res.ok, `sync failed: ${JSON.stringify(res?.error || res)}`);
-  return res;
+  await page.waitForSelector('[data-act=sync]:not(:disabled)', 10000);
+  const beforeLen = await page.eval(`globalThis.__qa?.log?.length || 0`);
+  await page.click('[data-act=sync]');
+  await page.wait(
+    `(globalThis.__qa?.log || []).slice(${beforeLen}).some(e => e.type === 'sync' && e.res !== null)`,
+    15000,
+  );
+  const syncEntry = await page.eval(
+    `(globalThis.__qa?.log || []).slice(${beforeLen}).find(e => e.type === 'sync' && e.res !== null)?.res || null`,
+  );
+  assert(syncEntry && syncEntry.ok, `sync failed: ${JSON.stringify(syncEntry?.error || syncEntry)}`);
+  await sleep(180);
+  return syncEntry;
 }
 
 async function searchAndOpenByClick(page, itemName) {
+  if (!(await page.eval(`Boolean(document.getElementById('q'))`))) {
+    await page.click('[data-act=back]').catch(() => {});
+    await page.waitForSelector('#q', 10000);
+  }
   await page.waitForSelector('#q');
   await page.fill('#q', itemName);
   await page.wait(
@@ -969,7 +980,10 @@ async function runSecurityAndLifecycle({ target, vwUrl, ssDir, results }) {
             // 6a. Late answer from Item A must NOT land on Item B
             await page.eval(`window.__holdDetail = window.__qa.holdNext('getItemDetail');`);
             await page.fill('#q', `${label} Lifecycle A`);
-            await page.wait(`document.querySelector('#list .row')?.textContent?.includes('Lifecycle A')`, 8000);
+            await page.wait(
+              `Array.from(document.querySelectorAll('#list .row')).some(r => r.textContent.includes('Lifecycle A') && r.querySelector('button.open'))`,
+              8000,
+            );
             await page.eval(`Array.from(document.querySelectorAll('#list .row')).find(r => r.textContent.includes('Lifecycle A')).querySelector('button.open').click()`);
             await page.eval(`window.__holdDetail.started`);
             await page.click('[data-act=back]');
@@ -1002,7 +1016,10 @@ async function runSecurityAndLifecycle({ target, vwUrl, ssDir, results }) {
               if (phase === 'loading') {
                 await page.eval(`window.__hp = window.__qa.holdNext('getItemDetail');`);
                 await page.fill('#q', `${label} Lifecycle B`);
-                await page.wait(`document.querySelector('#list .row')?.textContent?.includes('Lifecycle B')`, 8000);
+                await page.wait(
+                  `Array.from(document.querySelectorAll('#list .row')).some(r => r.textContent.includes('Lifecycle B') && r.querySelector('button.open'))`,
+                  8000,
+                );
                 await page.eval(`Array.from(document.querySelectorAll('#list .row')).find(r => r.textContent.includes('Lifecycle B')).querySelector('button.open').click()`);
                 await page.eval(`window.__hp.started`);
                 await page.click('[data-act=lock]');

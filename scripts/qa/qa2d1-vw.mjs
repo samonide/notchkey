@@ -199,7 +199,14 @@ export async function buildCipherBody(acct, spec) {
       if (password) td.push(['password', password]);
       if (totp) td.push(['totp', totp]);
       if (passwordRevisionDate) td.push(['passwordRevisionDate', passwordRevisionDate]);
-      if (fido2Credentials) td.push(['fido2Credentials', fido2Credentials]);
+      if (fido2Credentials) {
+        td.push([
+          'fido2Credentials',
+          fido2Credentials.map((cred) =>
+            cred instanceof Map ? cred : new Map(Object.entries(cred)),
+          ),
+        ]);
+      }
       if (uris.length > 0) {
         td.push([
           'uris',

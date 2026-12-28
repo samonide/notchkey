@@ -3911,8 +3911,9 @@ app.addEventListener('click', (e) => {
         applyVaultUpdate(res.state);
         const inPlace =
           ui.view === 'item' || ui.view === 'generator' || (ui.view === 'unlocked' && ui.homeMounted);
-        if (!res.state.serverNote) flashStatus('Up to date', inPlace ? undefined : '[data-act=sync]');
-        else if (!inPlace) render('[data-act=sync]');
+        if (!res.state.serverNote) {
+          flashStatus(ui.syncedAfterClosed ? 'Synced' : 'Up to date', inPlace ? undefined : '[data-act=sync]');
+        } else if (!inPlace) render('[data-act=sync]');
       } else if (res.state) {
         applySnapshot(res.state);
         render();

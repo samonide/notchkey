@@ -1,0 +1,107 @@
+name: qa-delta-315ecef
+
+on:
+  push:
+    branches:
+      - spike/qa-real-popup-315ecef
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+      - name: Build core WASM, PSL, and wordlist binaries
+        run: node scripts/build-core.mjs && node scripts/build-psl.mjs && node scripts/build-wordlist.mjs
+      - name: Build Chrome and Firefox extensions
+        run: npm run build
+      - name: Upload built extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+          retention-days: 7
+
+  delta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox, firefox-140]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Virtual screen, window manager, real mouse and keyboard
+        run: |
+          for try in 1 2 3; do
+            sudo timeout 60 sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick x11-xserver-utils >/dev/null' && break
+          done
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+      - name: Older Firefox (140 ESR)
+        if: matrix.browser == 'firefox-140'
+        run: |
+          curl -sSfL --max-time 90 https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/firefox/distribution"
+          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
+          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Run 315ecef delta QA
+        env:
+          LABEL: ${{ matrix.browser }}
+        run: |
+          set +e
+          [ -e /tmp/.X99-lock ] || Xvfb :99 -screen 0 1280x900x24 >/dev/null 2>&1 &
+          export DISPLAY=:99
+          unset WAYLAND_DISPLAY
+          sleep 1
+          openbox >/dev/null 2>&1 &
+          sleep 1
+          xsetroot -solid '#00c000'
+          node scripts/qa-delta-315ecef.mjs --browser "${LABEL%-140}" --label "$LABEL" --out out/qa-delta-315ecef
+          exit $?
+      - name: Upload delta QA results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-delta-315ecef-${{ matrix.browser }}
+          path: out/qa-delta-315ecef/
+          retention-days: 7
+          if-no-files-found: warn

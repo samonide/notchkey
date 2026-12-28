@@ -52,10 +52,11 @@ describe('Chosen login after a sync behind another screen', () => {
             assert.deepEqual(selection.target, { section, itemId: 'r1' });
             assert.deepEqual(selection.enterTarget(), { section, itemId: 'r1' });
           } else {
-            // Nothing is highlighted, so Enter and Copy both use the first site login.
+            // Nothing is highlighted, so Enter and Copy both use the site login (first when gone).
+            const fallback = place === 'list' ? copyBefore : 's1';
             assert.equal(selection.target, null);
-            assert.deepEqual(selection.enterTarget(), { section: 'site', itemId: 's1' });
-            assert.equal(selection.siteLogin(), 's1');
+            assert.deepEqual(selection.enterTarget(), { section: 'site', itemId: fallback });
+            assert.equal(selection.siteLogin(), fallback);
           }
           if (place === 'list') assert.equal(selection.siteLogin(), copyBefore);
         });

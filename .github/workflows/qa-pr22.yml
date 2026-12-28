@@ -1,0 +1,162 @@
+name: qa-pr22
+
+on:
+  push:
+    branches:
+      - spike/qa-pr22
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-pr22-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify pinned target commit has zero product diff
+        run: |
+          PINNED=c0f3aef3e12a9b51c115086d6526980fe2fd3e1c
+          echo "HEAD=$(git rev-parse HEAD)"
+          echo "PINNED=$PINNED"
+          git merge-base --is-ancestor "$PINNED" HEAD
+          DIFF=$(git diff "$PINNED" -- src/ core/ design/ docs/ package.json package-lock.json scripts/build.mjs scripts/build-core.mjs scripts/build-psl.mjs scripts/build-wordlist.mjs)
+          if [ -n "$DIFF" ]; then
+            echo "ERROR: product files differ from pinned commit $PINNED"
+            exit 1
+          fi
+          echo "Verified: product files match $PINNED byte-for-byte."
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+      - name: Build PR 22 extensions and record hashes/sizes
+        run: |
+          npm run build
+          ls -la dist/chrome dist/firefox
+          sha256sum dist/chrome/manifest.json dist/chrome/background.js dist/chrome/popup.js dist/chrome/notchkey_core.wasm dist/chrome/psl.bin dist/chrome/wordlist.bin \
+                    dist/firefox/manifest.json dist/firefox/background.js dist/firefox/popup.js dist/firefox/notchkey_core.wasm dist/firefox/psl.bin dist/firefox/wordlist.bin
+      - name: Build main baseline (ef37f47) for manifest and size comparison
+        run: |
+          mkdir -p "$RUNNER_TEMP/main-src"
+          git archive ef37f47 | tar -x -C "$RUNNER_TEMP/main-src"
+          cp -r node_modules "$RUNNER_TEMP/main-src/node_modules"
+          (cd "$RUNNER_TEMP/main-src" && npm run build)
+          mkdir -p main-dist
+          cp -r "$RUNNER_TEMP/main-src/dist/chrome" "$RUNNER_TEMP/main-src/dist/firefox" main-dist/
+          ls -la main-dist/chrome main-dist/firefox
+      - name: Upload built PR 22 extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-qa-pr22
+          path: dist/
+          retention-days: 7
+      - name: Upload main baseline extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-main-ef37f47
+          path: main-dist/
+          retention-days: 7
+
+  qa-browsers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        browser:
+          - chrome
+          - firefox
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built PR 22 extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-qa-pr22
+          path: dist/
+      - name: Download main baseline extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-main-ef37f47
+          path: main-dist/
+      - name: Fetch live EFF Large Wordlist for independent checksum comparison
+        run: |
+          if curl -sSfL --max-time 20 -o "$RUNNER_TEMP/eff_live.txt" "https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt"; then
+            sha256sum "$RUNNER_TEMP/eff_live.txt"
+          else
+            echo "WARNING: could not fetch live EFF wordlist; script will note liveMatch=null"
+          fi
+      - name: Start throwaway Vaultwarden 1.38.0
+        run: |
+          docker run -d --name vw-qa22 \
+            -p 18080:80 \
+            -e DOMAIN=http://127.0.0.1:18080 \
+            -e I_REALLY_WANT_VOLATILE_STORAGE=true \
+            -e SIGNUPS_ALLOWED=true \
+            -e SIGNUPS_VERIFY=false \
+            -e SHOW_PASSWORD_HINT=false \
+            -e DISABLE_ADMIN_TOKEN=true \
+            -e LOGIN_RATELIMIT_MAX_BURST=1000 \
+            -e LOGIN_RATELIMIT_SECONDS=1 \
+            -e UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 \
+            -e UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
+            vaultwarden/server:1.38.0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/alive >/dev/null; then echo "Vaultwarden ready"; exit 0; fi
+            sleep 1
+          done
+          docker logs vw-qa22 || true
+          exit 1
+      - name: Run independent QA (${{ matrix.browser }})
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:18080
+        run: |
+          LIVE_ARG=""
+          if [ -f "$RUNNER_TEMP/eff_live.txt" ]; then
+            LIVE_ARG="--eff-live $RUNNER_TEMP/eff_live.txt"
+          fi
+          timeout 780 node scripts/qa-pr22.mjs \
+            --browser "${{ matrix.browser }}" \
+            --main-dist main-dist \
+            $LIVE_ARG \
+            --out "qa-out/qa-pr22-${{ matrix.browser }}.json"
+      - name: Upload QA results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr22-${{ matrix.browser }}
+          path: qa-out/
+          retention-days: 7
+      - name: Remove throwaway Vaultwarden
+        if: always()
+        run: docker rm -fv vw-qa22 || true

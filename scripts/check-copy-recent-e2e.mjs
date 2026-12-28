@@ -68,6 +68,13 @@ const DATA = {
   acct1Pass: 'First-Master-Pass-1!',
   acct2Email: 'second-user@shop.example',
   acct2Pass: 'Second-Master-Pass-2!',
+  site0: {
+    id: 'site-login-0',
+    name: 'Shop 0 Alpha',
+    username: 'zero@shop.example',
+    password: 'Zero-Pass-0!',
+    uri: 'https://shop.example/signin?account=zero',
+  },
   siteA: {
     id: 'site-login-a',
     name: 'Shop 1 Primary',
@@ -121,53 +128,29 @@ async function startMockServer() {
     return rec;
   }
 
+  async function buildLoginCipher(enc, spec, reprompt = 0) {
+    return {
+      id: spec.id,
+      type: 1,
+      name: await enc(spec.name),
+      notes: spec.notes ? await enc(spec.notes) : null,
+      login: {
+        username: await enc(spec.username),
+        password: await enc(spec.password),
+        totp: spec.totp ? await enc(spec.totp) : null,
+        uris: [{ uri: await enc(spec.uri), match: null }],
+      },
+      favorite: false,
+      reprompt,
+      revisionDate: '2026-01-01T00:00:00Z',
+    };
+  }
+
   const acct1 = await makeAccount(DATA.acct1Email, DATA.acct1Pass, async (enc) => {
     const list = [
-      {
-        id: DATA.siteA.id,
-        type: 1,
-        name: await enc(DATA.siteA.name),
-        notes: await enc(DATA.siteA.notes),
-        login: {
-          username: await enc(DATA.siteA.username),
-          password: await enc(DATA.siteA.password),
-          totp: await enc(DATA.siteA.totp),
-          uris: [{ uri: await enc(DATA.siteA.uri), match: null }],
-        },
-        favorite: false,
-        reprompt: 0,
-        revisionDate: '2026-01-01T00:00:00Z',
-      },
-      {
-        id: DATA.siteB.id,
-        type: 1,
-        name: await enc(DATA.siteB.name),
-        notes: await enc(DATA.siteB.notes),
-        login: {
-          username: await enc(DATA.siteB.username),
-          password: await enc(DATA.siteB.password),
-          totp: await enc(DATA.siteB.totp),
-          uris: [{ uri: await enc(DATA.siteB.uri), match: null }],
-        },
-        favorite: false,
-        reprompt: 0,
-        revisionDate: '2026-01-01T00:00:00Z',
-      },
-      {
-        id: DATA.siteC.id,
-        type: 1,
-        name: await enc(DATA.siteC.name),
-        notes: await enc(DATA.siteC.notes),
-        login: {
-          username: await enc(DATA.siteC.username),
-          password: await enc(DATA.siteC.password),
-          totp: await enc(DATA.siteC.totp),
-          uris: [{ uri: await enc(DATA.siteC.uri), match: null }],
-        },
-        favorite: false,
-        reprompt: 1,
-        revisionDate: '2026-01-01T00:00:00Z',
-      },
+      await buildLoginCipher(enc, DATA.siteA, 0),
+      await buildLoginCipher(enc, DATA.siteB, 0),
+      await buildLoginCipher(enc, DATA.siteC, 1),
     ];
     for (let i = 1; i <= 22; i++) {
       const n = String(i).padStart(2, '0');
@@ -274,6 +257,7 @@ async function startMockServer() {
     url: baseUrl,
     pasteUrl: `${baseUrl}/paste-probe`,
     acct1,
+    buildLoginCipher: (spec, reprompt = 0) => buildLoginCipher(acct1.enc, spec, reprompt),
     getSyncCalls: () => syncCalls,
     resetSyncCalls: () => {
       syncCalls = 0;
@@ -295,11 +279,23 @@ function makeExtCopy(srcDir) {
       const api = globalThis.browser || globalThis.chrome;
       if (!api?.tabs) return;
       window.__nkTestTabUrl = ${JSON.stringify(SITE_URL)};
+      window.__nkBlockTabActivated = true;
+      window.__nkTabActivatedCount = 0;
       const orig = api.tabs.query.bind(api.tabs);
       api.tabs.query = async (q) => {
         if (window.__nkTestTabUrl) return [{ id: 101, windowId: 1, url: window.__nkTestTabUrl, active: true }];
         return orig(q);
       };
+      if (api.tabs.onActivated && typeof api.tabs.onActivated.addListener === 'function') {
+        const origAdd = api.tabs.onActivated.addListener.bind(api.tabs.onActivated);
+        api.tabs.onActivated.addListener = (fn) => {
+          return origAdd((info) => {
+            if (window.__nkBlockTabActivated) return;
+            window.__nkTabActivatedCount++;
+            fn(info);
+          });
+        };
+      }
     })();
   `;
   fs.writeFileSync(path.join(copyDir, 'tab-stub.js'), stub);
@@ -416,6 +412,13 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
     };
   }
 
+  async function switchTabsAndBack(returnPopup) {
+    await cdp.send('Page.bringToFront', {}, pasteSid);
+    await sleep(150);
+    await returnPopup.bringToFront();
+    await sleep(200);
+  }
+
   async function readClipboard(returnPopup) {
     await cdp.send('Page.bringToFront', {}, pasteSid);
     await cdp.send(
@@ -438,6 +441,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
   return {
     openPopup,
     readClipboard,
+    switchTabsAndBack,
     async close() {
       await cdp.send('Browser.close').catch(() => {});
       cdp.close();
@@ -565,6 +569,13 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
     };
   }
 
+  async function switchTabsAndBack(returnPopup) {
+    await bidi.send('browsingContext.activate', { context: pasteCtx }).catch(() => {});
+    await sleep(150);
+    await returnPopup.bringToFront();
+    await sleep(200);
+  }
+
   async function readClipboard(returnPopup) {
     await bidi.send('browsingContext.activate', { context: pasteCtx }).catch(() => {});
     await bidi.send('script.evaluate', {
@@ -602,10 +613,12 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
   return {
     openPopup,
     readClipboard,
+    switchTabsAndBack,
     async close() {
       await bidi.send('session.end', {}).catch(() => {});
       bidi.close();
       proc.kill('SIGKILL');
+      await sleep(150);
     },
   };
 }
@@ -633,8 +646,40 @@ async function signIn(popup, url, email, password) {
   await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'unlocked home');
 }
 
+async function assertSingleSiteHighlightCopyAndEnter(popup, browser, bname, expectedId, expectedName, expectedPass, label) {
+  const st = await popup.evalJs(`({
+    onIds: Array.from(document.querySelectorAll('#site-accts .acct.on')).map((e) => e.dataset.itemId),
+    curIds: Array.from(document.querySelectorAll('#site-accts .acct.cur')).map((e) => e.dataset.itemId),
+    listCurIds: Array.from(document.querySelectorAll('#list .row.cur')).map((e) => e.dataset.itemId),
+  })`);
+  assert(st.onIds.length === 1 && st.onIds[0] === expectedId, `${bname} [${label}]: expected .on=[${expectedId}], got ${JSON.stringify(st)}`);
+  assert(st.listCurIds.length === 0, `${bname} [${label}]: unexpected list .cur ${JSON.stringify(st)}`);
+  assert(
+    st.curIds.length === 0 || (st.curIds.length === 1 && st.curIds[0] === expectedId),
+    `${bname} [${label}]: split highlight! .on=${JSON.stringify(st.onIds)} .cur=${JSON.stringify(st.curIds)}`,
+  );
+  await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+  await sleep(150);
+  const pasted = await browser.readClipboard(popup);
+  assert(pasted === expectedPass, `${bname} [${label}]: Copy copied ${JSON.stringify(pasted)}, expected ${JSON.stringify(expectedPass)}`);
+
+  await popup.realKey('Enter', '#q');
+  await waitFor(
+    () => popup.evalJs(`Boolean(document.querySelector('[data-act="back"]'))`),
+    `${label}: Enter opens detail`,
+  );
+  const bodyText = await popup.evalJs(`document.body.innerText`);
+  assert(
+    bodyText.includes(expectedName),
+    `${bname} [${label}]: Enter opened wrong login (expected ${JSON.stringify(expectedName)}, body=${JSON.stringify(bodyText.slice(0, 140))})`,
+  );
+  await sleep(150);
+  await popup.realClick('[data-act="back"]');
+  await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), `${label}: back to home`);
+}
+
 async function runSuite(bname) {
-  console.log(`\nRunning independent copy & Recent checks on ${bname}...`);
+  console.log(`\nRunning copy and recent checks on ${bname}...`);
   const mock = await startMockServer();
   const extDir = makeExtCopy(bname === 'chrome' ? DIST_CHROME : DIST_FIREFOX);
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-e2e-prof-${bname}-`));
@@ -643,7 +688,6 @@ async function runSuite(bname) {
       ? await launchChrome(extDir, profileDir, mock.pasteUrl)
       : await launchFirefox(extDir, profileDir, mock.pasteUrl);
 
-  const failures = [];
   try {
     let popup = await browser.openPopup();
     await signIn(popup, mock.url, DATA.acct1Email, DATA.acct1Pass);
@@ -652,16 +696,7 @@ async function runSuite(bname) {
       '3 site logins visible',
     );
 
-    // 1. Two+ logins on one site: Arrow keys, clicks, Enter, reprompt
-    // Initial selection is siteA
-    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
-    await waitFor(
-      () => popup.evalJs(`document.querySelector('[data-act="copyHome"][data-kind="password"]')?.textContent?.includes('Copied')`),
-      'siteA copied',
-    );
-    assert((await browser.readClipboard(popup)) === DATA.siteA.password, `${bname}: initial home password copy matched siteA`);
-
-    // ArrowDown twice from search input -> cur=0 (siteA), cur=1 (siteB)
+    // 1. FAILING CASE FIRST: sync removes the chosen site login (siteB)
     await popup.realKey('ArrowDown', '#q');
     await sleep(60);
     await popup.realKey('ArrowDown', '#q');
@@ -669,175 +704,336 @@ async function runSuite(bname) {
       () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`),
       'ArrowDown highlights siteB',
     );
-    await popup.realClick('[data-act="copyHome"][data-kind="username"]');
-    await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteB.username, `${bname}: ArrowDown siteB username mismatch`);
-    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
-    await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteB.password, `${bname}: ArrowDown siteB password mismatch`);
-    const beforeTotpB = Date.now();
-    await popup.realClick('[data-act="copyHome"][data-kind="totp"]');
-    await sleep(150);
-    const afterTotpB = Date.now();
-    const pastedTotpB = await browser.readClipboard(popup);
-    const validB = new Set([await expectedTotp(DATA.siteB.totp, beforeTotpB), await expectedTotp(DATA.siteB.totp, afterTotpB)]);
-    assert(validB.has(pastedTotpB), `${bname}: ArrowDown siteB TOTP mismatch: got ${pastedTotpB}`);
-
-    // ArrowUp -> back to siteA
-    await popup.realKey('ArrowUp', '#q');
-    await waitFor(
-      () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteA.id)}`),
-      'ArrowUp highlights siteA',
-    );
-    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
-    await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteA.password, `${bname}: ArrowUp siteA password mismatch`);
-
-    // Real click on unselected siteB row -> selects siteB
-    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
-    await waitFor(
-      () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`),
-      'click selects siteB',
-    );
-    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
-    await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteB.password, `${bname}: clicked siteB password mismatch`);
-
-    // ArrowDown to siteC (reprompt) -> copy password requires master password
-    await popup.realKey('ArrowDown', '#q');
-    await waitFor(
-      () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteC.id)}`),
-      'ArrowDown highlights siteC',
-    );
-    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
-    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('hrmp'))`), 'home reprompt shown');
-    // Wrong password rejected, clipboard stays Beta-Pass-2!
-    await popup.evalJs(`document.getElementById('hrmp').value = 'Wrong-Pass!';`);
-    await popup.realClick('#hrf button[type="submit"]');
-    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('hrmpe'))`), 'home reprompt error');
-    assert((await browser.readClipboard(popup)) === DATA.siteB.password, `${bname}: wrong reprompt overwrote clipboard`);
-    // Wait past reprompt wrong-attempt cooldown, then submit correct master password via real click
-    await sleep(1300);
-    await popup.evalJs(`document.getElementById('hrmp').value = ${JSON.stringify(DATA.acct1Pass)};`);
-    await popup.realClick('#hrf button[type="submit"]');
-    await waitFor(() => popup.evalJs(`!document.getElementById('hrf')`), 'home reprompt closed');
-    await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteC.password, `${bname}: reprompt siteC password mismatch`);
-
-    // ArrowUp to siteB, press Enter -> opens siteB detail
-    await popup.realKey('ArrowUp', '#q');
-    await waitFor(
-      () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`),
-      'ArrowUp back to siteB',
-    );
-    await popup.realKey('Enter', '#q');
-    await waitFor(
-      () => popup.evalJs(`document.body.innerText.includes(${JSON.stringify(DATA.siteB.name)}) && Boolean(document.querySelector('[data-act="back"]'))`),
-      'Enter opened siteB detail',
-    );
-    await sleep(150);
-    await popup.realClick('[data-act="back"]');
-    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home');
-
-    // Sync that removes the chosen login (siteB) — siteB stays selected after Back
-    await waitFor(
-      () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`),
-      'siteB selected before removal sync',
-    );
+    const savedSiteB = mock.acct1.ciphers.find((c) => c.id === DATA.siteB.id);
     mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);
     await popup.realClick('[data-act="sync"]');
     await waitFor(
       () => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 2`),
       'siteB removed after sync',
     );
-    const remainingState = await popup.evalJs(`({
-      onId: document.querySelector('#site-accts .acct.on')?.dataset?.itemId || null,
-      curId: document.querySelector('#site-accts .acct.cur')?.dataset?.itemId || null,
-    })`);
-    console.log(`  [info] ${bname}: after sync removed siteB: ${JSON.stringify(remainingState)}`);
-    assert(remainingState.onId === DATA.siteA.id, `${bname}: expected siteA selected after siteB removed, got ${remainingState.onId}`);
-    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
-    await sleep(150);
-    const copiedAfterRemove = await browser.readClipboard(popup);
-    assert(copiedAfterRemove === DATA.siteA.password, `${bname}: copy after removing chosen login did not copy siteA`);
-
-    // Prove what Enter opens right after sync removed siteB (while #q is focused)
-    await popup.realKey('Enter', '#q');
-    await waitFor(
-      () => popup.evalJs(`Boolean(document.querySelector('[data-act="back"]'))`),
-      'Enter opened a detail page after sync removal',
+    await assertSingleSiteHighlightCopyAndEnter(
+      popup,
+      browser,
+      bname,
+      DATA.siteA.id,
+      DATA.siteA.name,
+      DATA.siteA.password,
+      'sync removes chosen siteB',
     );
-    const openedHeading = await popup.evalJs(`(document.querySelector('h1, .detail-title, .head h2, .hd-t')?.textContent || document.body.innerText.slice(0, 120)).trim()`);
-    console.log(`  [info] ${bname}: Enter after sync-removal opened: ${JSON.stringify(openedHeading)}`);
-    if (remainingState.curId !== null && remainingState.curId !== remainingState.onId) {
-      failures.push(
-        `${bname}: sync removing chosen login leaves highlight split (.on=${remainingState.onId} copied, .cur=${remainingState.curId}, Enter opened ${JSON.stringify(openedHeading)})`,
-      );
-    } else if (!openedHeading.includes(DATA.siteA.name)) {
-      failures.push(
-        `${bname}: Enter after sync-removal opened ${JSON.stringify(openedHeading)} instead of ${DATA.siteA.name}`,
-      );
-    }
-    // Ensure we are on siteA detail for section 2 (detail copy checks)
-    if (!openedHeading.includes(DATA.siteA.name)) {
-      await sleep(150);
-      await popup.realClick('[data-act="back"]');
-      await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home after split-highlight check');
-      await popup.realClick(`#site-accts [data-item-id="${DATA.siteA.id}"]`);
-      await waitFor(
-        () => popup.evalJs(`document.body.innerText.includes(${JSON.stringify(DATA.siteA.name)}) && Boolean(document.querySelector('[data-act="copyDetail"][data-kind="notes"]'))`),
-        'opened siteA detail',
-      );
-    }
-    console.log(`  [ok] ${bname}: site picker Arrow/click/Enter, reprompt, and sync-removes-chosen checked`);
+    console.log(`  [ok] ${bname}: sync removes chosen site login (single highlight, Copy and Enter agree)`);
 
-    // 2. Detail page: copy username, password, 2FA code, notes, website; compare each pasted value
+    // Restore siteB for subsequent site-picker tests
+    mock.acct1.ciphers.push(savedSiteB);
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(
+      () => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`),
+      'siteB restored',
+    );
+
+    // 2. Login added ABOVE the chosen one
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+    await waitFor(
+      () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`),
+      'siteB chosen before add-above',
+    );
+    const site0Cipher = await mock.buildLoginCipher(DATA.site0, 0);
+    mock.acct1.ciphers.push(site0Cipher);
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(
+      () => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 4`),
+      'site0 added above siteB',
+    );
+    await assertSingleSiteHighlightCopyAndEnter(
+      popup,
+      browser,
+      bname,
+      DATA.siteB.id,
+      DATA.siteB.name,
+      DATA.siteB.password,
+      'login added above chosen',
+    );
+    console.log(`  [ok] ${bname}: login added above chosen keeps single highlight, Copy and Enter`);
+
+    // 3. Changed order of site logins (move site0 below siteB, move siteC above siteA)
+    site0Cipher.name = await mock.acct1.enc('Shop 9 Omega');
+    const siteCCipher = mock.acct1.ciphers.find((c) => c.id === DATA.siteC.id);
+    siteCCipher.name = await mock.acct1.enc('Shop 0 First');
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(
+      () => popup.evalJs(`document.querySelector('#site-accts .acct')?.dataset?.itemId === ${JSON.stringify(DATA.siteC.id)}`),
+      'site logins reordered',
+    );
+    await assertSingleSiteHighlightCopyAndEnter(
+      popup,
+      browser,
+      bname,
+      DATA.siteB.id,
+      DATA.siteB.name,
+      DATA.siteB.password,
+      'changed order',
+    );
+    // Restore original order (remove site0, restore siteC name)
+    mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.site0.id);
+    siteCCipher.name = await mock.acct1.enc(DATA.siteC.name);
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(
+      () => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3 && document.querySelector('#site-accts .acct')?.dataset?.itemId === ${JSON.stringify(DATA.siteA.id)}`),
+      'site order restored',
+    );
+    console.log(`  [ok] ${bname}: changed order keeps single highlight, Copy and Enter`);
+
+    // 4. Highlighted row in list below while site count changes
+    await popup.realClick('#tab-logins');
+    await sleep(80);
+    // Navigate from #q down past 3 site logins into list rows (3 site + 2nd list row = 5 ArrowDowns)
+    await popup.evalJs(`document.getElementById('q').focus()`);
+    for (let k = 0; k < 5; k++) {
+      await popup.realKey('ArrowDown', '#q');
+      await sleep(50);
+    }
+    const listBefore = await popup.evalJs(`(() => {
+      const row = document.querySelector('#list .row.cur');
+      return row ? { id: row.dataset.itemId, text: row.textContent.trim() } : null;
+    })()`);
+    assert(listBefore && listBefore.id, `${bname}: expected highlighted list row before site-count change`);
+    // Add site0 so site count increases from 3 -> 4
+    const site0Again = await mock.buildLoginCipher(DATA.site0, 0);
+    mock.acct1.ciphers.push(site0Again);
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(
+      () => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 4`),
+      'site count changed 3 -> 4',
+    );
+    const listAfter = await popup.evalJs(`document.querySelector('#list .row.cur')?.dataset?.itemId || null`);
+    assert(listAfter === listBefore.id, `${bname}: list highlight drifted when site count changed: before=${listBefore.id} after=${listAfter}`);
+    await popup.realKey('Enter', '#q');
+    await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="back"]'))`), 'Enter opens list row after site-count change');
+    const expectedListName = `Service ${listBefore.id.replace('other-', '')}`;
+    const openedListBody = await popup.evalJs(`document.body.innerText`);
+    assert(
+      openedListBody.includes(expectedListName),
+      `${bname}: Enter after site-count change opened wrong item (expected ${expectedListName})`,
+    );
+    await sleep(150);
+    await popup.realClick('[data-act="back"]');
+    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back from list item');
+    // Remove site0 again
+    mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.site0.id);
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'site count back to 3');
+    console.log(`  [ok] ${bname}: list row highlight + Enter preserved when site count changes`);
+
+    // 5. Sync during a search
+    await popup.evalJs(`(() => {
+      const q = document.getElementById('q');
+      q.focus();
+      q.value = 'Service';
+      q.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitFor(
+      () => popup.evalJs(`document.querySelectorAll('#list .row').length >= 5`),
+      'search results visible',
+    );
+    await popup.realKey('ArrowDown', '#q');
+    await sleep(50);
+    await popup.realKey('ArrowDown', '#q');
+    await sleep(50);
+    const searchTarget = await popup.evalJs(`(() => {
+      const row = document.querySelector('#list .row.cur');
+      return row ? { id: row.dataset.itemId, text: row.textContent.trim() } : null;
+    })()`);
+    assert(searchTarget && searchTarget.id, `${bname}: expected highlighted search result`);
+    // Add a new item sorting ABOVE searchTarget and sync during search
+    mock.acct1.ciphers.push({
+      id: 'other-00',
+      type: 1,
+      name: await mock.acct1.enc('Service 00 Added'),
+      login: {
+        username: await mock.acct1.enc('u00@svc00.example'),
+        password: await mock.acct1.enc('Pass-Svc-00!'),
+        uris: [{ uri: await mock.acct1.enc('https://svc00.example/login'), match: null }],
+      },
+      favorite: false,
+      reprompt: 0,
+      revisionDate: '2026-01-01T00:00:00Z',
+    });
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(
+      () => popup.evalJs(`document.body.innerText.includes('Service 00 Added')`),
+      'new item appeared in search after sync',
+    );
+    const searchCurAfter = await popup.evalJs(`document.querySelector('#list .row.cur')?.dataset?.itemId || null`);
+    assert(searchCurAfter === searchTarget.id, `${bname}: search highlight drifted on sync: before=${searchTarget.id} after=${searchCurAfter}`);
+    await popup.realKey('Enter', '#q');
+    await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="back"]'))`), 'Enter opens search target after sync');
+    const searchExpectedName = `Service ${searchTarget.id.replace('other-', '')}`;
+    assert(
+      await popup.evalJs(`document.body.innerText.includes(${JSON.stringify(searchExpectedName)})`),
+      `${bname}: Enter after sync during search opened wrong item (expected ${searchExpectedName})`,
+    );
+    await sleep(150);
+    await popup.realClick('[data-act="back"]');
+    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back from search detail');
+    await popup.realClick('[data-act="clear"]');
+    await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'search cleared');
+    mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== 'other-00');
+    console.log(`  [ok] ${bname}: sync during search preserved highlighted row and Enter target`);
+
+    // 6. Switching logins while a copy is running copies nothing from the first one
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+    await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`), 'siteB selected for sentinel');
+    await popup.realClick('[data-act="copyHome"][data-kind="username"]');
+    await sleep(150);
+    assert((await browser.readClipboard(popup)) === DATA.siteB.username, `${bname}: sentinel before switch-mid-copy`);
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteA.id}"]`);
+    await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteA.id)}`), 'siteA selected for mid-copy switch');
+    await popup.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      window.__origSendForSwitch = api.runtime.sendMessage.bind(api.runtime);
+      window.__releaseCopy = null;
+      api.runtime.sendMessage = async (msg) => {
+        if (msg && msg.type === 'copyItemValue' && msg.itemId === ${JSON.stringify(DATA.siteA.id)}) {
+          const resPromise = window.__origSendForSwitch(msg);
+          await new Promise((resolve) => { window.__releaseCopy = resolve; });
+          return resPromise;
+        }
+        return window.__origSendForSwitch(msg);
+      };
+    })()`);
+    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+    await waitFor(() => popup.evalJs(`typeof window.__releaseCopy === 'function'`), 'siteA copy in flight');
+    // Switch to siteB while siteA copy is still running
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+    await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`), 'switched to siteB mid-copy');
+    await popup.evalJs(`window.__releaseCopy();`);
+    await sleep(250);
+    assert(
+      (await browser.readClipboard(popup)) === DATA.siteB.username,
+      `${bname}: late copy from siteA overwrote clipboard after switching to siteB`,
+    );
+    await popup.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      if (window.__origSendForSwitch) api.runtime.sendMessage = window.__origSendForSwitch;
+    })()`);
+    console.log(`  [ok] ${bname}: switching logins mid-copy dropped first login copy`);
+
+    // 7. Deleted login says "This login is no longer in your vault."
+    // Delete siteB on server and sync directly in background while popup still shows siteB selected
+    const siteBForDelete = mock.acct1.ciphers.find((c) => c.id === DATA.siteB.id);
+    mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);
+    await popup.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      return api.runtime.sendMessage({ type: 'sync' });
+    })()`);
+    // Ask background directly via performCopy path by clicking Copy on siteB if still present, or via copyHome
+    // Wait: stateChanged may update DOM; test clicking Copy right on a stale button or invoking copyItemValue after sync
+    const stillHasSiteBBtn = await popup.evalJs(`Boolean(document.querySelector('[data-act="copyHome"][data-x="${DATA.siteB.id}"]'))`);
+    if (stillHasSiteBBtn) {
+      await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+    } else {
+      // Re-add siteB, sync, pause stateChanged render briefly so button stays mounted, delete & sync, then click real Copy button
+      mock.acct1.ciphers.push(siteBForDelete);
+      await popup.realClick('[data-act="sync"]');
+      await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'siteB back');
+      await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+      await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`), 'siteB selected');
+      // Open detail for siteB, then delete siteB on server and sync in background, then click Copy Password on siteB detail
+      await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+      await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="password"]'))`), 'siteB detail open');
+      mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);
+      await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
+    }
+    await waitFor(
+      () => popup.evalJs(`document.body.innerText.includes('This login is no longer in your vault.')`),
+      'deleted login message shown',
+    );
+    // Restore siteB and return to Home
+    mock.acct1.ciphers.push(siteBForDelete);
+    if (await popup.evalJs(`Boolean(document.querySelector('[data-act="back"]'))`)) {
+      await sleep(100);
+      await popup.realClick('[data-act="back"]');
+      await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home after deleted login');
+    }
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'siteB restored after deleted check');
+    console.log(`  [ok] ${bname}: deleted login shows "This login is no longer in your vault."`);
+
+    // 8. Master password prompt: empty after wrong password + sync, but typing survives sync
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteC.id}"]`);
+    await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteC.id)}`), 'siteC selected');
+    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('hrmp'))`), 'home reprompt shown');
+    await popup.evalJs(`document.getElementById('hrmp').value = 'Wrong-Pass!';`);
+    await popup.realClick('#hrf button[type="submit"]');
+    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('hrmpe'))`), 'home reprompt wrong password error');
+    assert((await popup.evalJs(`document.getElementById('hrmp')?.value`)) === '', `${bname}: #hrmp not cleared on wrong password`);
+    // Sync after wrong password -> #hrmp must STAY empty
+    await popup.realClick('[data-act="sync"]');
+    await sleep(400);
+    assert((await popup.evalJs(`document.getElementById('hrmp')?.value`)) === '', `${bname}: #hrmp refilled after wrong password + sync`);
+    // Type partial text into #hrmp -> sync -> typed text MUST survive sync
+    await popup.evalJs(`(() => {
+      const el = document.getElementById('hrmp');
+      el.focus();
+      el.value = 'still-typing-123';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await popup.realClick('[data-act="sync"]');
+    await sleep(400);
+    assert(
+      (await popup.evalJs(`document.getElementById('hrmp')?.value`)) === 'still-typing-123',
+      `${bname}: text being typed in #hrmp was lost during sync`,
+    );
+    // Finish reprompt with correct master password -> copies siteC
+    await sleep(1000);
+    await popup.evalJs(`document.getElementById('hrmp').value = ${JSON.stringify(DATA.acct1Pass)};`);
+    await popup.realClick('#hrf button[type="submit"]');
+    await waitFor(() => popup.evalJs(`!document.getElementById('hrf')`), 'home reprompt closed');
+    await sleep(150);
+    assert((await browser.readClipboard(popup)) === DATA.siteC.password, `${bname}: reprompt copy siteC password mismatch`);
+    console.log(`  [ok] ${bname}: reprompt empty after wrong+sync, typed text survives sync, valid copy works`);
+
+    // 9. Detail page copy: username, password, 2FA, notes, website (exact Ctrl+V paste)
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteA.id}"]`);
+    await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteA.id)}`), 'siteA selected');
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteA.id}"]`);
+    await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="notes"]'))`), 'siteA detail open');
+
     await popup.realClick('[data-act="copyDetail"][data-kind="username"]');
     await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteA.username, `${bname}: detail username exact paste mismatch`);
+    assert((await browser.readClipboard(popup)) === DATA.siteA.username, `${bname}: detail username paste mismatch`);
 
     await popup.realClick('[data-act="copyDetail"][data-kind="password"]');
     await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteA.password, `${bname}: detail password exact paste mismatch`);
-    const pwDots = await popup.evalJs(`document.getElementById('detail-pw-val')?.classList.contains('dots')`);
-    assert(pwDots === true, `${bname}: copying password must not reveal it in DOM`);
+    assert((await browser.readClipboard(popup)) === DATA.siteA.password, `${bname}: detail password paste mismatch`);
+    assert(
+      (await popup.evalJs(`document.getElementById('detail-pw-val')?.classList.contains('dots')`)) === true,
+      `${bname}: password must stay hidden in DOM`,
+    );
 
     const t0 = Date.now();
     await popup.realClick('[data-act="copyDetail"][data-kind="totp"]');
     await sleep(150);
     const t1 = Date.now();
-    const pastedTotpA = await browser.readClipboard(popup);
-    const validA = new Set([await expectedTotp(DATA.siteA.totp, t0), await expectedTotp(DATA.siteA.totp, t1)]);
-    assert(validA.has(pastedTotpA) && !pastedTotpA.includes(' '), `${bname}: detail TOTP paste mismatch: ${pastedTotpA}`);
+    const pastedTotp = await browser.readClipboard(popup);
+    const validTotp = new Set([await expectedTotp(DATA.siteA.totp, t0), await expectedTotp(DATA.siteA.totp, t1)]);
+    assert(validTotp.has(pastedTotp) && !pastedTotp.includes(' '), `${bname}: detail TOTP paste mismatch: ${pastedTotp}`);
 
     await popup.realClick('[data-act="copyDetail"][data-kind="notes"]');
     await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteA.notes, `${bname}: detail notes exact paste mismatch`);
+    assert((await browser.readClipboard(popup)) === DATA.siteA.notes, `${bname}: detail notes paste mismatch`);
 
     await popup.realClick('[data-act="copyDetail"][data-kind="uri"][data-x="0"]');
     await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteA.uri, `${bname}: detail website exact paste mismatch`);
+    assert((await browser.readClipboard(popup)) === DATA.siteA.uri, `${bname}: detail website paste mismatch`);
     console.log(`  [ok] ${bname}: detail copy username/password/2FA/notes/website exact paste`);
 
-    // 3. Two popups open during a sync (Popup 1 on siteA detail, Popup 2 triggers sync)
+    // 10. Two popups open during sync
     const popup2 = await browser.openPopup();
     await waitFor(() => popup2.evalJs(`Boolean(document.getElementById('q'))`), 'popup2 unlocked');
     const updatedNotes = 'Notes updated via sync from popup 2!';
     const siteACipher = mock.acct1.ciphers.find((c) => c.id === DATA.siteA.id);
     siteACipher.notes = await mock.acct1.enc(updatedNotes);
-    mock.acct1.ciphers.push({
-      id: 'synced-fresh-item',
-      type: 1,
-      name: await mock.acct1.enc('Fresh Synced Login'),
-      login: {
-        username: await mock.acct1.enc('fresh@sync.example'),
-        password: await mock.acct1.enc('Fresh-Pass!'),
-        uris: [{ uri: await mock.acct1.enc('https://sync.example'), match: null }],
-      },
-      favorite: false,
-      reprompt: 0,
-      revisionDate: '2026-01-02T00:00:00Z',
-    });
     mock.resetSyncCalls();
     await popup2.realClick('[data-act="sync"]');
     await waitFor(
@@ -845,11 +1041,11 @@ async function runSuite(bname) {
       'popup1 detail updated from popup2 sync',
     );
     await sleep(800);
-    assert(mock.getSyncCalls() === 1, `${bname}: expected exactly 1 sync call, got ${mock.getSyncCalls()}`);
+    assert(mock.getSyncCalls() === 1, `${bname}: expected 1 sync call, got ${mock.getSyncCalls()}`);
     await popup2.close();
     console.log(`  [ok] ${bname}: two popups open during sync updated both with no loop`);
 
-    // 4. Refused clipboard write
+    // 11. Refused clipboard write
     await popup.bringToFront();
     await popup.realClick('[data-act="copyDetail"][data-kind="username"]');
     await sleep(150);
@@ -859,105 +1055,117 @@ async function runSuite(bname) {
       navigator.clipboard.writeText = () => Promise.reject(new DOMException('Refused', 'NotAllowedError'));
     `);
     await popup.realClick('[data-act="copyDetail"][data-kind="password"]');
-    await waitFor(
-      () => popup.evalJs(`document.body.innerText.includes('Press copy again')`),
-      'refused clipboard shows Press copy again',
+    await waitFor(() => popup.evalJs(`document.body.innerText.includes('Press copy again')`), 'Press copy again shown');
+    assert(
+      (await popup.evalJs(`document.querySelector('[data-act="copyDetail"][data-kind="password"]')?.classList.contains('ok')`)) === false,
+      `${bname}: refused write must not show ok`,
     );
-    const btnHasOk = await popup.evalJs(`document.querySelector('[data-act="copyDetail"][data-kind="password"]')?.classList.contains('ok')`);
-    assert(btnHasOk === false, `${bname}: refused write must not show check state`);
-    assert((await browser.readClipboard(popup)) === DATA.siteA.username, `${bname}: refused write must leave clipboard untouched`);
+    assert((await browser.readClipboard(popup)) === DATA.siteA.username, `${bname}: refused write touched clipboard`);
     await popup.evalJs(`navigator.clipboard.writeText = window.__origWriteText;`);
     console.log(`  [ok] ${bname}: refused clipboard write handled cleanly`);
 
-    // 5. Lock during a copy
-    await popup.evalJs(`
-      (() => {
-        const api = globalThis.browser || globalThis.chrome;
-        const orig = api.runtime.sendMessage.bind(api.runtime);
-        window.__origSendMessage = orig;
-        api.runtime.sendMessage = async (msg) => {
-          if (msg && msg.type === 'copyItemValue') {
-            await orig({ type: 'lock' });
-            return orig(msg);
-          }
+    // 12. Lock during copy
+    await popup.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      const orig = api.runtime.sendMessage.bind(api.runtime);
+      window.__origSendLock = orig;
+      api.runtime.sendMessage = async (msg) => {
+        if (msg && msg.type === 'copyItemValue') {
+          await orig({ type: 'lock' });
           return orig(msg);
-        };
-      })();
-    `);
+        }
+        return orig(msg);
+      };
+    })()`);
     await popup.realClick('[data-act="copyDetail"][data-kind="password"]');
-    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('uf'))`), 'locked screen after lock during copy');
-    assert((await browser.readClipboard(popup)) === DATA.siteA.username, `${bname}: lock during copy must not overwrite clipboard`);
-    // Unlock again
+    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('uf'))`), 'locked screen after lock-during-copy');
+    assert((await browser.readClipboard(popup)) === DATA.siteA.username, `${bname}: lock during copy overwrote clipboard`);
     await popup.evalJs(`
       document.getElementById('mp').value = ${JSON.stringify(DATA.acct1Pass)};
       document.getElementById('uf').requestSubmit();
     `);
-    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 're-unlocked after lock-during-copy');
-    await popup.evalJs(`
+    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 're-unlocked');
+    await popup.evalJs(`(() => {
       const api = globalThis.browser || globalThis.chrome;
-      if (window.__origSendMessage) api.runtime.sendMessage = window.__origSendMessage;
-    `);
+      if (window.__origSendLock) api.runtime.sendMessage = window.__origSendLock;
+    })()`);
     console.log(`  [ok] ${bname}: lock during copy transitioned to Locked and did not copy`);
 
-    // 6. Recent tab: order, limit of 20, nothing readable in storage, gone after sign-out & for second account
-    // Record 22 distinct non-site items in order other-01 .. other-22, then re-use other-05 so it moves to top
+    // 13. Real tab switch (unblocked tabs.onActivated): highlight, Copy, and Enter must agree
+    await popup.realKey('ArrowDown', '#q');
+    await sleep(50);
+    await popup.realKey('ArrowDown', '#q');
+    await waitFor(
+      () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`),
+      'siteB highlighted before real tab switch',
+    );
+    await popup.evalJs(`window.__nkBlockTabActivated = false; window.__nkTabActivatedCount = 0;`);
+    await browser.switchTabsAndBack(popup);
+    // Block again before reading clipboard inside assertSingleSiteHighlightCopyAndEnter
+    const tabActivatedCount = await popup.evalJs(`window.__nkTabActivatedCount`);
+    const postSwitchId = await popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId || null`);
+    console.log(`  [info] ${bname}: after real tab switch: onActivatedCount=${tabActivatedCount}, selected=${postSwitchId}`);
+    await popup.evalJs(`window.__nkBlockTabActivated = true;`);
+    const postSwitchSpec = [DATA.siteA, DATA.siteB, DATA.siteC].find((s) => s.id === postSwitchId);
+    assert(postSwitchSpec, `${bname}: unexpected selected login after real tab switch: ${postSwitchId}`);
+    await assertSingleSiteHighlightCopyAndEnter(
+      popup,
+      browser,
+      bname,
+      postSwitchSpec.id,
+      postSwitchSpec.name,
+      postSwitchSpec.password,
+      'after real tab switch',
+    );
+    console.log(`  [ok] ${bname}: real tab switch keeps highlight, Copy, and Enter in agreement`);
+
+    // 14. Recent: ignores unknown IDs, order, limit 20, encrypted storage, gone on sign-out & 2nd account
+    const badIds = ['does-not-exist-999', 'x'.repeat(200), ''];
+    for (const badId of badIds) {
+      await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'recordRecent', itemId: ${JSON.stringify(badId)} })`);
+    }
+    const afterBadIds = await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'getState' }).then((r) => r.state.recentIds || [])`);
+    for (const badId of badIds) {
+      assert(!afterBadIds.includes(badId), `${bname}: Recent accepted unknown id ${JSON.stringify(badId)}`);
+    }
+
     for (let i = 1; i <= 22; i++) {
       const id = `other-${String(i).padStart(2, '0')}`;
-      const r = await popup.evalJs(`
-        (globalThis.browser || globalThis.chrome).runtime.sendMessage({
-          type: 'recordRecent',
-          itemId: ${JSON.stringify(id)},
-        })
-      `);
+      const r = await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'recordRecent', itemId: ${JSON.stringify(id)} })`);
       assert(r && r.ok, `${bname}: recordRecent ${id} failed`);
       await sleep(12);
     }
-    const rTop = await popup.evalJs(`
-      (globalThis.browser || globalThis.chrome).runtime.sendMessage({
-        type: 'recordRecent',
-        itemId: 'other-05',
-      })
-    `);
-    assert(rTop && rTop.ok, `${bname}: recordRecent other-05 re-bump failed`);
+    await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'recordRecent', itemId: 'other-05' })`);
 
-    // Check storage.local: recentUsed must be encrypted v1.<iv>.<ct> with no readable IDs/timestamps,
-    // and full storage.local must have zero plaintext names/usernames/passwords.
     const storageObj = await popup.evalJs(`(globalThis.browser || globalThis.chrome).storage.local.get(null)`);
     const recentRaw = JSON.stringify(storageObj.recentUsed ?? null);
-    assert(typeof storageObj.recentUsed === 'string' && /^v1\.[A-Za-z0-9+/=]+\.[A-Za-z0-9+/=]+$/.test(storageObj.recentUsed), `${bname}: expected encrypted v1 recentUsed blob, got ${recentRaw.slice(0, 80)}`);
+    assert(
+      typeof storageObj.recentUsed === 'string' && /^v1\.[A-Za-z0-9+/=]+\.[A-Za-z0-9+/=]+$/.test(storageObj.recentUsed),
+      `${bname}: expected encrypted v1 recentUsed blob`,
+    );
     for (const needle of ['other-05', 'other-22', 'other-03', DATA.siteA.id, '2026']) {
-      assert(!recentRaw.includes(needle), `${bname}: readable Recent metadata in recentUsed: ${needle}`);
+      assert(!recentRaw.includes(needle), `${bname}: readable metadata in recentUsed: ${needle}`);
     }
     const storageDump = JSON.stringify(storageObj);
     for (const needle of ['Service 22', 'Pass-Svc-22!', DATA.siteA.name, DATA.siteA.password, DATA.siteA.username]) {
-      assert(!storageDump.includes(needle), `${bname}: plaintext secret leak in storage.local: ${needle}`);
+      assert(!storageDump.includes(needle), `${bname}: plaintext leak in storage.local: ${needle}`);
     }
 
-    // Reopen popup -> Recent tab should be default, limit 20, newest-first: other-05, other-22 .. other-03
     await popup.close();
     popup = await browser.openPopup();
     await waitFor(() => popup.evalJs(`document.getElementById('tab-recent')?.getAttribute('aria-selected') === 'true'`), 'Recent tab default');
-
-    const recentIds = await popup.evalJs(`
-      (globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'getState' }).then((r) => r.state.recentIds)
-    `);
+    const recentIds = await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'getState' }).then((r) => r.state.recentIds)`);
     const expectedOrder = ['other-05'];
     for (let i = 22; i >= 3; i--) {
       const id = `other-${String(i).padStart(2, '0')}`;
       if (id !== 'other-05') expectedOrder.push(id);
     }
-    // Wait: siteA was copied earlier before other-01..22, so siteA was pushed out past 20!
     assert(recentIds.length === 20, `${bname}: expected 20 recent items, got ${recentIds.length}`);
-    assert(
-      JSON.stringify(recentIds) === JSON.stringify(expectedOrder),
-      `${bname}: recent order mismatch: got ${JSON.stringify(recentIds.slice(0, 6))} expected ${JSON.stringify(expectedOrder.slice(0, 6))}`,
-    );
-
-    // Also verify rendered top row in Recent tab is Service 05, and current-site items are excluded
+    assert(JSON.stringify(recentIds) === JSON.stringify(expectedOrder), `${bname}: recent order mismatch`);
     const firstRowId = await popup.evalJs(`document.querySelector('#list .row')?.dataset?.itemId`);
-    assert(firstRowId === 'other-05', `${bname}: expected first rendered Recent row to be other-05, got ${firstRowId}`);
+    assert(firstRowId === 'other-05', `${bname}: expected first rendered Recent row other-05, got ${firstRowId}`);
 
-    // Sign out -> Recent gone from storage
+    // Sign out -> Recent wiped
     await popup.realClick('[data-act="settings"]');
     await waitFor(() => popup.evalJs(`Boolean(document.getElementById('theme'))`), 'settings open');
     await popup.realClick('[data-act="signOut"]');
@@ -965,21 +1173,15 @@ async function runSuite(bname) {
     const afterSignOutStorage = await popup.evalJs(`(globalThis.browser || globalThis.chrome).storage.local.get(null).then((r) => JSON.stringify(r))`);
     assert(!afterSignOutStorage.includes('recentUsed'), `${bname}: recentUsed still in storage after sign-out`);
 
-    // Second account -> Recent is empty, Logins tab is default
+    // Second account -> empty Recent, Logins default
     await signIn(popup, mock.url, DATA.acct2Email, DATA.acct2Pass);
-    await waitFor(() => popup.evalJs(`document.getElementById('tab-logins')?.getAttribute('aria-selected') === 'true'`), 'Logins tab default for second account');
-    const acct2Recent = await popup.evalJs(`
-      (globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'getState' }).then((r) => r.state.recentIds || [])
-    `);
-    assert(acct2Recent.length === 0, `${bname}: second account must have empty Recent, got ${JSON.stringify(acct2Recent)}`);
-    console.log(`  [ok] ${bname}: Recent order, limit 20, encrypted storage, gone on sign-out & second account`);
+    await waitFor(() => popup.evalJs(`document.getElementById('tab-logins')?.getAttribute('aria-selected') === 'true'`), 'Logins default for 2nd account');
+    const acct2Recent = await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'getState' }).then((r) => r.state.recentIds || [])`);
+    assert(acct2Recent.length === 0, `${bname}: 2nd account must have empty Recent`);
+    console.log(`  [ok] ${bname}: Recent ignores unknown ids, order, limit 20, encrypted storage, sign-out & 2nd account`);
 
     await popup.close();
-    if (failures.length > 0) {
-      console.error(`FAIL (${bname}): ${failures.join(' | ')}`);
-      throw new Error(failures.join(' | '));
-    }
-    console.log(`PASS: ${bname} independent copy & Recent suite`);
+    console.log(`PASS: ${bname} copy and recent checks`);
   } finally {
     await browser.close().catch(() => {});
     await mock.close().catch(() => {});

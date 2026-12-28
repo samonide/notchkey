@@ -1,0 +1,57 @@
+name: fill proof (throwaway)
+
+on:
+  push:
+    branches: [spike/fill-proof]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox, firefox-140]
+        group: [focus, access, forms]
+        include:
+          - browser: chrome-cache-off
+            group: access
+    defaults:
+      run:
+        working-directory: spike/fill-proof
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Virtual screen, window manager, real mouse and keyboard
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick >/dev/null
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          npm install --no-audit --no-fund --silent
+      - name: Older Firefox, before documentIds existed
+        if: matrix.browser == 'firefox-140'
+        run: |
+          curl -sSfL https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Run
+        run: |
+          case "${{ matrix.browser }}" in
+            chrome) set -- --browser chrome ;;
+            chrome-cache-off) set -- --browser chrome --bfcache off ;;
+            *) set -- --browser firefox ;;
+          esac
+          ./run.sh "$@" --label ${{ matrix.browser }} --group ${{ matrix.group }} --out out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fill-proof-${{ matrix.browser }}-${{ matrix.group }}
+          path: spike/fill-proof/out/
+          retention-days: 30

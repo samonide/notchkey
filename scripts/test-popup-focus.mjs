@@ -3,6 +3,7 @@
 // No debugger is attached to the popup. Needs Xvfb, openbox, xdotool and ImageMagick: use test-popup-focus.sh.
 // --browser chrome|firefox --screen home|locked --start warm|fresh --type shown|stream --opens 20 --out dir
 //   warm: one browser, opened again and again. fresh: a new browser and profile for every opening.
+//   --chosen: something else takes the cursor just as the popup opens; it must keep it.
 //   shown: types a word once the popup is on screen. stream: types without a pause from the click on.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -19,6 +20,7 @@ const LABEL = opt('label', BROWSER);
 const SCREEN = opt('screen', 'home');
 const START = opt('start', 'warm');
 const TYPE = opt('type', 'shown');
+const CHOSEN = process.argv.includes('--chosen');
 const OPENS = Number(opt('opens', '20'));
 const OUT = path.resolve(opt('out', 'out/popup-focus'));
 const FIELD = SCREEN === 'home' ? 'q' : 'mp';
@@ -52,6 +54,7 @@ const PROBE = `(() => { // Only watches
   const say = (type, x) => out.push({ from, type, at: Date.now(), ...x });
   const active = () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; };
   say('start');
+  if (${CHOSEN}) addEventListener('focus', () => { document.querySelector('#app button:not([hidden]):not(:disabled)')?.focus(); say('chose', { active: active() }); }, { once: true });
   (async function send() {
     const batch = out.splice(0);
     if (batch.length) await fetch(${JSON.stringify(NOTES)}, { method: 'POST', body: JSON.stringify(batch) }).catch(() => out.unshift(...batch));
@@ -232,6 +235,10 @@ async function openAndType(mode) {
     const inputs = popup.filter((e) => e.type === 'input' && e.id === FIELD);
     const value = inputs.at(-1)?.value ?? '';
     const missed = popup.filter((e) => e.type === 'key' && e.active !== FIELD);
+    if (CHOSEN) {
+      const chose = popup.find((e) => e.type === 'chose')?.active, last = popup.findLast((e) => e.type === 'state')?.active;
+      return { mode, clicks, ok: Boolean(chose) && chose !== 'BODY' && chose !== FIELD && last === chose && value === '', chose, last, value, height, shown };
+    }
     return {
       mode, clicks,
       // Stream: whatever was typed before the popup existed went to the page; from the first key on, none may be lost
@@ -272,8 +279,8 @@ try {
 const spread = (list) => { const s = list.filter((n) => n !== null).sort((a, b) => a - b); return s.length ? { min: s[0], median: s[Math.floor(s.length / 2)], max: s.at(-1) } : null; };
 const summary = {
   landed: `${opens.filter((o) => o.ok).length}/${opens.length}`,
-  ...Object.fromEntries(['popupStart', 'fieldDrawn', 'shown', 'cursorReady', 'firstLetter', 'height'].map((k) => [k, spread(opens.map((o) => o[k]))])),
-  cursorAfterShown: spread(opens.map((o) => (o.cursorReady === null ? null : o.cursorReady - o.shown))),
+  ...Object.fromEntries(['popupStart', 'fieldDrawn', 'shown', 'cursorReady', 'firstLetter', 'height'].map((k) => [k, spread(opens.map((o) => o[k] ?? null))])),
+  cursorAfterShown: spread(opens.map((o) => (o.cursorReady == null ? null : o.cursorReady - o.shown))),
 };
 const version = execFileSync(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
 fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, version, summary, dropped, failure, opens }, null, 2));

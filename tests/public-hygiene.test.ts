@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { scanBuffer, scanText } from '../scripts/check-public-hygiene.mjs';
+import { scanBuffer, scanLockfileHosts, scanText } from '../scripts/check-public-hygiene.mjs';
 
 describe('public hygiene scanner', () => {
   it('flags local home paths, review labels, private docs, co-author trailers, and real-domain emails without echoing them', () => {
@@ -77,5 +77,39 @@ describe('public hygiene scanner', () => {
     assert.deepEqual(findings, [
       { file: 'utf16-or-corrupt.txt', line: 1, rule: 'nul-byte-in-text-file' },
     ]);
+  });
+
+  it('allows only https://registry.npmjs.org resolved URLs in package-lock.json', () => {
+    const ok = JSON.stringify(
+      {
+        packages: {
+          'node_modules/a': {
+            resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz',
+          },
+        },
+      },
+      null,
+      2,
+    );
+    assert.deepEqual(scanLockfileHosts(ok), []);
+
+    const bad = JSON.stringify(
+      {
+        packages: {
+          'node_modules/a': {
+            resolved: 'https://registry.example.invalid/a/-/a-1.0.0.tgz',
+          },
+          'node_modules/b': {
+            resolved: 'not-a-url',
+          },
+        },
+      },
+      null,
+      2,
+    );
+    assert.deepEqual(
+      scanLockfileHosts(bad).map((f) => f.rule),
+      ['lockfile-registry-host', 'lockfile-registry-host'],
+    );
   });
 });

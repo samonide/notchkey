@@ -98,7 +98,7 @@ async function makeFixture(c) {
           {
             uri: await enc(uri, itemKey),
             uriChecksum: await enc(c.bytesToBase64(digest), itemKey),
-            match: 0,
+            match: 1,
           },
         ],
       },
@@ -305,8 +305,8 @@ async function runChrome(serverUrl) {
   } finally {
     try { cdp.close(); } catch {}
     try { proc.kill('SIGTERM'); } catch {}
-    fs.rmSync(profileDir, { recursive: true, force: true });
-    fs.rmSync(extDir, { recursive: true, force: true });
+    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -365,8 +365,8 @@ async function runFirefox(serverUrl) {
   } finally {
     try { bidi.close(); } catch {}
     try { proc.kill('SIGTERM'); } catch {}
-    fs.rmSync(profileDir, { recursive: true, force: true });
-    fs.rmSync(extDir, { recursive: true, force: true });
+    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
   }
 }
 

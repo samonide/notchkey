@@ -361,7 +361,8 @@ async function main() {
       await until('document.body.textContent.includes("That master password didn’t match.") || document.body.textContent.includes("That master password didn\'t match.")', 'wrong password feedback');
       assert(!(await js(`document.body.textContent.includes(${JSON.stringify(items.sharedReprompt1.password)})`)), 'secret revealed on wrong password');
 
-      // Right password
+      // Wait for rate-limit backoff after wrong master password, then submit right password
+      await new Promise((r) => setTimeout(r, 2500));
       await js(`(() => { const el = document.getElementById("rmp"); el.value = ${JSON.stringify(member.password)}; document.getElementById("rf").requestSubmit(); })()`);
       await until(`document.getElementById("detail-pw-val")?.textContent.includes(${JSON.stringify(items.sharedReprompt1.password)})`, 'reprompt1 unlocked with right password');
 

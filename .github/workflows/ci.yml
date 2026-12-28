@@ -221,6 +221,9 @@ jobs:
           path: dist/
       - name: Run ${{ matrix.browser }} Step 2e2 password generator tests and screenshots
         run: node scripts/test-popup-2e2.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2e2-${{ matrix.browser }}
+      - name: Run ${{ matrix.browser }} dropped first focus tests
+        if: always()
+        run: node scripts/test-popup-first-focus.mjs --browser ${{ matrix.browser }}
       - name: Upload Step 2e2 ${{ matrix.browser }} screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -260,15 +263,20 @@ jobs:
       - name: Virtual screen, window manager, real mouse and keyboard
         run: |
           # The package server sometimes hangs, so give up early and ask again
+          installed=
           for try in 1 2 3; do
-            sudo timeout 60 sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick x11-xserver-utils >/dev/null' && break
+            sudo timeout 60 sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick x11-xserver-utils >/dev/null' && installed=1 && break
           done
+          [ "$installed" ] || { echo "::error::Could not install the virtual screen tools (xvfb, openbox, xdotool, imagemagick) in 3 tries"; exit 1; }
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
       - name: Older Firefox (140 ESR)
         if: matrix.browser == 'firefox-140'
         run: |
-          curl -sSfL --max-time 90 https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
+          # From https://archive.mozilla.org/pub/firefox/releases/140.0esr/SHA256SUMS
+          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
           # Or it updates itself to a newer version between two starts
           mkdir -p "$RUNNER_TEMP/firefox/distribution"
           echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"

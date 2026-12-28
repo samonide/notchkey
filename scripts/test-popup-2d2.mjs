@@ -610,13 +610,15 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
       },
       async realKey(key, focusSelector) {
         await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
-        if (focusSelector) {
-          await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
-        }
         await chromeEval(`(async () => {
           const tab = gBrowser.tabs.find((t) => t.linkedBrowser.currentURI.spec.endsWith('/popup.html'));
           if (tab) { gBrowser.selectedTab = tab; window.focus(); tab.linkedBrowser.focus(); }
           await new Promise((r) => setTimeout(r, 60));
+        })()`);
+        if (focusSelector) {
+          await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
+        }
+        await chromeEval(`(() => {
           const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);
           if (!tip.beginInputTransactionForTests(window)) throw new Error('no input transaction');
           const map = { Enter: 13, Escape: 27, Tab: 9 };
@@ -832,6 +834,8 @@ async function runBrowserSuite(bname, server) {
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back to home`);
     await popup.evalJs('document.getElementById("tab-logins").click()');
+    // Scroll virtualized list to bottom so "Shared item" (alphabetically under S) is in the rendered slice.
+    await popup.evalJs('(() => { const l = document.getElementById("list"); if (l) { l.scrollTop = l.scrollHeight; l.dispatchEvent(new Event("scroll")); } })()');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Shared item")'), `${bname}: shared item in list`);
     await popup.evalJs('document.querySelector(\'[data-x="org-unreadable"]\').click()');
     await waitFor(
@@ -847,6 +851,8 @@ async function runBrowserSuite(bname, server) {
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from shared item`);
 
     // 6. Copy from a non-site login (extra-1) so Recent tab becomes non-empty & default on fresh popup!
+    await popup.evalJs('(() => { const q = document.getElementById("q"); q.value = "Service 01"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="extra-1"]\'))'), `${bname}: extra-1 search result`);
     await popup.evalJs('document.querySelector(\'[data-x="extra-1"]\').click()');
     await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-act="copyDetail"][data-kind="password"]\'))'), `${bname}: extra-1 detail`);
     await popup.realClick('[data-act="copyDetail"][data-kind="password"]');

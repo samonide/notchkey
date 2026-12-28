@@ -61,7 +61,12 @@ async function main() {
   });
   if (!preRes.ok) throw new Error(`prelogin failed: ${preRes.status}`);
   const pre = (await preRes.json()) as Record<string, unknown>;
-  const kdf = validateKdfParams(pre);
+  const kdf = validateKdfParams({
+    kdf: pre.kdf ?? pre.Kdf,
+    iterations: pre.kdfIterations ?? pre.KdfIterations,
+    memory: pre.kdfMemory ?? pre.KdfMemory,
+    parallelism: pre.kdfParallelism ?? pre.KdfParallelism,
+  });
   const masterKey = await deriveMasterKey(PASSWORD, EMAIL, kdf);
   const loginHash = await hashMasterPassword(masterKey, PASSWORD);
 

@@ -913,6 +913,10 @@ function getVisibleItemCount(): number {
   return count;
 }
 
+function isVaultEmpty(st: PopupStateSnapshot): boolean {
+  return getVisibleItemCount() === 0 && getClosedOrganisations(st.organizations).length === 0;
+}
+
 function getVisibleSiteMatches(): Array<{ match: CoreMatchResultItem; item: VaultItemSummary }> {
   const out: Array<{ match: CoreMatchResultItem; item: VaultItemSummary }> = [];
   for (const m of ui.siteMatches) {
@@ -1046,7 +1050,7 @@ function updateHomePlate(): void {
   const edgeSlot = document.getElementById('edge-slot');
   if (!plate || !siteSlot || !edgeSlot || !ui.state) return;
 
-  if (getVisibleItemCount() === 0 && getClosedOrganisations(ui.state.organizations).length === 0) {
+  if (isVaultEmpty(ui.state)) {
     if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue own';
     plate.removeAttribute('style');
@@ -1291,7 +1295,7 @@ function updateHomeTabs(): void {
   const st = ui.state;
   if (!tabsSlot || !st) return;
 
-  if (isSearching() || st.items.length === 0) {
+  if (isSearching() || isVaultEmpty(st)) {
     tabsSlot.hidden = true;
     tabsSlot.innerHTML = '';
     return;
@@ -1424,16 +1428,17 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
   if (!listWrap || !listEl || !st) return;
 
   const searching = isSearching();
+  const emptyVault = isVaultEmpty(st);
   const hasPlateEdge =
-    st.items.length === 0 ||
+    emptyVault ||
     (!searching && Boolean(document.querySelector('#edge-slot .cutsvg')));
 
   // Tabs already clear the plate cut edge when visible; otherwise list-wrap clears it.
-  const tabsVisible = !searching && st.items.length > 0;
+  const tabsVisible = !searching && !emptyVault;
   listWrap.classList.toggle('under', !tabsVisible && hasPlateEdge);
   listEl.style.paddingTop = searching ? '8px' : '';
 
-  if (st.items.length === 0) {
+  if (emptyVault) {
     ui.drawnSiteCount = 0;
     ui.virtualEntries = [];
     ui.virtualTotalHeight = 0;
@@ -1551,7 +1556,9 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
 
   renderVirtualSlice(true);
   if (searching) {
-    updateSrStatus(formatSearchResultCount(ui.searchTotal || items.length, ui.query));
+    const srCount =
+      ui.searchMatches.length >= ui.searchTotal ? items.length : ui.searchTotal || items.length;
+    updateSrStatus(formatSearchResultCount(srCount, ui.query));
   } else {
     updateSrStatus('');
   }
@@ -3891,7 +3898,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'sync') {
-    const fromNotice = Boolean(btn.closest('#notes-slot'));
+    const fromNotice = Boolean(btn.closest('#notes-slot, #detail-scroll .note'));
     ui.saveError = '';
     clearStatusBanner(); // "Up to date" may still show from the sync before
     if (ui.state) {

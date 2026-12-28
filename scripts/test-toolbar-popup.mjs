@@ -150,6 +150,7 @@ for (const s of [16, 32, 48, 128]) fs.writeFileSync(path.join(EXT, `icons/icon-$
 fs.writeFileSync(path.join(EXT, 'probe.js'), PROBE);
 const html = path.join(EXT, 'popup.html');
 fs.writeFileSync(html, fs.readFileSync(html, 'utf8').replace('<script type="module"', '<script src="probe.js"></script>\n  <script type="module"'));
+if (process.argv.includes('--plain')) fs.writeFileSync(html, '<!doctype html><body style="margin:0"><main id=app><div id=srv style="width:400px;height:560px;background:linear-gradient(white,blue)">plain</div><div style="width:400px;height:40px;background:red">bottom</div></main><script src="probe.js"></script>');
 if (BROWSER === 'firefox') {
   const f = path.join(EXT, 'manifest.json');
   const m = JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -360,6 +361,7 @@ async function measure(screen, sel) {
   await waitFor(async () => { const before = height; await sleep(150); return (height = popupHeight()) === before; }, `${screen}: size stands still`);
   const page = await ask('page');
   const shotFirst = !sizes.some((m) => m.screen === screen);
+  if (!sizes.length) { try { console.log(execFileSync('xwininfo', ['-root', '-tree']).toString()); } catch (e) { console.log(e.message); } }
   const scan = await ask('scan');
   if (shotFirst) for (const theme of ['light', 'dark']) {
     await ask('theme', theme);

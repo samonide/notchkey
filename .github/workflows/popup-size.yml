@@ -43,8 +43,8 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chrome, firefox, firefox-140]
-        case: [normal, zoom, small]
-        css: [main, fix]
+        case: [zoom, small, scale]
+        css: [fix, plain]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,7 +62,7 @@ jobs:
         run: |
           # The package server sometimes hangs, so give up early and ask again
           for try in 1 2 3; do
-            sudo timeout 60 sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick x11-xserver-utils >/dev/null' && break
+            sudo timeout 60 sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick x11-xserver-utils x11-utils >/dev/null' && break
           done
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
@@ -76,7 +76,7 @@ jobs:
           grep -c '^ #app{height:100vh}' dist/*/css/popup.css
       - run: |
           b=${{ matrix.browser }}
-          scripts/test-toolbar-popup.sh --type size --case ${{ matrix.case }} --browser "${b%-140}" --label "$b" --out out/size
+          scripts/test-toolbar-popup.sh --type size --case ${{ matrix.case }} --browser "${b%-140}" --label "$b" ${{ matrix.css == 'plain' && '--plain' || '' }} --out out/size
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

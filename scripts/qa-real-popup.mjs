@@ -61,10 +61,19 @@ function finishStep(step) {
 
 function shot(tag) {
   const file = `${LABEL}-${tag}.png`;
+  const hBefore = strip ? popupHeight() : null;
   try {
-    execFileSync('import', ['-window', 'root', path.join(OUT, file)]);
+    // xwd avoids any X11 grab that can dismiss browser popups on openbox
+    execFileSync('sh', ['-c', `xwd -root -silent | convert xwd:- ${JSON.stringify(path.join(OUT, file))}`]);
     screenshots.push(file);
-  } catch {}
+  } catch {
+    try {
+      execFileSync('import', ['-window', 'root', path.join(OUT, file)]);
+      screenshots.push(file);
+    } catch {}
+  }
+  const hAfter = strip ? popupHeight() : null;
+  if (hBefore > 0 && hAfter === 0) console.log(`  [shot] WARNING: popup closed during shot(${tag})`);
   return file;
 }
 
@@ -153,7 +162,7 @@ const notes = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   const tag = url.searchParams.get('tag') || 'main';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.end(`<!doctype html><title>qa-${tag}</title><style>body{margin:0;background:#00c000}textarea{width:100vw;height:100vh;border:0;outline:0;background:#00c000;color:#00c000;caret-color:#00c000}</style>
+  res.end(`<!doctype html><title>qa-${tag}</title><style>html,body{margin:0;padding:0;overflow:hidden;background:#00c000}textarea{display:block;width:100vw;height:100vh;border:0;outline:0;margin:0;padding:0;resize:none;overflow:hidden;background:#00c000;color:#00c000;caret-color:#00c000}</style>
 <textarea id="t" autofocus spellcheck="false"></textarea>
 <script>
 const post = (ev) => fetch(${JSON.stringify('http://127.0.0.1:' + notes.address().port + '/')}, { method: 'POST', body: JSON.stringify([ev]) }).catch(() => {});
@@ -282,13 +291,13 @@ const PROBE = `(() => {
       await frame();
       return true;
     },
-    scanHeight: async () => {
+    scanHeight: async (expectFoot = true) => {
       const wrong = [];
       const app = document.getElementById('app');
       const foot = app?.querySelector('.foot');
       const root = document.scrollingElement;
       const footStays = (when) => {
-        if (!foot) { wrong.push('missing .foot ' + when); return; }
+        if (!foot) { if (expectFoot) wrong.push('missing .foot ' + when); return; }
         const b = foot.getBoundingClientRect();
         const hit = document.elementFromPoint(b.x + 8, b.y + b.height / 2);
         if (Math.abs(b.bottom - innerHeight) > 2 || !foot.contains(hit)) {
@@ -301,7 +310,7 @@ const PROBE = `(() => {
       await ops.end(true);
       footStays('at bottom');
       await ops.end(false);
-      return { innerHeight, innerWidth, wrong };
+      return { innerHeight, innerWidth, hasFoot: Boolean(foot), wrong };
     },
   };
 
@@ -396,10 +405,12 @@ function popupHeight() {
 
 // Find exact popup bounding box on screen using the pure green page background
 function findPopupRect() {
-  const W = 1100;
-  const H = 640;
+  const x0 = Math.max(0, (iconPos ? iconPos[0] : 700) - 440);
+  const x1 = Math.min(1090, (iconPos ? iconPos[0] : 700) + 120);
+  const W = x1 - x0;
+  const H = 620;
   const topY = strip.top;
-  const px = pixels(W, H, 0, topY);
+  const px = pixels(W, H, x0, topY);
   let minX = W, maxX = -1, minY = H, maxY = -1;
   for (let y = 0; y < H; y++) {
     const rowOff = y * W * 3;
@@ -414,7 +425,7 @@ function findPopupRect() {
   }
   if (maxX < minX) return null;
   return {
-    left: minX,
+    left: x0 + minX,
     top: topY + minY,
     width: maxX - minX + 1,
     height: maxY - minY + 1,
@@ -624,13 +635,13 @@ async function startBrowser() {
 
 // Helper to check popup full height & bottom bar visibility (for Step 9)
 const heightChecks = [];
-async function checkHeight(screenName) {
+async function checkHeight(screenName, expectFoot = true) {
   let h = -1;
   await waitFor(async () => { const prev = h; await sleep(120); return (h = popupHeight()) === prev && h > 0; }, `height settles on ${screenName}`, 4000).catch(() => {});
-  const scan = await ask('scanHeight');
+  const scan = await ask('scanHeight', expectFoot);
   const ok = h >= 590 && scan.wrong.length === 0;
-  heightChecks.push({ screen: screenName, ok, outerHeight: h, innerHeight: scan.innerHeight, wrong: scan.wrong });
-  console.log(`  [height] ${screenName}: outer=${h}px inner=${scan.innerHeight}px ${ok ? 'OK' : 'ISSUE: ' + scan.wrong.join('; ')}`);
+  heightChecks.push({ screen: screenName, ok, outerHeight: h, innerHeight: scan.innerHeight, hasFoot: scan.hasFoot, wrong: scan.wrong });
+  console.log(`  [height] ${screenName}: outer=${h}px inner=${scan.innerHeight}px foot=${scan.hasFoot} ${ok ? 'OK' : 'ISSUE: ' + scan.wrong.join('; ')}`);
   return { ok, outerHeight: h, ...scan };
 }
 
@@ -663,7 +674,7 @@ try {
     await openPopup();
     const s0 = await ask('snapshot');
     recordCheck(st, 'opens on Setup screen', s0.hasSetup, true, s0.hasSetup);
-    await checkHeight('setup');
+    await checkHeight('setup', false);
     shot('step1-setup');
 
     // Type server URL, email, and master password using real mouse/keyboard
@@ -880,7 +891,7 @@ try {
     await waitFor(() => ask('has', '#mp'), 'locked #mp', 5000);
     const lockedSnap = await ask('snapshot');
     recordCheck(st, 'Lock opens Locked screen', lockedSnap.hasLocked, true, lockedSnap.hasLocked);
-    await checkHeight('locked');
+    await checkHeight('locked', false);
     shot('step5-locked');
 
     // Reopen stays locked

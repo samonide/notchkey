@@ -72,7 +72,7 @@ jobs:
       - name: Virtual screen, window manager, real mouse and keyboard
         run: |
           for try in 1 2 3; do
-            sudo timeout 60 sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick x11-xserver-utils >/dev/null' && break
+            sudo timeout 60 sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick x11-xserver-utils x11-apps >/dev/null' && break
           done
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"

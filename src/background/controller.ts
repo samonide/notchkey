@@ -589,11 +589,11 @@ export function createBackgroundController(
         acct === undefined
           ? { status: 'absent' }
           : { status: 'present', deviceId: typeof acct?.deviceId === 'string' && acct.deviceId ? acct.deviceId : null };
-      const res = await eraseAccount(epoch, prefs, storageAccount);
-      if (res === 'ok') {
-        return { account: null, syncCache: null, syncStamp: null, prefs, lockReason: null, epoch, signingOut: false };
+      const erased = await eraseAccount(epoch, prefs, storageAccount);
+      if (erased.status === 'ok') {
+        return { account: null, syncCache: null, syncStamp: null, prefs, lockReason: null, epoch: erased.epoch, signingOut: false };
       }
-      await markUnfinishedSignOut(epoch, res);
+      await markUnfinishedSignOut(erased.epoch, erased.status);
       const after = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE, LOCAL_SYNC_STAMP]).catch(() => ({} as Record<string, unknown>));
       return {
         account: (after[LOCAL_ACCOUNT] as StoredAccount | undefined) ?? null,
@@ -601,9 +601,9 @@ export function createBackgroundController(
         syncStamp: typeof after[LOCAL_SYNC_STAMP] === 'string' ? after[LOCAL_SYNC_STAMP] : null,
         prefs,
         lockReason: null,
-        epoch,
+        epoch: erased.epoch,
         signingOut: true,
-        signOutReason: res,
+        signOutReason: erased.status,
       };
     }
 
@@ -714,7 +714,7 @@ export function createBackgroundController(
     epoch: number,
     prefs: StoredPrefs,
     storageAccount: StorageAccountHint = { status: 'absent' },
-  ): Promise<'ok' | 'storage' | 'backup' | 'opfs'> {
+  ): Promise<{ status: 'ok' | 'storage' | 'backup' | 'opfs'; epoch: number }> {
     const isGone = async () => {
       const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
       return Object.keys(left).length === 0;
@@ -737,7 +737,7 @@ export function createBackgroundController(
     await clearSessionRaw();
     if (!storageGone) {
       if (healer.enabled) await healer.markDamaged();
-      return 'storage';
+      return { status: 'storage', epoch: effectiveEpoch };
     }
     const nextGen = healer.enabled ? ++storageGen : 0;
     const stillMarked = backupStatus !== 'ok';
@@ -754,14 +754,14 @@ export function createBackgroundController(
         await ext.storage.session
           .set({ [SESSION_UNSAVED]: { epoch: effectiveEpoch, signingOut: true, signOutReason } })
           .catch(() => {});
-        return signOutReason;
+        return { status: signOutReason, epoch: effectiveEpoch };
       }
       await forgetUnsaved().catch(() => {});
       if (healer.enabled) {
         await healer.markClean(nextGen);
         await healer.clearSigningOutMark();
       }
-      return 'ok';
+      return { status: 'ok', epoch: effectiveEpoch };
     } catch {
       if (healer.enabled) await healer.markDamaged();
       const rec: Unsaved = stillMarked
@@ -769,7 +769,7 @@ export function createBackgroundController(
         : { epoch: effectiveEpoch };
       unsaved = rec;
       await ext.storage.session.set({ [SESSION_UNSAVED]: rec }).catch(() => {});
-      return stillMarked ? signOutReason : 'ok';
+      return { status: stillMarked ? signOutReason : 'ok', epoch: effectiveEpoch };
     }
   }
 
@@ -838,13 +838,13 @@ export function createBackgroundController(
     lastSyncOffline = false;
     keyRotationWarning = false;
     const prevReloaded = await readReloadAttempted();
-    const res = await eraseAccount(epoch, prefs, storageAccount);
-    if (res !== 'ok') await markUnfinishedSignOut(Math.max(epoch, highestEpoch), res);
+    const erased = await eraseAccount(epoch, prefs, storageAccount);
+    if (erased.status !== 'ok') await markUnfinishedSignOut(erased.epoch, erased.status);
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
     }
     notifyStateChanged();
-    return res !== 'ok' ? { ok: false, error: signOutNoteFor(res, res === 'storage') } : { ok: true };
+    return erased.status !== 'ok' ? { ok: false, error: signOutNoteFor(erased.status, erased.status === 'storage') } : { ok: true };
   }
 
   async function signOutReply(): Promise<BgResponse> {

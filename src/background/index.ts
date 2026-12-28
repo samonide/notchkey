@@ -13,6 +13,8 @@ const ITEM_REQUEST_TYPES = new Set([
   'getItemDetail',
   'revealItemSecret',
   'getItemTotp',
+  'copyItemValue',
+  'recordRecent',
   'verifyReprompt',
   'clearReprompt',
 ]);

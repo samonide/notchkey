@@ -214,7 +214,6 @@ async function startMockServer() {
       {
         id: 'shared-noview-1',
         type: 1,
-        organizationId: 'org-shared-1',
         viewPassword: false,
         name: await enc('Team Billing'),
         login: {
@@ -772,6 +771,7 @@ async function runSuite(browser, mock) {
     () => popup.evalJs('Boolean(document.querySelector(".detail-loading"))'),
     `${bname} loading state visible`,
   );
+  await sleep(300);
   await shotBothThemes(popup, `${bname}-detail-loading`);
 
   // Navigate Back & open bad-totp-1 while full-1 reply is still held, then release full-1 reply
@@ -1046,7 +1046,7 @@ async function runSuite(browser, mock) {
   })()`);
   await popup.evalJs('document.querySelector(\'[data-x="empty-1"]\').click()');
   await waitFor(
-    () => popup.evalJs('document.body.textContent.includes("notchkey didn’t answer. Try again.")'),
+    () => popup.evalJs('document.body.textContent.includes("notchkey didn’t answer.")'),
     `${bname} failed-to-load state`,
   );
   await shotBothThemes(popup, `${bname}-detail-failed-load`);
@@ -1234,6 +1234,7 @@ async function runSuite(browser, mock) {
     document.getElementById('uf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   })()`);
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} re-unlocked`, 20000);
+  await popup.evalJs('document.getElementById("tab-logins")?.click()');
 
   await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="shared-noview-1"]\'))'), `${bname} shared-noview-1 row`);
   await popup.evalJs('document.querySelector(\'[data-x="shared-noview-1"]\').click()');

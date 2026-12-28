@@ -35,6 +35,8 @@ export interface PopupStateSnapshot {
   keyRotationWarning?: boolean;
   theme: ThemeMode | null;
   items: VaultItemSummary[];
+  /** Newest-first IDs of recently used logins on this device (max 20); empty when locked. */
+  recentIds?: string[];
 }
 
 export interface CoreMatchResultItem {
@@ -89,7 +91,7 @@ export type BgRequest =
   /** The user left the screen while a sign-in was still running. */
   | { type: 'cancelSignIn'; mode: 'connect' | 'unlock'; signInId: string }
   | { type: 'lock' }
-  | { type: 'sync' }
+  | { type: 'sync'; syncOriginId?: string }
   | { type: 'setStayDuration'; stayDuration: StayDuration }
   | { type: 'setTheme'; theme: ThemeMode }
   | { type: 'signOut' }
@@ -98,6 +100,7 @@ export type BgRequest =
 export type BgItemErrorReason =
   | 'locked'
   | 'not_found'
+  | 'value_missing'
   | 'not_login'
   | 'unreadable'
   | 'shared_unsupported'
@@ -110,6 +113,14 @@ export type BgItemErrorReason =
   | 'totp_unsupported'
   | 'failed';
 
+export type CopyTarget =
+  | { kind: 'username' }
+  | { kind: 'password' }
+  | { kind: 'totp' }
+  | { kind: 'field'; index: number }
+  | { kind: 'uri'; index: number }
+  | { kind: 'notes' };
+
 export type BgItemRequest =
   | { type: 'getItemDetail'; itemId: string }
   | {
@@ -118,6 +129,8 @@ export type BgItemRequest =
       target: { kind: 'password' } | { kind: 'field'; index: number };
     }
   | { type: 'getItemTotp'; itemId: string }
+  | { type: 'copyItemValue'; itemId: string; target: CopyTarget }
+  | { type: 'recordRecent'; itemId: string }
   | { type: 'verifyReprompt'; itemId: string; masterPassword: string }
   | { type: 'clearReprompt'; itemId?: string };
 
@@ -133,18 +146,25 @@ export type BgTotpResponse =
   | { ok: true; code: string; digits: number; period: number; validUntil: number }
   | { ok: false; reason: BgItemErrorReason; error: string; detail?: string };
 
+export type BgCopyValueResponse =
+  | { ok: true; value: string; digits?: number; period?: number; validUntil?: number }
+  | { ok: false; reason: BgItemErrorReason; error: string; detail?: string };
+
 export type BgVerifyRepromptResponse =
   | { ok: true; expiresAt: number }
   | { ok: false; reason: BgItemErrorReason; error: string; retryAfterMs?: number };
 
 export type BgClearRepromptResponse = { ok: true };
+export type BgRecordRecentResponse = { ok: true };
 
 export type BgItemResponse =
   | BgItemDetailResponse
   | BgRevealSecretResponse
   | BgTotpResponse
+  | BgCopyValueResponse
   | BgVerifyRepromptResponse
-  | BgClearRepromptResponse;
+  | BgClearRepromptResponse
+  | BgRecordRecentResponse;
 
 export type BgGeneratorRequest = {
   type: 'generatePassword';

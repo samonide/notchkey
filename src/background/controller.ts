@@ -30,6 +30,7 @@ import {
 import { computeTotp } from '../crypto/totp.js';
 import {
   checkCipherProtection,
+  decryptLoginCopyValue,
   decryptLoginDetailMeta,
   decryptLoginSecret,
   decryptLoginTotpKey,
@@ -44,6 +45,7 @@ import {
   LOCAL_EPOCH,
   LOCAL_LOCK_REASON,
   LOCAL_PREFS,
+  LOCAL_RECENT,
   LOCAL_RELOAD_ATTEMPT,
   LOCAL_SIGNING_OUT,
   LOCAL_STORAGE_GEN,
@@ -55,10 +57,17 @@ import {
   createExtensionAssetLoader,
   type CoreAssetLoader,
 } from './core-index.js';
+import {
+  decryptRecentList,
+  encryptRecentList,
+  pruneRecentEntries,
+  recordRecentEntry,
+} from './recent.js';
 import { createStorageHealer } from './storage-heal.js';
 import type { StorageAccountHint } from '../platform/opfs.js';
 import type { WebExtApi } from '../platform/ext.js';
 import type {
+  BgCopyValueResponse,
   BgCoreRequest,
   BgCoreResponse,
   BgItemDetailResponse,
@@ -69,6 +78,7 @@ import type {
   BgRevealSecretResponse,
   BgTotpResponse,
   BgVerifyRepromptResponse,
+  CopyTarget,
   PopupStateSnapshot,
   ServerNote,
 } from '../types/messages.js';
@@ -161,8 +171,13 @@ export function createBackgroundController(
   let storageGen = 0;
   let syncStampSeq = 0;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
-  const notifyStateChanged = () => {
-    void ext.runtime.sendMessage?.({ type: 'stateChanged' }).catch?.(() => {});
+  const notifyStateChanged = (source?: 'sync', originId?: string) => {
+    const payload: { type: 'stateChanged'; source?: 'sync'; originId?: string } = {
+      type: 'stateChanged',
+    };
+    if (source) payload.source = source;
+    if (originId) payload.originId = originId;
+    void ext.runtime.sendMessage?.(payload).catch?.(() => {});
   };
   // Browsers stop an idle background part, and waiting for the network counts as idle.
   // Any extension call restarts that clock. Only new requests and arriving data do this, so a
@@ -996,8 +1011,21 @@ export function createBackgroundController(
     }
 
     let items: VaultItemSummary[] = [];
+    let recentIds: string[] = [];
     if (resolved.state === 'unlocked' && session.userKey && syncCache?.ciphers) {
       items = await decryptVaultItems(syncCache.ciphers as RawCipher[], session.userKey);
+      if (account) {
+        try {
+          const rawRecent = (await ext.storage.local.get(LOCAL_RECENT))[LOCAL_RECENT];
+          const decoded = await decryptRecentList(rawRecent, session.userKey, bindingFor(account));
+          const validLoginIds = new Set(
+            items.filter((i) => i.type === 1 && !i.error && !i.shared).map((i) => i.id),
+          );
+          recentIds = pruneRecentEntries(decoded, validLoginIds).map((e) => e.id);
+        } catch {
+          recentIds = [];
+        }
+      }
     }
 
     // Kept in the session, so it outlives a stopped background part and goes away on lock.
@@ -1033,6 +1061,7 @@ export function createBackgroundController(
       keyRotationWarning,
       theme: prefs.theme,
       items,
+      recentIds,
     };
   }
 
@@ -1305,7 +1334,13 @@ export function createBackgroundController(
         keyRotationWarning = false;
         lastSyncOffline = false;
         await ext.storage.local
-          .remove([LOCAL_SYNC_CACHE, LOCAL_SYNC_STAMP, LOCAL_LOCK_REASON, LOCAL_SIGNING_OUT])
+          .remove([
+            LOCAL_SYNC_CACHE,
+            LOCAL_SYNC_STAMP,
+            LOCAL_LOCK_REASON,
+            LOCAL_SIGNING_OUT,
+            LOCAL_RECENT,
+          ])
           .catch(async () => {
             if (healer.enabled) await healer.markDamaged();
             throw new SaveError();
@@ -1811,7 +1846,7 @@ export function createBackgroundController(
     }
   }
 
-  async function handleSync(): Promise<BgResponse> {
+  async function handleSync(syncOriginId?: string): Promise<BgResponse> {
     const prep = await enqueueWrite(async () => {
       const session = await readSessionRaw();
       let loc;
@@ -1850,6 +1885,13 @@ export function createBackgroundController(
 
     const status = await performSync(prep.account, prep.userKey, prep.accessToken, prep.epoch);
     const state = await enqueueWrite(() => buildSnapshotInQueue());
+    // Plain stateChanged when no longer unlocked (e.g. session_ended) so all open popups lock;
+    // 'sync' source when still unlocked so a second tab filling a setup form is never disrupted.
+    if (state.screen === 'unlocked') {
+      notifyStateChanged('sync', syncOriginId);
+    } else {
+      notifyStateChanged();
+    }
     if (status === 'session_ended') {
       return {
         ok: false,
@@ -2028,7 +2070,7 @@ export function createBackgroundController(
       }
 
       case 'sync':
-        return handleSync();
+        return handleSync(req.syncOriginId);
 
       case 'setStayDuration':
         return enqueueWrite(async () => {
@@ -2225,7 +2267,7 @@ export function createBackgroundController(
       case 'locked':
         return { ok: false, reason: 'locked', error: 'Vault is locked.' };
       case 'not_found':
-        return { ok: false, reason: 'not_found', error: 'This item is no longer in your vault.' };
+        return { ok: false, reason: 'not_found', error: 'This login is no longer in your vault.' };
       case 'not_login':
         return { ok: false, reason: 'not_login', error: 'This item is not a login.' };
       case 'invalid_protection':
@@ -2233,6 +2275,70 @@ export function createBackgroundController(
       case 'failed':
         return { ok: false, reason: 'failed', error: 'Couldn’t read this item. Try again.' };
     }
+  }
+
+  async function recordRecentSafe(itemId: string): Promise<void> {
+    if (typeof itemId !== 'string' || itemId.length === 0 || itemId.length > 128) return;
+    try {
+      await enqueueWrite(async () => {
+        if (coreIndex.isClearBlocked()) return;
+        const startLockWipeGen = coreIndex.getLockWipeGen();
+        const session = await readSessionRaw();
+        const loc = await readLocalOrLockExpired(session);
+        const resolved = resolveSessionStatus({
+          hasAccount: Boolean(loc.account),
+          hasSessionKey: Boolean(session.userKey),
+          lockAt: session.lockAt,
+          stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+          storedLockReason: loc.lockReason,
+          now: nowFn(),
+        });
+        if (
+          resolved.state !== 'unlocked' ||
+          !session.userKey ||
+          !loc.account ||
+          coreIndex.getLockWipeGen() !== startLockWipeGen ||
+          coreIndex.isClearBlocked()
+        ) {
+          return;
+        }
+        const ciphers = Array.isArray(loc.syncCache?.ciphers)
+          ? (loc.syncCache.ciphers as RawCipher[])
+          : [];
+        const isCurrentLogin = ciphers.some(
+          (c) => c && typeof c === 'object' && c.id === itemId && !c.deletedDate && c.type === 1,
+        );
+        if (!isCurrentLogin) return;
+        const binding = bindingFor(loc.account);
+        let currentRaw: unknown;
+        try {
+          currentRaw = (await ext.storage.local.get(LOCAL_RECENT))[LOCAL_RECENT];
+        } catch {
+          currentRaw = undefined;
+        }
+        const current = await decryptRecentList(currentRaw, session.userKey, binding);
+        const next = recordRecentEntry(current, itemId, nowFn());
+        const encrypted = await encryptRecentList(next, session.userKey, binding);
+        // Best-effort device-local write: skip when storage is already damaged, and never mark
+        // storage damaged on a full disk so vault writes and healer state stay untouched.
+        if (healer.enabled && healer.isDamaged()) return;
+        await ext.storage.local.set({ [LOCAL_RECENT]: encrypted });
+      });
+    } catch {
+      // A failed save (for example, full disk) must never block or fail a copy or reveal.
+    }
+  }
+
+  function isValidCopyTarget(target: unknown): target is CopyTarget {
+    if (!target || typeof target !== 'object') return false;
+    const t = target as { kind?: unknown; index?: unknown };
+    if (t.kind === 'username' || t.kind === 'password' || t.kind === 'totp' || t.kind === 'notes') {
+      return true;
+    }
+    if (t.kind === 'field' || t.kind === 'uri') {
+      return typeof t.index === 'number' && Number.isInteger(t.index) && t.index >= 0;
+    }
+    return false;
   }
 
   async function handleItemMessage(req: BgItemRequest): Promise<BgItemResponse> {
@@ -2259,7 +2365,7 @@ export function createBackgroundController(
             return {
               ok: false,
               reason: 'shared_unsupported',
-              error: 'Shared items can’t be read here yet.',
+              error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
             };
           }
           return {
@@ -2320,7 +2426,7 @@ export function createBackgroundController(
             return {
               ok: false,
               reason: 'shared_unsupported',
-              error: 'Shared items can’t be read here yet.',
+              error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
             };
           }
           return {
@@ -2343,9 +2449,149 @@ export function createBackgroundController(
           };
         }
         if (value === null) {
-          return { ok: false, reason: 'not_found', error: 'This value isn’t available.' };
+          return { ok: false, reason: 'value_missing', error: 'This value isn’t available.' };
+        }
+        if (req.target.kind === 'password') {
+          void recordRecentSafe(req.itemId);
         }
         return { ok: true, value } satisfies BgRevealSecretResponse;
+      }
+
+      case 'recordRecent': {
+        if (typeof req.itemId === 'string' && req.itemId.length > 0 && req.itemId.length <= 128) {
+          await recordRecentSafe(req.itemId);
+        }
+        return { ok: true };
+      }
+
+      case 'copyItemValue': {
+        if (!isValidCopyTarget(req.target)) {
+          return { ok: false, reason: 'failed', error: 'Invalid copy request.' };
+        }
+        const lookup = await loadUnlockedItemInQueue(req.itemId);
+        if (lookup.status !== 'ok') return itemLookupError(lookup);
+        const { snap } = lookup;
+        const needsViewPassword = req.target.kind === 'password' || req.target.kind === 'field';
+        const needsReprompt =
+          req.target.kind === 'password' ||
+          req.target.kind === 'totp' ||
+          req.target.kind === 'field';
+
+        if (needsViewPassword && !snap.protection.viewPassword) {
+          return {
+            ok: false,
+            reason: 'view_password_denied',
+            error: 'The owner of this shared item doesn’t let you see the password.',
+          };
+        }
+        if (
+          needsReprompt &&
+          snap.protection.reprompt &&
+          !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
+        ) {
+          return {
+            ok: false,
+            reason: 'reprompt_required',
+            error: 'Enter your master password to copy this.',
+          };
+        }
+
+        if (req.target.kind === 'totp') {
+          let rawTotp: string | null;
+          try {
+            rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
+          } catch {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            if (snap.protection.isShared) {
+              return {
+                ok: false,
+                reason: 'shared_unsupported',
+                error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
+              };
+            }
+            return {
+              ok: false,
+              reason: 'unreadable',
+              error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+            };
+          }
+          if (!isItemSnapshotValid(snap)) {
+            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+          }
+          if (!rawTotp) {
+            return { ok: false, reason: 'totp_missing', error: 'This login has no 2FA key.' };
+          }
+          const totpRes = await computeTotp(rawTotp, nowFn());
+          if (!isItemSnapshotValid(snap)) {
+            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+          }
+          if (
+            snap.protection.reprompt &&
+            !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
+          ) {
+            return {
+              ok: false,
+              reason: 'reprompt_required',
+              error: 'Enter your master password to copy this.',
+            };
+          }
+          if (!totpRes.ok) {
+            return {
+              ok: false,
+              reason: 'totp_unsupported',
+              error: 'This 2FA key can’t be used here.',
+              detail: totpRes.reason,
+            };
+          }
+          return {
+            ok: true,
+            value: totpRes.code,
+            digits: totpRes.digits,
+            period: totpRes.period,
+            validUntil: totpRes.validUntil,
+          } satisfies BgCopyValueResponse;
+        }
+
+        let value: string | null;
+        try {
+          value = await decryptLoginCopyValue(snap.cipher, snap.userKey, req.target);
+        } catch {
+          if (!isItemSnapshotValid(snap)) {
+            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+          }
+          if (snap.protection.isShared) {
+            return {
+              ok: false,
+              reason: 'shared_unsupported',
+              error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
+            };
+          }
+          return {
+            ok: false,
+            reason: 'unreadable',
+            error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+          };
+        }
+        if (!isItemSnapshotValid(snap)) {
+          return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+        }
+        if (
+          needsReprompt &&
+          snap.protection.reprompt &&
+          !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
+        ) {
+          return {
+            ok: false,
+            reason: 'reprompt_required',
+            error: 'Enter your master password to copy this.',
+          };
+        }
+        if (value === null) {
+          return { ok: false, reason: 'value_missing', error: 'This value isn’t available.' };
+        }
+        return { ok: true, value } satisfies BgCopyValueResponse;
       }
 
       case 'getItemTotp': {
@@ -2373,7 +2619,7 @@ export function createBackgroundController(
             return {
               ok: false,
               reason: 'shared_unsupported',
-              error: 'Shared items can’t be read here yet.',
+              error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
             };
           }
           return {

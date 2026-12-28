@@ -63,6 +63,13 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 - **Master password reprompt and `viewPassword: false`:** Items with `reprompt: 1` require local master password confirmation against the stored wrapped user key (no server call, no change to `lockAt`, single-flight verification with exponential backoff on wrong attempts). The allowance lives strictly in background memory for that single item and ends on leaving the item (`clearReprompt`), on lock/sign-out, or after 60 seconds. On shared items with `viewPassword: false`, passwords and hidden custom fields are refused in the background, while live 2FA codes remain available because the 2FA key never leaves the background; unknown or odd protection values fail closed.
 - **Popup hygiene:** Shown secrets, notes, and 2FA codes are never written to storage, logs, `document.title`, attributes, or element IDs, and are wiped from popup memory and DOM on Hide, Back, switching items, lock, sign-out, and `pagehide`/`unload`. Late replies from an older visit are dropped.
 
+## Copy buttons and Recent tab (Step 2d2)
+
+- **One-press copy without extra permissions:** Home (username, password, 2FA code for the chosen current-site login) and item pages (username, password, 2FA code, hidden custom fields, addresses, notes) fetch one value per user press via `copyItemValue` and write it with `navigator.clipboard.writeText`. No `clipboardWrite`, `clipboardRead`, or `offscreen` permission is requested. Copied values stay on the clipboard (no clearing timer, never reads the clipboard). If the browser refuses a write (such as after transient user activation expires), the popup says "Not copied. Press copy again." and never claims it was copied.
+- **Same security rules as Show:** `copyItemValue` runs inside the background queue, checks session/lock/expiry before and after decrypting, enforces `reprompt` and `viewPassword: false` (still allowing 2FA codes), computes the 2FA code valid at the moment of the press without the middle space, and drops late replies.
+- **Encrypted device-local Recent tab:** Copying any value from a login or showing its password records `{ id, at }` (newest first, up to 20, excluding current-site logins and deleted items). The list is encrypted with the vault key (`HKDF-SHA256` + `AES-256-GCM`, bound to the account) under `recentUsed` in `storage.local`, never sent to the server, cleared on sign-out and Reset, and falls back to empty if unreadable. Saves run through the existing write queue and full-disk rules and never block a copy.
+- **Shared organisation items:** Items with an `organizationId` are marked as shared before decrypt, labelled "Shared item" in the list, and show "Can’t be opened here yet. Use your server’s web vault for shared items." on the item page rather than a damage warning.
+
 ## Password and word-phrase generator core (Step 2e1)
 
 - **Isolated Blood WASM instance:** Generation rules live in `core/core.blood` (pinned Blood `0.0.23`, zero host imports) and run in a dedicated `GeneratorEngine` / `BackgroundGenerator` instance (`src/core/generator.ts`, `src/background/generator.ts`), completely separate from the search/matching `BackgroundCoreIndex`. A trap or failure in the generator can never touch search, and a vault lock can never interrupt generation.
@@ -76,7 +83,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 ## What is not built yet
 
-- Clipboard copy buttons and clipboard clearing, Recent tab, and password generator (Step 2d2–2e)
+- Password generator (Step 2e)
 - On-page autofill suggestions and filling (Step 3)
 - Save and update prompts (Step 4)
 - Writing or modifying items on the server (Step 1 is strictly read-only)
@@ -88,7 +95,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 | Storage area | Stored data | Plaintext vault data? |
 | --- | --- | --- |
 | `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `accessToken`, `lockAt`, `stayDuration`, `serverNote` (why the vault is not in sync), `signInId` (random, which sign-in opened the vault), `unsaved` (lock reason, state counter or unfinished sign-out that could not be written to disk) | No (key, access token and session details only; cleared on lock, timeout, or browser restart) |
-| `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, `encryptedRefreshToken`), `syncCache` (raw encrypted ciphers + `syncedAt`), `prefs` (`stayDuration`, `theme`), `lockReason`, `stateEpoch`, `signingOut` (only while a sign-out is unfinished) | No (all vault items and the refresh token remain encrypted on disk) |
+| `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, `encryptedRefreshToken`), `syncCache` (raw encrypted ciphers + `syncedAt`), `recentUsed` (encrypted `{ id, at }` list, max 20), `prefs` (`stayDuration`, `theme`), `lockReason`, `stateEpoch`, `signingOut` (only while a sign-out is unfinished) | No (all vault items, recent list, and refresh token remain encrypted on disk) |
 | Never stored | Master password, decrypted passwords, decrypted vault items, plaintext refresh token | Never written to disk, logs, or sent to any server (only the PBKDF2 login hash goes to your server) |
 
 Content scripts and web pages cannot access `storage.session` (`TRUSTED_CONTEXTS`). The background worker uses a fail-closed sender check (`src/background/security.ts`) that accepts messages only from this extension's own ID and known extension pages (`popup.html`), whether opened in a popup or a tab, and rejects web pages and content scripts.

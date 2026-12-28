@@ -17,6 +17,7 @@ import {
   TARGET_BROWSER,
   verifyManifestPermissions,
   waitFor,
+  whereLogged,
 } from './test-popup-2d2.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -159,22 +160,41 @@ async function makeFixture(c) {
   });
   const sharedGrafana = await makeSharedLogin('org-lab', orgLab, 's-grafana', 'Grafana', 'admin', SECRETS.sharedPass, 'https://grafana.lab.holt.example/login', { totp: SECRETS.totpKey });
   const sharedReprompt = await makeSharedLogin('org-lab', orgLab, 's-reprompt', 'Vault Ops', 'ops@holt.example', SECRETS.repromptPass, 'https://ops.lab.holt.example', { reprompt: 1 });
+  const sharedReprompt2 = await makeSharedLogin('org-lab', orgLab, 's-reprompt-2', 'Vault Ops 2', 'ops2@holt.example', 'Reprompt-Shared-Pass-2-2f!', 'https://ops2.lab.holt.example', { reprompt: 1 });
   const sharedLong = await makeSharedLogin('org-long', orgLong, 's-long', 'Instrumentenverleih und Notenarchiv', 'ausleihe@musikschule.example', 'Long-Org-Pass-2f!', 'https://verleih.musikschule.example');
 
   const syncOpen = {
     profile: { privateKey: wrappedPrivateKey, organizations: baseOrgs },
-    ciphers: [personalGh, personalFast, sharedGh, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedLong],
+    ciphers: [personalGh, personalFast, sharedGh, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedReprompt2, sharedLong],
   };
 
   const sharedGhUpdated = await makeSharedLogin('org-lab', orgLab, 's-gh', 'GitHub deploys (updated)', 'holt-deploy', SECRETS.sharedPassUpdated, `https://${HOST}/login`, { totp: SECRETS.totpKey });
   const syncRefreshed = {
     profile: { privateKey: wrappedPrivateKey, organizations: baseOrgs },
-    ciphers: [personalGh, personalFast, sharedGhUpdated, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedLong],
+    ciphers: [personalGh, personalFast, sharedGhUpdated, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedReprompt2, sharedLong],
+  };
+
+  const sharedGhViewOff = await makeSharedLogin('org-lab', orgLab, 's-gh', 'GitHub deploys (updated)', 'holt-deploy', SECRETS.sharedPassUpdated, `https://${HOST}/login`, { viewPassword: false, totp: SECRETS.totpKey });
+  const syncViewOff = {
+    profile: { privateKey: wrappedPrivateKey, organizations: baseOrgs },
+    ciphers: [personalGh, personalFast, sharedGhViewOff, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedReprompt2, sharedLong],
+  };
+
+  const syncLabClosed = {
+    profile: {
+      privateKey: wrappedPrivateKey,
+      organizations: [
+        { id: 'org-lab', name: LAB, status: 2, enabled: true, key: '9.bad-lab-key' },
+        { id: 'org-studio', name: STUDIO, status: 2, enabled: true, key: await wrapOrg(orgStudio) },
+        { id: 'org-long', name: LONG_ORG, status: 2, enabled: true, key: await wrapOrg(orgLong) },
+      ],
+    },
+    ciphers: [personalGh, personalFast, sharedGhViewOff, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedReprompt2, sharedLong],
   };
 
   const syncRemoved = {
     profile: { privateKey: wrappedPrivateKey, organizations: baseOrgs },
-    ciphers: [personalGh, personalFast, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedLong],
+    ciphers: [personalGh, personalFast, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedReprompt2, sharedLong],
   };
 
   const sharedLongSite = await makeSharedLogin(
@@ -235,7 +255,7 @@ async function makeFixture(c) {
     ],
   };
 
-  return { wrappedUserKey, syncOpen, syncRefreshed, syncRemoved, syncLong, syncClosed, syncClosedTwo };
+  return { wrappedUserKey, syncOpen, syncRefreshed, syncViewOff, syncLabClosed, syncRemoved, syncLong, syncClosed, syncClosedTwo };
 }
 
 function startMockServer(fixture) {
@@ -423,16 +443,35 @@ async function runBrowserSuite(bname, server, fixture) {
     assert((await browser.readClipboard(popup)) === SECRETS.sharedPass, 'shared password in clipboard');
     ok('shared login detail reveals, copies password, and shows 2FA code');
 
-    // 8. Sync while shared login is open: updates in place, then closes cleanly when gone
+    // 8. Sync while shared login is open: updates in place, viewPassword:false hides revealed secret,
+    // closing the org closes the open login cleanly, and removing closes cleanly.
     server.setSync(fixture.syncRefreshed);
     await popup.realClick('.foot [data-act="sync"]');
     await until('document.querySelector(".ttl h1")?.textContent.includes("(updated)")', 'open shared item refreshed on sync');
     ok('sync refreshes open shared login in place');
 
+    await popup.realClick('[data-act="togglePassword"]');
+    await until(`document.getElementById("detail-pw-val")?.textContent.includes(${JSON.stringify(SECRETS.sharedPassUpdated)})`, 'updated shared password revealed');
+    server.setSync(fixture.syncViewOff);
+    await popup.realClick('.foot [data-act="sync"]');
+    await until(`document.body.textContent.includes("${LAB} doesn’t let you see or copy this password.")`, 'sync turned viewPassword off on open item');
+    assert(!(await js(`document.body.textContent.includes(${JSON.stringify(SECRETS.sharedPassUpdated)})`)), 'revealed password must leave screen when viewPassword turns off');
+    ok('sync turning viewPassword off clears revealed password immediately');
+
+    server.setSync(fixture.syncLabClosed);
+    await popup.realClick('.foot [data-act="sync"]');
+    await until(`document.getElementById("detail-scroll")?.textContent.includes("Can’t open shared logins from ${LAB}.")`, 'sync closed org of open login');
+    assert(!(await js('Boolean(document.getElementById("detail-totp-code"))')), '2FA removed when org closes');
+    ok('sync closing the org of an open shared login closes it cleanly');
+
     server.setSync(fixture.syncRemoved);
     await popup.realClick('.foot [data-act="sync"]');
     await until('document.body.textContent.includes("Item not available")', 'removed shared item closed cleanly');
     ok('sync closes removed shared login cleanly');
+
+    server.setSync(fixture.syncOpen);
+    await popup.realClick('.foot [data-act="sync"]');
+    await until('document.querySelector(".ttl h1") === null || document.body.textContent.includes("Item not available")', 'synced back to open fixture');
 
     await popup.realClick('[data-act="back"]');
     await until('Boolean(document.getElementById("q"))', 'back to home after removal');
@@ -462,7 +501,16 @@ async function runBrowserSuite(bname, server, fixture) {
     await until(`document.getElementById("detail-pw-val")?.textContent.includes(${JSON.stringify(SECRETS.repromptPass)})`, 'reprompt unlocked shared password');
     await popup.realClick('[data-act="back"]');
     await until('Boolean(document.getElementById("q"))', 'back from reprompt');
-    ok('master password prompt unlocks shared login');
+    await popup.realClick('#tab-logins');
+    await until('Boolean(document.querySelector(\'[data-item-id="s-reprompt-2"] .open\'))', 'second reprompt row visible');
+    await popup.realClick('[data-item-id="s-reprompt-2"] .open');
+    await until('Boolean(document.querySelector("[data-act=togglePassword]"))', 'second reprompt detail loaded');
+    await popup.realClick('[data-act="togglePassword"]');
+    await until('Boolean(document.getElementById("rmp"))', 'second reprompt form must appear (first entry did not carry over)');
+    assert(!(await js('document.body.textContent.includes("Reprompt-Shared-Pass-2-2f!")')), 'second reprompt secret hidden before entry');
+    await popup.realClick('[data-act="back"]');
+    await until('Boolean(document.getElementById("q"))', 'back from second reprompt');
+    ok('master password prompt unlocks shared login and does not carry over to a second login');
 
     // 11. "Your vault just changed. Try again." stays a normal message, never lock screen
     await js(`(() => {
@@ -530,8 +578,8 @@ async function runBrowserSuite(bname, server, fixture) {
     await waitFor(() => popup2.evalJs('Boolean(document.getElementById("mp"))'), 'locked');
     const logs = await popup2.readConsole();
     for (const [k, v] of Object.entries(SECRETS)) {
-      assert(!logs.page.includes(v), `${bname}: ${k} leaked in page console`);
-      assert(!logs.outside.includes(v), `${bname}: ${k} leaked in outside/background console`);
+      const seenIn = whereLogged(logs, v);
+      assert(seenIn.length === 0, `${bname}: ${k} leaked in console (${seenIn.join(', ')})`);
     }
     assertUniqueShots(bname);
     ok('no secrets leaked in page or background console after lock');

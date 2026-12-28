@@ -241,7 +241,7 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chrome, firefox, firefox-140]
-        check: [cursor home, cursor locked, size normal, size small]
+        check: [cursor home, cursor locked, size normal, size small, shared normal]
         include:
           - { browser: chrome, check: size zoom }
           - { browser: chrome, check: size zoom --zoom 1.1 }
@@ -289,6 +289,7 @@ jobs:
           set -- --browser "${LABEL%-140}" --label "$LABEL"
           case "$CHECK" in
             size*) scripts/test-toolbar-popup.sh "$@" --type size --case ${CHECK#size } ;;
+            shared*) scripts/test-toolbar-popup.sh "$@" --type shared --case ${CHECK#shared } ;;
             cursor*) scripts/test-toolbar-popup.sh "$@" --screen "${CHECK#cursor }" --opens 20 ;;
           esac
       - name: Something else that takes the cursor first keeps it

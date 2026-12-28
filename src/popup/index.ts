@@ -3940,7 +3940,7 @@ app.addEventListener('click', (e) => {
           flashStatus(ui.syncedAfterClosed ? 'Synced' : 'Up to date', inPlace ? undefined : '[data-act=sync]');
         } else if (!inPlace) render('[data-act=sync]');
         if (fromNotice && document.activeElement === document.body) {
-          app.querySelector<HTMLElement>('.foot [data-act=sync]')?.focus({ preventScroll: true });
+          focusScreen('.foot [data-act=sync]');
         }
       } else if (res.state) {
         applySnapshot(res.state);

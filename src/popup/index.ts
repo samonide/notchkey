@@ -2158,10 +2158,10 @@ function syncHomeAfterSiteChange(): void {
 
 async function querySiteMatches(): Promise<void> {
   const st = ui.state;
-  if (!st || st.screen !== 'unlocked' || st.items.length === 0) return;
+  if (!st || st.screen !== 'unlocked') return;
 
   const reqId = siteTracker.next();
-  if (!ui.currentPageUrl) {
+  if (!ui.currentPageUrl || st.items.length === 0) {
     ui.siteMatches = [];
     ui.siteCoreStatus = 'ready';
     syncHomeAfterSiteChange();

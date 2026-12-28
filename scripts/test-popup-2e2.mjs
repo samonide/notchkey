@@ -470,6 +470,16 @@ async function runScreensOnTop(bname, server) {
       await opened('Sync Beta');
     });
 
+    await step('the site plate goes away when a sync empties the vault', async () => {
+      acct.ciphers = [];
+      await footerSync();
+      await until('document.querySelector("#list .empty") || document.querySelector(".empty")', 'empty vault');
+      await until('!document.querySelector("#site-accts") && document.getElementById("site-slot")?.childElementCount === 0', 'no site plate', 5000);
+    });
+    acct.ciphers = original;
+    await footerSync();
+    await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'logins are back');
+
     const diceMark = 'document.querySelector(\'.foot [data-act="gen"]\').getAttribute("aria-current")';
     assert((await js(diceMark)) === null, `${bname}: dice button is not marked on home`);
     await popup.realClick('.foot [data-act="gen"]');

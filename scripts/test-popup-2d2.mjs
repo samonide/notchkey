@@ -31,7 +31,6 @@ async function loadCryptoHelper() {
         export * from './src/crypto/bytes.ts';
         export * from './src/crypto/kdf.ts';
         export * from './src/crypto/enc-v1.ts';
-        export * from './src/crypto/cbor.ts';
         export * from './src/crypto/cose.ts';
       `,
       resolveDir: ROOT,
@@ -169,9 +168,7 @@ async function startMockServer() {
     rawKey.fill(padLen, rawCose.length);
     const wrappedUserKey = await cryptoHelper.encryptV1(rawKey, stretched);
 
-    const cek = crypto.getRandomValues(new Uint8Array(64));
     const encItemKey = crypto.getRandomValues(new Uint8Array(64));
-    const wrappedCek = await cryptoHelper.encryptV1(cek, encItemKey);
     const contentMap = new Map([
       ['name', 'V2 Vault Login'],
       ['notes', SECRETS.notesExact],
@@ -185,9 +182,9 @@ async function startMockServer() {
         ]),
       ],
     ]);
-    // Wrap encItemKey with V2 user key (encryptV2)
-    const sealed = await cryptoHelper.sealV2Item(contentMap, cek);
-    const wrappedKeyBytes = await cryptoHelper.encryptV2(encItemKey, rawKey);
+    const { envelope, key: cek } = await cryptoHelper.sealV2Item(contentMap);
+    const wrappedCek = await cryptoHelper.encryptV1(cek, encItemKey);
+    const wrappedKeyBytes = await cryptoHelper.wrapV1KeyWithV2(encItemKey, rawKey);
     const ciphers = [
       {
         id: 'v2-login-1',
@@ -196,7 +193,7 @@ async function startMockServer() {
         data: JSON.stringify({
           format_version: 1,
           wrapped_cek: wrappedCek,
-          envelope: cryptoHelper.bytesToBase64(sealed),
+          envelope: cryptoHelper.bytesToBase64(envelope),
         }),
       },
     ];

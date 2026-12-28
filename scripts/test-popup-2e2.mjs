@@ -470,6 +470,30 @@ async function runScreensOnTop(bname, server) {
       await opened('Sync Beta');
     });
 
+    await step('Enter during a refresh opens nothing when nothing was highlighted', async () => {
+      await syncWithout('sync-c');
+      await until(siteRows(['sync-a', 'sync-b']), 'one login less');
+      await type('Gamma');
+      await until(`/Nothing matches/.test(document.querySelector('.empty h2')?.textContent ?? '')`, 'no results');
+      await js('window.__hold.on = true');
+      acct.ciphers = original;
+      await footerSync();
+      await held(1);
+      await pressEnter();
+      await release();
+      await until(`${lit} === 'sync-c' || Boolean(document.querySelector('.ttl h1'))`, 'the new match');
+      await sleep(400);
+      assert(await js(`${lit} === 'sync-c'`), `${bname}: opened ${await js('document.querySelector(".ttl h1")?.textContent')}`);
+      await popup.realKey('Enter', '#q');
+      await opened('Sync Gamma');
+    });
+    await release();
+    acct.ciphers = original;
+    await goHome();
+    await type('');
+    await footerSync();
+    await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'logins are back');
+
     await step('the site plate goes away when a sync empties the vault', async () => {
       acct.ciphers = [];
       await footerSync();

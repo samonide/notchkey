@@ -153,7 +153,7 @@ const ui = {
   searchMatches: [] as CoreMatchResultItem[],
   searchTotal: 0,
   activeSearchReqId: 0,
-  /** The login that was highlighted when a sync began to refresh this search; null for a new search. */
+  /** For Enter while a search loads. null: newly typed search. An id: highlighted when a sync began to refresh it. '': refresh with nothing highlighted. */
   searchKeptId: null as string | null,
   itemsById: new Map<string, VaultItemSummary>(),
   virtualEntries: [] as VirtualEntry[],
@@ -2256,6 +2256,7 @@ function handleSearchInput(raw: string): void {
     searchTracker.invalidate();
     pendingSearchEnter.clear();
     ui.activeSearchReqId = 0;
+    ui.searchKeptId = null;
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'idle';
@@ -3288,7 +3289,7 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
 /** Every new vault state that arrives while the vault is open, whichever screen is on top of home. */
 function applyVaultUpdate(st: PopupStateSnapshot): void {
   // Before the new items move the highlight. A search still loading keeps what it had: a login, or null when new.
-  if (ui.searchCoreStatus !== 'loading') ui.searchKeptId = home.target?.itemId ?? null;
+  if (ui.searchCoreStatus !== 'loading') ui.searchKeptId = home.target?.itemId ?? '';
   applySnapshot(st, shouldKeepViewOnSync(ui.view, st.screen));
   if (st.screen !== 'unlocked') return;
   if (ui.view === 'unlocked' && ui.homeMounted) {
@@ -4192,7 +4193,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && onNavArea && !ui.isComposing) {
     pendingSearchEnter.clear();
     if (!home.move(e.key === 'ArrowDown' ? 1 : -1)) return;
-    if (ui.searchKeptId !== null) ui.searchKeptId = home.target?.itemId ?? null;
+    if (ui.searchKeptId !== null) ui.searchKeptId = home.target?.itemId ?? '';
     e.preventDefault();
     refreshSelectionVisuals(true);
     document.getElementById('q')?.focus({ preventScroll: true });

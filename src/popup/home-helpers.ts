@@ -567,6 +567,7 @@ export interface HighlightTarget {
   itemId: string;
 }
 
+/** Finds the highlighted login in the current rows, also when it moved to the other section. */
 export function resolveHighlightIndex(
   target: HighlightTarget | null,
   siteIds: readonly string[],
@@ -574,29 +575,23 @@ export function resolveHighlightIndex(
   opts?: { searching?: boolean },
 ): { cur: number; target: HighlightTarget | null } {
   const searching = Boolean(opts?.searching);
+  const sites = searching ? [] : siteIds;
   if (target) {
-    if (!searching && target.section === 'site') {
-      const idx = siteIds.indexOf(target.itemId);
-      if (idx >= 0) return { cur: idx, target };
-      return { cur: -1, target: null };
+    const { itemId } = target;
+    const inSite = sites.indexOf(itemId);
+    const inList = listIds.indexOf(itemId);
+    if (inSite >= 0 && (target.section === 'site' || inList < 0)) {
+      return { cur: inSite, target: target.section === 'site' ? target : { section: 'site', itemId } };
     }
-    if (target.section === 'list') {
-      const idx = listIds.indexOf(target.itemId);
-      if (idx >= 0) {
-        return { cur: (searching ? 0 : siteIds.length) + idx, target };
-      }
-      if (searching) {
-        return listIds.length > 0
-          ? { cur: 0, target: { section: 'list', itemId: listIds[0]! } }
-          : { cur: -1, target: null };
-      }
-      return { cur: -1, target: null };
+    if (inList >= 0) {
+      return {
+        cur: sites.length + inList,
+        target: target.section === 'list' ? target : { section: 'list', itemId },
+      };
     }
   }
-  if (searching) {
-    return listIds.length > 0
-      ? { cur: 0, target: { section: 'list', itemId: listIds[0]! } }
-      : { cur: -1, target: null };
+  if (searching && listIds.length > 0) {
+    return { cur: 0, target: { section: 'list', itemId: listIds[0]! } };
   }
   return { cur: -1, target: null };
 }

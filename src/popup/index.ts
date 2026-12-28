@@ -1222,7 +1222,12 @@ function updateHomePlate(): void {
   siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${noSeeHintHtml}${homeRepromptHtml}${warnHtml}`;
   edgeSlot.innerHTML = plateEdge(siteState.host, 400);
   const nextAccts = document.getElementById('site-accts');
-  if (nextAccts) nextAccts.scrollTop = acctScroll;
+  if (nextAccts) {
+    nextAccts.scrollTop = acctScroll;
+    for (const sub of nextAccts.querySelectorAll<HTMLElement>('.acct .meta:has(.org) .sub')) {
+      if (sub.getBoundingClientRect().width < 48) sub.hidden = true;
+    }
+  }
   const nextHrmp = document.getElementById('hrmp') as HTMLInputElement | null;
   if (nextHrmp && prevHrmpState) {
     nextHrmp.value = prevHrmpState.value;

@@ -134,9 +134,9 @@
 .org{display:inline-flex;align-items:center;gap:4px;min-width:0;font-size:var(--t-xs);line-height:17px;font-weight:400;white-space:nowrap}
 .org>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .row .org{flex:0 1 auto;max-width:124px;color:var(--ink-2)}
-.site-accts .acct .org{flex:0 1 auto;max-width:130px;margin-left:4px}
-.site-accts .acct .meta:has(.org){flex:0 1 auto;min-width:118px;justify-content:flex-end}
-.site-accts .acct .meta .sub{flex:0 1000 auto}
+.site-accts .acct .meta:has(.org){flex:0 1 auto;min-width:0;max-width:52%;justify-content:flex-end}
+.site-accts .acct .meta .sub{flex:0 1 auto;min-width:0;max-width:96px}
+.site-accts .acct .org{flex:0 0 auto;max-width:124px;margin-left:4px}
 .site-accts .acct .org .i{visibility:visible}
 .shared-from{display:flex;align-items:flex-start;gap:6px;margin-top:5px!important;font-size:var(--t-sm);line-height:18px}
 .shared-from .i{margin-top:1px}

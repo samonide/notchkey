@@ -379,12 +379,29 @@ async function runBrowserSuite(bname, server, fixture) {
     server.setSync(fixture.syncLong);
     await popup.realClick('.foot [data-act="sync"]');
     await until('Boolean(document.querySelector(\'#site-accts [data-item-id="s-long-site"]\'))', 'long org site row loaded');
+    const longRowCheck = await js(`(() => {
+      const btn = document.querySelector('#site-accts [data-item-id="s-long-site"]');
+      const sub = btn?.querySelector('.meta .sub');
+      return {
+        hasSub: Boolean(sub),
+        hidden: sub ? sub.hidden : null,
+        aria: btn?.getAttribute('aria-label') ?? '',
+      };
+    })()`);
+    assert(longRowCheck.hasSub && longRowCheck.hidden === true, `s-long-site .sub should hide when < 48px (${JSON.stringify(longRowCheck)})`);
+    assert(longRowCheck.aria.includes('Mitgliederverwaltung und Raumbuchung'), `s-long-site aria-label should keep full login name (${longRowCheck.aria})`);
     await js('(() => { const r = document.querySelector(\'[data-item-id="s-long"]\'); if (r) r.scrollIntoView({ block: "center" }); })()');
     await shotBothThemes(popup, `${bname}-s-long`);
     server.setSync(fixture.syncOpen);
     await popup.realClick('.foot [data-act="sync"]');
     await until('Boolean(document.querySelector(\'#site-accts [data-item-id="s-denied"]\'))', 'restored open fixture');
-    ok('s-long shows long organisation name in site rows and home list');
+    const openSubCheck = await js(`(() => {
+      const sub = document.querySelector('#site-accts [data-item-id="s-gh"] .meta .sub');
+      if (!sub) return { hasSub: false, hidden: null, width: 0 };
+      return { hasSub: true, hidden: sub.hidden, width: sub.getBoundingClientRect().width };
+    })()`);
+    assert(openSubCheck.hasSub && openSubCheck.hidden === false && openSubCheck.width >= 48, `s-gh .sub should stay visible when >= 48px (${JSON.stringify(openSubCheck)})`);
+    ok('s-long hides cramped .sub (<48px), keeps aria-label, and leaves roomy .sub visible (>=48px)');
 
     // 3. Search shows org tag
     await js('(() => { const q = document.getElementById("q"); q.value = "st"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');

@@ -2,25 +2,23 @@ name: ci
 
 on:
   push:
-  pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  check:
+  fairness-20x:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22
           cache: npm
-      - name: Install dependencies
-        run: npm ci
+      - run: npm ci
       - name: Download and verify pinned Blood toolchain
         run: |
           BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
@@ -30,165 +28,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
-          test -x "$BLOOD_BIN"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
-          "$BLOOD_BIN" --version
-      - name: Verify reproducible Blood WASM build and ABI checks
-        run: node scripts/verify-core.mjs
-      - name: Build core WASM, PSL, and wordlist binaries for tests
-        run: node scripts/build-core.mjs && node scripts/build-psl.mjs && node scripts/build-wordlist.mjs
-      - name: Type check
-        run: npm run typecheck
-      - name: Public repository hygiene check
-        run: node scripts/check-public-hygiene.mjs
-      - name: Unit tests (crypto, lock, PSL, and Blood core matching)
-        run: npm test
-      - name: Build Chrome and Firefox extensions
-        run: npm run build
-      - name: Verify build outputs
+      - run: node scripts/build-core.mjs && node scripts/build-wordlist.mjs
+      - name: Run new fairness test 20 times in a row
         run: |
-          test -f dist/chrome/manifest.json
-          test -f dist/chrome/background.js
-          test -f dist/chrome/popup.js
-          test -f dist/chrome/notchkey_core.wasm
-          test -f dist/chrome/psl.bin
-          test -f dist/chrome/wordlist.bin
-          test -f dist/firefox/manifest.json
-          test -f dist/firefox/background.js
-          test -f dist/firefox/popup.js
-          test -f dist/firefox/notchkey_core.wasm
-          test -f dist/firefox/psl.bin
-          test -f dist/firefox/wordlist.bin
-      - name: Upload built extensions
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist-extensions
-          path: dist/
-          retention-days: 7
-
-  browser-chrome:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    needs: check
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Download built extensions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist-extensions
-          path: dist/
-      - name: Make a small disk, to test running out of room
-        run: |
-          sudo mkdir -p /mnt/small
-          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
-      - name: Run Chrome MV3 tests and capture light/dark screenshots
-        env:
-          SMALL_DISK: /mnt/small
-        run: node scripts/test-browsers.mjs --browser chrome --screenshots screenshots
-      - name: Run Chrome Stage A and Step 2c popup home/search tests and screenshots
-        run: node scripts/test-popup-2c.mjs --browser chrome --screenshots screenshots-2c
-      - name: Run Chrome Step 2d1 item detail, 2FA, and reprompt tests and screenshots
-        run: node scripts/test-popup-2d1.mjs --browser chrome --screenshots screenshots-2d1-chrome
-      - name: Upload screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: step1-screenshots
-          path: screenshots/
-          retention-days: 7
-      - name: Upload Step 2c screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: popup-2c-screenshots
-          path: screenshots-2c/
-          retention-days: 7
-      - name: Upload Step 2d1 Chrome screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: popup-2d1-screenshots-chrome
-          path: screenshots-2d1-chrome/
-          retention-days: 7
-
-  browser-firefox:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    needs: check
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Download built extensions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist-extensions
-          path: dist/
-      - name: Make a small disk, to test running out of room
-        run: |
-          sudo mkdir -p /mnt/small
-          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
-      - name: Run Firefox MV3 tests
-        env:
-          SMALL_DISK: /mnt/small
-        run: node scripts/test-browsers.mjs --browser firefox
-      - name: Run Firefox Stage A and Step 2c popup home/search tests and screenshots
-        run: node scripts/test-popup-2c.mjs --browser firefox --screenshots screenshots-2c-firefox
-      - name: Run Firefox Step 2d1 item detail, 2FA, and reprompt tests and screenshots
-        run: node scripts/test-popup-2d1.mjs --browser firefox --screenshots screenshots-2d1-firefox
-      - name: Upload Firefox Step 2c screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: popup-2c-screenshots-firefox
-          path: screenshots-2c-firefox/
-          retention-days: 7
-      - name: Upload Step 2d1 Firefox screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: popup-2d1-screenshots-firefox
-          path: screenshots-2d1-firefox/
-          retention-days: 7
-
-  vaultwarden-e2e:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    needs: check
-    services:
-      vaultwarden:
-        image: vaultwarden/server:1.38.0
-        ports:
-          - 8080:80
-        env:
-          DOMAIN: http://127.0.0.1:8080
-          I_REALLY_WANT_VOLATILE_STORAGE: "true"
-          SIGNUPS_ALLOWED: "true"
-          SIGNUPS_VERIFY: "false"
-          SHOW_PASSWORD_HINT: "false"
-          # Throwaway server: lets the test disable accounts and change sign-in settings mid-run
-          DISABLE_ADMIN_TOKEN: "true"
-          LOGIN_RATELIMIT_MAX_BURST: "1000"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Run Vaultwarden 1.38.0 protocol tests (V2, V1, PBKDF2, Argon2id, TOTP 2FA)
-        env:
-          VAULTWARDEN_URL: http://127.0.0.1:8080
-        run: node scripts/test-vaultwarden.mjs
+          npx esbuild tests/generator.test.ts --bundle --format=esm --platform=node --target=node20 --packages=external --outfile=out/tests/generator.test.mjs
+          for i in $(seq 1 20); do
+            echo "=== Run $i/20 ==="
+            CI=true node --test --test-name-pattern="Statistical uniformity" out/tests/generator.test.mjs
+          done

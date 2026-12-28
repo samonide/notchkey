@@ -557,9 +557,51 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
   const cdp = new CDP(wsUrl);
   await cdp.open();
   const { id: extId } = await cdp.send('Extensions.loadUnpacked', { path: extDir });
+  const bgOutside = [];
+  const bgSessions = new Set();
+  const attachedTargets = new Set();
+
+  async function attachWorker(targetInfo) {
+    if (!targetInfo || targetInfo.type !== 'service_worker') return;
+    if (!targetInfo.url || !targetInfo.url.startsWith(`chrome-extension://${extId}/`)) return;
+    if (attachedTargets.has(targetInfo.targetId)) return;
+    attachedTargets.add(targetInfo.targetId);
+    try {
+      const { sessionId: swSid } = await cdp.send('Target.attachToTarget', {
+        targetId: targetInfo.targetId,
+        flatten: true,
+      });
+      bgSessions.add(swSid);
+      await cdp.send('Runtime.enable', {}, swSid);
+    } catch {
+      attachedTargets.delete(targetInfo.targetId);
+    }
+  }
+
+  cdp.ws.addEventListener('message', (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') {
+        void attachWorker(m.params?.targetInfo);
+      } else if (m.method === 'Target.detachedFromTarget' && m.params?.sessionId) {
+        bgSessions.delete(m.params.sessionId);
+      } else if (
+        bgSessions.has(m.sessionId) &&
+        (m.method === 'Runtime.consoleAPICalled' || m.method === 'Runtime.exceptionThrown')
+      ) {
+        bgOutside.push(JSON.stringify(m.params) + '\n');
+      }
+    } catch {}
+  });
+  await cdp.send('Target.setDiscoverTargets', { discover: true });
+
   for (let i = 0; i < 80; i++) {
     const { targetInfos } = await cdp.send('Target.getTargets');
-    if (targetInfos.some((t) => t.type === 'service_worker' && t.url.includes(extId))) break;
+    const sw = targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(extId));
+    if (sw) {
+      await attachWorker(sw);
+      break;
+    }
     await sleep(100);
   }
 
@@ -604,7 +646,7 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
       return r.result?.value;
     };
     return {
-      readConsole: () => readConsole(evalJs, outside),
+      readConsole: () => readConsole(evalJs, [...outside, ...bgOutside]),
       evalJs,
       async bringToFront() {
         await cdp.send('Page.bringToFront', {}, sessionId);

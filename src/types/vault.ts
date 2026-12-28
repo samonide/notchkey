@@ -35,6 +35,8 @@ export interface VaultItemSummary {
   organisation?: string;
   /** Plain state for shared items that can't be opened. */
   sharedState?: SharedItemState;
+  /** False when a shared login hides its password and hidden fields from this member. */
+  viewPassword?: boolean;
   error?: string;
 }
 

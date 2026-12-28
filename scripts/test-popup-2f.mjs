@@ -1,4 +1,5 @@
 import * as esbuild from 'esbuild';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -52,6 +53,7 @@ const LAB = 'Holt Homelab';
 const STUDIO = 'Tidewater Studio';
 const LONG_ORG = 'Förderverein der Freunde & Ehemaligen <Musikschule> Langenhagen e. V.';
 const BROKEN_ORG = 'Broken Lab';
+const BROKEN_ORG_2 = 'Broken Studio';
 
 const SECRETS = {
   sharedPass: 'Shared-Lab-Pass-2f!',
@@ -175,6 +177,22 @@ async function makeFixture(c) {
     ciphers: [personalGh, personalFast, sharedStudioDenied, sharedGrafana, sharedReprompt, sharedLong],
   };
 
+  const sharedLongSite = await makeSharedLogin(
+    'org-long',
+    orgLong,
+    's-long-site',
+    'Mitgliederverwaltung und Raumbuchung',
+    'vorstand-kassenfuehrung+raumbuchung@musikschule.example',
+    'Long-Site-Pass-2f!',
+    `https://${HOST}/login`,
+    { viewPassword: false, totp: SECRETS.totpKey },
+  );
+
+  const syncLong = {
+    profile: { privateKey: wrappedPrivateKey, organizations: baseOrgs },
+    ciphers: [personalGh, personalFast, sharedGh, sharedLongSite, sharedGrafana, sharedReprompt, sharedLong],
+  };
+
   const syncClosed = {
     profile: {
       privateKey: wrappedPrivateKey,
@@ -195,11 +213,34 @@ async function makeFixture(c) {
     ],
   };
 
-  return { wrappedUserKey, syncOpen, syncRefreshed, syncRemoved, syncClosed };
+  const syncClosedTwo = {
+    profile: {
+      privateKey: wrappedPrivateKey,
+      organizations: [
+        ...baseOrgs,
+        { id: 'org-broken', name: BROKEN_ORG, status: 2, enabled: true, key: '9.bad-key-type' },
+        { id: 'org-broken-2', name: BROKEN_ORG_2, status: 2, enabled: true, key: '9.bad-key-type-2' },
+      ],
+    },
+    ciphers: [
+      personalGh,
+      personalFast,
+      sharedGh,
+      sharedStudioDenied,
+      sharedGrafana,
+      sharedReprompt,
+      sharedLong,
+      { id: 's-broken', type: 1, organizationId: 'org-broken', reprompt: 0, viewPassword: true, name: '2.bad', login: {} },
+      { id: 's-broken-2', type: 1, organizationId: 'org-broken-2', reprompt: 0, viewPassword: true, name: '2.bad', login: {} },
+    ],
+  };
+
+  return { wrappedUserKey, syncOpen, syncRefreshed, syncRemoved, syncLong, syncClosed, syncClosedTwo };
 }
 
 function startMockServer(fixture) {
   let currentSync = fixture.syncOpen;
+  let syncStatus = 200;
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const url = (req.url || '').split('?')[0];
@@ -229,6 +270,11 @@ function startMockServer(fixture) {
         return;
       }
       if (url === '/api/sync') {
+        if (syncStatus !== 200) {
+          res.writeHead(syncStatus, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Temporary error' }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(currentSync));
         return;
@@ -243,12 +289,38 @@ function startMockServer(fixture) {
         setSync(payload) {
           currentSync = payload;
         },
+        setSyncStatus(code) {
+          syncStatus = code;
+        },
         close() {
           return new Promise((r) => server.close(r));
         },
       });
     });
   });
+}
+
+function assertUniqueShots(bname) {
+  const ssIdx = process.argv.indexOf('--screenshots');
+  if (ssIdx < 0) return;
+  const dir = path.resolve(process.argv[ssIdx + 1]);
+  for (const theme of ['light', 'dark']) {
+    const suffix = `-${theme}.png`;
+    const prefix = `${bname}-`;
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => f.startsWith(prefix) && f.endsWith(suffix))
+      .sort();
+    const byHash = new Map();
+    for (const file of files) {
+      const hash = createHash('sha256').update(fs.readFileSync(path.join(dir, file))).digest('hex');
+      if (byHash.has(hash)) {
+        throw new Error(`Duplicate screenshot bytes: ${file} matches ${byHash.get(hash)}`);
+      }
+      byHash.set(hash, file);
+    }
+    console.log(`  [ok] ${bname}: ${files.length} ${theme} screenshots are all unique`);
+  }
 }
 
 async function runBrowserSuite(bname, server, fixture) {
@@ -281,8 +353,18 @@ async function runBrowserSuite(bname, server, fixture) {
     assert(await js('document.querySelector("#list").textContent.includes("Förderverein")'), 'long org name shown');
     assert(!(await js('document.querySelector("#list").innerHTML.includes("<musikschule>")')), 'angle brackets escaped');
     await shotBothThemes(popup, `${bname}-s-list`);
-    await shotBothThemes(popup, `${bname}-s-long`);
     ok('logins tab keeps shared logins and escapes long organisation name');
+
+    // 2b. Dedicated s-long state: long org name in BOTH site rows and home list
+    server.setSync(fixture.syncLong);
+    await popup.realClick('.foot [data-act="sync"]');
+    await until('Boolean(document.querySelector(\'#site-accts [data-item-id="s-long-site"]\'))', 'long org site row loaded');
+    await js('(() => { const r = document.querySelector(\'[data-item-id="s-long"]\'); if (r) r.scrollIntoView({ block: "center" }); })()');
+    await shotBothThemes(popup, `${bname}-s-long`);
+    server.setSync(fixture.syncOpen);
+    await popup.realClick('.foot [data-act="sync"]');
+    await until('Boolean(document.querySelector(\'#site-accts [data-item-id="s-denied"]\'))', 'restored open fixture');
+    ok('s-long shows long organisation name in site rows and home list');
 
     // 3. Search shows org tag
     await js('(() => { const q = document.getElementById("q"); q.value = "st"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
@@ -398,22 +480,50 @@ async function runBrowserSuite(bname, server, fixture) {
     await js('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origSend2f; })()');
     ok('"Your vault just changed. Try again." shown as normal message, never lock screen');
 
-    // 12. Closed organisation notice before and after sync, search note
+    // 12. Closed organisation notice: failed sync (503) keeps "Try\u00a0syncing." + button;
+    // successful notice Sync says "Synced" and moves focus to footer Sync.
     server.setSync(fixture.syncClosed);
     await popup.realClick('.foot [data-act="sync"]');
     await until(`document.getElementById("notes-slot").textContent.includes(${JSON.stringify(BROKEN_ORG)})`, 'closed org notice after sync');
+    assert(await js('document.querySelector(".foot .msg.ok")?.textContent === "Synced"'), 'footer says Synced when org stays closed');
     assert(!(await js('document.querySelector("#list").textContent.includes("Shared item")')), 'closed placeholder hidden from list');
     assert(await js('document.querySelector("#site-accts").textContent.includes("mira@holt.example")'), 'personal login unaffected');
     await shotBothThemes(popup, `${bname}-s-closed-still`);
 
-    // Close and reopen popup so we see the fresh pre-sync closed notice
+    // Reopen popup so we see the fresh pre-sync closed notice with non-breaking space
     const popup2 = await browser.openPopup();
-    await waitFor(() => popup2.evalJs(`document.getElementById("notes-slot")?.textContent.includes("Try syncing.")`), 'closed org notice before sync');
+    await waitFor(() => popup2.evalJs(`document.getElementById("notes-slot")?.textContent.includes("Try\\u00a0syncing.")`), 'closed org notice before sync');
     await shotBothThemes(popup2, `${bname}-s-closed`);
+
+    // Failed sync (503) MUST keep "Try\u00a0syncing." and the Sync button in the notice
+    server.setSyncStatus(503);
+    await popup2.realClick('#notes-slot [data-act="sync"]');
+    await waitFor(() => popup2.evalJs('document.getElementById("notes-slot")?.textContent.includes("503") || document.getElementById("notes-slot")?.querySelectorAll(".note").length >= 2'), '503 server note shown');
+    assert(await popup2.evalJs('document.getElementById("notes-slot").textContent.includes("Try\\u00a0syncing.")'), '503 must keep Try\\u00a0syncing. notice');
+    assert(await popup2.evalJs('Boolean(document.querySelector("#notes-slot [data-act=sync]"))'), '503 must keep Sync button in notice');
+    server.setSyncStatus(200);
+    ok('503 sync keeps Try\\u00a0syncing. and Sync button');
+
+    // Search with one closed org
     await popup2.evalJs('(() => { const q = document.getElementById("q"); q.value = "zzzznohit"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
     await waitFor(() => popup2.evalJs('document.querySelector("#list")?.textContent.includes("aren’t included")'), 'closed org search message');
     await shotBothThemes(popup2, `${bname}-s-closed-search`);
-    ok('closed organisation notice before/after sync and in search, personal logins unaffected');
+    await popup2.evalJs('(() => { const q = document.getElementById("q"); q.value = ""; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
+    await waitFor(() => popup2.evalJs('Boolean(document.querySelector("#notes-slot [data-act=sync]"))'), 'notice sync button back');
+
+    // Click Sync in the notice: focus must move to footer Sync button once notice button disappears
+    await popup2.realClick('#notes-slot [data-act="sync"]');
+    await waitFor(() => popup2.evalJs('document.getElementById("notes-slot")?.textContent.includes("Syncing didn’t help")'), 'notice switched to after-sync');
+    await waitFor(() => popup2.evalJs('document.querySelector(".foot .msg.ok")?.textContent === "Synced"'), 'footer says Synced after notice sync');
+    assert(await popup2.evalJs('document.activeElement?.matches(".foot [data-act=sync]")'), 'focus moved to footer Sync button');
+    ok('notice Sync shows Synced and moves focus to footer Sync button');
+
+    // Two closed organisations notice
+    server.setSync(fixture.syncClosedTwo);
+    await popup2.realClick('.foot [data-act="sync"]');
+    await waitFor(() => popup2.evalJs(`document.getElementById("notes-slot")?.textContent.includes("${BROKEN_ORG} and ${BROKEN_ORG_2}")`), 'two closed orgs notice');
+    await shotBothThemes(popup2, `${bname}-s-closed-two`);
+    ok('closed organisation notice before/after sync, two closed, and in search, personal logins unaffected');
 
     // 13. Lock and verify console leak check (including Chrome background console)
     await popup2.evalJs('document.querySelector("[data-act=lock]")?.click()');
@@ -423,6 +533,7 @@ async function runBrowserSuite(bname, server, fixture) {
       assert(!logs.page.includes(v), `${bname}: ${k} leaked in page console`);
       assert(!logs.outside.includes(v), `${bname}: ${k} leaked in outside/background console`);
     }
+    assertUniqueShots(bname);
     ok('no secrets leaked in page or background console after lock');
   } finally {
     await browser.close();

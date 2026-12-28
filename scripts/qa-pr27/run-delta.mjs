@@ -206,8 +206,8 @@ try {
         const cp = await sess.send({ type: 'copyItemValue', itemId, target: { kind: 'password' } });
         const t = await sess.send({ type: 'getItemTotp', itemId });
         for (const [k, r] of [['detail', d], ['copyPw', cp], ['totp', t]]) {
-          assertNotLocked(r, `after ${mode} ${k}`);
-          if (r?.ok || r?.reason !== 'not_found') throw new Error(`after ${mode} ${k} expected not_found, got ${JSON.stringify(r)}`);
+          assertNotLocked(r, `after remove-item ${k}`);
+          if (r?.ok || r?.reason !== 'not_found') throw new Error(`after remove-item ${k} expected not_found, got ${JSON.stringify(r)}`);
         }
         return 'detail/copy/totp all not_found, never locked';
       },

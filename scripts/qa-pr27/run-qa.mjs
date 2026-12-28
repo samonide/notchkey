@@ -13,6 +13,8 @@ const args = process.argv.slice(2);
 const bIdx = args.indexOf('--browser');
 const TARGET_BROWSERS = bIdx >= 0 && args[bIdx + 1] ? [args[bIdx + 1]] : ['chrome', 'firefox'];
 
+const ROOT = path.resolve(import.meta.dirname, '..', '..');
+
 async function loadRecentHelper() {
   const out = path.join(ROOT, 'out', 'qa-pr27-recent-helper.mjs');
   fs.mkdirSync(path.dirname(out), { recursive: true });
@@ -35,8 +37,6 @@ async function loadRecentHelper() {
   return import(out);
 }
 const RECENT_HELPER = await loadRecentHelper();
-
-const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
 const DIST_FIREFOX = path.join(ROOT, 'dist', 'firefox');
 const OUT = path.resolve(process.env.OUT_DIR || '/tmp/qa-out');

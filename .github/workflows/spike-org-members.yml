@@ -1,0 +1,86 @@
+name: spike-org-members
+on:
+  push:
+    branches: [spike/org-members]
+permissions:
+  contents: read
+concurrency:
+  group: spike-org-members
+  cancel-in-progress: true
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      mailpit:
+        image: axllent/mailpit:v1.35.1
+        ports: ["8025:8025"]
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports: ["8080:80"]
+        env:
+          DOMAIN: https://localhost:8443
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          SUPPRESS_ONBOARDING_INTERSTITIALS: "true"
+          ORG_CREATION_USERS: all
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+          SMTP_HOST: mailpit
+          SMTP_PORT: "1025"
+          SMTP_SECURITY: "off"
+          SMTP_FROM: vault@example.test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install the official CLI and a browser
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools >/dev/null
+          npm install -g @bitwarden/cli@2026.11.2 >/dev/null && bw --version
+          npm install --no-save playwright >/dev/null && npx playwright install --with-deps chromium >/dev/null
+      - name: Get web vault 2026.10.1 (shipped with Vaultwarden 1.37.5)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/old.tgz" https://github.com/dani-garcia/bw_web_builds/releases/download/v2026.10.1/bw_web_v2026.10.1.tar.gz
+          echo "354de9056c871e48db84975985e7d57c111ac6537bd4e4720488019e8638060f  $RUNNER_TEMP/old.tgz" | sha256sum -c - >/dev/null && echo "checksum ok"
+          mkdir "$RUNNER_TEMP/old" && tar -xzf "$RUNNER_TEMP/old.tgz" -C "$RUNNER_TEMP/old"
+      - name: Throwaway TLS and two fronts for the same server
+        run: |
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Throwaway CA" -keyout ca.key -out ca.pem 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr 2>/dev/null
+          openssl x509 -req -days 1 -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -extfile ext.cnf -out server.pem 2>/dev/null
+          cd "$GITHUB_WORKSPACE"
+          export TLS_KEY="$RUNNER_TEMP/server.key" TLS_CERT="$RUNNER_TEMP/server.pem"
+          LISTEN_PORT=8443 node spike/org-members/proxy.mjs &
+          LISTEN_PORT=8444 STATIC_DIR="$RUNNER_TEMP/old/web-vault" node spike/org-members/proxy.mjs &
+          sleep 2
+          for p in 8443 8444; do curl -sSf --cacert "$RUNNER_TEMP/ca.pem" -o /dev/null -w "$p %{http_code}\n" "https://localhost:$p/"; done
+      - name: Drive the official apps
+        env:
+          CA_CERT: ${{ runner.temp }}/ca.pem
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/ca.pem
+          OUT_DIR: ${{ runner.temp }}/out
+        run: node spike/org-members/capture.mjs
+      - name: Open everything with the product's own crypto code
+        if: always()
+        env:
+          DATA_DIR: ${{ runner.temp }}/out
+        run: node spike/org-members/open.mjs
+      - name: Encrypt the captured data
+        if: always()
+        run: |
+          tar -czf "$RUNNER_TEMP/out.tgz" -C "$RUNNER_TEMP" out
+          openssl cms -encrypt -binary -aes-256-cbc -outform DER -in "$RUNNER_TEMP/out.tgz" -out "$RUNNER_TEMP/capture.cms" spike/org-members/artifact-cert.crt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: capture-encrypted
+          path: ${{ runner.temp }}/capture.cms
+          retention-days: 7

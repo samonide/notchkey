@@ -205,7 +205,7 @@ function startMockServer(fixture) {
       const url = (req.url || '').split('?')[0];
       if (url === '/paste-probe') {
         res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end('<!doctype html><input id="p" autofocus>');
+        res.end('<!doctype html><input id="clip" autofocus>');
         return;
       }
       if (url === '/identity/accounts/prelogin') {
@@ -426,8 +426,8 @@ async function runBrowserSuite(bname, server, fixture) {
     ok('no secrets leaked in page or background console after lock');
   } finally {
     await browser.close();
-    fs.rmSync(profDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    fs.rmSync(extDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    try { fs.rmSync(profDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+    try { fs.rmSync(extDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
   }
 }
 

@@ -118,7 +118,7 @@ const ui = {
   // Home / search / item state — lives strictly in popup memory, never stored or logged.
   tab: 'logins' as HomeTab,
   tabUserChosen: false,
-  siteSelectedIdx: 0,
+  siteSelectedItemId: null as string | null,
   homeRepromptOpen: false,
   homeRepromptItemId: null as string | null,
   homeRepromptTarget: null as CopyTarget | null,
@@ -349,7 +349,7 @@ function clearHomeMemory(): void {
   ui.activeSearchReqId = 0;
   ui.tab = 'logins';
   ui.tabUserChosen = false;
-  ui.siteSelectedIdx = 0;
+  ui.siteSelectedItemId = null;
   ui.query = '';
   ui.isComposing = false;
   ui.cur = -1;
@@ -882,6 +882,21 @@ function updateSrStatus(text: string): void {
   if (el) el.textContent = text;
 }
 
+function resolveSelectedSiteMatch<T extends { item: { id: string } }>(
+  visibleMatches: T[],
+): { idx: number; entry: T | null } {
+  if (visibleMatches.length === 0) {
+    ui.siteSelectedItemId = null;
+    return { idx: -1, entry: null };
+  }
+  if (ui.siteSelectedItemId) {
+    const found = visibleMatches.findIndex((m) => m.item.id === ui.siteSelectedItemId);
+    if (found >= 0) return { idx: found, entry: visibleMatches[found]! };
+  }
+  ui.siteSelectedItemId = visibleMatches[0]!.item.id;
+  return { idx: 0, entry: visibleMatches[0]! };
+}
+
 function updateHomePlate(): void {
   const plate = document.getElementById('home-plate');
   const siteSlot = document.getElementById('site-slot');
@@ -966,14 +981,8 @@ function updateHomePlate(): void {
 
   // The warning below already covers every login; the tag only helps to tell them apart.
   const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
-  if (ui.cur >= 0 && ui.cur < visibleMatches.length) {
-    ui.siteSelectedIdx = ui.cur;
-  }
-  if (ui.siteSelectedIdx >= visibleMatches.length || ui.siteSelectedIdx < 0) {
-    ui.siteSelectedIdx = 0;
-  }
-  const selIdx = ui.siteSelectedIdx;
-  const selItem = visibleMatches[selIdx]!.item;
+  const { idx: selIdx, entry: selEntry } = resolveSelectedSiteMatch(visibleMatches);
+  const selItem = selEntry!.item;
 
   const rowsHtml = visibleMatches
     .map(({ match, item }, i) => {
@@ -986,7 +995,7 @@ function updateHomePlate(): void {
         : '';
       const label = `${item.name}${item.username ? `, ${item.username}` : ''}${match.httpDowngrade ? ', page is not secure (HTTP)' : ''}`;
       const act = visibleMatches.length > 1 && !isSelected ? 'selectSiteAcct' : 'open';
-      const xVal = act === 'selectSiteAcct' ? String(i) : item.id;
+      const xVal = item.id;
       return `<button type="button" id="site-opt-${i}" class="acct${isSelected ? ' on' : ''}${isCur ? ' cur' : ''}" data-act="${act}" data-x="${esc(xVal)}" data-item-id="${esc(item.id)}" data-site-i="${i}" aria-label="${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${icon('chevron-right', 15)}</span></button>`;
     })
     .join('');
@@ -1339,12 +1348,22 @@ function updateActiveDescendant(): void {
 }
 
 function refreshSelectionVisuals(scrollToActive: boolean): void {
-  const siteCount = isSearching() ? 0 : getVisibleSiteMatches().length;
+  const visibleMatches = isSearching() ? [] : getVisibleSiteMatches();
+  const siteCount = visibleMatches.length;
+  if (ui.cur >= 0 && ui.cur < siteCount) {
+    const curItemId = visibleMatches[ui.cur]!.item.id;
+    if (curItemId !== ui.siteSelectedItemId) {
+      ui.siteSelectedItemId = curItemId;
+      clearHomeReprompt();
+      updateHomePlate();
+    }
+  }
+  const { idx: selIdx } = resolveSelectedSiteMatch(visibleMatches);
   const acctsEl = document.getElementById('site-accts');
   if (acctsEl) {
     const btns = acctsEl.querySelectorAll<HTMLButtonElement>('.acct');
     btns.forEach((btn, i) => {
-      const isSelected = ui.cur === i || (ui.cur === -1 && i === 0);
+      const isSelected = i === selIdx;
       const isCur = ui.cur === i;
       btn.classList.toggle('on', isSelected);
       btn.classList.toggle('cur', isCur);
@@ -3331,13 +3350,17 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'selectSiteAcct') {
-    const idx = Number(btn.dataset.x);
-    if (Number.isInteger(idx) && idx >= 0) {
-      ui.siteSelectedIdx = idx;
+    const itemId = btn.dataset.itemId || btn.dataset.x || '';
+    const visibleMatches = getVisibleSiteMatches();
+    const idx = visibleMatches.findIndex((m) => m.item.id === itemId);
+    if (idx >= 0) {
+      ui.siteSelectedItemId = itemId;
       ui.cur = idx;
       clearHomeReprompt();
       updateHomePlate();
-      document.getElementById(`site-opt-${idx}`)?.focus({ preventScroll: true });
+      const row = document.getElementById(`site-opt-${idx}`);
+      row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: 'nearest' });
     }
     return;
   }
@@ -3881,7 +3904,8 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       }
     } else if (!searching && siteMatches.length > 0) {
       e.preventDefault();
-      openItem(siteMatches[0]!.item.id, 'site');
+      const chosen = resolveSelectedSiteMatch(siteMatches).entry ?? siteMatches[0]!;
+      openItem(chosen.item.id, 'site');
     }
   }
 });

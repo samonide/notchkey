@@ -276,7 +276,8 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
     },
     async goto(url) {
       const tab = await call('tabs.create', { url, active: true });
-      const html = /^https?:/.test(url) && !/\/(doc\.pdf|plain\.txt|sandboxed)$/.test(url);
+      // The headed run has no access to test pages until the user clicks the button
+      const html = !headed && /^https?:/.test(url) && !/\/(doc\.pdf|plain\.txt|sandboxed)$/.test(url);
       const want = html ? new URL(url).href : url;
       // Firefox can report status complete and the target URL while the tab is still on about:blank or interactive
       await until(async () => {

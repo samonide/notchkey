@@ -185,6 +185,8 @@ jobs:
           path: dist/
       - name: Run ${{ matrix.browser }} Step 2d2 copy and Recent tab tests and screenshots
         run: node scripts/test-popup-2d2.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2d2-${{ matrix.browser }}
+      - name: Measure 1,000 shared logins in ${{ matrix.browser }}
+        run: node scripts/test-shared-bench.mjs --browser ${{ matrix.browser }}
       - name: Upload Step 2d2 ${{ matrix.browser }} screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

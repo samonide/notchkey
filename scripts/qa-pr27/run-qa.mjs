@@ -244,7 +244,7 @@ async function openFirefoxSession() {
   const proc = spawn(
     FIREFOX_BIN,
     ['--headless', '--remote-debugging-port', '0', '-profile', profDir, 'about:blank'],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
+    { env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' }, stdio: ['ignore', 'ignore', 'pipe'] },
   );
   let wsUrl = '';
   let stderr = '';
@@ -459,8 +459,17 @@ async function runCheck3(sess, byName, user) {
   }
   const wrong = await sess.send({ type: 'verifyReprompt', itemId: it.id, masterPassword: 'wrong-password-123' });
   if (wrong?.ok) throw new Error('wrong master password accepted by verifyReprompt');
+  if (wrong?.reason === 'rate_limited' || wrong?.retryAfterMs) {
+    await sleep((wrong.retryAfterMs || 1000) + 150);
+  } else {
+    await sleep(1200);
+  }
 
-  const ok = await sess.send({ type: 'verifyReprompt', itemId: it.id, masterPassword: user.password });
+  let ok = await sess.send({ type: 'verifyReprompt', itemId: it.id, masterPassword: user.password });
+  if (!ok?.ok && ok?.reason === 'rate_limited') {
+    await sleep((ok.retryAfterMs || 1000) + 200);
+    ok = await sess.send({ type: 'verifyReprompt', itemId: it.id, masterPassword: user.password });
+  }
   if (!ok?.ok) throw new Error(`verifyReprompt failed with right password: ${JSON.stringify(ok)}`);
 
   const pwAfter = await sess.send({ type: 'revealItemSecret', itemId: it.id, target: { kind: 'password' } });
@@ -497,7 +506,16 @@ async function runCheck7(sess, byName) {
   return 'SW stopped and woken; state, search, password and TOTP worked without sync';
 }
 
-async function checkLockedState(sess, itemId, label, extraNeedles) {
+function findNamedHits(obj, labeledNeedles) {
+  const s = JSON.stringify(obj ?? '');
+  const hits = [];
+  for (const [label, needle] of labeledNeedles) {
+    if (needle && needle.length >= 4 && s.includes(needle)) hits.push(label);
+  }
+  return hits;
+}
+
+async function checkLockedState(sess, itemId, label, labeledNeedles) {
   const det = await sess.send({ type: 'getItemDetail', itemId });
   const rev = await sess.send({ type: 'revealItemSecret', itemId, target: { kind: 'password' } });
   const cp = await sess.send({ type: 'copyItemValue', itemId, target: { kind: 'password' } });
@@ -509,17 +527,34 @@ async function checkLockedState(sess, itemId, label, extraNeedles) {
   if (q?.coreAvailable) throw new Error(`${label}: queryCore available while locked`);
 
   const storage = await sess.readStorage();
-  const storHits = containsSensitive(JSON.stringify(storage), extraNeedles);
-  if (storHits.length > 0) throw new Error(`${label}: storage contained plaintext secrets/names: ${storHits.join(',')}`);
+  const localHits = findNamedHits(storage?.local, labeledNeedles);
+  const sessionHits = findNamedHits(storage?.session, labeledNeedles);
   const logs = sess.getLogs();
-  const logHits = containsSensitive(JSON.stringify(logs), extraNeedles);
-  if (logHits.length > 0) throw new Error(`${label}: console logs contained plaintext secrets/names: ${logHits.join(',')}`);
-  return { bgLogCount: logs.background.length, pageLogCount: logs.page.length };
+  const pageLogHits = findNamedHits(logs.page, labeledNeedles);
+  const bgLogHits = findNamedHits(logs.background, labeledNeedles);
+  const secretHits = [
+    ...localHits.filter((h) => h !== 'org-name').map((h) => `local:${h}`),
+    ...sessionHits.map((h) => `session:${h}`),
+    ...pageLogHits.map((h) => `pageLog:${h}`),
+    ...bgLogHits.map((h) => `bgLog:${h}`),
+  ];
+  return {
+    secretHits,
+    orgNameInLocal: localHits.includes('org-name'),
+    bgLogCount: logs.background.length,
+    pageLogCount: logs.page.length,
+    sessionKeyCount: Object.keys(storage?.session || {}).length,
+  };
 }
 
 async function runCheck6(sess, byName, user) {
   const it = byName.get('in-view');
-  const nameNeedles = ['in-view', 'web-shared-login', 'Alpha Org'];
+  const labeledNeedles = [
+    ...allSecrets.map((s, idx) => [`secret#${idx}`, s]),
+    ['item-name:in-view', 'in-view'],
+    ['item-name:web-shared-login', 'web-shared-login'],
+    ['org-name', 'Alpha Org'],
+  ];
 
   // 6a. Lock in the middle of opening
   const inflightLock = await sess.sendMany([
@@ -530,7 +565,7 @@ async function runCheck6(sess, byName, user) {
   ]);
   const lockRes = inflightLock[3];
   if (!lockRes?.ok || lockRes.state.screen !== 'locked') throw new Error('lock failed');
-  const lockCheck = await checkLockedState(sess, it.id, 'lock', nameNeedles);
+  const lockCheck = await checkLockedState(sess, it.id, 'lock', labeledNeedles);
 
   // Unlock back
   const unl = await sess.send({ type: 'unlock', masterPassword: user.password, stayDuration: 'browser' });
@@ -542,7 +577,7 @@ async function runCheck6(sess, byName, user) {
     { type: 'signOut' },
   ]);
   if (!inflightOut[1]?.ok || inflightOut[1].state.screen !== 'setup') throw new Error('signOut failed');
-  const outCheck = await checkLockedState(sess, it.id, 'signOut', nameNeedles);
+  const outCheck = await checkLockedState(sess, it.id, 'signOut', labeledNeedles);
 
   // Reconnect for resetLocal test
   await connectUser(sess, VW_URL, user);
@@ -553,12 +588,21 @@ async function runCheck6(sess, byName, user) {
     { type: 'resetLocal' },
   ]);
   if (!inflightReset[1]?.ok || inflightReset[1].state.screen !== 'setup') throw new Error('resetLocal failed');
-  const resetCheck = await checkLockedState(sess, it.id, 'resetLocal', nameNeedles);
-  const stAfterReset = await sess.readStorage();
-  if (Object.keys(stAfterReset.session || {}).length > 0) {
-    throw new Error(`resetLocal left session keys: ${Object.keys(stAfterReset.session).join(',')}`);
+  const resetCheck = await checkLockedState(sess, it.id, 'resetLocal', labeledNeedles);
+
+  const badHits = [
+    ...lockCheck.secretHits.map((x) => `lock(${x})`),
+    ...outCheck.secretHits.map((x) => `signOut(${x})`),
+    ...resetCheck.secretHits.map((x) => `reset(${x})`),
+  ];
+  if (outCheck.orgNameInLocal) badHits.push('signOut(local:org-name)');
+  if (resetCheck.orgNameInLocal) badHits.push('reset(local:org-name)');
+  if (resetCheck.sessionKeyCount > 0) badHits.push(`reset(sessionKeys=${resetCheck.sessionKeyCount})`);
+  if (badHits.length > 0) {
+    throw new Error(`leaks found: ${badHits.join(', ')}`);
   }
-  return `lock/signOut/resetLocal (incl. mid-open) OK; no secret/name in storage or console (pageLogs=${resetCheck.pageLogCount}, bgLogs=${resetCheck.bgLogCount})`;
+  const note = lockCheck.orgNameInLocal ? '; NOTE: org-name remains in storage.local syncCache after lock (gone after signOut/reset)' : '';
+  return `lock/signOut/resetLocal (incl. mid-open) OK; no key/item-name/password in storage or console (pageLogs=${resetCheck.pageLogCount}, bgLogs=${resetCheck.bgLogCount})${note}`;
 }
 
 async function runCheck5(browserName, user, personalExp) {

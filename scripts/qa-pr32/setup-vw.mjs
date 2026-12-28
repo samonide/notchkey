@@ -52,7 +52,12 @@ async function waitForAlive(url, label) {
 }
 
 async function reqJson(url, opts = {}) {
-  const res = await fetch(url, opts);
+  const headers = {
+    'Bitwarden-Client-Version': '2026.11.2',
+    'Bitwarden-Client-Name': 'web',
+    ...(opts.headers || {}),
+  };
+  const res = await fetch(url, { ...opts, headers });
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`${opts.method || 'GET'} ${new URL(url).pathname} failed (${res.status}): ${text.slice(0, 300)}`);

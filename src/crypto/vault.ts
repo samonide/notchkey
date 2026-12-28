@@ -9,6 +9,12 @@ export interface UnwrappedUserKey {
 }
 
 /**
+ * The kind of account the vault belongs to. Always pass the account's own version: an organisation
+ * key looks like V1 even in a V2 account, so the key that opens an item can't tell.
+ */
+export type AccountVersion = UnwrappedUserKey['version'];
+
+/**
  * Decrypted address entry kept strictly inside the background for the Blood core index.
  * Never sent to the popup in VaultItemSummary.
  */
@@ -202,13 +208,19 @@ function getMapMatch(map: Map<CborValue, CborValue> | undefined): number | null 
   return parseRawMatch(map?.get('match'));
 }
 
+/** Same rule as the official apps: only old logins, saved before checksums existed, may lack one. */
+function requiresUriChecksum(cipher: RawCipher, accountVersion: AccountVersion): boolean {
+  return Boolean(cipher.key) || accountVersion !== 1;
+}
+
 async function verifyV1UriChecksum(
   uri: string,
   encChecksum: unknown,
   itemKey: Uint8Array,
+  required: boolean,
 ): Promise<boolean> {
   if (encChecksum === undefined || encChecksum === null || encChecksum === '') {
-    return true;
+    return !required;
   }
   if (typeof encChecksum !== 'string') return false;
   try {
@@ -224,6 +236,7 @@ async function verifyV1UriChecksum(
 async function decryptSingleCipherForCore(
   cipher: RawCipher,
   userKey: UnwrappedUserKey,
+  accountVersion: AccountVersion,
 ): Promise<VaultCoreItem> {
   const itemKey = cipher.key ? await unwrapCipherKey(cipher.key, userKey) : userKey.rawKey;
 
@@ -282,10 +295,11 @@ async function decryptSingleCipherForCore(
     username = await decryptEncText(cipher.login.username, itemKey);
     hasTotp = cipher.type === 1 && Boolean(cipher.login.totp && cipher.login.totp.trim());
     if (Array.isArray(cipher.login.uris)) {
+      const checksumRequired = requiresUriChecksum(cipher, accountVersion);
       for (const u of cipher.login.uris) {
         const uri = await decryptEncText(u.uri, itemKey);
         if (!uri) continue;
-        const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey);
+        const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey, checksumRequired);
         if (!checksumOk) continue;
         const match = parseRawMatch(u.match);
         uris.push({ uri, match });
@@ -312,6 +326,7 @@ async function decryptSingleCipherForCore(
 export async function decryptVaultForCore(
   ciphers: RawCipher[],
   userKey: UnwrappedUserKey,
+  accountVersion: AccountVersion,
 ): Promise<VaultCoreItem[]> {
   const results: VaultCoreItem[] = [];
   for (const cipher of ciphers) {
@@ -333,7 +348,7 @@ export async function decryptVaultForCore(
       continue;
     }
     try {
-      results.push(await decryptSingleCipherForCore(cipher, userKey));
+      results.push(await decryptSingleCipherForCore(cipher, userKey, accountVersion));
     } catch {
       results.push({
         id: cipher.id,
@@ -352,8 +367,9 @@ export async function decryptVaultForCore(
 export async function decryptVaultItems(
   ciphers: RawCipher[],
   userKey: UnwrappedUserKey,
+  accountVersion: AccountVersion,
 ): Promise<VaultItemSummary[]> {
-  const coreItems = await decryptVaultForCore(ciphers, userKey);
+  const coreItems = await decryptVaultForCore(ciphers, userKey, accountVersion);
   const results: VaultItemSummary[] = coreItems.map((it) => {
     if (it.shared) {
       return {
@@ -451,6 +467,7 @@ async function extractValidUris(
   cipher: RawCipher,
   itemKey: Uint8Array,
   v2: Map<CborValue, CborValue> | null,
+  accountVersion: AccountVersion,
 ): Promise<{ uris: LoginDetailUri[]; omittedUriCount: number }> {
   const uris: LoginDetailUri[] = [];
   let omittedUriCount = 0;
@@ -472,10 +489,11 @@ async function extractValidUris(
   }
 
   if (Array.isArray(cipher.login?.uris)) {
+    const checksumRequired = requiresUriChecksum(cipher, accountVersion);
     for (const u of cipher.login.uris) {
       const uri = (await decryptEncText(u.uri, itemKey)).trim();
       if (!uri) continue;
-      const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey);
+      const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey, checksumRequired);
       if (!checksumOk) {
         omittedUriCount++;
         continue;
@@ -494,6 +512,7 @@ export async function decryptLoginDetailMeta(
   cipher: RawCipher,
   userKey: UnwrappedUserKey,
   protection: { reprompt: boolean; viewPassword: boolean },
+  accountVersion: AccountVersion,
 ): Promise<LoginItemDetail> {
   const itemKey = cipher.key ? await unwrapCipherKey(cipher.key, userKey) : userKey.rawKey;
   const v2 = await openV2Content(cipher, itemKey);
@@ -503,7 +522,7 @@ export async function decryptLoginDetailMeta(
     const notes = getMapString(v2, 'notes');
     const typeData = v2.get('typeData');
     let username = '';
-    const { uris } = await extractValidUris(cipher, itemKey, v2);
+    const { uris } = await extractValidUris(cipher, itemKey, v2, accountVersion);
     let hasPassword = false;
     let hasTotp = false;
     let hasPasskey = false;
@@ -593,7 +612,7 @@ export async function decryptLoginDetailMeta(
   const name = (await decryptEncText(cipher.name, itemKey)) || '(Unnamed)';
   const notes = await decryptEncText(cipher.notes, itemKey);
   let username = '';
-  const { uris, omittedUriCount } = await extractValidUris(cipher, itemKey, null);
+  const { uris, omittedUriCount } = await extractValidUris(cipher, itemKey, null, accountVersion);
   let hasPassword = false;
   let hasTotp = false;
   let hasPasskey = false;
@@ -739,6 +758,7 @@ export async function decryptLoginCopyValue(
   cipher: RawCipher,
   userKey: UnwrappedUserKey,
   target: CopyValueTarget,
+  accountVersion: AccountVersion,
 ): Promise<string | null> {
   if (target.kind === 'password' || target.kind === 'field') {
     return decryptLoginSecret(cipher, userKey, target);
@@ -747,7 +767,7 @@ export async function decryptLoginCopyValue(
   const v2 = await openV2Content(cipher, itemKey);
 
   if (target.kind === 'uri') {
-    const { uris } = await extractValidUris(cipher, itemKey, v2);
+    const { uris } = await extractValidUris(cipher, itemKey, v2, accountVersion);
     return target.index >= 0 && target.index < uris.length ? uris[target.index]!.uri : null;
   }
 

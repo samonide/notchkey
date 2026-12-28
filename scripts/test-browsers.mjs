@@ -871,6 +871,7 @@ export class BiDi {
     this.ws = new WebSocket(wsUrl);
     this.id = 0;
     this.pending = new Map();
+    this.eventHandlers = new Set();
     this.ws.addEventListener('message', (ev) => {
       const m = JSON.parse(ev.data);
       if (m.id && this.pending.has(m.id)) {
@@ -878,8 +879,14 @@ export class BiDi {
         this.pending.delete(m.id);
         if (m.type === 'error') reject(new Error(`${m.error}: ${m.message}`));
         else resolve(m.result);
+      } else if (m.method) {
+        for (const fn of this.eventHandlers) fn(m);
       }
     });
+  }
+  onEvent(fn) {
+    this.eventHandlers.add(fn);
+    return () => this.eventHandlers.delete(fn);
   }
   async open() {
     if (this.ws.readyState === WebSocket.OPEN) return;

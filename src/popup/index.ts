@@ -5,6 +5,12 @@ import {
   formatUntilLabel,
   STAY_LABELS,
 } from '../lock/state.js';
+import {
+  GEN_MAX_LENGTH,
+  GEN_MAX_WORDS,
+  GEN_MIN_LENGTH,
+  GEN_MIN_WORDS,
+} from '../core/generator.js';
 import { ext } from '../platform/ext.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
@@ -29,6 +35,7 @@ import {
   formatTotpCode,
   renderPasswordHtml,
 } from './detail-helpers.js';
+import { GeneratorSession } from './generator-session.js';
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import {
   activeLetterAt,
@@ -51,19 +58,18 @@ import {
   readActiveTab,
   RequestTracker,
   resolveCoreLockedAction,
-  resolveHighlightIndex,
   resolveSearchListItems,
   resolveSearchListState,
   resolveSiteViewState,
   shouldBumpVisitOnScreenChange,
   shouldKeepViewOnSync,
   shouldShowRetryButton,
-  type HighlightTarget,
   type HomeTab,
   type SiteCoreStatus,
   type VirtualEntry,
   LETTERS_FROM,
 } from './home-helpers.js';
+import { HomeSelection } from './home-selection.js';
 import { icon, type IconName } from './icons.js';
 import { hueStyle, plateEdge, tile } from './keycut.js';
 import { clearLocalFallback } from './reset-fallback.js';
@@ -79,6 +85,7 @@ type View =
   | 'unlocked'
   | 'item'
   | 'settings'
+  | 'generator'
   | 'unreadable';
 
 // Pending credentials live ONLY in popup memory while awaiting a 2FA code or weak-KDF confirmation, never in storage.
@@ -121,7 +128,6 @@ const ui = {
   // Home / search / item state — lives strictly in popup memory, never stored or logged.
   tab: 'logins' as HomeTab,
   tabUserChosen: false,
-  siteSelectedItemId: null as string | null,
   homeRepromptOpen: false,
   homeRepromptItemId: null as string | null,
   homeRepromptTarget: null as CopyTarget | null,
@@ -133,8 +139,6 @@ const ui = {
   homeRepromptError: '',
   query: '',
   isComposing: false,
-  cur: -1,
-  curTarget: null as HighlightTarget | null,
   homeScrollTop: 0,
   selectedItemId: null as string | null,
   returnFocusTarget: 'q' as 'q' | 'site' | 'row',
@@ -149,6 +153,8 @@ const ui = {
   searchMatches: [] as CoreMatchResultItem[],
   searchTotal: 0,
   activeSearchReqId: 0,
+  /** For Enter while a search loads. null: newly typed search. An id: highlighted when a sync began to refresh it. '': refresh with nothing highlighted. */
+  searchKeptId: null as string | null,
   itemsById: new Map<string, VaultItemSummary>(),
   virtualEntries: [] as VirtualEntry[],
   virtualTotalHeight: 0,
@@ -158,6 +164,11 @@ const ui = {
   homeMounted: false,
 };
 
+const home = new HomeSelection({
+  searching: () => isSearching(),
+  siteIds: () => getVisibleSiteMatches().map((x) => x.item.id),
+  listIds: () => getVisibleListItems().map((x) => x.id),
+});
 const tabTracker = new RequestTracker();
 const siteTracker = new RequestTracker();
 const searchTracker = new RequestTracker();
@@ -341,7 +352,128 @@ function clearHomeReprompt(): void {
   ui.homeRepromptError = '';
 }
 
+// --- Password generator ---
+
+const GEN_SR_DELAY_MS = 700;
+const GEN_FAILED_TEXT = 'notchkey couldn’t make a new one. Try again.';
+let genReturnView: 'unlocked' | 'item' | 'settings' = 'unlocked';
+let genSrTimer: ReturnType<typeof setTimeout> | null = null;
+
+const genSession = new GeneratorSession({
+  send: (options) => ext.runtime.sendMessage({ type: 'generatePassword', options }),
+  writeClipboard: (text) => navigator.clipboard.writeText(text),
+  onChange: () => {
+    if (genSession.status === 'loading' && ui.statusMsg) {
+      // "Password copied" was about the result before.
+      clearStatusBanner();
+      ui.copiedKey = null;
+      updateFooterInPlace();
+    }
+    updateGenerator();
+    announceGenerator();
+  },
+});
+
+/** Screen readers hear the result once the user stops changing options, not on every slider step. */
+function announceGenerator(): void {
+  if (genSrTimer) clearTimeout(genSrTimer);
+  genSrTimer = null;
+  const srEl = document.getElementById('gen-sr');
+  if (srEl) srEl.textContent = '';
+  if (genSession.status !== 'ready' && genSession.status !== 'error') return;
+  genSrTimer = setTimeout(() => {
+    const el = document.getElementById('gen-sr');
+    if (el) el.textContent = genSession.status === 'error' ? GEN_FAILED_TEXT : genSession.value;
+  }, GEN_SR_DELAY_MS);
+}
+
+/** Fills the parts that change, in place: replacing the slider would end a drag. */
+function updateGenerator(): void {
+  if (ui.view !== 'generator') return;
+  const out = document.getElementById('gout');
+  const copyBtn = app.querySelector<HTMLButtonElement>('[data-act=copyGen]');
+  const againBtn = app.querySelector<HTMLButtonElement>('[data-act=again]');
+  const range = document.getElementById('len') as HTMLInputElement | null;
+  const rangeOut = document.getElementById('lenv');
+  if (!out || !copyBtn || !againBtn || !range || !rangeOut) return;
+
+  const { status, value } = genSession;
+  if (status === 'ready') {
+    const size = value.length > 44 ? ' sm' : value.length > 26 ? ' md' : '';
+    out.className = `out${size}${genSession.choices.kind === 'random' ? ' rnd' : ''}`;
+    out.textContent = value;
+  } else {
+    out.className = 'out say';
+    out.innerHTML =
+      status === 'error'
+        ? `${icon('alert-triangle')}<span>${GEN_FAILED_TEXT}</span>`
+        : status === 'loading'
+          ? '<span class="site-loading">Making a new one…</span>'
+          : '';
+  }
+
+  const copied = ui.copiedKey === 'gen';
+  copyBtn.disabled = status !== 'ready';
+  copyBtn.innerHTML = `${icon(copied ? 'check' : 'copy', 16)}${copied ? 'Copied' : 'Copy'}`;
+  againBtn.innerHTML = `${icon('refresh', 16)}${status === 'error' ? 'Try again' : 'Another'}`;
+  const [n, min, max] = [Number(range.value), Number(range.min), Number(range.max)];
+  rangeOut.textContent = String(n);
+  range.style.setProperty('--p', `${((n - min) / (max - min)) * 100}%`);
+
+  const active = document.activeElement;
+  if (active === app || active === document.body) {
+    if (status === 'ready') copyBtn.focus({ preventScroll: true });
+    else if (status === 'error') againBtn.focus({ preventScroll: true });
+  }
+}
+
+function openGenerator(): void {
+  if (ui.view !== 'unlocked' && ui.view !== 'item' && ui.view !== 'settings') return;
+  pendingSearchEnter.clear();
+  clearDetailMemory({ notifyBackground: true });
+  clearHomeReprompt();
+  clearStatusBanner();
+  ui.saveError = '';
+  ui.copiedKey = null;
+  ui.copySeq++;
+  if (ui.view === 'unlocked' && !isSearching()) {
+    const listEl = document.getElementById('list');
+    if (listEl) ui.homeScrollTop = listEl.scrollTop;
+  }
+  genReturnView = ui.view;
+  ui.view = 'generator';
+  render();
+  void genSession.request();
+}
+
+function leaveGenerator(): void {
+  genSession.close();
+  clearStatusBanner();
+  ui.copiedKey = null;
+  if (genReturnView === 'unlocked') {
+    ui.returnFocusTarget = 'q';
+    returnToHome();
+    if (home.target) refreshSelectionVisuals(true);
+    return;
+  }
+  ui.view = genReturnView;
+  const item = ui.selectedItemId ? ui.itemsById.get(ui.selectedItemId) : undefined;
+  if (ui.view === 'item' && item?.type === 1 && !item.error && !item.shared) {
+    void loadLoginDetail(item.id, { focusSelector: '[data-act=gen]' });
+  } else {
+    render('[data-act=gen]');
+  }
+}
+
+async function copyGenerated(): Promise<void> {
+  const label = genSession.choices.kind === 'words' ? 'Words copied' : 'Password copied';
+  const result = await genSession.copy();
+  if (result === 'copied') flashStatus(label, undefined, 'gen');
+  else if (result === 'refused') flashStatus('Not copied. Press copy again.', undefined, null);
+}
+
 function clearHomeMemory(): void {
+  genSession.close();
   clearDetailMemory({ notifyBackground: false });
   clearHomeReprompt();
   ui.copiedKey = null;
@@ -351,13 +483,12 @@ function clearHomeMemory(): void {
   searchTracker.invalidate();
   pendingSearchEnter.clear();
   ui.activeSearchReqId = 0;
+  ui.searchKeptId = null;
   ui.tab = 'logins';
   ui.tabUserChosen = false;
-  ui.siteSelectedItemId = null;
   ui.query = '';
   ui.isComposing = false;
-  ui.cur = -1;
-  ui.curTarget = null;
+  home.clear();
   ui.homeScrollTop = 0;
   ui.selectedItemId = null;
   ui.returnFocusTarget = 'q';
@@ -463,8 +594,8 @@ function currentTheme(): ThemeMode {
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
 }
 
-function ib(act: string, ic: IconName, label: string, disabled = false): string {
-  return `<button type="button" class="ib" data-act="${act}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled ? 'disabled' : ''}>${icon(ic)}</button>`;
+function ib(act: string, ic: IconName, label: string, disabled = false, current = false): string {
+  return `<button type="button" class="ib" data-act="${act}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled ? 'disabled' : ''}${current ? ' aria-current="page"' : ''}>${icon(ic)}</button>`;
 }
 
 function staySelect(selected: StayDuration): string {
@@ -509,7 +640,7 @@ function renderFooter(st: PopupStateSnapshot): string {
     ? `<div class="msg ${ui.statusBad ? 'bad' : 'ok'}" role="${ui.statusBad ? 'alert' : 'status'}">${icon(ui.statusBad ? 'alert-triangle' : 'check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
     : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
 
-  return `<footer class="foot">${left}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('settings', 'settings', 'Settings')}</footer>`;
+  return `<footer class="foot">${left}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('gen', 'dice', 'Password generator', false, ui.view === 'generator')}${ib('settings', 'settings', 'Settings')}</footer>`;
 }
 
 function renderItemTile(item: VaultItemSummary): string {
@@ -813,11 +944,6 @@ function getVisibleListItems(): VaultItemSummary[] {
   return groups[ui.tab];
 }
 
-function activeNavCount(): number {
-  const siteCount = isSearching() ? 0 : getVisibleSiteMatches().length;
-  return siteCount + getVisibleListItems().length;
-}
-
 function mountHomeShell(): void {
   app.innerHTML = `<section class="plate plain" id="home-plate">
     <div class="top">
@@ -894,48 +1020,6 @@ function updateSrStatus(text: string): void {
   if (el) el.textContent = text;
 }
 
-function resolveSelectedSiteMatch<T extends { item: { id: string } }>(
-  visibleMatches: T[],
-): { idx: number; entry: T | null } {
-  if (visibleMatches.length === 0) {
-    ui.siteSelectedItemId = null;
-    return { idx: -1, entry: null };
-  }
-  if (ui.siteSelectedItemId) {
-    const found = visibleMatches.findIndex((m) => m.item.id === ui.siteSelectedItemId);
-    if (found >= 0) return { idx: found, entry: visibleMatches[found]! };
-  }
-  ui.siteSelectedItemId = visibleMatches[0]!.item.id;
-  return { idx: 0, entry: visibleMatches[0]! };
-}
-
-function setCurIndex(nextCur: number): void {
-  ui.cur = nextCur;
-  if (nextCur < 0) {
-    ui.curTarget = null;
-    return;
-  }
-  const searching = isSearching();
-  const siteMatches = searching ? [] : getVisibleSiteMatches();
-  if (!searching && nextCur < siteMatches.length) {
-    ui.curTarget = { section: 'site', itemId: siteMatches[nextCur]!.item.id };
-    return;
-  }
-  const listItems = getVisibleListItems();
-  const listIdx = nextCur - siteMatches.length;
-  const item = listItems[listIdx];
-  ui.curTarget = item ? { section: 'list', itemId: item.id } : null;
-}
-
-function syncHighlightToRows(): void {
-  const searching = isSearching();
-  const siteIds = searching ? [] : getVisibleSiteMatches().map((x) => x.item.id);
-  const listIds = getVisibleListItems().map((x) => x.id);
-  const resolved = resolveHighlightIndex(ui.curTarget, siteIds, listIds, { searching });
-  ui.cur = resolved.cur;
-  ui.curTarget = resolved.target;
-}
-
 function updateHomePlate(): void {
   const plate = document.getElementById('home-plate');
   const siteSlot = document.getElementById('site-slot');
@@ -1010,9 +1094,11 @@ function updateHomePlate(): void {
 
   if (siteState.kind === 'empty') {
     if (ui.homeRepromptOpen) clearHomeReprompt();
+    const hadGenFocus = Boolean(siteSlot.querySelector('[data-act=gen]:focus'));
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
-    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">No login for this site yet.</p></div>`;
+    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">No login for this site yet.</p><div class="trio" style="grid-template-columns:1fr;margin-top:12px"><button type="button" class="btn tint" data-act="gen">${icon('dice', 16)}New password</button></div></div>`;
+    if (hadGenFocus) siteSlot.querySelector<HTMLElement>('[data-act=gen]')?.focus({ preventScroll: true });
     edgeSlot.innerHTML = plateEdge(siteState.host, 400, { blank: true });
     return;
   }
@@ -1026,16 +1112,16 @@ function updateHomePlate(): void {
 
   // The warning below already covers every login; the tag only helps to tell them apart.
   const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
-  const { idx: selIdx, entry: selEntry } = resolveSelectedSiteMatch(visibleMatches);
-  const selItem = selEntry!.item;
+  const selId = home.siteLogin();
+  const selItem = (visibleMatches.find((x) => x.item.id === selId) ?? visibleMatches[0]!).item;
   if (ui.homeRepromptOpen && ui.homeRepromptItemId !== selItem.id) {
     clearHomeReprompt();
   }
 
   const rowsHtml = visibleMatches
     .map(({ match, item }, i) => {
-      const isSelected = i === selIdx;
-      const isCur = ui.cur === i;
+      const isSelected = item === selItem;
+      const isCur = home.isAt('site', item.id);
       const primary = item.username || item.name;
       const secondary = item.username && item.name !== item.username ? item.name : '';
       const downgradeTag = match.httpDowngrade && mixed
@@ -1217,7 +1303,7 @@ function updateHomeFooter(): void {
 }
 
 function renderListRow(item: VaultItemSummary, navIndex: number, query: string): string {
-  const isCur = ui.cur === navIndex;
+  const isCur = home.isAt('list', item.id);
   const nameHtml = query ? highlightMatches(item.name, query) : esc(item.name);
   const subtitle = formatItemSubtitle(item, query);
   const subHtml = item.error
@@ -1245,7 +1331,7 @@ function renderVirtualSlice(force: boolean): void {
   const { start, end } = findVisibleSlice(entries, scrollTop, viewportHeight, 5);
   const siteCount = isSearching() ? 0 : getVisibleSiteMatches().length;
   const query = isSearching() ? ui.query : '';
-  const sliceKey = `${start}:${end}:${ui.cur}:${siteCount}:${query}`;
+  const sliceKey = `${start}:${end}:${home.target?.section}:${home.target?.itemId}:${siteCount}:${query}`;
 
   if (pinEl) {
     if (ui.virtualShowLetters && scrollTop > 0) {
@@ -1431,35 +1517,25 @@ function updateActiveDescendant(): void {
 }
 
 function refreshSelectionVisuals(scrollToActive: boolean): void {
-  const visibleMatches = isSearching() ? [] : getVisibleSiteMatches();
-  const siteCount = visibleMatches.length;
-  if (ui.cur >= 0 && ui.cur < siteCount) {
-    const curItemId = visibleMatches[ui.cur]!.item.id;
-    if (curItemId !== ui.siteSelectedItemId) {
-      ui.siteSelectedItemId = curItemId;
-      ui.copySeq++;
-      clearHomeReprompt();
-      updateHomePlate();
-    }
+  const siteId = home.siteLogin();
+  const drawnId = document.querySelector<HTMLElement>('#site-accts .acct.on')?.dataset.itemId;
+  if (drawnId && drawnId !== siteId) {
+    ui.copySeq++;
+    clearHomeReprompt();
+    updateHomePlate();
   }
-  const { idx: selIdx } = resolveSelectedSiteMatch(visibleMatches);
-  const acctsEl = document.getElementById('site-accts');
-  if (acctsEl) {
-    const btns = acctsEl.querySelectorAll<HTMLButtonElement>('.acct');
-    btns.forEach((btn, i) => {
-      const isSelected = i === selIdx;
-      const isCur = ui.cur === i;
-      btn.classList.toggle('on', isSelected);
-      btn.classList.toggle('cur', isCur);
-      if (scrollToActive && isCur) {
-        btn.scrollIntoView({ block: 'nearest' });
-      }
-    });
-  }
+  document.querySelectorAll<HTMLElement>('#site-accts .acct').forEach((btn) => {
+    const itemId = btn.dataset.itemId ?? '';
+    const isCur = home.isAt('site', itemId);
+    btn.classList.toggle('on', itemId === siteId);
+    btn.classList.toggle('cur', isCur);
+    if (scrollToActive && isCur) btn.scrollIntoView({ block: 'nearest' });
+  });
 
-  if (scrollToActive && ui.cur >= siteCount) {
+  if (scrollToActive && home.target?.section === 'list') {
+    const siteCount = isSearching() ? 0 : getVisibleSiteMatches().length;
     const listEl = document.getElementById('list');
-    const entry = findEntryByItemIndex(ui.virtualEntries, ui.cur - siteCount);
+    const entry = findEntryByItemIndex(ui.virtualEntries, home.row() - siteCount);
     if (listEl && entry) {
       const viewTop = listEl.scrollTop;
       const viewBottom = viewTop + (listEl.clientHeight || 360);
@@ -1768,6 +1844,38 @@ function renderSettings(st: PopupStateSnapshot): string {
   ${renderFooter(st)}`;
 }
 
+function renderGenerator(st: PopupStateSnapshot): string {
+  const { kind, length, words, caps, num, sym } = genSession.choices;
+  const isWords = kind === 'words';
+  const rangeLabel = isWords ? 'Words' : 'Length';
+  const kindBtn = (k: 'random' | 'words', label: string) =>
+    `<button type="button" role="radio" aria-checked="${kind === k}" tabindex="${kind === k ? 0 : -1}" data-act="genKind" data-x="${k}">${label}</button>`;
+  const toggle = (key: 'caps' | 'num' | 'sym', label: string, on: boolean) =>
+    `<label class="opt"><span class="g">${label}</span><input type="checkbox" class="sw" data-g="${key}" ${on ? 'checked' : ''}></label>`;
+  return `<section class="plate hue own gen">
+    <div class="dh">
+      ${ib('back', 'arrow-left', 'Back (Esc)')}
+      <h1 style="font-size:16px;font-weight:700;padding-left:9px">Password generator</h1>
+    </div>
+    <div class="out" id="gout"></div>
+    <div class="row2"><button type="button" class="btn solid" data-act="copyGen"></button><button type="button" class="btn tint" data-act="again"></button></div>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <div class="sr-only" id="gen-sr" role="status"></div>
+  <div class="scroll">
+    <div class="form" style="gap:10px;padding-top:30px">
+      <div class="seg" role="radiogroup" aria-label="Kind">${kindBtn('random', 'Random')}${kindBtn('words', 'Words')}</div>
+      <label>
+        <div class="opt" style="min-height:34px"><span class="g" style="font-weight:600">${rangeLabel}</span><output id="lenv" class="num" aria-live="off" style="font-weight:700;font-size:17px"></output></div>
+        <input type="range" id="len" aria-label="${rangeLabel}" min="${isWords ? GEN_MIN_WORDS : GEN_MIN_LENGTH}" max="${isWords ? GEN_MAX_WORDS : GEN_MAX_LENGTH}" value="${isWords ? words : length}">
+      </label>
+      <div>${toggle('caps', 'Capital letters', caps)}${toggle('num', 'Numbers', num)}${isWords ? '' : toggle('sym', 'Symbols', sym)}</div>
+      <p class="fine">${isWords ? 'Easier to type on a TV or phone.' : 'Leaves out look-alikes such as 0, O, 1 and l.'}</p>
+    </div>
+  </div>
+  ${renderFooter(st)}`;
+}
+
 function renderUnreadable(): string {
   let extra = '';
   if (ui.readFailedCount >= 2) {
@@ -1833,8 +1941,10 @@ function render(focusSelector?: string | null): void {
   else if (ui.view === 'syncing') html = renderSyncing(st!);
   else if (ui.view === 'item') html = renderItemPage();
   else if (ui.view === 'settings') html = renderSettings(st!);
+  else if (ui.view === 'generator') html = renderGenerator(st!);
 
   app.innerHTML = html;
+  updateGenerator();
 
   if (focusSelector === null) return;
   const defaultFocus: Record<View, string> = {
@@ -1846,6 +1956,7 @@ function render(focusSelector?: string | null): void {
     unlocked: '#q',
     item: '[data-act=back]',
     settings: '[data-act=back]',
+    generator: '[data-act=copyGen]',
     unreadable: '[data-act=retryInit]',
   };
   const sel = focusSelector || defaultFocus[ui.view];
@@ -1908,6 +2019,9 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
         });
       }
     }
+  } else if (ui.view === 'generator') {
+    updateFooterInPlace();
+    updateGenerator();
   } else {
     render(refocusSelector ?? null);
   }
@@ -1931,6 +2045,9 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
       } else {
         updateFooterInPlace();
       }
+    } else if (ui.view === 'generator') {
+      updateFooterInPlace();
+      updateGenerator();
     } else {
       render(activeAct ? `[data-act=${CSS.escape(activeAct)}]` : (refocusSelector ?? null));
     }
@@ -2011,8 +2128,8 @@ async function send(req: BgRequest): Promise<BgResponse> {
 // --- Active tab reading (activeTab only, no URL override or test hook) ---
 
 function resetSelectionForSiteChange(): void {
-  if (!isSearching() && ui.cur !== -1) {
-    setCurIndex(-1);
+  if (!isSearching() && home.target) {
+    home.choose(null);
     if (ui.view === 'unlocked' && ui.homeMounted) {
       refreshSelectionVisuals(false);
     }
@@ -2021,10 +2138,10 @@ function resetSelectionForSiteChange(): void {
 
 function syncHomeAfterSiteChange(): void {
   const prevTab = ui.tab;
-  const prevCur = ui.cur;
+  const prevTarget = home.target;
   if (ui.state?.screen === 'unlocked') syncDefaultTabIfNeeded();
+  home.reconcile();
   if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
-  syncHighlightToRows();
   updateHomePlate();
   if (ui.tab !== prevTab) {
     updateHomeTabs();
@@ -2032,7 +2149,7 @@ function syncHomeAfterSiteChange(): void {
   } else if (
     getVisibleSiteMatches().length !== ui.drawnSiteCount ||
     ui.tab === 'recent' ||
-    ui.cur !== prevCur
+    home.target !== prevTarget
   ) {
     updateHomeList();
   }
@@ -2041,10 +2158,10 @@ function syncHomeAfterSiteChange(): void {
 
 async function querySiteMatches(): Promise<void> {
   const st = ui.state;
-  if (!st || st.screen !== 'unlocked' || st.items.length === 0) return;
+  if (!st || st.screen !== 'unlocked') return;
 
   const reqId = siteTracker.next();
-  if (!ui.currentPageUrl) {
+  if (!ui.currentPageUrl || st.items.length === 0) {
     ui.siteMatches = [];
     ui.siteCoreStatus = 'ready';
     syncHomeAfterSiteChange();
@@ -2139,10 +2256,11 @@ function handleSearchInput(raw: string): void {
     searchTracker.invalidate();
     pendingSearchEnter.clear();
     ui.activeSearchReqId = 0;
+    ui.searchKeptId = null;
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'idle';
-    setCurIndex(-1);
+    home.choose(null);
     updateSearchInputChrome();
     if (wasSearching) {
       updateHomePlate();
@@ -2174,6 +2292,7 @@ async function runSearchQuery(
   const reqId = searchTracker.next();
   ui.activeSearchReqId = reqId;
   ui.searchCoreStatus = 'loading';
+  if (!opts?.preserveHighlight) ui.searchKeptId = null;
   if (transitionedToSearch) {
     updateHomePlate();
     updateHomeTabs();
@@ -2197,25 +2316,23 @@ async function runSearchQuery(
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'stale';
-    setCurIndex(-1);
+    home.choose(null);
   } else if (result.status === 'failed') {
     pendingSearchEnter.clear();
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'failed';
-    setCurIndex(-1);
+    home.choose(null);
   } else {
     ui.searchMatches = result.matches;
     ui.searchTotal = result.totalMatched;
     ui.searchCoreStatus = 'ready';
     const visible = getVisibleListItems();
-    if (opts?.preserveHighlight) {
-      syncHighlightToRows();
-    } else {
-      setCurIndex(visible.length > 0 ? 0 : -1);
-    }
-    if (pendingSearchEnter.consumeIfMatches(reqId) && ui.view === 'unlocked' && visible[0]) {
-      openItem(visible[0].id, 'row');
+    if (!opts?.preserveHighlight) home.choose(null);
+    home.reconcile();
+    const openId = pendingSearchEnter.consume(reqId, visible.map((x) => x.id));
+    if (openId !== null && ui.view === 'unlocked') {
+      openItem(openId, 'row');
       return;
     }
   }
@@ -3158,13 +3275,37 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
   if (st.screen !== 'unlocked') {
     clearHomeMemory();
   }
+  home.reconcile();
   if (!keepView) {
     ui.view = st.screen;
   }
+  if (ui.view !== 'generator') genSession.close();
   if (st.screen === 'unlocked' && !wasUnlocked) {
     syncDefaultTabIfNeeded();
     void refreshCurrentTab();
   }
+}
+
+/** Every new vault state that arrives while the vault is open, whichever screen is on top of home. */
+function applyVaultUpdate(st: PopupStateSnapshot): void {
+  // Before the new items move the highlight. A search still loading keeps what it had: a login, or null when new.
+  if (ui.searchCoreStatus !== 'loading') ui.searchKeptId = home.target?.itemId ?? '';
+  applySnapshot(st, shouldKeepViewOnSync(ui.view, st.screen));
+  if (st.screen !== 'unlocked') return;
+  if (ui.view === 'unlocked' && ui.homeMounted) {
+    // Keep query, focus, tab, and scroll intact while refreshing data.
+    updateSearchInputChrome();
+    updateHomeNotes();
+    updateHomeTabs();
+    updateHomeFooter();
+    if (!isSearching()) updateHomeList();
+  } else if (ui.view === 'item') {
+    refreshOpenItemAfterSync();
+  } else {
+    updateFooterInPlace();
+  }
+  void querySiteMatches();
+  if (isSearching()) void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
 }
 
 async function ensureHostPermission(serverUrl: string): Promise<boolean> {
@@ -3482,7 +3623,7 @@ app.addEventListener('click', (e) => {
     if (!nextTab) return;
     ui.tab = nextTab;
     ui.tabUserChosen = true;
-    setCurIndex(-1);
+    home.choose(null);
     ui.homeScrollTop = 0;
     updateHomeTabs();
     updateHomeList({ resetScroll: true });
@@ -3496,8 +3637,7 @@ app.addEventListener('click', (e) => {
     const visibleMatches = getVisibleSiteMatches();
     const idx = visibleMatches.findIndex((m) => m.item.id === itemId);
     if (idx >= 0) {
-      ui.siteSelectedItemId = itemId;
-      setCurIndex(idx);
+      home.choose({ section: 'site', itemId });
       ui.copySeq++;
       clearHomeReprompt();
       updateHomePlate();
@@ -3681,7 +3821,7 @@ app.addEventListener('click', (e) => {
         if (ui.state?.screen === 'unlocked') {
           ui.tab = prevTab;
           indexItemsById(ui.state.items);
-          if (ui.view === 'item') ui.view = 'unlocked';
+          if (ui.view === 'item' || ui.view === 'generator') ui.view = 'unlocked';
         }
         render('[data-act=lock]');
         if (ui.state?.screen === 'unlocked') {
@@ -3699,7 +3839,7 @@ app.addEventListener('click', (e) => {
       ui.state = { ...ui.state, syncing: true };
       if (ui.view === 'unlocked' && ui.homeMounted) {
         updateHomeFooter();
-      } else if (ui.view === 'item') {
+      } else if (ui.view === 'item' || ui.view === 'generator') {
         updateFooterInPlace();
       } else {
         render('[data-act=sync]');
@@ -3709,31 +3849,11 @@ app.addEventListener('click', (e) => {
     void send({ type: 'sync', syncOriginId: POPUP_ORIGIN_ID }).then((res) => {
       if (started !== visit) return;
       if (res.ok) {
-        const keepView = shouldKeepViewOnSync(ui.view, res.state.screen);
-        applySnapshot(res.state, keepView);
-        if (ui.view === 'unlocked' && res.state.screen === 'unlocked') {
-          // Keep query, focus, tab, and scroll intact while refreshing data.
-          updateSearchInputChrome();
-          updateHomeNotes();
-          updateHomeTabs();
-          updateHomeFooter();
-          if (isSearching()) {
-            void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
-          } else {
-            syncHighlightToRows();
-            void querySiteMatches();
-            updateHomeList();
-          }
-          if (!res.state.serverNote) flashStatus('Up to date');
-        } else if (ui.view === 'item' && res.state.screen === 'unlocked') {
-          refreshOpenItemAfterSync();
-          if (!res.state.serverNote) flashStatus('Up to date');
-          else updateFooterInPlace();
-        } else if (!res.state.serverNote) {
-          flashStatus('Up to date', '[data-act=sync]');
-        } else {
-          render('[data-act=sync]');
-        }
+        applyVaultUpdate(res.state);
+        const inPlace =
+          ui.view === 'item' || ui.view === 'generator' || (ui.view === 'unlocked' && ui.homeMounted);
+        if (!res.state.serverNote) flashStatus('Up to date', inPlace ? undefined : '[data-act=sync]');
+        else if (!inPlace) render('[data-act=sync]');
       } else if (res.state) {
         applySnapshot(res.state);
         render();
@@ -3743,6 +3863,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'settings') {
+    genSession.close();
     pendingSearchEnter.clear();
     clearDetailMemory({ notifyBackground: true });
     clearStatusBanner();
@@ -3753,6 +3874,34 @@ app.addEventListener('click', (e) => {
     }
     ui.view = 'settings';
     render();
+    return;
+  }
+
+  if (act === 'gen') {
+    openGenerator();
+    return;
+  }
+
+  if (act === 'genKind') {
+    const kind = btn.dataset.x === 'words' ? 'words' : 'random';
+    if (kind === genSession.choices.kind) return;
+    void genSession.choose({ kind });
+    render('[aria-checked=true]');
+    return;
+  }
+
+  if (act === 'again') {
+    void genSession.request();
+    return;
+  }
+
+  if (act === 'copyGen') {
+    void copyGenerated();
+    return;
+  }
+
+  if (act === 'back' && ui.view === 'generator') {
+    leaveGenerator();
     return;
   }
 
@@ -3908,6 +4057,17 @@ async function continueFromWeak(): Promise<void> {
   }
 }
 
+app.addEventListener('input', (e) => {
+  if (ui.view !== 'generator') return;
+  const el = e.target as HTMLInputElement;
+  if (el.id === 'len') {
+    const n = Number(el.value);
+    void genSession.choose(genSession.choices.kind === 'words' ? { words: n } : { length: n });
+  } else if (el.dataset.g) {
+    void genSession.choose({ [el.dataset.g]: el.checked });
+  }
+});
+
 app.addEventListener('change', (e) => {
   const el = e.target as HTMLSelectElement;
   if (el.id === 'stay') {
@@ -3929,11 +4089,11 @@ app.addEventListener('change', (e) => {
 });
 
 window.addEventListener('keydown', (e: KeyboardEvent) => {
-  // A held Enter from the form before must not press "Go back" on arrival or confirm a local reset.
+  // A held Enter from the screen before must not press "Go back" or Copy on arrival, or confirm a local reset.
   if (
     e.key === 'Enter' &&
     e.repeat &&
-    (ui.view === 'weak' || (ui.view === 'unreadable' && ui.resetArmed))
+    (ui.view === 'weak' || ui.view === 'generator' || (ui.view === 'unreadable' && ui.resetArmed))
   ) {
     e.preventDefault();
     return;
@@ -3959,6 +4119,11 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       returnToHome();
       return;
     }
+    if (ui.view === 'generator') {
+      e.preventDefault();
+      leaveGenerator();
+      return;
+    }
     if (ui.view === '2fa') {
       e.preventDefault();
       goBackFromTwoFactor();
@@ -3975,6 +4140,16 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       return;
     }
     // When on home with empty search, do not preventDefault so the browser closes the popup.
+    return;
+  }
+
+  if (
+    ui.view === 'generator' &&
+    e.key.startsWith('Arrow') &&
+    document.activeElement?.getAttribute('role') === 'radio'
+  ) {
+    e.preventDefault();
+    app.querySelector<HTMLElement>('[role=radio][aria-checked=false]')?.click();
     return;
   }
 
@@ -4017,12 +4192,9 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
 
   if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && onNavArea && !ui.isComposing) {
     pendingSearchEnter.clear();
-    const total = activeNavCount();
-    if (total === 0) return;
+    if (!home.move(e.key === 'ArrowDown' ? 1 : -1)) return;
+    if (ui.searchKeptId !== null) ui.searchKeptId = home.target?.itemId ?? '';
     e.preventDefault();
-    const min = isSearching() ? 0 : -1;
-    const delta = e.key === 'ArrowDown' ? 1 : -1;
-    setCurIndex(Math.max(min, Math.min(total - 1, ui.cur + delta)));
     refreshSelectionVisuals(true);
     document.getElementById('q')?.focus({ preventScroll: true });
     return;
@@ -4033,25 +4205,13 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     if (searching && (ui.searchCoreStatus === 'loading' || ui.searchCoreStatus === 'idle')) {
       // Never open an older search's result; wait for the newest search response.
       e.preventDefault();
-      if (ui.activeSearchReqId > 0) pendingSearchEnter.arm(ui.activeSearchReqId);
+      if (ui.activeSearchReqId > 0) pendingSearchEnter.arm(ui.activeSearchReqId, ui.searchKeptId);
       return;
     }
-    const siteMatches = searching ? [] : getVisibleSiteMatches();
-    const listItems = getVisibleListItems();
-    if (ui.cur >= 0) {
-      e.preventDefault();
-      if (ui.cur < siteMatches.length) {
-        openItem(siteMatches[ui.cur]!.item.id, 'site');
-      } else {
-        const listIdx = ui.cur - siteMatches.length;
-        const target = listItems[listIdx];
-        if (target) openItem(target.id, 'row');
-      }
-    } else if (!searching && siteMatches.length > 0) {
-      e.preventDefault();
-      const chosen = resolveSelectedSiteMatch(siteMatches).entry ?? siteMatches[0]!;
-      openItem(chosen.item.id, 'site');
-    }
+    const target = home.enterTarget();
+    if (!target) return;
+    e.preventDefault();
+    openItem(target.itemId, target.section === 'site' ? 'site' : 'row');
   }
 });
 
@@ -4232,23 +4392,8 @@ async function handleStateChanged(): Promise<void> {
       ui.readFailedCount = 0;
       applySnapshot(res.state);
       render();
-    } else if (ui.view === 'unlocked' && ui.homeMounted) {
-      // Sync finished or state updated while user is on home: keep search text, focus, tab, and scroll intact.
-      applySnapshot(res.state, true);
-      updateSearchInputChrome();
-      updateHomeNotes();
-      updateHomeTabs();
-      updateHomeFooter();
-      if (isSearching()) {
-        void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
-      } else {
-        syncHighlightToRows();
-        void querySiteMatches();
-        updateHomeList();
-      }
-    } else if (ui.view === 'item') {
-      applySnapshot(res.state, true);
-      refreshOpenItemAfterSync();
+    } else if (shouldKeepViewOnSync(ui.view, res.state.screen)) {
+      applyVaultUpdate(res.state);
     }
   } finally {
     stateRefreshInFlight = false;
@@ -4268,13 +4413,14 @@ async function init(): Promise<void> {
     const ev = msg as { type?: string; source?: string; originId?: string } | null;
     if (ev?.type !== 'stateChanged') return;
     if (ev.source === 'sync' && ev.originId === POPUP_ORIGIN_ID) return;
-    if (ev.source === 'sync' && ui.view !== 'unlocked' && ui.view !== 'item') return;
+    if (ev.source === 'sync' && !shouldKeepViewOnSync(ui.view, 'unlocked')) return;
     void handleStateChanged();
   });
   await loadInitialState();
 }
 
 function wipeOnClose(): void {
+  genSession.close();
   clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });
   app.textContent = '';

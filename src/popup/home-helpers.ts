@@ -261,31 +261,36 @@ export function resolveSearchListItems(
 /**
  * Tracks Enter pressed while a search query is in flight so it opens
  * the first result of that exact newest search and never an older one.
+ * While a sync refreshes the same search, it opens the login that was highlighted, or nothing if it is gone.
  */
 export class PendingSearchEnter {
   private targetReqId = 0;
+  private keptId: string | null = null;
 
-  arm(reqId: number): void {
+  arm(reqId: number, keptId: string | null): void {
     this.targetReqId = reqId > 0 ? reqId : 0;
+    this.keptId = keptId;
   }
 
-  consumeIfMatches(reqId: number): boolean {
-    if (this.targetReqId > 0 && this.targetReqId === reqId) {
-      this.targetReqId = 0;
-      return true;
-    }
-    return false;
+  /** The login to open now that this search has its results. */
+  consume(reqId: number, resultIds: string[]): string | null {
+    if (this.targetReqId === 0 || this.targetReqId !== reqId) return null;
+    const keptId = this.keptId;
+    this.clear();
+    if (keptId === null) return resultIds[0] ?? null;
+    return resultIds.includes(keptId) ? keptId : null;
   }
 
   clear(): void {
     this.targetReqId = 0;
+    this.keptId = null;
   }
 }
 
 export function shouldKeepViewOnSync(view: string, nextScreen: string): boolean {
   return (
     nextScreen === 'unlocked' &&
-    (view === 'unlocked' || view === 'item' || view === 'settings')
+    (view === 'unlocked' || view === 'item' || view === 'settings' || view === 'generator')
   );
 }
 
@@ -305,7 +310,10 @@ export function resolveCoreLockedAction(params: {
 }): CoreLockedAction {
   const { visitChanged, currentView, stateScreen } = params;
   const showingVault =
-    currentView === 'unlocked' || currentView === 'item' || currentView === 'settings';
+    currentView === 'unlocked' ||
+    currentView === 'item' ||
+    currentView === 'settings' ||
+    currentView === 'generator';
   if (visitChanged) {
     if (stateScreen && stateScreen !== 'unlocked') {
       return { kind: 'apply', screen: stateScreen };
@@ -374,6 +382,7 @@ export function mayShowVaultItems(
     view === 'unlocked' ||
     view === 'item' ||
     view === 'settings' ||
+    view === 'generator' ||
     stateScreen === 'unlocked' ||
     itemCount > 0
   );
@@ -563,6 +572,7 @@ export interface HighlightTarget {
   itemId: string;
 }
 
+/** Finds the highlighted login in the current rows, also when it moved to the other section. */
 export function resolveHighlightIndex(
   target: HighlightTarget | null,
   siteIds: readonly string[],
@@ -570,29 +580,23 @@ export function resolveHighlightIndex(
   opts?: { searching?: boolean },
 ): { cur: number; target: HighlightTarget | null } {
   const searching = Boolean(opts?.searching);
+  const sites = searching ? [] : siteIds;
   if (target) {
-    if (!searching && target.section === 'site') {
-      const idx = siteIds.indexOf(target.itemId);
-      if (idx >= 0) return { cur: idx, target };
-      return { cur: -1, target: null };
+    const { itemId } = target;
+    const inSite = sites.indexOf(itemId);
+    const inList = listIds.indexOf(itemId);
+    if (inSite >= 0 && (target.section === 'site' || inList < 0)) {
+      return { cur: inSite, target: target.section === 'site' ? target : { section: 'site', itemId } };
     }
-    if (target.section === 'list') {
-      const idx = listIds.indexOf(target.itemId);
-      if (idx >= 0) {
-        return { cur: (searching ? 0 : siteIds.length) + idx, target };
-      }
-      if (searching) {
-        return listIds.length > 0
-          ? { cur: 0, target: { section: 'list', itemId: listIds[0]! } }
-          : { cur: -1, target: null };
-      }
-      return { cur: -1, target: null };
+    if (inList >= 0) {
+      return {
+        cur: sites.length + inList,
+        target: target.section === 'list' ? target : { section: 'list', itemId },
+      };
     }
   }
-  if (searching) {
-    return listIds.length > 0
-      ? { cur: 0, target: { section: 'list', itemId: listIds[0]! } }
-      : { cur: -1, target: null };
+  if (searching && listIds.length > 0) {
+    return { cur: 0, target: { section: 'list', itemId: listIds[0]! } };
   }
   return { cur: -1, target: null };
 }

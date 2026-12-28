@@ -136,7 +136,7 @@ describe('Generator option validation (bad cases refused, never silently clamped
     );
 
     assert.deepEqual(normalizeWordsOptions({ kind: 'words' }), {
-      words: 4,
+      words: 5,
       flags: WORD_FLAG_CAPS | WORD_FLAG_NUM,
     });
     assert.deepEqual(normalizeWordsOptions({ kind: 'words', words: 3, caps: false, num: false }), {
@@ -516,6 +516,30 @@ describe('Memory wiping, core trap isolation, and concurrent requests', () => {
     } finally {
       bgGen.wipe();
     }
+  });
+});
+
+describe('Generator start-up failure', () => {
+  it('wipes memory and reports a plain error when the core traps while checking the word list', async (t) => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    t.mock.method(WebAssembly, 'instantiate', async () => ({
+      exports: {
+        memory,
+        blood_alloc: () => 64,
+        nk_version: () => 1,
+        nk_gen_random: () => 0,
+        nk_gen_words: () => 0,
+        nk_wordlist_validate: () => {
+          throw new WebAssembly.RuntimeError('unreachable');
+        },
+      },
+    }));
+    const emptyModule = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+    await assert.rejects(
+      GeneratorEngine.create(emptyModule, new Uint8Array([7, 7, 7])),
+      (err: unknown) => err instanceof GeneratorError && err.code === 'core_failed',
+    );
+    assert.ok(new Uint8Array(memory.buffer).every((b) => b === 0));
   });
 });
 

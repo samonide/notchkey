@@ -121,3 +121,10 @@
 .detail-uri-row .ib{margin-top:-6px;margin-bottom:-6px}
 .detail-uri-row:first-child .ib{margin-top:-15px}
 .site-accts:has(~ .home-reprompt){max-height:104px}
+
+/* Password generator: waiting and error text in the place of the result */
+.gen .out.say{gap:8px;font:400 var(--t-md)/1.4 var(--sans);color:var(--plate-ink-2)}
+.gen .out.say .i{flex:none}
+/* Browsers like to break after symbols, which made some results one line longer than others */
+.gen .out.rnd{line-break:anywhere}
+.foot .ib[aria-current]{background:var(--sel);color:var(--ink)}

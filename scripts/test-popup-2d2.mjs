@@ -4,25 +4,26 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { BiDi, CDP, CHROME_BIN, FIREFOX_BIN, sleep, unwrapBiDiValue } from './test-browsers.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
-const DIST_FIREFOX = path.join(ROOT, 'dist', 'firefox');
+export const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
+export const DIST_FIREFOX = path.join(ROOT, 'dist', 'firefox');
 
 const args = process.argv.slice(2);
 const ssIdx = args.indexOf('--screenshots');
 const SCREENSHOT_DIR = ssIdx >= 0 ? path.resolve(args[ssIdx + 1]) : null;
 if (SCREENSHOT_DIR) fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 const browserIdx = args.indexOf('--browser');
-const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
+export const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
 
-function assert(cond, msg) {
+export function assert(cond, msg) {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 }
 
 let cryptoHelper = null;
-async function loadCryptoHelper() {
+export async function loadCryptoHelper() {
   const helperOut = path.join(ROOT, 'out', 'test-2d2-crypto-helper.mjs');
   fs.mkdirSync(path.dirname(helperOut), { recursive: true });
   await esbuild.build({
@@ -76,7 +77,7 @@ const SECRETS = {
   v2Pass: '  V2-Copy-Exact-55!  ',
 };
 
-function verifyManifestPermissions(distDir, label) {
+export function verifyManifestPermissions(distDir, label) {
   const m = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
   const perms = m.permissions || [];
   assert(!perms.includes('clipboardWrite'), `${label}: manifest must not request clipboardWrite`);
@@ -88,16 +89,31 @@ function verifyManifestPermissions(distDir, label) {
   );
 }
 
-function makeTestExtCopy(srcDir, activeSiteUrl) {
+export function makeTestExtCopy(srcDir, activeSiteUrl) {
   const copyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-2d2-ext-'));
   fs.cpSync(srcDir, copyDir, { recursive: true });
   const mPath = path.join(copyDir, 'manifest.json');
   const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
-  m.host_permissions = ['http://127.0.0.1/*'];
+  m.host_permissions = ['http://127.0.0.1/*', ...(activeSiteUrl ? [] : ['http://localhost/*'])];
   fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+  if (!activeSiteUrl) return copyDir; // Real tabs and real tab signals
 
-  // Inject a tiny tab URL override for testing current-site matching without touching real tabs.
+  // Runs before the popup: notes everything the page logs, and overrides the tab URL for current-site matching.
   const stubJs = `
+    (() => {
+      const said = (window.__nkConsole = []);
+      const asText = (x) => {
+        if (x instanceof Error) return x.message + ' ' + x.stack;
+        if (typeof x === 'string') return x;
+        try { return JSON.stringify(x) ?? String(x); } catch { return String(x); }
+      };
+      for (const k of ['log', 'info', 'warn', 'error', 'debug']) {
+        const orig = console[k].bind(console);
+        console[k] = (...a) => { said.push(a.map(asText).join(' ')); orig(...a); };
+      }
+      addEventListener('error', (e) => said.push(e.message + ' ' + asText(e.error)));
+      addEventListener('unhandledrejection', (e) => said.push(asText(e.reason)));
+    })();
     (() => {
       const api = globalThis.browser || globalThis.chrome;
       if (!api?.tabs) return;
@@ -139,7 +155,7 @@ function makeTestExtCopy(srcDir, activeSiteUrl) {
   return copyDir;
 }
 
-async function startMockServer() {
+export async function startMockServer() {
   const accounts = new Map();
 
   async function addV1Account(email, password, buildCiphers) {
@@ -391,6 +407,25 @@ async function startMockServer() {
     return list;
   });
 
+  await addV1Account('tabs@example.test', 'Copy2d2-Tabs-Password!', async (enc) => {
+    const list = [];
+    for (const [host, id] of [['127.0.0.1', 'one'], ['localhost', 'two']]) {
+      for (const n of [1, 2, 3]) {
+        list.push({
+          id: `${id}-${n}`,
+          type: 1,
+          name: await enc(`Site ${id} login ${n}`),
+          login: {
+            username: await enc(`${id}-user-${n}`),
+            password: await enc(`Pass-${id}-${n}!`),
+            uris: [{ uri: await enc(`http://${host}/login`) }],
+          },
+        });
+      }
+    }
+    return list;
+  });
+
   await addV2Account('v2@example.test', 'Copy2d2-V2-Password!');
 
   const server = http.createServer((req, res) => {
@@ -452,7 +487,7 @@ async function startMockServer() {
   };
 }
 
-async function waitFor(fn, label, timeoutMs = 15000) {
+export async function waitFor(fn, label, timeoutMs = 15000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     try {
@@ -463,7 +498,34 @@ async function waitFor(fn, label, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for: ${label}`);
 }
 
-async function launchChrome(extDir, profileDir, pasteUrl) {
+/** What the page logged, noted inside the page and read from outside the page. */
+async function readConsole(evalJs, outside) {
+  await sleep(300); // Console output reaches the outside log a moment later
+  const page = await evalJs('window.__nkConsole.join("\\n")');
+  return { page, outside: outside.join('') };
+}
+
+/** Where a value was logged, as it is or escaped inside a JSON string. */
+export function whereLogged(logs, value) {
+  const forms = [value, JSON.stringify(value).slice(1, -1)];
+  return ['page', 'outside'].filter((k) => forms.some((f) => logs[k].includes(f)));
+}
+
+/** Fails when either console log is not being read, so that a clean leak check means something. */
+export async function proveConsoleIsRead(popup, bname) {
+  const probe = `__nk-console-probe-${bname}__`;
+  await popup.evalJs(`console.log(${JSON.stringify(probe)})`);
+  let seen = [];
+  await waitFor(async () => {
+    seen = whereLogged(await popup.readConsole(), probe);
+    return seen.length === 2;
+  }, `${bname}: console probe`).catch(() => {
+    throw new Error(`${bname}: the console is not being read, probe seen in: ${seen.join(', ') || 'nothing'}`);
+  });
+  return probe;
+}
+
+export async function launchChrome(extDir, profileDir, pasteUrl) {
   const proc = spawn(
     CHROME_BIN,
     [
@@ -511,14 +573,14 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
   async function openPopup() {
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    const consoleLogs = [];
+    const outside = [];
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
     cdp.ws.addEventListener('message', (ev) => {
       try {
         const m = JSON.parse(ev.data);
         if (m.sessionId === sessionId && m.method === 'Runtime.consoleAPICalled') {
-          consoleLogs.push((m.params?.args || []).map((a) => String(a.value ?? a.description ?? '')).join(' '));
+          outside.push(JSON.stringify(m.params) + '\n');
         }
       } catch {}
     });
@@ -542,7 +604,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
       return r.result?.value;
     };
     return {
-      consoleLogs,
+      readConsole: () => readConsole(evalJs, outside),
       evalJs,
       async bringToFront() {
         await cdp.send('Page.bringToFront', {}, sessionId);
@@ -561,7 +623,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
           await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
         }
         const code = key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : key;
-        const vkMap = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, Tab: 9 };
+        const vkMap = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Tab: 9 };
         const vk = vkMap[key] || 0;
         const extra = key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {};
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...extra }, sessionId);
@@ -630,7 +692,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
   };
 }
 
-async function launchFirefox(extDir, profileDir, pasteUrl) {
+export async function launchFirefox(extDir, profileDir, pasteUrl) {
   const EXT_ID = 'notchkey@notchkey.example';
   const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
   fs.mkdirSync(profileDir, { recursive: true });
@@ -639,6 +701,10 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
     [
       'user_pref("extensions.webextensions.uuids", ' + JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID })) + ');',
       'user_pref("xpinstall.signatures.required", false);',
+      // Firefox sends no log events for extension pages, so print their console to stdout
+      'user_pref("devtools.console.stdout.content", true);',
+      'user_pref("devtools.console.stdout.chrome", true);',
+      'user_pref("browser.dom.window.dump.enabled", true);',
     ].join('\n') + '\n',
   );
 
@@ -649,8 +715,11 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
   );
   let wsUrl = '';
   let stderr = '';
-  proc.stderr.on('data', (d) => {
-    stderr += d.toString();
+  const outside = [];
+  proc.stdout.setEncoding('utf8').on('data', (d) => outside.push(d));
+  proc.stderr.setEncoding('utf8').on('data', (d) => {
+    outside.push(d);
+    stderr += d;
     const m = stderr.match(/WebDriver BiDi listening on (ws:\/\/[^\s]+)/);
     if (m) wsUrl = m[1];
   });
@@ -661,6 +730,10 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
   const bidi = new BiDi(wsUrl + '/session');
   await bidi.open();
   await bidi.send('session.new', { capabilities: {} });
+  bidi.onEvent((m) => {
+    if (m.method === 'log.entryAdded') outside.push(JSON.stringify(m.params) + '\n');
+  });
+  await bidi.send('session.subscribe', { events: ['log.entryAdded'] });
   await bidi.send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
 
   async function chromeEval(expr) {
@@ -691,7 +764,6 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
     });
     await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
 
-    const consoleLogs = [];
     const evalJs = async (expr) => {
       const r = await bidi.send('script.evaluate', {
         expression: expr,
@@ -703,7 +775,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
       return unwrapBiDiValue(r.result);
     };
     return {
-      consoleLogs,
+      readConsole: () => readConsole(evalJs, outside),
       evalJs,
       async bringToFront() {
         await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
@@ -742,7 +814,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
         await chromeEval(`(() => {
           const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);
           if (!tip.beginInputTransactionForTests(window)) throw new Error('no input transaction');
-          const map = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38 };
+          const map = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39 };
           const ev = new KeyboardEvent('', { key: ${JSON.stringify(key)}, code: ${JSON.stringify(key)}, keyCode: map[${JSON.stringify(key)}] || 0 });
           tip.keydown(ev);
           tip.keyup(ev);
@@ -820,7 +892,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
   };
 }
 
-async function shotBothThemes(popup, prefix) {
+export async function shotBothThemes(popup, prefix) {
   if (!SCREENSHOT_DIR) return;
   await popup.setTheme('light');
   await popup.screenshot(path.join(SCREENSHOT_DIR, `${prefix}-light.png`));
@@ -845,10 +917,11 @@ async function assertNoSecretLeak(popup, secret, label) {
   assert(!dump.title.includes(secret), `${label}: secret leaked in document.title`);
   assert(!dump.loc.includes(secret), `${label}: secret leaked in storage.local`);
   assert(!dump.ses.includes(secret), `${label}: secret leaked in storage.session`);
-  assert(!popup.consoleLogs.join('\n').includes(secret), `${label}: secret leaked in console`);
+  const logged = whereLogged(await popup.readConsole(), secret);
+  assert(logged.length === 0, `${label}: secret leaked in console (${logged.join(', ')})`);
 }
 
-async function connectInPopup(popup, serverUrl, email, password) {
+export async function connectInPopup(popup, serverUrl, email, password) {
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("srv"))'), 'setup screen');
   await popup.evalJs(`(() => {
     document.getElementById('srv').value = ${JSON.stringify(serverUrl)};
@@ -874,6 +947,16 @@ async function runBrowserSuite(bname, server) {
 
   try {
     const popup = await browser.openPopup();
+    // Prove console capture is wired for real and that assertNoSecretLeak rejects a logged value.
+    const logProbe = await proveConsoleIsRead(popup, bname);
+    let probeCaught = false;
+    try {
+      await assertNoSecretLeak(popup, logProbe, `${bname} console probe`);
+    } catch (err) {
+      probeCaught = String(err?.message || '').includes('leaked in console');
+    }
+    assert(probeCaught, `${bname}: assertNoSecretLeak must fail when a value is logged`);
+
     await connectInPopup(popup, server.url, 'v1@example.test', 'Copy2d2-V1-Password!');
 
     // Wait for site matches on atlas.example
@@ -1101,11 +1184,12 @@ async function runBrowserSuite(bname, server) {
 
     // Case 4: Highlighted list row below while site count changes -> Enter still opens same list item
     await popup.evalJs('document.getElementById("tab-logins").click()');
+    const firstListRow = await popup.evalJs('document.querySelector("#list .row").dataset.itemId');
     await popup.realKey('ArrowDown', '#q');
     await popup.realKey('ArrowDown');
     await popup.realKey('ArrowDown');
     await popup.realKey('ArrowDown');
-    await waitFor(() => popup.evalJs('Boolean(document.querySelector("#list .row.cur"))'), `${bname}: list row highlighted`);
+    await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(firstListRow)}`), `${bname}: first list row highlighted`);
     const listRowBefore = await popup.evalJs(`(() => {
       const r = document.querySelector('#list .row.cur [data-act="open"]');
       const name = document.querySelector('#list .row.cur .n')?.textContent || '';
@@ -1128,9 +1212,9 @@ async function runBrowserSuite(bname, server) {
     // Case 5: Sync during search keeps highlight on the same search result
     await popup.evalJs('(() => { const q = document.getElementById("q"); q.value = "Service 0"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#list .row").length >= 3'), `${bname}: search results for Service 0`);
+    const searchCurBefore = await popup.evalJs('document.querySelectorAll("#list .row")[1].dataset.itemId');
     await popup.realKey('ArrowDown', '#q');
-    const searchCurBefore = await popup.evalJs('document.querySelector(\'#list .row.cur [data-act="open"]\')?.dataset.x || ""');
-    assert(Boolean(searchCurBefore), `${bname}: 2nd search result highlighted`);
+    await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(searchCurBefore)}`), `${bname}: 2nd search result highlighted`);
     await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync during search`);
     await sleep(150);
@@ -1420,22 +1504,119 @@ async function runBrowserSuite(bname, server) {
   }
 }
 
+/** Real tabs, real tabs.onActivated: after a switch the highlight, Copy and Enter must mean one login. */
+async function runRealTabSwitch(bname, server) {
+  console.log(`\n=== Real tab switch (${bname}) ===`);
+  const extDir = makeTestExtCopy(bname === 'chrome' ? DIST_CHROME : DIST_FIREFOX, null);
+  const profDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-2d2-tabs-${bname}-`));
+  const launch = bname === 'chrome' ? launchChrome : launchFirefox;
+  const browser = await launch(extDir, profDir, `${server.url}/paste-probe`);
+  try {
+    const popup = await browser.openPopup();
+    await connectInPopup(popup, server.url, 'tabs@example.test', 'Copy2d2-Tabs-Password!');
+    const port = new URL(server.url).port;
+    // The popup stays open in its own tab. Copy and item requests are noted, and copies go no further.
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser || globalThis.chrome;
+      const send = api.runtime.sendMessage.bind(api.runtime);
+      const t = (window.__tabs = { signals: 0, copied: [] });
+      api.runtime.sendMessage = async (msg) => {
+        if (msg?.type !== 'copyItemValue') return send(msg);
+        t.copied.push(msg.itemId);
+        return { ok: false, reason: 'value_missing', error: 'Test' };
+      };
+      api.tabs.onActivated.addListener(() => { t.signals++; });
+      t.go = (id) => api.tabs.update(id, { active: true }).then(() => true);
+      t.key = (key) => {
+        document.getElementById('q').focus();
+        document.getElementById('q').dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      };
+      for (const [name, host] of [['one', '127.0.0.1'], ['two', 'localhost']]) {
+        t[name] = (await api.tabs.create({ url: 'http://' + host + ':${port}/paste-probe', active: false })).id;
+        while ((await api.tabs.get(t[name])).status !== 'complete') await new Promise((r) => setTimeout(r, 50));
+      }
+    })()`);
+
+    const view = () =>
+      popup.evalJs(`({
+        signals: window.__tabs.signals,
+        cur: document.querySelector('#site-accts .acct.cur')?.dataset.itemId ?? null,
+        on: document.querySelector('#site-accts .acct.on')?.dataset.itemId ?? null,
+        copy: document.querySelector('[data-act="copyHome"][data-kind="password"]')?.dataset.x ?? null,
+      })`);
+    const onSite = (id) =>
+      waitFor(async () => {
+        const v = await view();
+        return v.on?.startsWith(`${id}-`) && v.copy === v.on;
+      }, `${bname}: logins of site ${id} after a real tab switch`);
+    const check = async (id, highlighted, label) => {
+      const v = await view();
+      assert(v.on.startsWith(`${id}-`) && v.copy === v.on, `${bname} ${label}: selected login and Copy differ: ${JSON.stringify(v)}`);
+      assert(v.cur === (highlighted ? v.on : null), `${bname} ${label}: highlight differs: ${JSON.stringify(v)}`);
+      await popup.evalJs('document.querySelector(\'[data-act="copyHome"][data-kind="password"]\').click()');
+      await waitFor(() => popup.evalJs('window.__tabs.copied.length > 0'), `${bname} ${label}: copy request`);
+      const copied = await popup.evalJs('window.__tabs.copied.splice(0)');
+      assert(copied.length === 1 && copied[0] === v.on, `${bname} ${label}: Copy asked for ${copied}, shown ${v.on}`);
+      await popup.evalJs('window.__tabs.key("Enter")');
+      const want = `Site ${id} login ${v.on.split('-')[1]}`;
+      await waitFor(
+        () => popup.evalJs(`document.querySelector('.ttl h1')?.textContent === ${JSON.stringify(want)}`),
+        `${bname} ${label}: Enter opens ${want}`,
+      );
+      await popup.evalJs('document.querySelector(\'[data-act="back"]\').click()');
+      await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} ${label}: back home`);
+    };
+
+    await popup.evalJs('window.__tabs.go(window.__tabs.one)');
+    await onSite('one');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    assert((await view()).on === 'one-2', `${bname}: arrow keys choose the second login`);
+    await check('one', true, 'highlighted, before the switch');
+
+    const before = (await view()).signals;
+    await popup.evalJs('window.__tabs.go(window.__tabs.two)');
+    await onSite('two');
+    assert((await view()).signals === before + 1, `${bname}: exactly one real tab signal`);
+    await check('two', false, 'after the switch');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    await check('two', true, 'highlighted, after the switch');
+
+    await popup.evalJs('(async () => { for (const id of ["one", "two", "one", "two", "one"]) await window.__tabs.go(window.__tabs[id]); })()');
+    await onSite('one');
+    await sleep(400);
+    await check('one', false, 'after quick switches');
+    console.log(`  [ok] ${bname}: highlight, Copy and Enter agree after real tab switches`);
+  } finally {
+    await browser.close();
+    await sleep(150);
+    try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(profDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 async function main() {
   await loadCryptoHelper();
   const server = await startMockServer();
   try {
     if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'chrome') {
       await runBrowserSuite('chrome', server);
+      await runRealTabSwitch('chrome', server);
     }
     if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
       await runBrowserSuite('firefox', server);
+      await runRealTabSwitch('firefox', server);
     }
   } finally {
     await server.close();
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

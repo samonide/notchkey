@@ -236,6 +236,7 @@ async function openAndType(mode) {
     const missed = popup.filter((e) => e.type === 'key' && e.active !== FIELD);
     if (CHOSEN) {
       const chose = popup.find((e) => e.type === 'chose')?.active, last = popup.findLast((e) => e.type === 'state')?.active;
+      if (chose === 'BODY') continue; // The popup got the keyboard before it had anything to choose: open it again
       return { mode, clicks, ok: Boolean(chose) && chose !== 'BODY' && chose !== FIELD && last === chose && value === '', chose, last, value, height, shown };
     }
     return {

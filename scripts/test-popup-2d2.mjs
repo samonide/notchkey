@@ -403,8 +403,13 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
     const consoleLogs = [];
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
-    cdp.on('Runtime.consoleAPICalled', (params, sid) => {
-      if (sid === sessionId) consoleLogs.push(JSON.stringify(params.args || []));
+    cdp.ws.addEventListener('message', (ev) => {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.sessionId === sessionId && m.method === 'Runtime.consoleAPICalled') {
+          consoleLogs.push((m.params?.args || []).map((a) => String(a.value ?? a.description ?? '')).join(' '));
+        }
+      } catch {}
     });
     await cdp.send(
       'Emulation.setDeviceMetricsOverride',
@@ -439,8 +444,11 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
         await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sessionId);
         await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sessionId);
       },
-      async realKey(key) {
+      async realKey(key, focusSelector) {
         await cdp.send('Page.bringToFront', {}, sessionId);
+        if (focusSelector) {
+          await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
+        }
         const code = key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : key;
         const vk = key === 'Enter' ? 13 : key === 'Escape' ? 27 : 0;
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }, sessionId);
@@ -585,9 +593,12 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
           ],
         });
       },
-      async realKey(key) {
+      async realKey(key, focusSelector) {
         await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
-        const ch = key === 'Enter' ? '\uE007' : key === 'Escape' ? '\uE00C' : key;
+        if (focusSelector) {
+          await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
+        }
+        const ch = key === 'Enter' ? '\uE006' : key === 'Escape' ? '\uE00C' : key;
         await bidi.send('input.performActions', {
           context: ctx,
           actions: [
@@ -607,7 +618,10 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
         await sleep(80);
       },
       async screenshot(outPath) {
-        const { data } = await bidi.send('browsingContext.captureScreenshot', { context: ctx });
+        const { data } = await bidi.send('browsingContext.captureScreenshot', {
+          context: ctx,
+          clip: { type: 'box', x: 0, y: 0, width: 400, height: 600 },
+        });
         fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
       },
       async close() {
@@ -746,8 +760,7 @@ async function runBrowserSuite(bname, server) {
     await shotBothThemes(popup, `${bname}-home-copied`);
 
     // Keyboard Enter on Home 2FA code button
-    await popup.evalJs('document.querySelector(\'[data-act="copyHome"][data-kind="totp"]\').focus()');
-    await popup.realKey('Enter');
+    await popup.realKey('Enter', '[data-act="copyHome"][data-kind="totp"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("2FA code copied")'), `${bname}: home totp copied`);
     const totpClip = await browser.readClipboard(popup);
     assert(/^\d{6}$/.test(totpClip), `${bname}: home totp must be 6 digits without space, got "${totpClip}"`);
@@ -766,6 +779,7 @@ async function runBrowserSuite(bname, server) {
 
     // 3. Open Atlas Portal detail page -> test all item copy buttons
     await popup.realClick('#site-opt-0');
+    await waitFor(() => popup.evalJs('document.getElementById("site-opt-0")?.classList.contains("on")'), `${bname}: re-selected site-opt-0`);
     await popup.realClick('#site-opt-0');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: detail page loaded`);
     await shotBothThemes(popup, `${bname}-detail-copy`);

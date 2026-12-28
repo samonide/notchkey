@@ -32,6 +32,7 @@ export class HomeSelection {
 
   /** Call after any change to the rows. Keeps the same login when it is still there. */
   reconcile(): void {
+    if (!this.rows.searching() && this.siteIds().length === 0) this.siteId = null;
     this.choose(this.resolve().target);
   }
 
@@ -58,7 +59,10 @@ export class HomeSelection {
   /** The site login that Copy uses: the chosen one, or the first when that is gone. */
   siteLogin(): string | null {
     const ids = this.siteIds();
-    if (ids.length === 0) return null;
+    if (ids.length === 0) {
+      if (!this.rows.searching()) this.siteId = null;
+      return null;
+    }
     if (!this.siteId || !ids.includes(this.siteId)) this.siteId = ids[0]!;
     return this.siteId;
   }

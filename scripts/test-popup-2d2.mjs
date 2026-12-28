@@ -451,7 +451,8 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
         }
         const code = key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : key;
         const vk = key === 'Enter' ? 13 : key === 'Escape' ? 27 : 0;
-        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }, sessionId);
+        const extra = key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {};
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...extra }, sessionId);
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }, sessionId);
       },
       async setTheme(theme) {
@@ -541,6 +542,20 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
   await bidi.send('session.new', { capabilities: {} });
   await bidi.send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
 
+  async function chromeEval(expr) {
+    const { contexts: chromeCtxs } = await bidi.send('browsingContext.getTree', { 'moz:scope': 'chrome' });
+    const main = chromeCtxs.find((c) => c.url === 'chrome://browser/content/browser.xhtml');
+    assert(main, 'Firefox main window not found');
+    const r = await bidi.send('script.evaluate', {
+      expression: expr,
+      target: { context: main.context },
+      awaitPromise: true,
+      resultOwnership: 'none',
+    });
+    if (r.type === 'exception') throw new Error(`Firefox chrome eval error: ${r.exceptionDetails?.text}`);
+    return unwrapBiDiValue(r.result);
+  }
+
   const { contexts } = await bidi.send('browsingContext.getTree', {});
   const pasteCtx = contexts[0].context;
   await bidi.send('browsingContext.navigate', { context: pasteCtx, url: pasteUrl, wait: 'complete' });
@@ -598,20 +613,17 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
         if (focusSelector) {
           await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
         }
-        const ch = key === 'Enter' ? '\uE006' : key === 'Escape' ? '\uE00C' : key;
-        await bidi.send('input.performActions', {
-          context: ctx,
-          actions: [
-            {
-              type: 'key',
-              id: 'kbd',
-              actions: [
-                { type: 'keyDown', value: ch },
-                { type: 'keyUp', value: ch },
-              ],
-            },
-          ],
-        });
+        await chromeEval(`(async () => {
+          const tab = gBrowser.tabs.find((t) => t.linkedBrowser.currentURI.spec.endsWith('/popup.html'));
+          if (tab) { gBrowser.selectedTab = tab; window.focus(); tab.linkedBrowser.focus(); }
+          await new Promise((r) => setTimeout(r, 60));
+          const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);
+          if (!tip.beginInputTransactionForTests(window)) throw new Error('no input transaction');
+          const map = { Enter: 13, Escape: 27, Tab: 9 };
+          const ev = new KeyboardEvent('', { key: ${JSON.stringify(key)}, code: ${JSON.stringify(key)}, keyCode: map[${JSON.stringify(key)}] || 0 });
+          tip.keydown(ev);
+          tip.keyup(ev);
+        })()`);
       },
       async setTheme(theme) {
         await evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
@@ -906,8 +918,9 @@ async function runBrowserSuite(bname, server) {
     console.log(`  [PASS] ${bname} Step 2d2 suite passed!`);
   } finally {
     await browser.close();
-    fs.rmSync(extDir, { recursive: true, force: true });
-    fs.rmSync(profDir, { recursive: true, force: true });
+    await sleep(150);
+    try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(profDir, { recursive: true, force: true }); } catch {}
   }
 }
 

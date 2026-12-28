@@ -682,7 +682,6 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
   const bidi = new BiDi(wsUrl + '/session');
   await bidi.open();
   await bidi.send('session.new', { capabilities: {} });
-  await bidi.send('session.subscribe', { events: ['log.entryAdded'] });
   await bidi.send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
 
   async function chromeEval(expr) {
@@ -714,9 +713,21 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
     await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
 
     const consoleLogs = [];
+    const seenLogEvents = [];
+    await bidi.send('session.subscribe', { events: ['log.entryAdded'], contexts: [ctx] });
     const offLog = bidi.onEvent((m) => {
       if (m.method !== 'log.entryAdded') return;
       const p = m.params;
+      if (seenLogEvents.length < 5) {
+        seenLogEvents.push({
+          ctx: p?.source?.context ?? null,
+          sameCtx: p?.source?.context === ctx,
+          type: p?.type ?? null,
+          level: p?.level ?? null,
+          hasText: typeof p?.text === 'string' && p.text.length > 0,
+          args: Array.isArray(p?.args) ? p.args.length : 0,
+        });
+      }
       if (p?.source?.context && p.source.context !== ctx) return;
       const text = typeof p?.text === 'string' ? p.text : '';
       const argText = (p?.args || []).map((a) => String(a.value ?? '')).join(' ');
@@ -803,6 +814,7 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
         offLog();
         await bidi.send('browsingContext.close', { context: ctx }).catch(() => {});
       },
+      seenLogEvents,
     };
   }
 
@@ -912,7 +924,9 @@ async function runBrowserSuite(bname, server) {
     await waitFor(
       () => popup.consoleLogs.some((l) => l.includes(logProbe)),
       `${bname}: console capture must record page console.log`,
-    );
+    ).catch((err) => {
+      throw new Error(`${err.message} (seen=${JSON.stringify(popup.seenLogEvents ?? 'n/a')})`);
+    });
     let probeCaught = false;
     try {
       await assertNoSecretLeak(popup, logProbe, `${bname} console probe`);

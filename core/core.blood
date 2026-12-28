@@ -1401,7 +1401,7 @@ pub fn nk_gen_random(length: u32, flags: u32, rand_bytes: [u8], mut out: [u8]) -
     }
 
     let alpha_len: u32 = n.to_u32()
-    let limit: u32 = (256u32 / alpha_len) * alpha_len
+    let limit: u32 = 256u32
 
     let rpos: u64 = 0u64
     let attempt: u32 = 0u32

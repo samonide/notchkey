@@ -1,8 +1,9 @@
 import {
-  AccountDisabledError,
-  AuthError,
   fetchPrelogin,
   fetchSync,
+  type SyncResponse,
+  AccountDisabledError,
+  AuthError,
   NetworkError,
   RedirectedError,
   RefusedError,
@@ -29,6 +30,12 @@ import {
 } from '../crypto/token.js';
 import { computeTotp } from '../crypto/totp.js';
 import {
+  closedOrganisationMessage,
+  isSharedCipher,
+  SharedLoginError,
+  SharedLogins,
+} from '../crypto/org-keys.js';
+import {
   checkCipherProtection,
   decryptLoginCopyValue,
   decryptLoginDetailMeta,
@@ -38,6 +45,7 @@ import {
   unwrapUserKey,
   type RawCipher,
   type UnwrappedUserKey,
+  type VaultCoreItem,
 } from '../crypto/vault.js';
 import { computeLockAt, isSessionExpired, resolveSessionStatus } from '../lock/state.js';
 import {
@@ -84,10 +92,12 @@ import type {
 } from '../types/messages.js';
 import type {
   LockReason,
+  SharedOrganisationSummary,
   StayDuration,
   StoredAccount,
   StoredPrefs,
   StoredSyncCache,
+  StoredSyncProfile,
   VaultItemSummary,
 } from '../types/vault.js';
 
@@ -138,6 +148,90 @@ class SaveError extends Error {
       'notchkey couldn’t save to this computer. Free up some disk space, then try again. If that doesn’t help, restart your browser.',
     );
   }
+}
+
+function sanitizeSyncProfile(profile: SyncResponse['profile']): StoredSyncProfile | undefined {
+  if (!profile || typeof profile !== 'object') return undefined;
+  const organizations: NonNullable<StoredSyncProfile['organizations']> = [];
+  if (Array.isArray(profile.organizations)) {
+    for (const raw of profile.organizations) {
+      if (!raw || typeof raw !== 'object') continue;
+      const entry = raw as Record<string, unknown>;
+      if (typeof entry.id !== 'string' || !entry.id) continue;
+      organizations.push({
+        id: entry.id,
+        name: typeof entry.name === 'string' ? entry.name : '',
+        status: entry.status,
+        enabled: entry.enabled,
+        key: entry.key,
+      });
+    }
+  }
+  const privateKey = typeof profile.privateKey === 'string' ? profile.privateKey : undefined;
+  if (privateKey === undefined && organizations.length === 0) return undefined;
+  return { privateKey, organizations };
+}
+
+function extractHostFromUri(uri: string | null | undefined): string {
+  if (!uri) return '';
+  const trimmed = uri.trim();
+  if (!trimmed) return '';
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    return new URL(withScheme).hostname.toLowerCase();
+  } catch {
+    return trimmed.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase();
+  }
+}
+
+function mapSharedLoginError(
+  err: unknown,
+  orgName: string,
+): {
+  ok: false;
+  reason: 'locked' | 'view_password_denied' | 'invalid_protection' | 'not_login' | 'shared_unsupported' | 'unreadable';
+  error: string;
+} {
+  if (err instanceof SharedLoginError) {
+    switch (err.problem) {
+      case 'closed':
+        return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+      case 'not-allowed':
+        return {
+          ok: false,
+          reason: 'view_password_denied',
+          error: 'The owner of this shared item doesn’t let you see the password.',
+        };
+      case 'unknown-protection':
+        return {
+          ok: false,
+          reason: 'invalid_protection',
+          error: 'This item has an unrecognized protection setting and can’t be shown here.',
+        };
+      case 'not-a-login':
+        return { ok: false, reason: 'not_login', error: 'This item is not a login.' };
+      case 'account-key':
+      case 'organisation-unavailable':
+      case 'organisation-key':
+      case 'unknown-organisation':
+        return {
+          ok: false,
+          reason: 'shared_unsupported',
+          error: closedOrganisationMessage(orgName),
+        };
+      case 'unreadable':
+        return {
+          ok: false,
+          reason: 'unreadable',
+          error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+        };
+    }
+  }
+  return {
+    ok: false,
+    reason: 'unreadable',
+    error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+  };
 }
 
 function noteFor(err: unknown): ServerNote {
@@ -193,6 +287,80 @@ export function createBackgroundController(
   let syncInFlight = false;
   let lastSyncOffline = false;
   let keyRotationWarning = false;
+  // Unwrapped organisation keys live strictly in background memory inside SharedLogins.
+  let sharedGen = 0;
+  let sharedLogins: SharedLogins | null = null;
+  let sharedAbort: AbortController | null = null;
+  let sharedCacheKey: string | null = null;
+  let sharedOpenPromise: { key: string; gen: number; promise: Promise<SharedLogins | null> } | null = null;
+
+  function closeShared(): void {
+    sharedGen++;
+    const abort = sharedAbort;
+    sharedAbort = null;
+    const current = sharedLogins;
+    sharedLogins = null;
+    sharedCacheKey = null;
+    sharedOpenPromise = null;
+    if (abort) {
+      try {
+        abort.abort();
+      } catch {}
+    }
+    if (current) {
+      try {
+        current.close();
+      } catch {}
+    }
+  }
+
+  async function getOrOpenShared(
+    profile: StoredSyncProfile | undefined,
+    userKey: UnwrappedUserKey,
+    cacheKey: string,
+    expectedSessionGen: number,
+    expectedLockWipeGen: number,
+  ): Promise<SharedLogins | null> {
+    if (coreIndex.isClearBlocked() || sessionGen !== expectedSessionGen || coreIndex.getLockWipeGen() !== expectedLockWipeGen) {
+      return null;
+    }
+    if (sharedLogins && sharedCacheKey === cacheKey) {
+      return sharedLogins;
+    }
+    if (sharedOpenPromise && sharedOpenPromise.key === cacheKey && sharedOpenPromise.gen === sharedGen) {
+      return sharedOpenPromise.promise;
+    }
+    closeShared();
+    const myGen = sharedGen;
+    const abort = new AbortController();
+    sharedAbort = abort;
+    sharedCacheKey = cacheKey;
+    const promise = (async (): Promise<SharedLogins | null> => {
+      try {
+        const opened = await SharedLogins.open(profile ?? null, userKey, abort.signal);
+        if (
+          myGen !== sharedGen ||
+          abort.signal.aborted ||
+          coreIndex.isClearBlocked() ||
+          sessionGen !== expectedSessionGen ||
+          coreIndex.getLockWipeGen() !== expectedLockWipeGen
+        ) {
+          opened.close();
+          return null;
+        }
+        sharedLogins = opened;
+        return opened;
+      } catch {
+        return null;
+      } finally {
+        if (sharedOpenPromise?.gen === myGen) {
+          sharedOpenPromise = null;
+        }
+      }
+    })();
+    sharedOpenPromise = { key: cacheKey, gen: myGen, promise };
+    return promise;
+  }
   // Sign-ins that are running now. Memory is enough: if the background part stops, so do they.
   const runningSignIns = new Map<string, { cancelled: boolean }>();
   const isCancelled = (id: string | undefined) =>
@@ -461,6 +629,7 @@ export function createBackgroundController(
   async function clearSessionRaw(): Promise<boolean> {
     // Refuse queries synchronously before wiping and hold the refusal until key removal completes.
     clearRepromptState();
+    closeShared();
     coreIndex.beginSessionClear();
     let cleared = false;
     try {
@@ -811,6 +980,7 @@ export function createBackgroundController(
   // Must only be called inside enqueueWrite!
   async function signOutInQueue(): Promise<{ ok: true } | { ok: false; error: string; sessionStuck?: boolean }> {
     sessionGen++;
+    closeShared();
     let kept: Unsaved | null = null;
     let cleared = false;
     try {
@@ -887,6 +1057,7 @@ export function createBackgroundController(
   // Must only be called inside enqueueWrite!
   async function resetLocalInQueue(): Promise<BgResponse> {
     sessionGen++;
+    closeShared();
     // Clear session key FIRST and cancel every running sign-in.
     const cleared = await clearSessionRaw();
     for (const entry of runningSignIns.values()) {
@@ -1012,18 +1183,117 @@ export function createBackgroundController(
 
     let items: VaultItemSummary[] = [];
     let recentIds: string[] = [];
+    let organizations: SharedOrganisationSummary[] | undefined;
     if (resolved.state === 'unlocked' && session.userKey && syncCache?.ciphers) {
+      const allCiphers = syncCache.ciphers as RawCipher[];
+      const personalCiphers = allCiphers.filter(
+        (c) => c && typeof c === 'object' && !isSharedCipher(c),
+      );
+      const sharedCiphers = allCiphers.filter(
+        (c) => c && typeof c === 'object' && isSharedCipher(c),
+      );
       items = await decryptVaultItems(
-        syncCache.ciphers as RawCipher[],
+        personalCiphers,
         session.userKey,
         session.userKey.version,
       );
+      if (sharedCiphers.length > 0 || (syncCache.profile?.organizations?.length ?? 0) > 0) {
+        const cacheKey = `${sessionGen}:${coreIndex.getLockWipeGen()}:${syncCache.syncedAt}:${syncStampSeq}`;
+        const shared = await getOrOpenShared(
+          syncCache.profile,
+          session.userKey,
+          cacheKey,
+          sessionGen,
+          coreIndex.getLockWipeGen(),
+        );
+        if (shared) {
+          organizations = shared.organisations().map((o) =>
+            o.problem === null
+              ? { id: o.id, name: o.name, state: 'open' as const }
+              : {
+                  id: o.id,
+                  name: o.name,
+                  state: 'closed' as const,
+                  message: closedOrganisationMessage(o.name),
+                },
+          );
+          let sharedRows: VaultCoreItem[] = [];
+          try {
+            sharedRows = await shared.listForCore(sharedCiphers);
+          } catch {
+            sharedRows = [];
+          }
+          const sharedById = new Map<string, RawCipher>();
+          for (const c of sharedCiphers) {
+            if (c?.id) sharedById.set(c.id, c);
+          }
+          for (const row of sharedRows) {
+            const rawCipher = sharedById.get(row.id);
+            const orgInfo = rawCipher ? shared.organisationFor(rawCipher) : null;
+            const orgName = orgInfo?.name ?? '';
+            if (row.failed) {
+              const closedProblem = orgInfo?.problem !== null && orgInfo !== null;
+              items.push({
+                id: row.id,
+                type: row.type,
+                name: closedProblem || !orgInfo ? 'Shared item' : row.name,
+                username: '',
+                host: '',
+                favorite: row.favorite,
+                shared: true,
+                ...(orgName ? { organisation: orgName } : {}),
+                ...(closedProblem || !orgInfo ? { sharedState: 'closed' as const } : {}),
+                error: closedProblem
+                  ? closedOrganisationMessage(orgName)
+                  : orgInfo
+                    ? 'Can’t read this item. It may be damaged. Nothing was changed.'
+                    : closedOrganisationMessage(''),
+              });
+            } else {
+              let host = '';
+              for (const u of row.uris) {
+                const h = extractHostFromUri(u.uri);
+                if (h) {
+                  host = h;
+                  break;
+                }
+              }
+              items.push({
+                id: row.id,
+                type: row.type,
+                name: row.name,
+                username: row.username,
+                host,
+                favorite: row.favorite,
+                ...(row.hasTotp ? { hasTotp: true } : {}),
+                shared: true,
+                ...(orgName ? { organisation: orgName } : {}),
+              });
+            }
+          }
+        } else {
+          for (const c of sharedCiphers) {
+            if (!c?.id || c.deletedDate) continue;
+            items.push({
+              id: c.id,
+              type: c.type ?? 1,
+              name: 'Shared item',
+              username: '',
+              host: '',
+              favorite: Boolean(c.favorite),
+              shared: true,
+              sharedState: 'closed',
+              error: closedOrganisationMessage(''),
+            });
+          }
+        }
+      }
       if (account) {
         try {
           const rawRecent = (await ext.storage.local.get(LOCAL_RECENT))[LOCAL_RECENT];
           const decoded = await decryptRecentList(rawRecent, session.userKey, bindingFor(account));
           const validLoginIds = new Set(
-            items.filter((i) => i.type === 1 && !i.error && !i.shared).map((i) => i.id),
+            items.filter((i) => i.type === 1 && !i.error).map((i) => i.id),
           );
           recentIds = pruneRecentEntries(decoded, validLoginIds).map((e) => e.id);
         } catch {
@@ -1066,6 +1336,7 @@ export function createBackgroundController(
       theme: prefs.theme,
       items,
       recentIds,
+      ...(organizations ? { organizations } : {}),
     };
   }
 
@@ -1189,12 +1460,15 @@ export function createBackgroundController(
         }
 
         const syncedAt = Date.now();
+        const profile = sanitizeSyncProfile(syncData.profile);
         const cache: StoredSyncCache = {
           syncedAt,
           ciphers: Array.isArray(syncData.ciphers) ? syncData.ciphers : [],
+          ...(profile ? { profile } : {}),
         };
         const stamp = `${syncedAt}:${++syncStampSeq}`;
         await saveLocal({ [LOCAL_SYNC_CACHE]: cache, [LOCAL_SYNC_STAMP]: stamp });
+        closeShared();
         coreIndex.invalidateIndex();
         lastSyncOffline = false;
         await ext.storage.session.remove(SESSION_NOTE);
@@ -1362,6 +1636,7 @@ export function createBackgroundController(
         await ext.storage.session.remove(SESSION_NOTE);
         await ext.storage.session.set({ [SESSION_SIGN_IN]: req.signInId ?? null });
         sessionGen++;
+        closeShared();
         stuckDisabledReason = null;
         await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
         coreIndex.markSessionUnlocked();
@@ -1720,6 +1995,7 @@ export function createBackgroundController(
           [SESSION_SIGN_IN]: req.signInId ?? null,
         });
         sessionGen++;
+        closeShared();
         stuckDisabledReason = null;
         await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
         coreIndex.markSessionUnlocked();
@@ -1989,6 +2265,18 @@ export function createBackgroundController(
           const cache = raw[LOCAL_SYNC_CACHE] as StoredSyncCache | undefined;
           return Array.isArray(cache?.ciphers) ? (cache.ciphers as RawCipher[]) : null;
         },
+        getSharedLogins: async () => {
+          const raw = await ext.storage.local.get(LOCAL_SYNC_CACHE);
+          const cache = raw[LOCAL_SYNC_CACHE] as StoredSyncCache | undefined;
+          const cacheKey = `${snapshot.sessionGen}:${snapshot.lockWipeGen}:${cache?.syncedAt ?? 0}:${syncStampSeq}`;
+          return getOrOpenShared(
+            cache?.profile,
+            snapshot.userKey,
+            cacheKey,
+            snapshot.sessionGen,
+            snapshot.lockWipeGen,
+          );
+        },
         userKey: snapshot.userKey,
         isSessionValid: () => sessionGen === snapshot.sessionGen,
         pageUrl: req.pageUrl ?? null,
@@ -2179,6 +2467,8 @@ export function createBackgroundController(
     userKey: UnwrappedUserKey;
     account: StoredAccount;
     cipher: RawCipher;
+    profile?: StoredSyncProfile;
+    sharedCacheKey: string;
     protection: { reprompt: boolean; viewPassword: boolean; isShared: boolean };
   }
 
@@ -2229,8 +2519,14 @@ export function createBackgroundController(
         );
         if (!cipher) return { status: 'not_found' };
         if (cipher.type !== 1) return { status: 'not_login' };
-        const prot = checkCipherProtection(cipher);
+        const isShared = isSharedCipher(cipher);
+        const prot = checkCipherProtection(
+          isShared && (cipher.viewPassword === undefined || cipher.viewPassword === null)
+            ? { ...cipher, viewPassword: false }
+            : cipher,
+        );
         if (!prot.ok) return { status: 'invalid_protection', error: prot.error };
+        const sharedCacheKey = `${sessionGen}:${startLockWipeGen}:${loc.syncCache?.syncedAt ?? 0}:${syncStampSeq}`;
         return {
           status: 'ok',
           snap: {
@@ -2240,6 +2536,8 @@ export function createBackgroundController(
             userKey: session.userKey,
             account: loc.account,
             cipher,
+            profile: loc.syncCache?.profile,
+            sharedCacheKey,
             protection: {
               reprompt: prot.reprompt,
               viewPassword: prot.viewPassword,
@@ -2359,29 +2657,51 @@ export function createBackgroundController(
         if (lookup.status !== 'ok') return itemLookupError(lookup);
         const { snap } = lookup;
         let detail;
-        try {
-          detail = await decryptLoginDetailMeta(
-            snap.cipher,
+        if (snap.protection.isShared) {
+          const shared = await getOrOpenShared(
+            snap.profile,
             snap.userKey,
-            snap.protection,
-            snap.userKey.version,
+            snap.sharedCacheKey,
+            snap.sessionGen,
+            snap.lockWipeGen,
           );
-        } catch {
           if (!isItemSnapshotValid(snap)) {
             return { ok: false, reason: 'locked', error: 'Vault is locked.' };
           }
-          if (snap.protection.isShared) {
+          if (!shared) {
             return {
               ok: false,
               reason: 'shared_unsupported',
-              error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
+              error: closedOrganisationMessage(''),
             };
           }
-          return {
-            ok: false,
-            reason: 'unreadable',
-            error: 'Can’t read this item. It may be damaged. Nothing was changed.',
-          };
+          const orgName = shared.organisationFor(snap.cipher)?.name ?? '';
+          try {
+            detail = await shared.detail(snap.cipher);
+          } catch (err) {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            return mapSharedLoginError(err, orgName);
+          }
+        } else {
+          try {
+            detail = await decryptLoginDetailMeta(
+              snap.cipher,
+              snap.userKey,
+              snap.protection,
+              snap.userKey.version,
+            );
+          } catch {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            return {
+              ok: false,
+              reason: 'unreadable',
+              error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+            };
+          }
         }
         if (!isItemSnapshotValid(snap)) {
           return { ok: false, reason: 'locked', error: 'Vault is locked.' };
@@ -2425,24 +2745,46 @@ export function createBackgroundController(
           };
         }
         let value: string | null;
-        try {
-          value = await decryptLoginSecret(snap.cipher, snap.userKey, req.target);
-        } catch {
+        if (snap.protection.isShared) {
+          const shared = await getOrOpenShared(
+            snap.profile,
+            snap.userKey,
+            snap.sharedCacheKey,
+            snap.sessionGen,
+            snap.lockWipeGen,
+          );
           if (!isItemSnapshotValid(snap)) {
             return { ok: false, reason: 'locked', error: 'Vault is locked.' };
           }
-          if (snap.protection.isShared) {
+          if (!shared) {
             return {
               ok: false,
               reason: 'shared_unsupported',
-              error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
+              error: closedOrganisationMessage(''),
             };
           }
-          return {
-            ok: false,
-            reason: 'unreadable',
-            error: 'Can’t read this item. It may be damaged. Nothing was changed.',
-          };
+          const orgName = shared.organisationFor(snap.cipher)?.name ?? '';
+          try {
+            value = await shared.value(snap.cipher, req.target);
+          } catch (err) {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            return mapSharedLoginError(err, orgName);
+          }
+        } else {
+          try {
+            value = await decryptLoginSecret(snap.cipher, snap.userKey, req.target);
+          } catch {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            return {
+              ok: false,
+              reason: 'unreadable',
+              error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+            };
+          }
         }
         if (!isItemSnapshotValid(snap)) {
           return { ok: false, reason: 'locked', error: 'Vault is locked.' };
@@ -2507,24 +2849,46 @@ export function createBackgroundController(
 
         if (req.target.kind === 'totp') {
           let rawTotp: string | null;
-          try {
-            rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
-          } catch {
+          if (snap.protection.isShared) {
+            const shared = await getOrOpenShared(
+              snap.profile,
+              snap.userKey,
+              snap.sharedCacheKey,
+              snap.sessionGen,
+              snap.lockWipeGen,
+            );
             if (!isItemSnapshotValid(snap)) {
               return { ok: false, reason: 'locked', error: 'Vault is locked.' };
             }
-            if (snap.protection.isShared) {
+            if (!shared) {
               return {
                 ok: false,
                 reason: 'shared_unsupported',
-                error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
+                error: closedOrganisationMessage(''),
               };
             }
-            return {
-              ok: false,
-              reason: 'unreadable',
-              error: 'Can’t read this item. It may be damaged. Nothing was changed.',
-            };
+            const orgName = shared.organisationFor(snap.cipher)?.name ?? '';
+            try {
+              rawTotp = await shared.totpKey(snap.cipher);
+            } catch (err) {
+              if (!isItemSnapshotValid(snap)) {
+                return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+              }
+              return mapSharedLoginError(err, orgName);
+            }
+          } else {
+            try {
+              rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
+            } catch {
+              if (!isItemSnapshotValid(snap)) {
+                return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+              }
+              return {
+                ok: false,
+                reason: 'unreadable',
+                error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+              };
+            }
           }
           if (!isItemSnapshotValid(snap)) {
             return { ok: false, reason: 'locked', error: 'Vault is locked.' };
@@ -2564,29 +2928,51 @@ export function createBackgroundController(
         }
 
         let value: string | null;
-        try {
-          value = await decryptLoginCopyValue(
-            snap.cipher,
+        if (snap.protection.isShared) {
+          const shared = await getOrOpenShared(
+            snap.profile,
             snap.userKey,
-            req.target,
-            snap.userKey.version,
+            snap.sharedCacheKey,
+            snap.sessionGen,
+            snap.lockWipeGen,
           );
-        } catch {
           if (!isItemSnapshotValid(snap)) {
             return { ok: false, reason: 'locked', error: 'Vault is locked.' };
           }
-          if (snap.protection.isShared) {
+          if (!shared) {
             return {
               ok: false,
               reason: 'shared_unsupported',
-              error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
+              error: closedOrganisationMessage(''),
             };
           }
-          return {
-            ok: false,
-            reason: 'unreadable',
-            error: 'Can’t read this item. It may be damaged. Nothing was changed.',
-          };
+          const orgName = shared.organisationFor(snap.cipher)?.name ?? '';
+          try {
+            value = await shared.value(snap.cipher, req.target);
+          } catch (err) {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            return mapSharedLoginError(err, orgName);
+          }
+        } else {
+          try {
+            value = await decryptLoginCopyValue(
+              snap.cipher,
+              snap.userKey,
+              req.target,
+              snap.userKey.version,
+            );
+          } catch {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            return {
+              ok: false,
+              reason: 'unreadable',
+              error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+            };
+          }
         }
         if (!isItemSnapshotValid(snap)) {
           return { ok: false, reason: 'locked', error: 'Vault is locked.' };
@@ -2623,24 +3009,46 @@ export function createBackgroundController(
           };
         }
         let rawTotp: string | null;
-        try {
-          rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
-        } catch {
+        if (snap.protection.isShared) {
+          const shared = await getOrOpenShared(
+            snap.profile,
+            snap.userKey,
+            snap.sharedCacheKey,
+            snap.sessionGen,
+            snap.lockWipeGen,
+          );
           if (!isItemSnapshotValid(snap)) {
             return { ok: false, reason: 'locked', error: 'Vault is locked.' };
           }
-          if (snap.protection.isShared) {
+          if (!shared) {
             return {
               ok: false,
               reason: 'shared_unsupported',
-              error: 'Shared items can’t be opened here yet. Use your server’s web vault.',
+              error: closedOrganisationMessage(''),
             };
           }
-          return {
-            ok: false,
-            reason: 'unreadable',
-            error: 'Can’t read this item. It may be damaged. Nothing was changed.',
-          };
+          const orgName = shared.organisationFor(snap.cipher)?.name ?? '';
+          try {
+            rawTotp = await shared.totpKey(snap.cipher);
+          } catch (err) {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            return mapSharedLoginError(err, orgName);
+          }
+        } else {
+          try {
+            rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
+          } catch {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            return {
+              ok: false,
+              reason: 'unreadable',
+              error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+            };
+          }
         }
         if (!isItemSnapshotValid(snap)) {
           return { ok: false, reason: 'locked', error: 'Vault is locked.' };

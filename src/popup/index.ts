@@ -3908,6 +3908,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'sync') {
+    const fromNotice = Boolean(btn.closest('#notes-slot'));
     ui.saveError = '';
     clearStatusBanner(); // "Up to date" may still show from the sync before
     if (ui.state) {
@@ -3931,6 +3932,9 @@ app.addEventListener('click', (e) => {
         if (!res.state.serverNote) {
           flashStatus(ui.syncedAfterClosed ? 'Synced' : 'Up to date', inPlace ? undefined : '[data-act=sync]');
         } else if (!inPlace) render('[data-act=sync]');
+        if (fromNotice && document.activeElement === document.body) {
+          app.querySelector<HTMLElement>('.foot [data-act=sync]')?.focus({ preventScroll: true });
+        }
       } else if (res.state) {
         applySnapshot(res.state);
         render();

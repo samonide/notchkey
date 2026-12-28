@@ -14,6 +14,7 @@ import {
 } from '../src/platform/storage-keys.js';
 
 const LOCAL_STORAGE_GEN = 'storageGen';
+const SESSION_UNSAVED = 'unsaved';
 import type { WebExtApi } from '../src/platform/ext.js';
 import type { KdfParams, StoredAccount, StoredSyncCache } from '../src/types/vault.js';
 
@@ -4318,5 +4319,176 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         assert.equal(opfs.files.has('nk-signing-out'), false, `${action}: clean action must remove mark`);
       });
     }
+  });
+
+  it('eraseAccount and resetLocalInQueue persist merged epoch from OPFS nk-signing-out on fresh wakeup', async () => {
+    const fx = await makeFixture();
+    const highMarkEpoch = Date.now() + 86_400_000;
+
+    for (const action of ['signOut', 'resetLocal'] as const) {
+      let blockDelete = true;
+      let cleared = false;
+      const epochsAfterClear: number[] = [];
+      const opfs = createMockOpfs({
+        onRemove: (name) => {
+          if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+        },
+      });
+      const mock = createMockExt({
+        origin: 'chrome',
+        hooks: {
+          onLocalClear: () => {
+            cleared = true;
+          },
+          onLocalSet: (items) => {
+            if (cleared && typeof items[LOCAL_EPOCH] === 'number') {
+              epochsAfterClear.push(items[LOCAL_EPOCH] as number);
+            }
+          },
+        },
+      });
+      await withMockNavigatorOpfs(opfs.root, async () => {
+        // Seed an account at a low local epoch, then simulate a fresh background wakeup
+        // where OPFS already holds a higher-epoch nk-signing-out mark (not yet loaded in memory).
+        const seed = createBackgroundController(mock.api, makeFetch(fx));
+        await seed.handleMessage({
+          type: 'connect',
+          serverUrl: TEST_URL,
+          email: TEST_EMAIL,
+          masterPassword: TEST_PW,
+          stayDuration: '4h',
+        });
+        const snap = Object.fromEntries(mock.localData);
+        opfs.files.set('nk-backup.json', makeEnvelope(snap, { gen: 1, epoch: 1 }));
+        opfs.files.set(
+          'nk-signing-out',
+          JSON.stringify({ epoch: highMarkEpoch, deviceIds: ['dev-older'], unknown: true }),
+        );
+        mock.sessionData.clear();
+        cleared = false;
+        epochsAfterClear.length = 0;
+
+        // Fresh controller: prepareRead has NOT run yet, so in-memory signingOutMarkEpoch is 0.
+        const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+        const res = await ctrl.handleMessage({ type: action });
+        assert.equal(res.ok, false, `${action}: leftover backup keeps sign-out unfinished`);
+
+        assert.ok(epochsAfterClear.length > 0, `${action}: must persist LOCAL_EPOCH after clear()`);
+        for (const written of epochsAfterClear) {
+          assert.equal(
+            written >= highMarkEpoch,
+            true,
+            `${action}: every LOCAL_EPOCH written after markSigningOut (${written}) must be >= merged OPFS mark epoch (${highMarkEpoch})`,
+          );
+        }
+
+        const savedEpoch = mock.localData.get(LOCAL_EPOCH);
+        assert.equal(
+          typeof savedEpoch === 'number' && savedEpoch >= highMarkEpoch,
+          true,
+          `${action}: LOCAL_EPOCH (${String(savedEpoch)}) must be >= merged OPFS mark epoch (${highMarkEpoch})`,
+        );
+
+        const unsavedRec = mock.sessionData.get(SESSION_UNSAVED) as { epoch?: number } | undefined;
+        assert.equal(
+          typeof unsavedRec?.epoch === 'number' && unsavedRec.epoch >= highMarkEpoch,
+          true,
+          `${action}: SESSION_UNSAVED.epoch (${String(unsavedRec?.epoch)}) must be >= merged OPFS mark epoch (${highMarkEpoch})`,
+        );
+
+        blockDelete = false;
+      });
+    }
+  });
+
+  it('R2 crash recovery preserves merged OPFS nk-signing-out epoch when prepareRead could not read the mark', async () => {
+    const fx = await makeFixture();
+    const highMarkEpoch = Date.now() + 86_400_000;
+    let blockDelete = true;
+    let markReads = 0;
+    let cleared = false;
+    const epochsAfterClear: number[] = [];
+
+    const opfs = createMockOpfs({
+      onRead: (name) => {
+        if (name === 'nk-signing-out') {
+          markReads++;
+          // Simulate a transient OPFS read error during prepareRead; later merge reads succeed.
+          if (markReads === 1) throw new Error('transient read error');
+        }
+      },
+      onRemove: (name) => {
+        if (blockDelete && name === 'nk-backup.json') throw new Error('busy');
+      },
+    });
+
+    const mock = createMockExt({
+      origin: 'chrome',
+      hooks: {
+        onLocalClear: () => {
+          cleared = true;
+        },
+        onLocalSet: (items) => {
+          if (cleared && typeof items[LOCAL_EPOCH] === 'number') {
+            epochsAfterClear.push(items[LOCAL_EPOCH] as number);
+          }
+        },
+      },
+    });
+
+    await withMockNavigatorOpfs(opfs.root, async () => {
+      const seed = createBackgroundController(mock.api, makeFetch(fx));
+      await seed.handleMessage({
+        type: 'connect',
+        serverUrl: TEST_URL,
+        email: TEST_EMAIL,
+        masterPassword: TEST_PW,
+        stayDuration: '4h',
+      });
+      const snap = Object.fromEntries(mock.localData);
+      opfs.files.set('nk-backup.json', makeEnvelope(snap, { gen: 1, epoch: 1 }));
+      opfs.files.set(
+        'nk-signing-out',
+        JSON.stringify({ epoch: highMarkEpoch, deviceIds: ['dev-older'], unknown: true }),
+      );
+      mock.localData.set(LOCAL_SIGNING_OUT, true);
+      mock.sessionData.clear();
+      cleared = false;
+      epochsAfterClear.length = 0;
+      markReads = 0;
+
+      // Fresh controller enters R2 crash recovery via getState.
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx));
+      const res = await ctrl.handleMessage({ type: 'getState' });
+      assert.equal(res.ok, true);
+      assert.equal(res.state?.screen, 'locked');
+      assert.ok(res.state?.signOutNote, 'unfinished R2 crash recovery must keep signOutNote');
+      assert.ok(markReads >= 2, 'prepareRead must fail first read and eraseAccount merge must succeed');
+
+      assert.ok(epochsAfterClear.length > 0, 'R2 recovery must persist LOCAL_EPOCH after clear()');
+      for (const written of epochsAfterClear) {
+        assert.equal(
+          written >= highMarkEpoch,
+          true,
+          `R2 recovery: every LOCAL_EPOCH written after clear() (${written}) must be >= merged OPFS mark epoch (${highMarkEpoch})`,
+        );
+      }
+
+      const savedEpoch = mock.localData.get(LOCAL_EPOCH);
+      assert.equal(
+        typeof savedEpoch === 'number' && savedEpoch >= highMarkEpoch,
+        true,
+        `R2 recovery: LOCAL_EPOCH (${String(savedEpoch)}) must be >= merged OPFS mark epoch (${highMarkEpoch})`,
+      );
+
+      const unsavedRec = mock.sessionData.get(SESSION_UNSAVED) as { epoch?: number } | undefined;
+      assert.equal(
+        typeof unsavedRec?.epoch === 'number' && unsavedRec.epoch >= highMarkEpoch,
+        true,
+        `R2 recovery: SESSION_UNSAVED.epoch (${String(unsavedRec?.epoch)}) must be >= merged OPFS mark epoch (${highMarkEpoch})`,
+      );
+
+      blockDelete = false;
+    });
   });
 });

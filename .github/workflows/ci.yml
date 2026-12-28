@@ -39,6 +39,8 @@ jobs:
         run: node scripts/build-core.mjs && node scripts/build-psl.mjs
       - name: Type check
         run: npm run typecheck
+      - name: Public repository hygiene check
+        run: node scripts/check-public-hygiene.mjs
       - name: Unit tests (crypto, lock, PSL, and Blood core matching)
         run: npm test
       - name: Build Chrome and Firefox extensions

@@ -7,7 +7,7 @@ import type {
 } from '../types/messages.js';
 import type { VaultItemSummary } from '../types/vault.js';
 
-export type HomeTab = 'logins' | 'fav' | 'cards' | 'notes' | 'other';
+export type HomeTab = 'recent' | 'logins' | 'fav' | 'cards' | 'notes' | 'other';
 
 export const ROW_HEIGHT = 48;
 export const LETTER_HEIGHT = 28;
@@ -558,7 +558,27 @@ export function findEntryByItemIndex(
   return null;
 }
 
+export function buildRecentList(
+  itemsById: ReadonlyMap<string, VaultItemSummary>,
+  recentIds: readonly string[] | undefined,
+  currentSiteIds: ReadonlySet<string>,
+): VaultItemSummary[] {
+  if (!recentIds || recentIds.length === 0) return [];
+  const out: VaultItemSummary[] = [];
+  const seen = new Set<string>();
+  for (const id of recentIds) {
+    if (seen.has(id) || currentSiteIds.has(id)) continue;
+    const item = itemsById.get(id);
+    if (!item || item.type !== 1 || item.error || item.shared) continue;
+    seen.add(id);
+    out.push(item);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
 export function formatItemSubtitle(item: VaultItemSummary, query: string): string {
+  if (item.shared) return '';
   if (item.error) return `${itemTypeLabel(item.type)}, may be damaged`;
   const words = splitSearchWords(query);
   if (words.length > 0 && item.host) {

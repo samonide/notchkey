@@ -8,6 +8,7 @@ import {
 import { ext } from '../platform/ext.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
+  BgCopyValueResponse,
   BgCoreRequest,
   BgCoreResponse,
   BgItemDetailResponse,
@@ -18,6 +19,7 @@ import type {
   BgRevealSecretResponse,
   BgTotpResponse,
   BgVerifyRepromptResponse,
+  CopyTarget,
   CoreMatchResultItem,
   PopupStateSnapshot,
 } from '../types/messages.js';
@@ -30,6 +32,7 @@ import {
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import {
   activeLetterAt,
+  buildRecentList,
   buildVirtualEntries,
   BusyGate,
   esc,
@@ -102,6 +105,8 @@ const ui = {
   error: '',
   errorField: '' as '' | 'srv' | 'mp' | 'totp',
   statusMsg: '',
+  copiedKey: null as string | null,
+  copySeq: 0,
   saveError: '',
   setupDraft: { serverUrl: '', email: '', stayDuration: '12h' as StayDuration },
   unlockStay: '12h' as StayDuration,
@@ -112,6 +117,17 @@ const ui = {
   resetFailed: false,
   // Home / search / item state — lives strictly in popup memory, never stored or logged.
   tab: 'logins' as HomeTab,
+  tabUserChosen: false,
+  siteSelectedIdx: 0,
+  homeRepromptOpen: false,
+  homeRepromptItemId: null as string | null,
+  homeRepromptTarget: null as CopyTarget | null,
+  homeRepromptCopyKey: '',
+  homeRepromptLabel: '',
+  homeRepromptFocus: '',
+  homeRepromptReveal: false,
+  homeRepromptBusy: false,
+  homeRepromptError: '',
   query: '',
   isComposing: false,
   cur: -1,
@@ -144,6 +160,10 @@ const searchTracker = new RequestTracker();
 const pendingSearchEnter = new PendingSearchEnter();
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 let scrollRaf = 0;
+let pointerIsDown = false;
+addEventListener('pointerdown', () => { pointerIsDown = true; }, true);
+addEventListener('pointerup', () => { setTimeout(() => { pointerIsDown = false; }, 0); }, true);
+addEventListener('pointercancel', () => { pointerIsDown = false; }, true);
 
 // Goes up whenever the user leaves a screen or state moves between open and locked.
 let visit = 0;
@@ -219,8 +239,10 @@ const detailState = {
     | null
     | { kind: 'password' }
     | { kind: 'field'; index: number }
-    | { kind: 'totp' },
+    | { kind: 'totp' }
+    | { kind: 'copy'; target: CopyTarget; copyKey: string; label: string; focusSelector: string },
   repromptReturnFocus: '[data-act=back]',
+  focusTotpCopyAfterLoad: false,
 };
 
 let passwordHideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -297,19 +319,37 @@ function clearDetailMemory(opts?: { notifyBackground?: boolean }): void {
   detailState.repromptError = '';
   detailState.repromptPending = null;
   detailState.repromptReturnFocus = '[data-act=back]';
+  detailState.focusTotpCopyAfterLoad = false;
   if (opts?.notifyBackground && prevItemId) {
     void ext.runtime.sendMessage({ type: 'clearReprompt', itemId: prevItemId }).catch(() => {});
   }
 }
 
+function clearHomeReprompt(): void {
+  ui.homeRepromptOpen = false;
+  ui.homeRepromptItemId = null;
+  ui.homeRepromptTarget = null;
+  ui.homeRepromptCopyKey = '';
+  ui.homeRepromptLabel = '';
+  ui.homeRepromptFocus = '';
+  ui.homeRepromptReveal = false;
+  ui.homeRepromptBusy = false;
+  ui.homeRepromptError = '';
+}
+
 function clearHomeMemory(): void {
   clearDetailMemory({ notifyBackground: false });
+  clearHomeReprompt();
+  ui.copiedKey = null;
+  ui.copySeq++;
   tabTracker.invalidate();
   siteTracker.invalidate();
   searchTracker.invalidate();
   pendingSearchEnter.clear();
   ui.activeSearchReqId = 0;
   ui.tab = 'logins';
+  ui.tabUserChosen = false;
+  ui.siteSelectedIdx = 0;
   ui.query = '';
   ui.isComposing = false;
   ui.cur = -1;
@@ -463,6 +503,9 @@ function renderFooter(st: PopupStateSnapshot): string {
 }
 
 function renderItemTile(item: VaultItemSummary): string {
+  if (item.shared) {
+    return tile('', '', { blank: true, glyph: 'user' });
+  }
   if (item.error) {
     return tile('', '', { blank: true, glyph: 'alert-triangle' });
   }
@@ -723,11 +766,33 @@ function getVisibleSiteMatches(): Array<{ match: CoreMatchResultItem; item: Vaul
   return out;
 }
 
+function getRecentItems(): VaultItemSummary[] {
+  const siteIds = new Set(getVisibleSiteMatches().map((x) => x.item.id));
+  return buildRecentList(ui.itemsById, ui.state?.recentIds, siteIds);
+}
+
+function syncDefaultTabIfNeeded(): void {
+  if (ui.tabUserChosen) return;
+  ui.tab = getRecentItems().length > 0 ? 'recent' : 'logins';
+}
+
+function recordRecentOptimistic(itemId: string): void {
+  if (!ui.state) return;
+  const prev = ui.state.recentIds ?? [];
+  ui.state = {
+    ...ui.state,
+    recentIds: [itemId, ...prev.filter((id) => id !== itemId)].slice(0, 20),
+  };
+}
+
 function getVisibleListItems(): VaultItemSummary[] {
   const st = ui.state;
   if (!st || st.items.length === 0) return [];
   if (isSearching()) {
     return resolveSearchListItems(ui.itemsById, ui.searchMatches, ui.searchCoreStatus);
+  }
+  if (ui.tab === 'recent') {
+    return getRecentItems();
   }
   const groups = groupItemsByTab(st.items);
   if (ui.tab === 'other' && groups.other.length === 0) {
@@ -901,10 +966,18 @@ function updateHomePlate(): void {
 
   // The warning below already covers every login; the tag only helps to tell them apart.
   const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
+  if (ui.cur >= 0 && ui.cur < visibleMatches.length) {
+    ui.siteSelectedIdx = ui.cur;
+  }
+  if (ui.siteSelectedIdx >= visibleMatches.length || ui.siteSelectedIdx < 0) {
+    ui.siteSelectedIdx = 0;
+  }
+  const selIdx = ui.siteSelectedIdx;
+  const selItem = visibleMatches[selIdx]!.item;
 
   const rowsHtml = visibleMatches
     .map(({ match, item }, i) => {
-      const isSelected = ui.cur === i || (ui.cur === -1 && i === 0);
+      const isSelected = i === selIdx;
       const isCur = ui.cur === i;
       const primary = item.username || item.name;
       const secondary = item.username && item.name !== item.username ? item.name : '';
@@ -912,22 +985,67 @@ function updateHomePlate(): void {
         ? '<span class="http-tag">Not secure</span>'
         : '';
       const label = `${item.name}${item.username ? `, ${item.username}` : ''}${match.httpDowngrade ? ', page is not secure (HTTP)' : ''}`;
-      return `<button type="button" id="site-opt-${i}" class="acct${isSelected ? ' on' : ''}${isCur ? ' cur' : ''}" data-act="open" data-x="${esc(item.id)}" data-site-i="${i}" aria-label="${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${icon('chevron-right', 15)}</span></button>`;
+      const act = visibleMatches.length > 1 && !isSelected ? 'selectSiteAcct' : 'open';
+      const xVal = act === 'selectSiteAcct' ? String(i) : item.id;
+      return `<button type="button" id="site-opt-${i}" class="acct${isSelected ? ' on' : ''}${isCur ? ' cur' : ''}" data-act="${act}" data-x="${esc(xVal)}" data-item-id="${esc(item.id)}" data-site-i="${i}" aria-label="${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${icon('chevron-right', 15)}</span></button>`;
     })
     .join('');
 
+  const cpHomeBtn = (kind: 'username' | 'password' | 'totp', label: string) => {
+    const key = `home:${kind}:${selItem.id}`;
+    const isOk = ui.copiedKey === key;
+    return `<button type="button" class="btn tint" data-act="copyHome" data-kind="${kind}" data-x="${esc(selItem.id)}">${icon(isOk ? 'check' : 'copy', 16)}${isOk ? 'Copied' : label}</button>`;
+  };
+  const thirdBtn = selItem.hasTotp
+    ? cpHomeBtn('totp', '2FA code')
+    : `<button type="button" class="btn tint" data-act="open" data-x="${esc(selItem.id)}">${icon('arrow-right', 16)}Details</button>`;
+  const trioHtml = `<div class="trio">${cpHomeBtn('username', 'Username')}${cpHomeBtn('password', 'Password')}${thirdBtn}</div>`;
+
+  const homeRepromptHtml =
+    ui.homeRepromptOpen && ui.homeRepromptItemId === selItem.id
+      ? `<form class="detail-reprompt home-reprompt" id="hrf">
+          <div>
+            <label class="lab" for="hrmp">Master password</label>
+            <div class="box ${ui.homeRepromptError ? 'bad' : ''}">
+              <input id="hrmp" type="${ui.homeRepromptReveal ? 'text' : 'password'}" autocomplete="off" ${ui.homeRepromptError ? 'aria-invalid="true" aria-describedby="hrmpe"' : ''} ${ui.homeRepromptBusy ? 'disabled' : ''}>
+              <button type="button" class="ib" data-act="toggleHomeRepromptReveal" aria-label="${ui.homeRepromptReveal ? 'Hide' : 'Show'}" title="${ui.homeRepromptReveal ? 'Hide' : 'Show'}">${icon(ui.homeRepromptReveal ? 'eye-off' : 'eye')}</button>
+            </div>
+            ${ui.homeRepromptError ? `<p class="hint bad" id="hrmpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.homeRepromptError)}</p>` : '<p class="hint">This login asks for it before copying anything secret.</p>'}
+          </div>
+          <div class="btns">
+            <button type="submit" class="btn solid" ${ui.homeRepromptBusy ? 'disabled' : ''}>${ui.homeRepromptBusy ? 'Checking…' : 'Continue'}</button>
+            <button type="button" class="btn bare" data-act="cancelHomeReprompt" ${ui.homeRepromptBusy ? 'disabled' : ''}>Cancel</button>
+          </div>
+        </form>`
+      : '';
+
   const prevSiteFocus = (() => {
     const active = document.activeElement as HTMLElement | null;
-    return siteSlot.contains(active) && active?.dataset?.act === 'open'
-      ? active.dataset.x ?? null
-      : null;
+    if (!siteSlot.contains(active) || !active) return null;
+    if (active.id === 'hrmp') return { kind: 'id' as const, val: 'hrmp' };
+    if (active.dataset.act === 'copyHome') {
+      return { kind: 'copyHome' as const, val: `${active.dataset.kind ?? ''}:${active.dataset.x ?? ''}` };
+    }
+    if (active.dataset.act === 'open' || active.dataset.act === 'selectSiteAcct') {
+      return { kind: 'siteItem' as const, val: active.dataset.itemId ?? active.dataset.x ?? '' };
+    }
+    return null;
   })();
-  siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${warnHtml}`;
+  siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${homeRepromptHtml}${warnHtml}`;
   edgeSlot.innerHTML = plateEdge(siteState.host, 400);
   if (prevSiteFocus) {
-    siteSlot
-      .querySelector<HTMLElement>(`[data-x="${CSS.escape(prevSiteFocus)}"]`)
-      ?.focus({ preventScroll: true });
+    if (prevSiteFocus.kind === 'id') {
+      document.getElementById(prevSiteFocus.val)?.focus({ preventScroll: true });
+    } else if (prevSiteFocus.kind === 'copyHome') {
+      const [k, x] = prevSiteFocus.val.split(':');
+      siteSlot
+        .querySelector<HTMLElement>(`[data-act="copyHome"][data-kind="${CSS.escape(k ?? '')}"][data-x="${CSS.escape(x ?? '')}"]`)
+        ?.focus({ preventScroll: true });
+    } else if (prevSiteFocus.kind === 'siteItem') {
+      siteSlot
+        .querySelector<HTMLElement>(`#site-accts [data-item-id="${CSS.escape(prevSiteFocus.val)}"]`)
+        ?.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -970,7 +1088,8 @@ function updateHomeTabs(): void {
     ui.tab = 'logins';
   }
 
-  const defs: Array<{ key: HomeTab; label: string; count: number }> = [
+  const defs: Array<{ key: HomeTab; label: string; count: number | null }> = [
+    { key: 'recent', label: 'Recent', count: null },
     { key: 'logins', label: 'Logins', count: groups.logins.length },
     { key: 'fav', label: 'Favourites', count: groups.fav.length },
     { key: 'cards', label: 'Cards', count: groups.cards.length },
@@ -984,7 +1103,7 @@ function updateHomeTabs(): void {
   tabsSlot.innerHTML = defs
     .map((t) => {
       const selected = ui.tab === t.key;
-      const countText = t.count.toLocaleString('en');
+      const countText = t.count === null ? '' : t.count.toLocaleString('en');
       return `<button type="button" role="tab" id="tab-${t.key}" aria-controls="list-wrap" aria-selected="${selected}" tabindex="${selected ? 0 : -1}" data-act="tab" data-x="${t.key}">${t.label}<span class="num">${countText}</span></button>`;
     })
     .join('');
@@ -1167,6 +1286,11 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
         <p>Search looks at names, sites and usernames.</p>
       </div>`;
       updateSrStatus(formatSearchResultCount(0, q));
+    } else if (ui.tab === 'recent') {
+      listEl.innerHTML = `<div class="empty">
+        <h2>No recent logins yet</h2>
+        <p>Logins you copy or show a password from appear here.</p>
+      </div>`;
     } else if (ui.tab === 'fav') {
       listEl.innerHTML = `<div class="empty">
         <h2>No favourites yet</h2>
@@ -1281,8 +1405,25 @@ function renderRepromptForm(): string {
 
 function promptAfter(kind: 'password' | 'totp' | 'field', index = -1): string {
   const p = detailState.repromptPending;
-  if (!detailState.repromptOpen || !p || p.kind !== kind) return '';
+  if (!detailState.repromptOpen || !p) return '';
+  if (p.kind === 'copy') {
+    if (p.target.kind === 'password' && kind === 'password') return renderRepromptForm();
+    if (p.target.kind === 'totp' && kind === 'totp') return renderRepromptForm();
+    if (p.target.kind === 'field' && kind === 'field' && p.target.index === index) return renderRepromptForm();
+    return '';
+  }
+  if (p.kind !== kind) return '';
   return p.kind === 'field' && p.index !== index ? '' : renderRepromptForm();
+}
+
+function copyDetailBtn(
+  copyKey: string,
+  label: string,
+  kind: CopyTarget['kind'],
+  x = '',
+): string {
+  const isOk = ui.copiedKey === copyKey;
+  return `<button type="button" class="ib${isOk ? ' ok' : ''}" data-act="copyDetail" data-kind="${kind}"${x !== '' ? ` data-x="${esc(x)}"` : ''} aria-label="${esc(label)}" title="${esc(label)}">${icon(isOk ? 'check' : 'copy')}</button>`;
 }
 
 function renderLoginDetailBody(detail: LoginItemDetail): string {
@@ -1290,7 +1431,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
 
   if (detail.username) {
     parts.push(
-      `<div class="f"><div class="b"><div class="k">Username</div><div class="val" dir="auto">${esc(detail.username)}</div></div></div>`,
+      `<div class="f cp"><div class="b"><div class="k">Username</div><div class="val" dir="auto">${esc(detail.username)}</div></div>${copyDetailBtn('detail:username', 'Copy username', 'username')}</div>`,
     );
   }
 
@@ -1303,9 +1444,10 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
       const shown = detailState.shownPassword !== null;
       const pwHtml = shown ? renderPasswordHtml(detailState.shownPassword!) : '••••••••••••';
       const label = shown ? 'Hide password' : 'Show password';
-      const btn = `<button type="button" class="ib" data-act="togglePassword" aria-label="${label}" title="${label}" aria-pressed="${shown}" ${detailState.passwordLoading ? 'disabled' : ''}>${icon(shown ? 'eye-off' : 'eye')}</button>`;
+      const eyeBtn = `<button type="button" class="ib" data-act="togglePassword" aria-label="${label}" title="${label}" aria-pressed="${shown}" ${detailState.passwordLoading ? 'disabled' : ''}>${icon(shown ? 'eye-off' : 'eye')}</button>`;
+      const cpBtnHtml = copyDetailBtn('detail:password', 'Copy password', 'password');
       parts.push(
-        `<div class="f"><div class="b"><div class="k">Password</div><div class="val pw mono ${shown ? '' : 'dots'}" id="detail-pw-val">${pwHtml}</div>${shown && /^\s|\s$/.test(detailState.shownPassword!) ? '<p class="hint">Each box is a space.</p>' : ''}${detailState.passwordError ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(detailState.passwordError)}</p>` : ''}</div>${btn}</div>`,
+        `<div class="f cp f-top"><div class="b"><div class="k">Password</div><div class="val pw mono ${shown ? '' : 'dots'}" id="detail-pw-val">${pwHtml}</div>${shown && /^\s|\s$/.test(detailState.shownPassword!) ? '<p class="hint">Each box is a space.</p>' : ''}${detailState.passwordError ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(detailState.passwordError)}</p>` : ''}</div><div class="f-acts">${eyeBtn}${cpBtnHtml}</div></div>`,
         promptAfter('password'),
       );
     }
@@ -1314,7 +1456,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
   if (detail.hasTotp) {
     if (detailState.totpStatus === 'locked_reprompt') {
       parts.push(
-        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="val mono dots">••••••</div></div><button type="button" class="ib" data-act="unlockTotp" aria-label="Show 2FA code" title="Show 2FA code">${icon('eye')}</button></div>`,
+        `<div class="f cp"><div class="b"><div class="k">2FA code</div><div class="val mono dots">••••••</div></div><div class="f-acts"><button type="button" class="ib" data-act="unlockTotp" aria-label="Show 2FA code" title="Show 2FA code">${icon('eye')}</button>${copyDetailBtn('detail:totp', 'Copy 2FA code', 'totp')}</div></div>`,
         promptAfter('totp'),
       );
     } else if (detailState.totpStatus === 'loading' || detailState.totpStatus === 'idle') {
@@ -1327,7 +1469,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
         detailState.totpPeriod,
       );
       parts.push(
-        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="code" id="detail-totp-code">${esc(formatTotpCode(detailState.totpCode))}</div><div class="drain"><i id="detail-totp-drain" style="transform:scaleX(${ratio.toFixed(4)})"></i></div></div><span class="left num" style="padding-left:14px"><span id="detail-totp-left">${secondsLeft}</span> s</span></div>`,
+        `<div class="f cp"><div class="b"><div class="k">2FA code</div><div class="code" id="detail-totp-code">${esc(formatTotpCode(detailState.totpCode))}</div><div class="drain"><i id="detail-totp-drain" style="transform:scaleX(${ratio.toFixed(4)})"></i></div></div><span class="left num" style="padding-left:14px"><span id="detail-totp-left">${secondsLeft}</span> s</span>${copyDetailBtn('detail:totp', 'Copy 2FA code', 'totp')}</div>`,
       );
     } else if (detailState.totpStatus === 'unsupported') {
       parts.push(
@@ -1351,8 +1493,8 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
   if (detail.uris.length > 0 || detail.omittedUriCount > 0) {
     const rows = detail.uris
       .map(
-        (u) =>
-          `<div class="detail-uri-row"><span class="detail-uri-text" dir="auto">${esc(u.uri)}</span>${u.missingHttps ? '<span class="detail-http-tag">Not secure</span>' : ''}</div>`,
+        (u, idx) =>
+          `<div class="detail-uri-row"><span class="detail-uri-main"><span class="detail-uri-text" dir="auto">${esc(u.uri)}</span>${u.missingHttps ? '<span class="detail-http-tag">Not secure</span>' : ''}</span>${copyDetailBtn(`detail:uri:${idx}`, 'Copy address', 'uri', String(idx))}</div>`,
       )
       .join('');
     const omittedNote =
@@ -1365,13 +1507,13 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
         : '';
     const heading = detail.uris.length > 1 || detail.omittedUriCount > 1 ? 'Websites' : 'Website';
     secondaryParts.push(
-      `<div class="f"><div class="b"><div class="k">${heading}</div><div class="detail-uris">${rows}${omittedNote}</div></div></div>`,
+      `<div class="f f-top"><div class="b"><div class="k">${heading}</div><div class="detail-uris">${rows}${omittedNote}</div></div></div>`,
     );
   }
 
   if (detail.notes) {
     secondaryParts.push(
-      `<div class="f"><div class="b"><div class="k">Notes</div><div class="val detail-notes" dir="auto">${esc(detail.notes)}</div></div></div>`,
+      `<div class="f cp f-top"><div class="b"><div class="k">Notes</div><div class="val detail-notes" dir="auto">${esc(detail.notes)}</div></div><div class="f-acts">${copyDetailBtn('detail:notes', 'Copy notes', 'notes')}</div></div>`,
     );
   }
 
@@ -1390,8 +1532,10 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
       const errMsg = detailState.fieldErrors.get(field.index) ?? '';
       const toggleLabel = shown ? `Hide ${label}` : `Show ${label}`;
       const valHtml = shown ? renderPasswordHtml(shownVal) : '••••••••••••';
+      const eyeBtn = `<button type="button" class="ib" data-act="toggleField" data-x="${field.index}" aria-label="${esc(toggleLabel)}" title="${esc(toggleLabel)}" aria-pressed="${shown}" ${detailState.loadingFieldIndex === field.index ? 'disabled' : ''}>${icon(shown ? 'eye-off' : 'eye')}</button>`;
+      const cpBtnHtml = copyDetailBtn(`detail:field:${field.index}`, `Copy ${label}`, 'field', String(field.index));
       secondaryParts.push(
-        `<div class="f"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="val pw mono ${shown ? '' : 'dots'}">${valHtml}</div>${errMsg ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(errMsg)}</p>` : ''}</div><button type="button" class="ib" data-act="toggleField" data-x="${field.index}" aria-label="${esc(toggleLabel)}" title="${esc(toggleLabel)}" aria-pressed="${shown}" ${detailState.loadingFieldIndex === field.index ? 'disabled' : ''}>${icon(shown ? 'eye-off' : 'eye')}</button></div>`,
+        `<div class="f cp f-top"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="val pw mono ${shown ? '' : 'dots'}">${valHtml}</div>${errMsg ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(errMsg)}</p>` : ''}</div><div class="f-acts">${eyeBtn}${cpBtnHtml}</div></div>`,
         promptAfter('field', field.index),
       );
     } else if (field.type === 'unknown') {
@@ -1438,15 +1582,17 @@ function renderItemPage(): string {
   const detail = detailState.itemId === item.id ? detailState.detail : null;
   const displayName = detail ? detail.name : item.name;
   const displayHost = detail ? detail.host : item.host;
-  const hueKey = item.error ? '' : displayHost || displayName;
-  const plateClass = item.error ? 'plate hue blank' : 'plate hue';
-  const styleAttr = item.error ? '' : `style="${hueStyle(hueKey)}"`;
+  const hueKey = item.error || item.shared ? '' : displayHost || displayName;
+  const plateClass = item.error || item.shared ? 'plate hue blank' : 'plate hue';
+  const styleAttr = item.error || item.shared ? '' : `style="${hueStyle(hueKey)}"`;
   const subHost = displayHost
     ? `<div class="subhost soft" title="${esc(displayHost)}">${hostEnd(displayHost)}</div>`
     : `<div class="subhost soft">${esc(itemTypeLabel(item.type))}</div>`;
 
   let bodyHtml = '';
-  if (item.error) {
+  if (item.shared) {
+    bodyHtml = `<div class="note tall" role="status" style="margin-top:8px">${icon('user')}<p><b>Shared item</b>Shared items can’t be opened here yet. Use your server’s web vault.</p></div>`;
+  } else if (item.error) {
     bodyHtml = `<div class="note tall" role="alert" style="margin-top:8px">${icon('alert-triangle')}<p><b>It may be damaged</b>Nothing was changed. Try opening it in your server’s web vault.</p></div>`;
   } else if (item.type !== 1) {
     // Cards, notes, identities, and SSH keys keep the basic page and its note in 2d1.
@@ -1624,10 +1770,14 @@ function updateFooterInPlace(): void {
   }
 }
 
-function flashStatus(msg: string, refocusSelector?: string): void {
+function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string | null): void {
   ui.statusMsg = msg;
+  if (copiedKey !== undefined) {
+    ui.copiedKey = copiedKey;
+  }
   if (statusTimer) clearTimeout(statusTimer);
   if (ui.view === 'unlocked' && ui.homeMounted) {
+    if (copiedKey !== undefined) updateHomePlate();
     updateHomeFooter();
     if (refocusSelector) {
       app.querySelector<HTMLElement>(`${refocusSelector}:not(:disabled)`)?.focus({
@@ -1635,21 +1785,43 @@ function flashStatus(msg: string, refocusSelector?: string): void {
       });
     }
   } else if (ui.view === 'item') {
-    updateFooterInPlace();
+    if (copiedKey !== undefined) {
+      renderItemPreservingScroll(refocusSelector ?? null);
+    } else {
+      updateFooterInPlace();
+      if (refocusSelector) {
+        app.querySelector<HTMLElement>(`${refocusSelector}:not(:disabled)`)?.focus({
+          preventScroll: true,
+        });
+      }
+    }
   } else {
     render(refocusSelector ?? null);
   }
-  statusTimer = setTimeout(() => {
-    const activeAct = (document.activeElement as HTMLElement | null)?.dataset?.act;
+  const clearLater = () => {
+    if (pointerIsDown) {
+      statusTimer = setTimeout(clearLater, 120);
+      return;
+    }
+    const active = document.activeElement as HTMLElement | null;
+    const activeAct = active?.dataset?.act;
+    const hadCopied = ui.copiedKey !== null;
     ui.statusMsg = '';
+    ui.copiedKey = null;
     if (ui.view === 'unlocked' && ui.homeMounted) {
+      if (hadCopied) updateHomePlate();
       updateHomeFooter();
     } else if (ui.view === 'item') {
-      updateFooterInPlace();
+      if (hadCopied) {
+        renderItemPreservingScroll(null);
+      } else {
+        updateFooterInPlace();
+      }
     } else {
       render(activeAct ? `[data-act=${CSS.escape(activeAct)}]` : (refocusSelector ?? null));
     }
-  }, 1800);
+  };
+  statusTimer = setTimeout(clearLater, 1800);
 }
 
 // --- Core messaging ---
@@ -1735,8 +1907,13 @@ function resetSelectionForSiteChange(): void {
 
 function syncHomeAfterSiteChange(): void {
   if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
+  const prevTab = ui.tab;
+  syncDefaultTabIfNeeded();
   updateHomePlate();
-  if (getVisibleSiteMatches().length !== ui.drawnSiteCount) {
+  if (ui.tab !== prevTab) {
+    updateHomeTabs();
+    updateHomeList({ resetScroll: true });
+  } else if (getVisibleSiteMatches().length !== ui.drawnSiteCount || ui.tab === 'recent') {
     updateHomeList();
   }
   updateActiveDescendant();
@@ -2137,7 +2314,9 @@ async function loadTotp(
     codeEl.textContent = formatTotpCode(res.code);
     updateTotpDomInPlace();
   } else {
-    renderItemPreservingScroll(null);
+    const moveFocusToCopy = detailState.focusTotpCopyAfterLoad;
+    detailState.focusTotpCopyAfterLoad = false;
+    renderItemPreservingScroll(moveFocusToCopy ? '[data-act=copyDetail][data-kind=totp]' : null);
   }
   scheduleTotpTimers(itemId, visitSeq, totpSeq);
 }
@@ -2203,7 +2382,7 @@ async function loadLoginDetail(
     detailState.repromptError = '';
     detailState.status = 'error';
     detailState.errorKind = 'failed';
-    detailState.errorMsg = 'notchkey didn’t answer. Try again.';
+    detailState.errorMsg = 'notchkey didn’t answer.';
     renderItemPreservingScroll(null);
     return;
   }
@@ -2265,7 +2444,11 @@ async function loadLoginDetail(
 }
 
 function openRepromptPrompt(
-  pending: { kind: 'password' } | { kind: 'field'; index: number } | { kind: 'totp' },
+  pending:
+    | { kind: 'password' }
+    | { kind: 'field'; index: number }
+    | { kind: 'totp' }
+    | { kind: 'copy'; target: CopyTarget; copyKey: string; label: string; focusSelector: string },
   returnFocus: string,
 ): void {
   detailState.repromptOpen = true;
@@ -2350,6 +2533,7 @@ async function togglePasswordReveal(): Promise<void> {
 
   detailState.shownPassword = res.value;
   detailState.passwordError = '';
+  recordRecentOptimistic(itemId);
   stopPasswordHideTimer();
   passwordHideTimer = setTimeout(() => {
     passwordHideTimer = null;
@@ -2502,11 +2686,232 @@ async function handleRepromptSubmit(): Promise<void> {
     void toggleFieldReveal(pending.index);
     if (detailState.detail?.hasTotp) void loadTotp(itemId, visitSeq, false);
   } else if (pending?.kind === 'totp') {
+    detailState.focusTotpCopyAfterLoad = true;
     renderItemPreservingScroll('[data-act=back]');
     void loadTotp(itemId, visitSeq, false);
+  } else if (pending?.kind === 'copy') {
+    renderItemPreservingScroll(pending.focusSelector);
+    void performCopy({
+      itemId,
+      target: pending.target,
+      copyKey: pending.copyKey,
+      copiedLabel: pending.label,
+      focusSelector: pending.focusSelector,
+      fromDetail: true,
+    });
+    if (detailState.detail?.hasTotp && pending.target.kind !== 'totp') {
+      void loadTotp(itemId, visitSeq, false);
+    }
   } else {
     renderItemPreservingScroll(detailState.repromptReturnFocus);
   }
+}
+
+function copiedMessageFor(kind: CopyTarget['kind']): string {
+  switch (kind) {
+    case 'username':
+      return 'Username copied';
+    case 'password':
+      return 'Password copied';
+    case 'totp':
+      return '2FA code copied';
+    case 'field':
+      return 'Field copied';
+    case 'uri':
+      return 'Address copied';
+    case 'notes':
+      return 'Notes copied';
+  }
+}
+
+function openHomeReprompt(
+  itemId: string,
+  target: CopyTarget,
+  copyKey: string,
+  label: string,
+  focusSelector: string,
+): void {
+  ui.homeRepromptOpen = true;
+  ui.homeRepromptItemId = itemId;
+  ui.homeRepromptTarget = target;
+  ui.homeRepromptCopyKey = copyKey;
+  ui.homeRepromptLabel = label;
+  ui.homeRepromptFocus = focusSelector;
+  ui.homeRepromptReveal = false;
+  ui.homeRepromptBusy = false;
+  ui.homeRepromptError = '';
+  updateHomePlate();
+  document.getElementById('hrmp')?.focus({ preventScroll: true });
+}
+
+function closeHomeReprompt(): void {
+  const focusSel = ui.homeRepromptFocus;
+  const input = document.getElementById('hrmp') as HTMLInputElement | null;
+  if (input) input.value = '';
+  clearHomeReprompt();
+  updateHomePlate();
+  if (focusSel) {
+    app.querySelector<HTMLElement>(focusSel)?.focus({ preventScroll: true });
+  }
+}
+
+async function handleHomeRepromptSubmit(): Promise<void> {
+  const itemId = ui.homeRepromptItemId;
+  const target = ui.homeRepromptTarget;
+  if (!itemId || !target || !ui.homeRepromptOpen || ui.homeRepromptBusy) return;
+  const input = document.getElementById('hrmp') as HTMLInputElement | null;
+  const masterPassword = input?.value ?? '';
+  if (!masterPassword) {
+    ui.homeRepromptError = 'Enter your master password.';
+    updateHomePlate();
+    document.getElementById('hrmp')?.focus({ preventScroll: true });
+    return;
+  }
+
+  const startVisit = visit;
+  const copyKey = ui.homeRepromptCopyKey;
+  const label = ui.homeRepromptLabel;
+  const focusSelector = ui.homeRepromptFocus;
+  ui.homeRepromptBusy = true;
+  ui.homeRepromptError = '';
+  updateHomePlate();
+
+  const res = await sendItemRequest<BgVerifyRepromptResponse>({
+    type: 'verifyReprompt',
+    itemId,
+    masterPassword,
+  });
+  if (startVisit !== visit || ui.view !== 'unlocked' || !ui.homeRepromptOpen || ui.homeRepromptItemId !== itemId) {
+    ui.homeRepromptBusy = false;
+    return;
+  }
+  ui.homeRepromptBusy = false;
+
+  if (!res) {
+    ui.homeRepromptError = 'notchkey didn’t answer. Try again.';
+    updateHomePlate();
+    document.getElementById('hrmp')?.focus({ preventScroll: true });
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      clearHomeReprompt();
+      void handleStateChanged();
+      return;
+    }
+    ui.homeRepromptError = res.error;
+    updateHomePlate();
+    const hrmpEl = document.getElementById('hrmp') as HTMLInputElement | null;
+    if (hrmpEl) {
+      if (res.reason === 'wrong_password') hrmpEl.value = '';
+      hrmpEl.focus({ preventScroll: true });
+    }
+    return;
+  }
+
+  clearHomeReprompt();
+  updateHomePlate();
+  await performCopy({
+    itemId,
+    target,
+    copyKey,
+    copiedLabel: label,
+    focusSelector,
+    fromDetail: false,
+  });
+}
+
+async function performCopy(opts: {
+  itemId: string;
+  target: CopyTarget;
+  copyKey: string;
+  copiedLabel: string;
+  focusSelector: string;
+  fromDetail: boolean;
+}): Promise<void> {
+  const { itemId, target, copyKey, copiedLabel, focusSelector, fromDetail } = opts;
+  const seq = ++ui.copySeq;
+  const startVisit = visit;
+  const startDetailVisit = detailState.visitSeq;
+
+  const isStale = () =>
+    seq !== ui.copySeq ||
+    startVisit !== visit ||
+    (fromDetail
+      ? ui.view !== 'item' || startDetailVisit !== detailState.visitSeq || detailState.itemId !== itemId
+      : ui.view !== 'unlocked');
+
+  let res = await sendItemRequest<BgCopyValueResponse>({
+    type: 'copyItemValue',
+    itemId,
+    target,
+  });
+  if (isStale()) return;
+  if (!res) {
+    // Background may have been stopped; retry once.
+    res = await sendItemRequest<BgCopyValueResponse>({
+      type: 'copyItemValue',
+      itemId,
+      target,
+    });
+    if (isStale()) return;
+  }
+
+  if (!res) {
+    flashStatus('notchkey didn’t answer. Try again.', focusSelector, null);
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      if (fromDetail) void handleLockedFromItem();
+      else void handleStateChanged();
+      return;
+    }
+    if (res.reason === 'reprompt_required') {
+      if (fromDetail) {
+        detailState.repromptGranted = false;
+        openRepromptPrompt(
+          { kind: 'copy', target, copyKey, label: copiedLabel, focusSelector },
+          focusSelector,
+        );
+      } else {
+        openHomeReprompt(itemId, target, copyKey, copiedLabel, focusSelector);
+      }
+      return;
+    }
+    flashStatus(res.error, focusSelector, null);
+    return;
+  }
+
+  // Keep open 2FA display in sync if the code turned over right as copy ran.
+  if (
+    fromDetail &&
+    target.kind === 'totp' &&
+    res.validUntil &&
+    res.digits &&
+    res.period &&
+    detailState.totpStatus === 'ok'
+  ) {
+    detailState.totpCode = res.value;
+    detailState.totpDigits = res.digits;
+    detailState.totpPeriod = res.period;
+    detailState.totpValidUntil = res.validUntil;
+  }
+
+  try {
+    if (!navigator.clipboard?.writeText) {
+      throw new Error('Clipboard API unavailable');
+    }
+    await navigator.clipboard.writeText(res.value);
+  } catch {
+    if (isStale()) return;
+    flashStatus('Press copy again', focusSelector, null);
+    return;
+  }
+
+  if (isStale()) return;
+  recordRecentOptimistic(itemId);
+  flashStatus(copiedLabel, focusSelector, copyKey);
 }
 
 function refreshOpenItemAfterSync(): void {
@@ -2517,7 +2922,7 @@ function refreshOpenItemAfterSync(): void {
     render('[data-act=back]');
     return;
   }
-  if (item.type === 1 && !item.error) {
+  if (item.type === 1 && !item.error && !item.shared) {
     void loadLoginDetail(item.id, { preserveScroll: true, focusSelector: null, silent: true });
   } else {
     clearDetailMemory({ notifyBackground: true });
@@ -2530,6 +2935,9 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   if (!item) return;
   pendingSearchEnter.clear();
   clearDetailMemory({ notifyBackground: true });
+  clearHomeReprompt();
+  ui.copiedKey = null;
+  ui.copySeq++;
   if (ui.view === 'unlocked' && !isSearching()) {
     const listEl = document.getElementById('list');
     if (listEl) ui.homeScrollTop = listEl.scrollTop;
@@ -2538,7 +2946,7 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   ui.returnFocusItemId = itemId;
   ui.selectedItemId = itemId;
   ui.view = 'item';
-  if (item.type === 1 && !item.error) {
+  if (item.type === 1 && !item.error && !item.shared) {
     void loadLoginDetail(itemId, { focusSelector: '[data-act=back]' });
   } else {
     render('[data-act=back]');
@@ -2547,6 +2955,8 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
 
 function returnToHome(): void {
   clearDetailMemory({ notifyBackground: true });
+  ui.copiedKey = null;
+  ui.copySeq++;
   ui.view = ui.state?.screen === 'unlocked' ? 'unlocked' : (ui.state?.screen ?? 'locked');
   if (ui.view !== 'unlocked') {
     render();
@@ -2556,7 +2966,7 @@ function returnToHome(): void {
   const qEl = document.getElementById('q') as HTMLInputElement | null;
   if (ui.returnFocusTarget === 'site' && ui.returnFocusItemId && !isSearching()) {
     const el = document.querySelector<HTMLElement>(
-      `#site-accts [data-x="${CSS.escape(ui.returnFocusItemId)}"]`,
+      `#site-accts [data-item-id="${CSS.escape(ui.returnFocusItemId)}"]`,
     );
     if (el) {
       el.focus({ preventScroll: true });
@@ -2591,6 +3001,7 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
     ui.view = st.screen;
   }
   if (st.screen === 'unlocked' && !wasUnlocked) {
+    syncDefaultTabIfNeeded();
     void refreshCurrentTab();
   }
 }
@@ -2883,6 +3294,7 @@ app.addEventListener('submit', (e) => {
   else if (form.id === 'uf') void handleUnlockSubmit();
   else if (form.id === 'tf') void handleTwoFactorSubmit();
   else if (form.id === 'rf') void handleRepromptSubmit();
+  else if (form.id === 'hrf') void handleHomeRepromptSubmit();
 });
 
 app.addEventListener('click', (e) => {
@@ -2908,12 +3320,86 @@ app.addEventListener('click', (e) => {
     const nextTab = btn.dataset.x as HomeTab | undefined;
     if (!nextTab) return;
     ui.tab = nextTab;
+    ui.tabUserChosen = true;
     ui.cur = -1;
     ui.homeScrollTop = 0;
     updateHomeTabs();
     updateHomeList({ resetScroll: true });
     updateActiveDescendant();
     document.getElementById(`tab-${nextTab}`)?.focus({ preventScroll: true });
+    return;
+  }
+
+  if (act === 'selectSiteAcct') {
+    const idx = Number(btn.dataset.x);
+    if (Number.isInteger(idx) && idx >= 0) {
+      ui.siteSelectedIdx = idx;
+      ui.cur = idx;
+      clearHomeReprompt();
+      updateHomePlate();
+      document.getElementById(`site-opt-${idx}`)?.focus({ preventScroll: true });
+    }
+    return;
+  }
+
+  if (act === 'copyHome') {
+    const itemId = btn.dataset.x;
+    const kind = btn.dataset.kind as 'username' | 'password' | 'totp' | undefined;
+    if (!itemId || !kind) return;
+    const focusSelector = `[data-act="copyHome"][data-kind="${kind}"][data-x="${CSS.escape(itemId)}"]`;
+    void performCopy({
+      itemId,
+      target: { kind },
+      copyKey: `home:${kind}:${itemId}`,
+      copiedLabel: copiedMessageFor(kind),
+      focusSelector,
+      fromDetail: false,
+    });
+    return;
+  }
+
+  if (act === 'toggleHomeRepromptReveal') {
+    const hrmp = document.getElementById('hrmp') as HTMLInputElement | null;
+    const val = hrmp?.value ?? '';
+    ui.homeRepromptReveal = !ui.homeRepromptReveal;
+    updateHomePlate();
+    const next = document.getElementById('hrmp') as HTMLInputElement | null;
+    if (next) next.value = val;
+    document.querySelector<HTMLElement>('[data-act="toggleHomeRepromptReveal"]')?.focus({ preventScroll: true });
+    return;
+  }
+
+  if (act === 'cancelHomeReprompt') {
+    closeHomeReprompt();
+    return;
+  }
+
+  if (act === 'copyDetail') {
+    const itemId = detailState.itemId;
+    const kind = btn.dataset.kind as CopyTarget['kind'] | undefined;
+    if (!itemId || !kind) return;
+    let target: CopyTarget;
+    let copyKey: string;
+    let focusSelector: string;
+    if (kind === 'field' || kind === 'uri') {
+      const idx = Number(btn.dataset.x);
+      if (!Number.isInteger(idx) || idx < 0) return;
+      target = { kind, index: idx };
+      copyKey = `detail:${kind}:${idx}`;
+      focusSelector = `[data-act="copyDetail"][data-kind="${kind}"][data-x="${idx}"]`;
+    } else {
+      target = { kind };
+      copyKey = `detail:${kind}`;
+      focusSelector = `[data-act="copyDetail"][data-kind="${kind}"]`;
+    }
+    void performCopy({
+      itemId,
+      target,
+      copyKey,
+      copiedLabel: copiedMessageFor(kind),
+      focusSelector,
+      fromDetail: true,
+    });
     return;
   }
 
@@ -2940,6 +3426,7 @@ app.addEventListener('click', (e) => {
 
   if (act === 'unlockTotp') {
     if (detailState.repromptGranted && detailState.itemId) {
+      detailState.focusTotpCopyAfterLoad = true;
       void loadTotp(detailState.itemId, detailState.visitSeq, false, true);
       return;
     }
@@ -3309,6 +3796,11 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       goBackFromTwoFactor();
       return;
     }
+    if (ui.view === 'unlocked' && ui.homeRepromptOpen) {
+      e.preventDefault();
+      closeHomeReprompt();
+      return;
+    }
     if (ui.view === 'unlocked' && ui.query.length > 0 && !ui.isComposing) {
       e.preventDefault();
       clearSearch();
@@ -3600,7 +4092,9 @@ async function init(): Promise<void> {
   ext.runtime.onMessage?.addListener((msg, sender) => {
     // Only accept stateChanged from our own extension background, never from a tab.
     if (sender.id !== ext.runtime.id || sender.tab) return;
-    if ((msg as { type?: string } | null)?.type !== 'stateChanged') return;
+    const ev = msg as { type?: string; source?: string } | null;
+    if (ev?.type !== 'stateChanged') return;
+    if (ev.source === 'sync' && ui.view !== 'unlocked' && ui.view !== 'item') return;
     void handleStateChanged();
   });
   await loadInitialState();

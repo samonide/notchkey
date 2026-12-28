@@ -439,6 +439,8 @@ describe('race guards, search loading, sync view, and retry helpers', () => {
     assert.equal(pending.consume(3, ['a', 'c']), 'a', 'newly typed search');
     pending.arm(4, null);
     assert.equal(pending.consume(4, []), null);
+    pending.arm(5, '');
+    assert.equal(pending.consume(5, ['a']), null, 'nothing was highlighted when the sync began');
   });
 
   it('#7: sync preserves unlocked, item, and settings views when still unlocked', () => {

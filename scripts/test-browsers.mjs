@@ -82,8 +82,8 @@ function checkShippedManifests() {
   assert(fm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Firefox CSP: ${fm.content_security_policy?.extension_pages}`);
   assert(!cm.web_accessible_resources, 'Chrome manifest must not expose WASM via web_accessible_resources');
   assert(!fm.web_accessible_resources, 'Firefox manifest must not expose WASM via web_accessible_resources');
-  assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);
-  assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
+  assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);
+  assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
   console.log('  [ok] Shipped manifests use per-server optional host permissions, wasm-unsafe-eval CSP only, and no web_accessible_resources');
 }
 

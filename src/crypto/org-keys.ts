@@ -5,6 +5,7 @@ import {
   checkCipherProtection,
   decryptLoginCopyValue,
   decryptLoginDetailMeta,
+  decryptLoginSecret,
   decryptLoginTotpKey,
   decryptVaultForCore,
   isSharedCipher,
@@ -240,6 +241,11 @@ export class SharedLogins {
       }
       return decryptLoginCopyValue(item, org.key, target, this.#accountVersion);
     });
+  }
+
+  /** Only for writing into the page after a press on Fill. Allowed when the password may not be shown. */
+  passwordForFill(cipher: RawCipher): Promise<string | null> {
+    return this.#use(cipher, (item, org) => decryptLoginSecret(item, org.key, { kind: 'password' }));
   }
 
   /** For making codes in the background, also when the password may not be shown. Same reprompt rule. */

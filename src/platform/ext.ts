@@ -21,6 +21,24 @@ interface PermissionsApi {
   request(perms: { origins?: string[] }): Promise<boolean>;
 }
 
+export interface ExtPort {
+  name: string;
+  sender?: { id?: string; url?: string; tab?: unknown };
+  postMessage(message: unknown): void;
+  disconnect(): void;
+  onMessage: { addListener(cb: (message: unknown) => void): void };
+  onDisconnect: { addListener(cb: () => void): void };
+}
+
+interface ScriptingApi {
+  executeScript<A extends unknown[]>(injection: {
+    target: { tabId: number };
+    func: (...args: A) => unknown;
+    args: A;
+    injectImmediately?: boolean;
+  }): Promise<Array<{ result?: unknown } | undefined> | undefined>;
+}
+
 interface RuntimeApi {
   sendMessage<T = unknown>(message: unknown): Promise<T>;
   getURL(path: string): string;
@@ -35,6 +53,7 @@ interface RuntimeApi {
       ) => boolean | Promise<unknown> | void,
     ): void;
   };
+  onConnect?: { addListener(cb: (port: ExtPort) => void): void };
   onStartup?: {
     addListener(cb: () => void): void;
   };
@@ -45,6 +64,7 @@ export interface TabInfo {
   id?: number;
   url?: string;
   windowId?: number;
+  active?: boolean;
 }
 
 export interface TabChangeInfo {
@@ -53,7 +73,12 @@ export interface TabChangeInfo {
 }
 
 interface TabsApi {
-  query(info: { active?: boolean; currentWindow?: boolean }): Promise<TabInfo[]>;
+  query(info: {
+    active?: boolean;
+    currentWindow?: boolean;
+    lastFocusedWindow?: boolean;
+  }): Promise<TabInfo[]>;
+  get?(tabId: number): Promise<TabInfo>;
   onUpdated?: {
     addListener(cb: (tabId: number, changeInfo: TabChangeInfo, tab: TabInfo) => void): void;
     removeListener?(cb: (tabId: number, changeInfo: TabChangeInfo, tab: TabInfo) => void): void;
@@ -76,6 +101,7 @@ export interface WebExtApi {
   alarms: AlarmsApi;
   permissions: PermissionsApi;
   tabs?: TabsApi;
+  scripting?: ScriptingApi;
   runtime: RuntimeApi;
 }
 

@@ -169,6 +169,64 @@ export type BgItemResponse =
   | BgClearRepromptResponse
   | BgRecordRecentResponse;
 
+/** Name of the connection the popup holds for Fill. Closing it cancels. */
+export const FILL_PORT = 'fill';
+
+/**
+ * Sent over the FILL_PORT connection. Every request gets one `FillResponse` with its `id`.
+ * The browser may drop an idle connection: connect again and send `open` before the next press.
+ */
+export type FillRequest =
+  /** Once when the popup shows an unlocked vault, and again after unlocking. */
+  | { id: number; type: 'open' }
+  /** `repeat` is the key event's own flag: a held Enter is one press. */
+  | { id: number; type: 'press'; itemId: string; repeat: boolean; masterPassword?: string }
+  /** Typing, Esc or choosing another login takes a warning back to the start. */
+  | { id: number; type: 'reset' };
+
+/** `to` is a full origin such as `https://example.test:8443`. */
+export type FillWarning = { k: 'http' } | { k: 'saved'; to: string } | { k: 'dest'; to: string };
+
+/** What was written: both, or only what the page asks for or the login has. */
+export type FillDone = 'filled' | 'userStep' | 'passStep' | 'noPass' | 'noUser';
+
+/** Never carries a value from the login. */
+export type FillResult =
+  /** Answers to `open`. */
+  | { kind: 'ready' }
+  | { kind: 'nologin' }
+  | { kind: 'done'; done: FillDone }
+  /** Nothing filled yet. Pressing again accepts these. `ask`: show the master password box too. */
+  | { kind: 'warn'; warn: FillWarning[]; again: boolean; ask: boolean }
+  | { kind: 'ask' }
+  | { kind: 'password'; reason: 'wrong_password' | 'rate_limited'; error: string; retryAfterMs?: number }
+  /** `to` is an origin, or only a scheme such as `mailto:` when the form doesn't send to a website. */
+  | { kind: 'stop'; stop: 'refused' | 'tohttp'; to: string }
+  | { kind: 'stop'; stop: 'unsaved'; what: 'username' | 'password' | 'username or password' }
+  | {
+      kind: 'stop';
+      stop:
+        | 'blocked'
+        | 'changed'
+        | 'half'
+        | 'noform'
+        | 'signup'
+        | 'several'
+        | 'sealed'
+        | 'stale'
+        | 'gone'
+        | 'locked';
+    }
+  /** A press that doesn't count: held, too fast, or while another one runs. Keep the screen as it is. */
+  | { kind: 'ignored' }
+  /** The login itself can't be used, for example because its organisation is closed. */
+  | { kind: 'error'; reason: BgItemErrorReason; error: string };
+
+export interface FillResponse {
+  id: number;
+  result: FillResult;
+}
+
 export type BgGeneratorRequest = {
   type: 'generatePassword';
   options: GeneratorOptions;

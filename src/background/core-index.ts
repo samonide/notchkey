@@ -177,6 +177,11 @@ export class BackgroundCoreIndex {
     );
   }
 
+  /** Undefined without a live index, null when only the exact host counts as the same site. */
+  registrableDomain(host: string): string | null | undefined {
+    return this.engine?.isAlive() ? this.engine.registrableDomain(host) : undefined;
+  }
+
   /** Exposed strictly for tests to verify lazy build & wipe behavior. */
   hasActiveInstance(): boolean {
     return this.engine !== null && this.engine.isAlive();

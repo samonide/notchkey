@@ -84,7 +84,7 @@ export function verifyManifestPermissions(distDir, label) {
   assert(!perms.includes('clipboardRead'), `${label}: manifest must not request clipboardRead`);
   assert(!perms.includes('offscreen'), `${label}: manifest must not request offscreen`);
   assert(
-    JSON.stringify(perms) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab']),
+    JSON.stringify(perms) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']),
     `${label}: unexpected manifest permissions: ${JSON.stringify(perms)}`,
   );
 }

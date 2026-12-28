@@ -8,7 +8,7 @@
 //     It must keep it. In Chrome the popup has the keyboard before anything is drawn, so this cannot happen there.
 //   shown: types a word once the popup is on screen. stream: types without a pause from the click on.
 // --type size: opens every screen and reads the popup's height from the screen.
-//   --case zoom: Chrome at 200% page zoom, where the popup really is short. Firefox popups do not follow page zoom.
+//   --case zoom: Chrome at 200% page zoom (or --zoom 1.1), where the popup really is short. Firefox popups do not follow page zoom.
 //   --case small: a browser window of 420 px. --case scale: everything twice as big, like a 200% display.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -27,6 +27,7 @@ const START = opt('start', 'warm');
 const TYPE = opt('type', 'shown');
 const CASE = opt('case', 'normal');
 const [WIDTH, HEIGHT] = CASE === 'small' ? [1100, 420] : [1100, 800]; // of the browser window
+const ZOOM = Number(opt('zoom', '2'));
 const CHOSEN = process.argv.includes('--chosen');
 const OPENS = Number(opt('opens', '20'));
 const OUT = path.resolve(opt('out', 'out/popup-focus'));
@@ -36,7 +37,7 @@ const WORD = 'atlas7';
 const EXT_ID = 'notchkey@notchkey.example';
 const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 fs.mkdirSync(OUT, { recursive: true });
-const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}` : `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
+const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}${opt('zoom', '')}` : `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
 
 // ---------- notes from the popup and the page ----------
 const events = [], orders = []; // orders go to the popup in the answer to its notes
@@ -209,7 +210,7 @@ async function start(server, beforeSignIn) {
       await cdp.send('Target.createTarget', { url: NOTES });
       await inTab(`chrome://extensions/?id=${id}`, (js) => js(`chrome.developerPrivate.updateExtensionConfiguration({ extensionId: ${JSON.stringify(id)}, pinnedToToolbar: true })`));
       // The browser's own setting "Page zoom", which popups follow too
-      if (CASE === 'zoom') await inTab('chrome://settings/', (js) => js(`new Promise((done) => chrome.settingsPrivate.setDefaultZoom(2, done))`));
+      if (CASE === 'zoom') await inTab('chrome://settings/', (js) => js(`new Promise((done) => chrome.settingsPrivate.setDefaultZoom(${ZOOM}, done))`));
       await sleep(500);
       await beforeSignIn?.();
       await inTab(`chrome-extension://${id}/popup.html`, signIn);

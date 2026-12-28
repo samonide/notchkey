@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  capture-v2-save:
+  verify-cli-and-stale:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
@@ -44,7 +44,7 @@ jobs:
           npm install --no-save playwright && npx playwright install chromium
       - name: Generate throwaway CA and localhost TLS certificate
         run: |
-          mkdir -p "$RUNNER_TEMP/tls" out/v2-save
+          mkdir -p "$RUNNER_TEMP/tls" out/v2-save-cli
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Throwaway CA" \
             -keyout "$RUNNER_TEMP/tls/ca.key" -out "$RUNNER_TEMP/tls/ca.pem"
           cat <<CFG > "$RUNNER_TEMP/tls/ext.cnf"
@@ -56,25 +56,104 @@ jobs:
           openssl x509 -req -days 1 -in "$RUNNER_TEMP/tls/server.csr" \
             -CA "$RUNNER_TEMP/tls/ca.pem" -CAkey "$RUNNER_TEMP/tls/ca.key" -CAcreateserial \
             -extfile "$RUNNER_TEMP/tls/ext.cnf" -out "$RUNNER_TEMP/tls/server.pem"
-      - name: Start capturing HTTPS proxy in front of Vaultwarden 1.38.0
+      - name: Start capturing HTTPS proxy
         run: |
           TLS_KEY="$RUNNER_TEMP/tls/server.key" TLS_CERT="$RUNNER_TEMP/tls/server.pem" \
-            LISTEN_PORT=8443 TARGET_PORT=8080 CAPTURE_FILE=out/v2-save/proxy-traffic.jsonl \
+            LISTEN_PORT=8443 TARGET_PORT=8080 CAPTURE_FILE=out/v2-save-cli/proxy-traffic.jsonl \
             node spike/v2-save/https-proxy.mjs &
           sleep 1
-          NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/tls/ca.pem" node -e "fetch('https://localhost:8443/alive').then(r => { if (!r.ok) process.exit(1); console.log('HTTPS alive:', r.status); })"
-      - name: Run official web vault and CLI personal login create/edit capture
+          NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/tls/ca.pem" node -e "fetch('https://localhost:8443/alive').then(r => { if (!r.ok) process.exit(1); })"
+      - name: Run CLI create/edit and stale-edit checks
         env:
           VW_HTTPS_URL: https://localhost:8443
           VW_HTTP_URL: http://127.0.0.1:8080
           CA_CERT: ${{ runner.temp }}/tls/ca.pem
           NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/tls/ca.pem
-          OUT_DIR: out/v2-save
-        run: node spike/v2-save/capture-v2-save.mjs
-      - name: Upload capture artifact
+          OUT_DIR: out/v2-save-cli
+        run: node spike/v2-save/capture-cli-and-stale.mjs
+      - name: Bundle and run Notchkey real crypto open + tamper check
+        env:
+          VW_HTTPS_URL: https://localhost:8443
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/tls/ca.pem
+          OUT_DIR: out/v2-save-cli
+        run: |
+          npx esbuild spike/v2-save/verify-notchkey-open.ts --bundle --platform=node --format=esm \
+            --outfile=out/v2-save-cli/verify-notchkey-open.mjs
+          SPIKE_CIPHER_ID="$(cat out/v2-save-cli/cipher-id.txt)" \
+            node out/v2-save-cli/verify-notchkey-open.mjs
+      - name: Upload CLI + stale + Notchkey open artifact
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: v2-save-capture
-          path: out/v2-save/
+          name: v2-save-cli-and-stale
+          path: out/v2-save-cli/
+          retention-days: 7
+
+  capture-web-vault:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    services:
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports:
+          - 8080:80
+        env:
+          DOMAIN: https://localhost:8443
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          SHOW_PASSWORD_HINT: "false"
+          SUPPRESS_ONBOARDING_INTERSTITIALS: "true"
+          DISABLE_ADMIN_TOKEN: "true"
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Install certutil and Playwright Chromium
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools
+          npm install --no-save playwright && npx playwright install chromium
+      - name: Generate throwaway CA and localhost TLS certificate
+        run: |
+          mkdir -p "$RUNNER_TEMP/tls" out/v2-save-web
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Throwaway CA" \
+            -keyout "$RUNNER_TEMP/tls/ca.key" -out "$RUNNER_TEMP/tls/ca.pem"
+          cat <<CFG > "$RUNNER_TEMP/tls/ext.cnf"
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          extendedKeyUsage=serverAuth
+          CFG
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+            -keyout "$RUNNER_TEMP/tls/server.key" -out "$RUNNER_TEMP/tls/server.csr"
+          openssl x509 -req -days 1 -in "$RUNNER_TEMP/tls/server.csr" \
+            -CA "$RUNNER_TEMP/tls/ca.pem" -CAkey "$RUNNER_TEMP/tls/ca.key" -CAcreateserial \
+            -extfile "$RUNNER_TEMP/tls/ext.cnf" -out "$RUNNER_TEMP/tls/server.pem"
+      - name: Start capturing HTTPS proxy
+        run: |
+          TLS_KEY="$RUNNER_TEMP/tls/server.key" TLS_CERT="$RUNNER_TEMP/tls/server.pem" \
+            LISTEN_PORT=8443 TARGET_PORT=8080 CAPTURE_FILE=out/v2-save-web/proxy-traffic.jsonl \
+            node spike/v2-save/https-proxy.mjs &
+          sleep 1
+          NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/tls/ca.pem" node -e "fetch('https://localhost:8443/alive').then(r => { if (!r.ok) process.exit(1); })"
+      - name: Run web vault UI create/edit (max 2 attempts)
+        env:
+          VW_HTTPS_URL: https://localhost:8443
+          VW_HTTP_URL: http://127.0.0.1:8080
+          CA_CERT: ${{ runner.temp }}/tls/ca.pem
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/tls/ca.pem
+          OUT_DIR: out/v2-save-web
+        run: node spike/v2-save/capture-web-vault.mjs
+      - name: Upload web vault capture artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v2-save-web-vault
+          path: out/v2-save-web/
           retention-days: 7

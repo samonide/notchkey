@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   bytesToBase64,
   randomBytes,
@@ -290,6 +292,101 @@ describe('Shared logins background sync races and strict protection checks', () 
     });
     assert.equal(out.coreAvailable, false);
     assert.equal(out.reason, 'stale', 'must return stale, not locked, when session is still valid');
+  });
+
+  it('core-index excludes closed-org items from search while keeping damaged items in open orgs', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const openOrgKey = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const wrappedOpenKey = await wrapOrgKey(rsa.publicKey, openOrgKey);
+    const openMatch = await makeSharedLoginCipher({
+      id: 's-open-match',
+      orgId: 'org-open',
+      orgKey: openOrgKey,
+      name: 'Shared Billing',
+      username: 'billing@team.test',
+      password: SHARED_PW,
+    });
+    const openDamaged: RawCipher = {
+      id: 's-open-damaged',
+      type: 1,
+      organizationId: 'org-open',
+      reprompt: 0,
+      viewPassword: true,
+      name: '2.bad',
+      login: {},
+    };
+    const closedA: RawCipher = {
+      id: 's-closed-a',
+      type: 1,
+      organizationId: 'org-closed',
+      reprompt: 0,
+      viewPassword: true,
+      name: '2.bad',
+      login: {},
+    };
+    const closedB: RawCipher = {
+      id: 's-closed-b',
+      type: 1,
+      organizationId: 'org-closed',
+      reprompt: 0,
+      viewPassword: true,
+      name: '2.bad',
+      login: {},
+    };
+    const profile = {
+      privateKey: wrappedPrivateKey,
+      organizations: [
+        { id: 'org-open', name: 'Open Org', status: 2, enabled: true, key: wrappedOpenKey },
+        { id: 'org-closed', name: 'Closed Org', status: 2, enabled: true, key: '9.bad' },
+      ],
+    };
+    const shared = await SharedLogins.open(profile, acct.userKey, new AbortController().signal);
+    const root = path.resolve(process.cwd());
+    const wasmBytes = new Uint8Array(fs.readFileSync(path.join(root, 'out', 'core', 'notchkey_core.wasm')));
+    const pslBytes = new Uint8Array(fs.readFileSync(path.join(root, 'out', 'core', 'psl.bin')));
+    const coreIndex = new BackgroundCoreIndex(async () => ({ wasmBytes, pslBytes }));
+    try {
+      const searchShared = await coreIndex.query({
+        sessionGen: 1,
+        expectedLockWipeGen: coreIndex.getLockWipeGen(),
+        syncKey: 'sync-closed-filter',
+        loadCiphers: async () => [openMatch, closedA, closedB],
+        getSharedLogins: async () => shared,
+        userKey: acct.userKey,
+        isSessionValid: () => true,
+        pageUrl: null,
+        searchQuery: 'shared',
+      });
+      assert.equal(searchShared.coreAvailable, true);
+      assert.equal(searchShared.totalMatched, 1, 'closed-org placeholders must not count in search total');
+      assert.deepEqual(
+        searchShared.matches.map((m) => m.id),
+        ['s-open-match'],
+      );
+
+      const searchDamaged = await coreIndex.query({
+        sessionGen: 1,
+        expectedLockWipeGen: coreIndex.getLockWipeGen(),
+        syncKey: 'sync-open-damaged',
+        loadCiphers: async () => [openDamaged, closedA, closedB],
+        getSharedLogins: async () => shared,
+        userKey: acct.userKey,
+        isSessionValid: () => true,
+        pageUrl: null,
+        searchQuery: 'damaged',
+      });
+      assert.equal(searchDamaged.coreAvailable, true);
+      assert.equal(searchDamaged.totalMatched, 1, 'damaged item in open org stays indexed while closed orgs are omitted');
+      assert.deepEqual(
+        searchDamaged.matches.map((m) => m.id),
+        ['s-open-damaged'],
+      );
+    } finally {
+      coreIndex.wipeAndInvalidate();
+      shared.close();
+    }
   });
 
   it('performSync prunes removed/revoked org item IDs from encrypted LOCAL_RECENT on disk', async () => {

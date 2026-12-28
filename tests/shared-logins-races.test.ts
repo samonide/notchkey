@@ -1,0 +1,512 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  bytesToBase64,
+  randomBytes,
+  toArrayBuffer,
+  utf8ToBytes,
+} from '../src/crypto/bytes.js';
+import { encryptV1 } from '../src/crypto/enc-v1.js';
+import { deriveMasterKey, hashMasterPassword, stretchMasterKey } from '../src/crypto/kdf.js';
+import { SharedLoginError, SharedLogins } from '../src/crypto/org-keys.js';
+import type { RawCipher, UnwrappedUserKey } from '../src/crypto/vault.js';
+import { createBackgroundController } from '../src/background/controller.js';
+import { BackgroundCoreIndex } from '../src/background/core-index.js';
+import { decryptRecentList } from '../src/background/recent.js';
+import { LOCAL_ACCOUNT, LOCAL_RECENT, LOCAL_SYNC_CACHE } from '../src/platform/storage-keys.js';
+import type { WebExtApi } from '../src/platform/ext.js';
+import type { BgRequest, BgResponse } from '../src/types/messages.js';
+import type { StoredAccount, StoredSyncCache } from '../src/types/vault.js';
+
+const SERVER = 'https://vault.example.test';
+const EMAIL = 'race@example.test';
+const PASSWORD = 'correct-horse-battery-staple';
+const SHARED_PW = 'org-secret-race-42';
+const SHARED_TOTP = 'JBSWY3DPEHPK3PXP';
+const KDF = { kdf: 0 as const, iterations: 600_000 };
+
+const enc = (text: string, key: Uint8Array) => encryptV1(utf8ToBytes(text), key);
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function rsaPair() {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: 'RSA-OAEP',
+      modulusLength: 2048,
+      publicExponent: Uint8Array.of(1, 0, 1),
+      hash: 'SHA-1',
+    },
+    true,
+    ['encrypt', 'decrypt'],
+  );
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+  return { publicKey: pair.publicKey, pkcs8 };
+}
+
+async function wrapOrgKey(publicKey: CryptoKey, orgKey: Uint8Array): Promise<string> {
+  const ct = await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, publicKey, toArrayBuffer(orgKey));
+  return `4.${bytesToBase64(new Uint8Array(ct))}`;
+}
+
+async function makeV1AccountData(email = EMAIL) {
+  const masterKey = await deriveMasterKey(PASSWORD, email, KDF);
+  const stretched = await stretchMasterKey(masterKey);
+  const passwordHash = await hashMasterPassword(masterKey, PASSWORD);
+  const rawUserKey = randomBytes(64);
+  const wrappedUserKey = await encryptV1(rawUserKey, stretched);
+  const userKey: UnwrappedUserKey = { version: 1, rawKey: rawUserKey };
+  return { passwordHash, wrappedUserKey, userKey };
+}
+
+async function makeSharedLoginCipher(opts: {
+  id: string;
+  orgId: string;
+  orgKey: Uint8Array;
+  name: string;
+  username: string;
+  password: string;
+  uri?: string;
+  totp?: string;
+  viewPassword?: boolean | null | unknown;
+  reprompt?: number;
+}): Promise<RawCipher> {
+  const itemKey = randomBytes(64);
+  const wrappedItemKey = await encryptV1(itemKey, opts.orgKey);
+  const uris = [];
+  if (opts.uri) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', toArrayBuffer(utf8ToBytes(opts.uri))));
+    uris.push({
+      uri: await enc(opts.uri, itemKey),
+      uriChecksum: await enc(bytesToBase64(digest), itemKey),
+      match: 0,
+    });
+  }
+  return {
+    id: opts.id,
+    type: 1,
+    organizationId: opts.orgId,
+    key: wrappedItemKey,
+    name: await enc(opts.name, itemKey),
+    notes: await enc('notes', itemKey),
+    fields: [],
+    reprompt: opts.reprompt ?? 0,
+    ...(opts.viewPassword !== undefined ? { viewPassword: opts.viewPassword as boolean | null } : {}),
+    login: {
+      username: await enc(opts.username, itemKey),
+      password: await enc(opts.password, itemKey),
+      ...(opts.totp ? { totp: await enc(opts.totp, itemKey) } : {}),
+      uris,
+    },
+  };
+}
+
+function makeMockExt(local = new Map<string, unknown>(), session = new Map<string, unknown>()) {
+  const makeArea = (map: Map<string, unknown>) => ({
+    async get(keys?: string | string[] | Record<string, unknown> | null) {
+      const out: Record<string, unknown> = {};
+      if (keys === undefined || keys === null) {
+        for (const [k, v] of map.entries()) out[k] = structuredClone(v);
+        return out;
+      }
+      if (typeof keys === 'string') {
+        if (map.has(keys)) out[keys] = structuredClone(map.get(keys));
+        return out;
+      }
+      if (Array.isArray(keys)) {
+        for (const k of keys) {
+          if (map.has(k)) out[k] = structuredClone(map.get(k));
+        }
+        return out;
+      }
+      for (const [k, def] of Object.entries(keys)) {
+        out[k] = map.has(k) ? structuredClone(map.get(k)) : def;
+      }
+      return out;
+    },
+    async set(items: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(items)) map.set(k, structuredClone(v));
+    },
+    async remove(keys: string | string[]) {
+      const arr = Array.isArray(keys) ? keys : [keys];
+      for (const k of arr) map.delete(k);
+    },
+    async clear() {
+      map.clear();
+    },
+    async setAccessLevel() {},
+  });
+
+  const ext: WebExtApi = {
+    storage: { local: makeArea(local), session: makeArea(session) },
+    alarms: { create: async () => {}, clear: async () => true, onAlarm: { addListener: () => {} } },
+    runtime: {
+      getURL: (p: string) => `chrome-extension://test/${p}`,
+      sendMessage: async <T = unknown>() => undefined as T,
+      getPlatformInfo: async () => ({ os: 'linux', arch: 'x86-64' }),
+      onMessage: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+    },
+    tabs: { query: async () => [] },
+    permissions: { contains: async () => true, request: async () => true },
+  };
+  return { ext, local, session };
+}
+
+function makeFakeFetch(opts: {
+  wrappedUserKey: string;
+  getSync: () => { profile: Record<string, unknown>; ciphers: unknown[] };
+}): typeof fetch {
+  return async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/api/accounts/prelogin') || url.endsWith('/identity/accounts/prelogin')) {
+      return new Response(JSON.stringify({ kdf: KDF.kdf, kdfIterations: KDF.iterations }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/identity/connect/token')) {
+      return new Response(
+        JSON.stringify({ access_token: 'tok-1', refresh_token: 'ref-1', Key: opts.wrappedUserKey }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.endsWith('/api/sync')) {
+      return new Response(JSON.stringify(opts.getSync()), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+}
+
+describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
+  it('P2-1: org-keys.ts rejects odd viewPassword values as unknown-protection (matching controller.ts)', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKey = randomBytes(64);
+    const profile = {
+      privateKey: await encryptV1(rsa.pkcs8, acct.userKey.rawKey),
+      organizations: [{ id: 'org-1', name: 'Acme', status: 2, enabled: true, key: await wrapOrgKey(rsa.publicKey, orgKey) }],
+    };
+    const shared = await SharedLogins.open(profile, acct.userKey, new AbortController().signal);
+    const oddCipher = await makeSharedLoginCipher({
+      id: 'odd-vp',
+      orgId: 'org-1',
+      orgKey,
+      name: 'Odd VP',
+      username: 'u',
+      password: SHARED_PW,
+      viewPassword: 'true',
+    });
+    const missingCipher = await makeSharedLoginCipher({
+      id: 'missing-vp',
+      orgId: 'org-1',
+      orgKey,
+      name: 'Missing VP',
+      username: 'u',
+      password: SHARED_PW,
+    });
+
+    await assert.rejects(
+      () => shared.detail(oddCipher),
+      (err: unknown) => err instanceof SharedLoginError && err.problem === 'unknown-protection',
+    );
+    await assert.rejects(
+      () => shared.value(missingCipher, { kind: 'password' }),
+      (err: unknown) => err instanceof SharedLoginError && err.problem === 'not-allowed',
+    );
+    shared.close();
+  });
+
+  it('P2-2: sanitizeSyncProfile narrows odd org fields so org stays closed (never open)', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKey = randomBytes(64);
+    const syncState = {
+      profile: {
+        privateKey: await encryptV1(rsa.pkcs8, acct.userKey.rawKey),
+        organizations: [
+          { id: 'org-odd-status', name: 'OddStatus', status: '2', enabled: true, key: await wrapOrgKey(rsa.publicKey, orgKey) },
+          { id: 'org-odd-enabled', name: 'OddEnabled', status: 2, enabled: 'true', key: await wrapOrgKey(rsa.publicKey, orgKey) },
+          { id: 'org-odd-key', name: 'OddKey', status: 2, enabled: true, key: 12345 },
+        ],
+      },
+      ciphers: [],
+    };
+    const { ext, local } = makeMockExt();
+    const ctrl = createBackgroundController(ext, makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }));
+    await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
+    const synced: BgResponse = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(synced.ok, true);
+    if (!synced.ok) return;
+    const cache = local.get(LOCAL_SYNC_CACHE) as StoredSyncCache;
+    const orgs = cache.profile?.organizations ?? [];
+    assert.equal(orgs.find((o) => o.id === 'org-odd-status')?.status, undefined);
+    assert.equal(orgs.find((o) => o.id === 'org-odd-enabled')?.enabled, undefined);
+    assert.equal(orgs.find((o) => o.id === 'org-odd-key')?.key, undefined);
+    assert.ok(synced.state.organizations?.every((o) => o.state === 'closed'));
+  });
+
+  it('P1-1: core-index returns stale (not locked) when SharedLogins throws closed while session is still valid', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKey = randomBytes(64);
+    const sharedCipher = await makeSharedLoginCipher({
+      id: 's-idx',
+      orgId: 'org-1',
+      orgKey,
+      name: 'Idx Login',
+      username: 'u',
+      password: SHARED_PW,
+    });
+    const fakeLoader = async () => ({ wasmBytes: new Uint8Array(), pslBytes: new Uint8Array() });
+    const coreIndex = new BackgroundCoreIndex(fakeLoader);
+    const closedShared = {
+      listForCore: async () => {
+        throw new SharedLoginError('closed');
+      },
+    } as unknown as SharedLogins;
+
+    const out = await coreIndex.query({
+      sessionGen: 1,
+      expectedLockWipeGen: coreIndex.getLockWipeGen(),
+      syncKey: 'sync-1',
+      loadCiphers: async () => [sharedCipher],
+      getSharedLogins: async () => closedShared,
+      userKey: acct.userKey,
+      isSessionValid: () => true,
+      pageUrl: null,
+      searchQuery: 'idx',
+    });
+    assert.equal(out.coreAvailable, false);
+    assert.equal(out.reason, 'stale', 'must return stale, not locked, when session is still valid');
+  });
+
+  it('P1-2: performSync prunes removed/revoked org item IDs from encrypted LOCAL_RECENT on disk', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKey = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const sharedCipher = await makeSharedLoginCipher({
+      id: 's-recent-rm',
+      orgId: 'org-1',
+      orgKey,
+      name: 'Temp Shared',
+      username: 'temp@team.test',
+      password: SHARED_PW,
+      viewPassword: true,
+    });
+    let syncState: { profile: Record<string, unknown>; ciphers: unknown[] } = {
+      profile: {
+        privateKey: wrappedPrivateKey,
+        organizations: [{ id: 'org-1', name: 'Org One', status: 2, enabled: true, key: await wrapOrgKey(rsa.publicKey, orgKey) }],
+      },
+      ciphers: [sharedCipher],
+    };
+
+    const { ext, local } = makeMockExt();
+    const ctrl = createBackgroundController(ext, makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }));
+    await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 's-recent-rm' });
+
+    const storedAcct = local.get(LOCAL_ACCOUNT) as StoredAccount;
+    const binding = { serverUrl: storedAcct.serverUrl, email: storedAcct.email, deviceId: storedAcct.deviceId };
+    const before = await decryptRecentList(local.get(LOCAL_RECENT), acct.userKey, binding);
+    assert.equal(before.some((e) => e.id === 's-recent-rm'), true);
+
+    // Sync removes the org & item
+    syncState = { profile: { privateKey: wrappedPrivateKey, organizations: [] }, ciphers: [] };
+    await ctrl.handleMessage({ type: 'sync' });
+
+    const after = await decryptRecentList(local.get(LOCAL_RECENT), acct.userKey, binding);
+    assert.equal(after.some((e) => e.id === 's-recent-rm'), false, 'removed org item ID must be pruned from LOCAL_RECENT on disk');
+  });
+
+  it('P0-1: two calls at once with old and new snapshots — old caller never closes/replaces newer org keys', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKeyA = randomBytes(64);
+    const orgKeyB = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const cipherA = await makeSharedLoginCipher({ id: 's-a', orgId: 'org-a', orgKey: orgKeyA, name: 'Org A Secret', username: 'a', password: 'pwA', viewPassword: true });
+    const cipherB = await makeSharedLoginCipher({ id: 's-b', orgId: 'org-b', orgKey: orgKeyB, name: 'Org B Secret', username: 'b', password: 'pwB', viewPassword: true });
+
+    let syncState = {
+      profile: {
+        privateKey: wrappedPrivateKey,
+        organizations: [{ id: 'org-a', name: 'Org A', status: 2, enabled: true, key: await wrapOrgKey(rsa.publicKey, orgKeyA) }],
+      },
+      ciphers: [cipherA],
+    };
+
+    const origOpen = SharedLogins.open.bind(SharedLogins);
+    const openEntered = deferred();
+    const releaseOldOpen = deferred();
+    const openedOrgs: string[][] = [];
+    let armPause = false;
+    let pausedOnce = false;
+    let firstOpened: SharedLogins | null = null;
+    SharedLogins.open = async (profile, userKey, signal) => {
+      const p = profile as { organizations?: Array<{ id: string }> } | null;
+      openedOrgs.push((p?.organizations ?? []).map((o) => o.id));
+      const result = await origOpen(profile, userKey, signal);
+      if (armPause && !pausedOnce) {
+        pausedOnce = true;
+        firstOpened = result;
+        openEntered.resolve();
+        await releaseOldOpen.promise;
+      }
+      return result;
+    };
+
+    try {
+      const { ext } = makeMockExt();
+      const ctrl = createBackgroundController(ext, makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }));
+      await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
+      await ctrl.handleMessage({ type: 'sync' });
+      const { ext: ext2 } = makeMockExt(
+        new Map(Object.entries(await ext.storage.local.get(null))),
+        new Map(Object.entries(await ext.storage.session.get(null))),
+      );
+      const ctrl2 = createBackgroundController(ext2, makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }));
+
+      // Start an item detail call that opens Org A and pauses inside SharedLogins.open
+      armPause = true;
+      const staleCall = ctrl2.handleItemMessage({ type: 'getItemDetail', itemId: 's-a' });
+      await openEntered.promise;
+
+      // Sync switches from Org A -> Org B while the old open() is still paused
+      syncState = {
+        profile: {
+          privateKey: wrappedPrivateKey,
+          organizations: [{ id: 'org-b', name: 'Org B', status: 2, enabled: true, key: await wrapOrgKey(rsa.publicKey, orgKeyB) }],
+        },
+        ciphers: [cipherB],
+      };
+      const synced2 = await ctrl2.handleMessage({ type: 'sync' });
+      assert.equal(synced2.ok, true);
+
+      // Now release the old open()
+      releaseOldOpen.resolve();
+      const staleRes = await staleCall;
+      // Old call must NOT return Org A's secret after sync removed Org A
+      assert.equal(staleRes.ok, false, 'stale call must not return removed org item');
+      if (!staleRes.ok) {
+        assert.equal(staleRes.reason, 'not_found', 'after retry on fresh snapshot, removed item is not_found');
+        assert.notEqual(staleRes.reason, 'locked', 'stale sync race must never report locked');
+      }
+
+      // Org B MUST still be open and readable without re-opening Org A
+      const bRes = await ctrl2.handleItemMessage({ type: 'getItemDetail', itemId: 's-b' });
+      assert.equal(bRes.ok, true, 'newer org B must remain open after old open() finishes');
+      if (bRes.ok && 'detail' in bRes) assert.equal(bRes.detail.name, 'Org B Secret');
+
+      // The stale SharedLogins instance must have been closed
+      assert.ok(firstOpened);
+      await assert.rejects(
+        () => firstOpened!.detail(cipherA),
+        (err: unknown) => err instanceof SharedLoginError && err.problem === 'closed',
+      );
+      // Verify Org A was never reopened after Org B synced
+      const orgBIdx = openedOrgs.findIndex((ids) => ids.includes('org-b'));
+      assert.ok(orgBIdx >= 0);
+      assert.equal(
+        openedOrgs.slice(orgBIdx + 1).some((ids) => ids.includes('org-a')),
+        false,
+        'Org A must never be reopened after Org B synced',
+      );
+    } finally {
+      SharedLogins.open = origOpen;
+    }
+  });
+
+  it('P0-2: sync switching reprompt on, viewPassword off, or removing member mid-flight is caught without reporting locked', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKey = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const baseCipher = await makeSharedLoginCipher({
+      id: 's-flip',
+      orgId: 'org-1',
+      orgKey,
+      name: 'Flip Login',
+      username: 'flip@team.test',
+      password: SHARED_PW,
+      totp: SHARED_TOTP,
+      viewPassword: true,
+      reprompt: 0,
+    });
+
+    const orgEntry = { id: 'org-1', name: 'Org One', status: 2, enabled: true, key: await wrapOrgKey(rsa.publicKey, orgKey) };
+    let syncState: { profile: Record<string, unknown>; ciphers: unknown[] } = {
+      profile: { privateKey: wrappedPrivateKey, organizations: [orgEntry] },
+      ciphers: [baseCipher],
+    };
+
+    const { ext } = makeMockExt();
+    const ctrl = createBackgroundController(ext, makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }));
+    await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
+    await ctrl.handleMessage({ type: 'sync' });
+
+    // Helper: pause inside SharedLogins.prototype.value while we run a sync
+    const origValue = SharedLogins.prototype.value;
+    async function runWithMidFlightSync(nextState: typeof syncState) {
+      const entered = deferred();
+      const release = deferred();
+      SharedLogins.prototype.value = async function (cipher, target) {
+        const out = await origValue.call(this, cipher, target);
+        entered.resolve();
+        await release.promise;
+        return out;
+      };
+      try {
+        const p = ctrl.handleItemMessage({ type: 'revealItemSecret', itemId: 's-flip', target: { kind: 'password' } });
+        await entered.promise;
+        syncState = nextState;
+        await ctrl.handleMessage({ type: 'sync' });
+        release.resolve();
+        return await p;
+      } finally {
+        SharedLogins.prototype.value = origValue;
+      }
+    }
+
+    // 1. viewPassword flipped to false mid-flight -> retry catches it -> view_password_denied
+    const vpRes = await runWithMidFlightSync({
+      profile: { privateKey: wrappedPrivateKey, organizations: [orgEntry] },
+      ciphers: [{ ...baseCipher, viewPassword: false }],
+    });
+    assert.equal(vpRes.ok, false);
+    if (!vpRes.ok) assert.equal(vpRes.reason, 'view_password_denied');
+
+    // 2. reprompt flipped to 1 mid-flight -> retry catches it -> reprompt_required
+    const repRes = await runWithMidFlightSync({
+      profile: { privateKey: wrappedPrivateKey, organizations: [orgEntry] },
+      ciphers: [{ ...baseCipher, reprompt: 1 }],
+    });
+    assert.equal(repRes.ok, false);
+    if (!repRes.ok) assert.equal(repRes.reason, 'reprompt_required');
+
+    // 3. member removed mid-flight -> retry catches it -> not_found (never locked, never password)
+    const rmRes = await runWithMidFlightSync({
+      profile: { privateKey: wrappedPrivateKey, organizations: [] },
+      ciphers: [],
+    });
+    assert.equal(rmRes.ok, false);
+    if (!rmRes.ok) {
+      assert.equal(rmRes.reason, 'not_found');
+      assert.notEqual(rmRes.reason, 'locked');
+    }
+  });
+});

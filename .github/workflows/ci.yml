@@ -382,12 +382,16 @@ jobs:
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
       - name: Allow the browser sandbox
         run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Older Firefox
+      - name: Older Firefox (140 ESR)
         if: matrix.browser == 'firefox-140'
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
-          curl -sSfL https://archive.mozilla.org/pub/firefox/releases/140.0esr/SHA256SUMS | grep ' linux-x86_64/en-US/firefox-140.0esr.tar.xz$' | sed "s#linux-x86_64.*#$RUNNER_TEMP/firefox.tar.xz#" | sha256sum -c -
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
+          # From https://archive.mozilla.org/pub/firefox/releases/140.0esr/SHA256SUMS
+          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          # Or it updates itself to a newer version between two starts
+          mkdir -p "$RUNNER_TEMP/firefox/distribution"
+          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
       - name: Browser version
         run: |

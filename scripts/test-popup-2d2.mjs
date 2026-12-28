@@ -713,6 +713,27 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
     await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
 
     const consoleLogs = [];
+    const seenLogEvents = [];
+    await bidi.send('session.subscribe', { events: ['log.entryAdded'], contexts: [ctx] });
+    const offLog = bidi.onEvent((m) => {
+      if (m.method !== 'log.entryAdded') return;
+      const p = m.params;
+      if (seenLogEvents.length < 5) {
+        seenLogEvents.push({
+          ctx: p?.source?.context ?? null,
+          sameCtx: p?.source?.context === ctx,
+          type: p?.type ?? null,
+          level: p?.level ?? null,
+          hasText: typeof p?.text === 'string' && p.text.length > 0,
+          args: Array.isArray(p?.args) ? p.args.length : 0,
+        });
+      }
+      if (p?.source?.context && p.source.context !== ctx) return;
+      const text = typeof p?.text === 'string' ? p.text : '';
+      const argText = (p?.args || []).map((a) => String(a.value ?? '')).join(' ');
+      const line = [text, argText].filter(Boolean).join(' ');
+      if (line) consoleLogs.push(line);
+    });
     const evalJs = async (expr) => {
       const r = await bidi.send('script.evaluate', {
         expression: expr,
@@ -790,8 +811,10 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
         fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
       },
       async close() {
+        offLog();
         await bidi.send('browsingContext.close', { context: ctx }).catch(() => {});
       },
+      seenLogEvents,
     };
   }
 
@@ -895,6 +918,26 @@ async function runBrowserSuite(bname, server) {
 
   try {
     const popup = await browser.openPopup();
+    // Prove console capture is wired for real and that assertNoSecretLeak rejects a logged value.
+    const logProbe = `__nk-console-probe-${bname}__`;
+    await popup.evalJs(`console.log(${JSON.stringify(logProbe)})`);
+    await waitFor(
+      () => popup.consoleLogs.some((l) => l.includes(logProbe)),
+      `${bname}: console capture must record page console.log`,
+    ).catch((err) => {
+      throw new Error(`${err.message} (seen=${JSON.stringify(popup.seenLogEvents ?? 'n/a')})`);
+    });
+    let probeCaught = false;
+    try {
+      await assertNoSecretLeak(popup, logProbe, `${bname} console probe`);
+    } catch (err) {
+      probeCaught = String(err?.message || '').includes('console');
+    }
+    assert(probeCaught, `${bname}: assertNoSecretLeak must fail when a value is logged`);
+    for (let i = popup.consoleLogs.length - 1; i >= 0; i--) {
+      if (popup.consoleLogs[i].includes(logProbe)) popup.consoleLogs.splice(i, 1);
+    }
+
     await connectInPopup(popup, server.url, 'v1@example.test', 'Copy2d2-V1-Password!');
 
     // Wait for site matches on atlas.example
@@ -1122,11 +1165,12 @@ async function runBrowserSuite(bname, server) {
 
     // Case 4: Highlighted list row below while site count changes -> Enter still opens same list item
     await popup.evalJs('document.getElementById("tab-logins").click()');
+    const firstListRow = await popup.evalJs('document.querySelector("#list .row").dataset.itemId');
     await popup.realKey('ArrowDown', '#q');
     await popup.realKey('ArrowDown');
     await popup.realKey('ArrowDown');
     await popup.realKey('ArrowDown');
-    await waitFor(() => popup.evalJs('Boolean(document.querySelector("#list .row.cur"))'), `${bname}: list row highlighted`);
+    await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(firstListRow)}`), `${bname}: first list row highlighted`);
     const listRowBefore = await popup.evalJs(`(() => {
       const r = document.querySelector('#list .row.cur [data-act="open"]');
       const name = document.querySelector('#list .row.cur .n')?.textContent || '';
@@ -1149,9 +1193,9 @@ async function runBrowserSuite(bname, server) {
     // Case 5: Sync during search keeps highlight on the same search result
     await popup.evalJs('(() => { const q = document.getElementById("q"); q.value = "Service 0"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#list .row").length >= 3'), `${bname}: search results for Service 0`);
+    const searchCurBefore = await popup.evalJs('document.querySelectorAll("#list .row")[1].dataset.itemId');
     await popup.realKey('ArrowDown', '#q');
-    const searchCurBefore = await popup.evalJs('document.querySelector(\'#list .row.cur [data-act="open"]\')?.dataset.x || ""');
-    assert(Boolean(searchCurBefore), `${bname}: 2nd search result highlighted`);
+    await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(searchCurBefore)}`), `${bname}: 2nd search result highlighted`);
     await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync during search`);
     await sleep(150);

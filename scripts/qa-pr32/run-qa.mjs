@@ -265,6 +265,7 @@ async function main() {
       await until(`Boolean(document.querySelector('[data-item-id="${items.sharedLongList.id}"] .open'))`, 'long org row clickable');
       await popup.realClick(`[data-item-id="${items.sharedLongList.id}"] .open`);
       await until(`document.body.textContent.includes(${JSON.stringify('Shared from ' + org2.name)})`, 'long org name on item page');
+      await until('Boolean(document.getElementById("detail-totp-code"))', 'long org item page fully loaded');
       const detailHtml = await js('document.body.innerHTML');
       assert(!detailHtml.includes('<Musikschule>') && !detailHtml.includes('<musikschule>'), 'angle brackets not escaped on item page');
       await popup.realClick('[data-act="back"]');
@@ -333,12 +334,16 @@ async function main() {
       const pastedTotp = (await browser.readClipboard(popup)).replace(/\s+/g, '');
       assert(matchesTotpNow(pastedTotp, items.sharedHidden.totp), 'hidden item 2FA mismatch');
 
-      // Recent
+      // Recent (switch active tab away from github.com because Recent hides logins already shown in site match above)
       await popup.realClick('[data-act="back"]');
       await until('Boolean(document.getElementById("tab-recent"))', 'back to home');
+      await js('window.__nkSetTabUrl("https://other-site.example/")');
+      await new Promise((r) => setTimeout(r, 250));
       await popup.realClick('#tab-recent');
       await until(`document.querySelector("#list").textContent.includes(${JSON.stringify(items.sharedHidden.name)})`, 'hidden item in Recent');
       assert(!(await js(`document.body.textContent.includes(${JSON.stringify(items.sharedHidden.password)})`)), 'hidden password leaked in Recent');
+      await js(`window.__nkSetTabUrl(${JSON.stringify('https://' + host + '/login')})`);
+      await until('document.querySelectorAll("#site-accts .acct").length === 4', 'restored github.com site match');
       return 'hidden password & field blocked on home/search/item/Recent; 2FA copied exact code';
     });
 
@@ -353,7 +358,7 @@ async function main() {
 
       // Wrong password
       await js('(() => { const el = document.getElementById("rmp"); el.value = "Wrong-Password-123!"; document.getElementById("rf").requestSubmit(); })()');
-      await until('document.body.textContent.includes("Wrong") || document.body.textContent.includes("Try again") || document.querySelector("#rf .err, .err, .msg")', 'wrong password feedback');
+      await until('document.body.textContent.includes("That master password didn’t match.") || document.body.textContent.includes("That master password didn\'t match.")', 'wrong password feedback');
       assert(!(await js(`document.body.textContent.includes(${JSON.stringify(items.sharedReprompt1.password)})`)), 'secret revealed on wrong password');
 
       // Right password
@@ -448,15 +453,17 @@ async function main() {
 
     // Step 6: Remove member from org1 on real Vaultwarden while popup is open, then sync
     await runStep('6', 'Remove member from org1 on server while popup is open, sync clears lists, search & Recent', async () => {
-      // Ensure sharedView is in Recent
+      // Ensure sharedView is in Recent (switch active tab away so github.com site match doesn't suppress it from Recent)
       const popup2 = activePopup;
+      await popup2.evalJs('window.__nkSetTabUrl("https://other-site.example/")');
+      await new Promise((r) => setTimeout(r, 250));
       await popup2.realClick('#tab-recent');
       await waitFor(() => popup2.evalJs(`document.querySelector("#list").textContent.includes(${JSON.stringify(items.sharedView.name)})`), 'sharedView in Recent before removal');
 
       // Remove member from org1 on real Vaultwarden 1.38.0
       await removeMemberFromOrg1OnServer();
       await popup2.realClick('.foot [data-act="sync"]');
-      await waitFor(() => popup2.evalJs(`!document.querySelector("#site-accts").textContent.includes(${JSON.stringify(items.sharedView.name)})`), 'org1 login removed from site match', 15000);
+      await waitFor(() => popup2.evalJs(`!document.querySelector("#list").textContent.includes(${JSON.stringify(items.sharedView.name)})`), 'org1 login removed from Recent', 15000);
 
       // Check Recent
       await popup2.realClick('#tab-recent');
@@ -476,6 +483,12 @@ async function main() {
       const searchText = await popup2.evalJs('document.querySelector("#list").textContent');
       assert(!searchText.includes(items.sharedView.name), 'removed org1 login stayed in search');
       await popup2.evalJs('(() => { const q = document.getElementById("q"); q.value = ""; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
+
+      // Check site match on github.com
+      await popup2.evalJs(`window.__nkSetTabUrl(${JSON.stringify('https://' + host + '/login')})`);
+      await waitFor(() => popup2.evalJs(`Boolean(document.querySelector('#site-accts [data-item-id="${items.personal.id}"]'))`), 'personal github.com site match back');
+      const siteText = await popup2.evalJs('document.querySelector("#site-accts").textContent');
+      assert(!siteText.includes(org1.name), 'removed org1 stayed in site match');
       return 'org1 logins removed from site match, Logins, search, and Recent after live Vaultwarden removal + sync';
     });
 
@@ -535,7 +548,10 @@ async function main() {
       const note = orgNamesInLockStorage.length
         ? ` (NOTE: raw syncCache keeps org names in storage.local while locked: ${orgNamesInLockStorage.join(', ')}; wiped on sign-out)`
         : '';
-      return `zero leaks in DOM, storage, and console after lock and sign-out (console entries checked: ${logsOut.length})${note}`;
+      const logCount = Array.isArray(logsOut)
+        ? logsOut.length
+        : Object.values(logsOut || {}).reduce((a, v) => a + (Array.isArray(v) ? v.length : 0), 0);
+      return `zero leaks in DOM, storage, and console after lock and sign-out (console entries checked: ${logCount})${note}`;
     });
   } finally {
     await browser.close();

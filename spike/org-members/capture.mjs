@@ -124,7 +124,7 @@ async function createOrg(s, base, name, email) {
   await page.locator('input[formcontrolname="name"]').first().fill(name);
   const bill = page.locator('input[formcontrolname="billingEmail"]').first();
   if (await visible(bill)) await bill.fill(email);
-  const done = page.waitForResponse((r) => r.url().endsWith('/api/organizations') && r.request().method() === 'POST');
+  const done = page.waitForResponse((r) => r.url().endsWith('/api/organizations') && r.request().method() === 'POST'); done.catch(() => {});
   await page.getByRole('button', { name: /submit|save|create/i }).first().click();
   log(`organisation made in web vault: ${(await done).status()}`); await wait(3000);
 }
@@ -156,7 +156,7 @@ async function webLogin(s, base, name, org = null, collection = null) {
   await page.locator('vault-cipher-form input[formcontrolname="password"]').fill(v.password);
   await page.locator('vault-cipher-form input[formcontrolname="uri"]').first().fill(v.uri);
   await shot(page, `form-${name}`);
-  const done = page.waitForResponse((r) => /\/api\/ciphers(\/create)?$/.test(new URL(r.url()).pathname) && r.request().method() === 'POST');
+  const done = page.waitForResponse((r) => /\/api\/ciphers(\/create)?$/.test(new URL(r.url()).pathname) && r.request().method() === 'POST'); done.catch(() => {});
   await page.locator('button[form="cipherForm"]').click();
   const r = await done; const body = r.request().postDataJSON() || {}; const c = body.cipher || body;
   report.checks[`create-body ${name}`] = { path: new URL(r.url()).pathname, status: r.status(), keys: Object.keys(c).sort(), nullKeys: Object.keys(c).filter((x) => c[x] === null).sort() };
@@ -256,7 +256,7 @@ await phase('invite in web vault', async () => {
   for (const k of ['member-old', 'member-new']) {
     await page.getByRole('button', { name: /invite member/i }).first().click();
     await page.locator('#emails').fill(users[k].email);
-    const done = page.waitForResponse((r) => r.url().endsWith('/users/invite'));
+    const done = page.waitForResponse((r) => r.url().endsWith('/users/invite')); done.catch(() => {});
     await page.getByRole('button', { name: /^(invite|save)$/i }).last().click();
     log(`invited ${k}: ${(await done).status()}`); await wait(1500);
   }
@@ -282,7 +282,7 @@ await phase('accepted, not confirmed', async () => {
 });
 await phase('confirm member-old in web vault', async () => {
   const s = await membersPage(); const { page } = s;
-  const done = page.waitForResponse((r) => /\/users\/[^/]+\/confirm$/.test(new URL(r.url()).pathname));
+  const done = page.waitForResponse((r) => /\/users\/[^/]+\/confirm$/.test(new URL(r.url()).pathname)); done.catch(() => {});
   await rowMenu(page, users['member-old'].email, /^confirm$/i); await shot(page, 'confirm-dialog');
   const b = page.locator('.cdk-overlay-container').getByRole('button', { name: /^confirm$/i }).first();
   if (await visible(b)) await b.click();
@@ -320,9 +320,11 @@ await phase('member-new only no-password collection', async () => {
   const s = await snap('member-new', '5-out-of-view-collection'); await s.ctx.close();
 });
 await phase('revoke and remove in web vault', async () => {
-  const act = async (k, item, re) => {
+  const act = async (k, item, re, revoked = false) => {
     const s = await membersPage(); const { page } = s;
-    const done = page.waitForResponse((r) => r.request().method() !== 'GET' && re.test(new URL(r.url()).pathname));
+    // The 'All' list leaves out revoked members, so switch to their own list when needed.
+    if (revoked) { await page.locator('bit-toggle', { hasText: /revoked/i }).first().click(); await wait(1000); }
+    const done = page.waitForResponse((r) => r.request().method() !== 'GET' && re.test(new URL(r.url()).pathname)); done.catch(() => {});
     await rowMenu(page, users[k].email, item); await shot(page, `dialog-${k}`);
     const b = page.locator('.cdk-overlay-container bit-dialog, .cdk-overlay-container bit-simple-dialog, .cdk-overlay-container [role=dialog], .cdk-overlay-container [role=alertdialog]').getByRole('button', { name: /^(yes|remove|revoke|revoke access|continue|ok)$/i }).first();
     if (await visible(b)) await b.click();
@@ -332,7 +334,7 @@ await phase('revoke and remove in web vault', async () => {
   let s = await snap('member-new', '6-revoked'); await s.ctx.close();
   await act('member-old', /^remove$/i, /\/users\/[^/]+(\/delete|\/remove)?$/);
   s = await snap('member-old', '6-removed'); await s.ctx.close();
-  await act('member-new', /^remove$/i, /\/users\/[^/]+(\/delete|\/remove)?$/);
+  await act('member-new', /^remove$/i, /\/users\/[^/]+(\/delete|\/remove)?$/, true);
   s = await snap('member-new', '7-removed'); await s.ctx.close();
 });
 await phase('owner after', async () => { const s = await snap('owner-new', '2-after-removal'); await s.ctx.close(); });

@@ -16,9 +16,11 @@ jobs:
       mailpit:
         image: axllent/mailpit:v1.35.1
         ports: ["8025:8025"]
+        options: --health-interval 3s
       vaultwarden:
         image: vaultwarden/server:1.38.0
         ports: ["8080:80"]
+        options: --health-interval 3s
         env:
           DOMAIN: https://localhost:8443
           I_REALLY_WANT_VOLATILE_STORAGE: "true"

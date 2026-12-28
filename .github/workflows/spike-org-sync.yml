@@ -10,16 +10,16 @@ permissions:
   contents: read
 
 jobs:
-  capture:
+  capture-official:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
       vaultwarden:
         image: vaultwarden/server:1.38.0
         ports:
           - 8080:80
         env:
-          DOMAIN: http://127.0.0.1:8080
+          DOMAIN: https://localhost:8443
           I_REALLY_WANT_VOLATILE_STORAGE: "true"
           SIGNUPS_ALLOWED: "true"
           SIGNUPS_VERIFY: "false"
@@ -37,20 +37,48 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci
-      - name: Install official Bitwarden CLI
-        run: npm install -g @bitwarden/cli@2026.11.2 && bw --version
-      - name: Run org-sync capture against Vaultwarden 1.38.0
+      - name: Install official Bitwarden CLI, certutil, and Playwright Chromium
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools
+          npm install -g @bitwarden/cli@2026.11.2 && bw --version
+          npm install --no-save playwright && npx playwright install chromium
+      - name: Generate throwaway CA and localhost TLS certificate
+        run: |
+          mkdir -p "$RUNNER_TEMP/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Throwaway CA" \
+            -keyout "$RUNNER_TEMP/tls/ca.key" -out "$RUNNER_TEMP/tls/ca.pem"
+          cat <<CFG > "$RUNNER_TEMP/tls/ext.cnf"
+          subjectAltName=DNS:localhost,IP:127.0.0.1
+          extendedKeyUsage=serverAuth
+          CFG
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
+            -keyout "$RUNNER_TEMP/tls/server.key" -out "$RUNNER_TEMP/tls/server.csr"
+          openssl x509 -req -days 1 -in "$RUNNER_TEMP/tls/server.csr" \
+            -CA "$RUNNER_TEMP/tls/ca.pem" -CAkey "$RUNNER_TEMP/tls/ca.key" -CAcreateserial \
+            -extfile "$RUNNER_TEMP/tls/ext.cnf" -out "$RUNNER_TEMP/tls/server.pem"
+      - name: Start HTTPS proxy in front of Vaultwarden 1.38.0
+        run: |
+          TLS_KEY="$RUNNER_TEMP/tls/server.key" TLS_CERT="$RUNNER_TEMP/tls/server.pem" \
+            LISTEN_PORT=8443 TARGET_PORT=8080 node spike/org-sync/https-proxy.mjs &
+          sleep 1
+          NODE_EXTRA_CA_CERTS="$RUNNER_TEMP/tls/ca.pem" node -e "fetch('https://localhost:8443/alive').then(r => { if (!r.ok) process.exit(1); console.log('HTTPS alive:', r.status); })"
+      - name: Run official web vault and CLI capture over HTTPS
         env:
-          VAULTWARDEN_URL: http://127.0.0.1:8080
-          OUT_DIR: out/org-sync
-        run: node spike/org-sync/capture.mjs
-      - name: Run decryption chain proof on captured syncs
+          VW_HTTPS_URL: https://localhost:8443
+          VW_HTTP_URL: http://127.0.0.1:8080
+          CA_CERT: ${{ runner.temp }}/tls/ca.pem
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/tls/ca.pem
+          OUT_DIR: out/org-sync-official
+        run: node spike/org-sync/capture-official.mjs
+      - name: Capture PUT revoke payload on Vaultwarden 1.38.0
         env:
-          OUT_DIR: out/org-sync
-        run: node spike/org-sync/prove.mjs
-      - name: Upload captured synthetic sync data
+          VW_HTTP_URL: http://127.0.0.1:8080
+          OUT_DIR: out/org-sync-official
+        run: node spike/org-sync/capture-revoke.mjs
+      - name: Upload official-client capture artifact
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: org-sync-capture
-          path: out/org-sync/
+          name: org-sync-official-capture
+          path: out/org-sync-official/
           retention-days: 7

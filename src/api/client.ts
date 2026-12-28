@@ -80,6 +80,8 @@ export interface SyncResponse {
   profile?: {
     key?: string;
     email?: string;
+    privateKey?: unknown;
+    organizations?: unknown[];
   };
   ciphers?: unknown[];
 }

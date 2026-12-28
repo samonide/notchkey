@@ -5,10 +5,12 @@ import {
   type MatchStrength,
 } from '../core/url-parts.js';
 import type { CoreItemInput } from '../core/wire.js';
+import { isSharedCipher, SharedLoginError, type SharedLogins } from '../crypto/org-keys.js';
 import {
   decryptVaultForCore,
   type RawCipher,
   type UnwrappedUserKey,
+  type VaultCoreItem,
 } from '../crypto/vault.js';
 import type { WebExtApi } from '../platform/ext.js';
 import type { CoreUnavailableReason } from '../types/messages.js';
@@ -190,6 +192,7 @@ export class BackgroundCoreIndex {
     expectedLockWipeGen: number;
     syncKey: string;
     loadCiphers: () => Promise<RawCipher[] | null>;
+    getSharedLogins?: () => Promise<SharedLogins | null>;
     userKey: UnwrappedUserKey;
     isSessionValid: () => boolean;
   }): Promise<BuildStatus> {
@@ -216,11 +219,44 @@ export class BackgroundCoreIndex {
         if (v1 !== 'ok') return v1;
         if (!ciphers) return 'stale';
 
-        const coreItems = await decryptVaultForCore(
-          ciphers,
+        const personalCiphers = ciphers.filter((c) => c && typeof c === 'object' && !isSharedCipher(c));
+        const sharedCiphers = ciphers.filter((c) => c && typeof c === 'object' && isSharedCipher(c));
+        const personalItems = await decryptVaultForCore(
+          personalCiphers,
           params.userKey,
           params.userKey.version,
         );
+        const v2a = checkValid();
+        if (v2a !== 'ok') return v2a;
+
+        let sharedItems: VaultCoreItem[] = [];
+        if (sharedCiphers.length > 0) {
+          const shared = params.getSharedLogins ? await params.getSharedLogins() : null;
+          const v2b = checkValid();
+          if (v2b !== 'ok') return v2b;
+          if (shared) {
+            try {
+              sharedItems = await shared.listForCore(sharedCiphers);
+            } catch (err) {
+              if (err instanceof SharedLoginError && err.problem === 'closed') return 'locked';
+              sharedItems = [];
+            }
+          } else {
+            sharedItems = sharedCiphers
+              .filter((c) => c.id && !c.deletedDate)
+              .map((c) => ({
+                id: c.id,
+                type: c.type ?? 1,
+                name: 'Shared item',
+                username: '',
+                uris: [],
+                favorite: Boolean(c.favorite),
+                shared: true,
+                failed: true,
+              }));
+          }
+        }
+        const coreItems = [...personalItems, ...sharedItems];
         const v2 = checkValid();
         if (v2 !== 'ok') return v2;
 
@@ -307,6 +343,7 @@ export class BackgroundCoreIndex {
     expectedLockWipeGen: number;
     syncKey: string;
     loadCiphers: () => Promise<RawCipher[] | null>;
+    getSharedLogins?: () => Promise<SharedLogins | null>;
     userKey: UnwrappedUserKey;
     isSessionValid: () => boolean;
     pageUrl: string | null;
@@ -345,6 +382,7 @@ export class BackgroundCoreIndex {
           expectedLockWipeGen: startLockWipeGen,
           syncKey: params.syncKey,
           loadCiphers: params.loadCiphers,
+          getSharedLogins: params.getSharedLogins,
           userKey: params.userKey,
           isSessionValid: params.isSessionValid,
         });

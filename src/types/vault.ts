@@ -13,6 +13,15 @@ export type LockReason =
 
 export type ThemeMode = 'light' | 'dark';
 
+export type SharedItemState = 'closed';
+
+export interface SharedOrganisationSummary {
+  id: string;
+  name: string;
+  state: 'open' | 'closed';
+  message?: string;
+}
+
 export interface VaultItemSummary {
   id: string;
   type: number;
@@ -22,6 +31,10 @@ export interface VaultItemSummary {
   favorite?: boolean;
   hasTotp?: boolean;
   shared?: boolean;
+  /** Organisation name for shared items; never contains keys or server errors. */
+  organisation?: string;
+  /** Plain state for shared items that can't be opened. */
+  sharedState?: SharedItemState;
   error?: string;
 }
 
@@ -36,9 +49,23 @@ export interface StoredAccount {
   refreshToken?: string | null;
 }
 
+export interface StoredSyncProfile {
+  /** Wrapped private key as returned by Vaultwarden (never unwrapped on disk). */
+  privateKey?: unknown;
+  /** Sanitized wrapped organisation records (no unwrapped keys). */
+  organizations?: Array<{
+    id: string;
+    name: string;
+    status?: unknown;
+    enabled?: unknown;
+    key?: unknown;
+  }>;
+}
+
 export interface StoredSyncCache {
   syncedAt: number;
   ciphers: unknown[];
+  profile?: StoredSyncProfile;
 }
 
 export interface StoredPrefs {

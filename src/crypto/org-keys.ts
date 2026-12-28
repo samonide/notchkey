@@ -1,6 +1,6 @@
 import { base64ToBytes, toArrayBuffer } from './bytes.js';
-import { decryptV2 } from './cose.js';
-import { decryptV1, parseEncString } from './enc-v1.js';
+import { cborDecode, decryptV2 } from './cose.js';
+import { decryptV1 } from './enc-v1.js';
 import {
   checkCipherProtection,
   decryptLoginCopyValue,
@@ -48,13 +48,30 @@ function withoutOrganisation(cipher: RawCipher): RawCipher {
   return { ...cipher, organizationId: null };
 }
 
+const CONTENT_TYPE_HEADER = 3;
+/** CoAP number for `application/pkcs8`, as in the `7.` private key saved by the official apps. */
+const CONTENT_TYPE_PKCS8 = 284;
+
+/** Reads the header before decrypting. `decryptV2` then proves that it was not changed. */
+function isPkcs8Message(raw: Uint8Array): boolean {
+  const message = cborDecode(raw);
+  const rawHeader = Array.isArray(message) ? message[0] : null;
+  const header = rawHeader instanceof Uint8Array ? cborDecode(rawHeader) : null;
+  return header instanceof Map && header.get(CONTENT_TYPE_HEADER) === CONTENT_TYPE_PKCS8;
+}
+
 async function openPrivateKey(wrapped: unknown, userKey: UnwrappedUserKey): Promise<CryptoKey> {
   if (typeof wrapped !== 'string') throw new SharedLoginError('account-key');
-  const parsed = parseEncString(wrapped);
-  const pkcs8 =
-    parsed.type === 7 && parsed.raw
-      ? await decryptV2(parsed.raw, userKey.rawKey)
-      : await decryptV1(wrapped, userKey.rawKey);
+  let pkcs8: Uint8Array;
+  if (wrapped.startsWith('2.')) {
+    pkcs8 = await decryptV1(wrapped, userKey.rawKey);
+  } else if (wrapped.startsWith('7.')) {
+    const raw = base64ToBytes(wrapped.slice(2));
+    if (!isPkcs8Message(raw)) throw new SharedLoginError('account-key');
+    pkcs8 = await decryptV2(raw, userKey.rawKey);
+  } else {
+    throw new SharedLoginError('account-key');
+  }
   const copy = toArrayBuffer(pkcs8);
   try {
     const key = await crypto.subtle.importKey(

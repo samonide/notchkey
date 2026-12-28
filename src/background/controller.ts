@@ -2248,17 +2248,7 @@ export function createBackgroundController(
 
     for (let attempt = 0; attempt <= MAX_STALE_RETRIES; attempt++) {
       let snapshot:
-        | {
-            status: 'ok';
-            sessionGen: number;
-            lockWipeGen: number;
-            syncSeq: number;
-            syncKey: string;
-            userKey: UnwrappedUserKey;
-            ciphers: RawCipher[] | null;
-            profile?: StoredSyncProfile;
-            syncedAt: number;
-          }
+        | { status: 'ok'; sessionGen: number; lockWipeGen: number; syncKey: string; userKey: UnwrappedUserKey }
         | { status: 'locked' }
         | { status: 'failed' };
       try {
@@ -2269,7 +2259,7 @@ export function createBackgroundController(
           // the queue after the key read is always caught.
           const startLockWipeGen = coreIndex.getLockWipeGen();
           const session = await readSessionRaw();
-          const loc = await readLocalOrLockExpired(session);
+          const loc = await readLocalOrLockExpired(session, { skipSyncCache: true });
           const resolved = resolveSessionStatus({
             hasAccount: Boolean(loc.account),
             hasSessionKey: Boolean(session.userKey),
@@ -2289,20 +2279,13 @@ export function createBackgroundController(
           ) {
             return { status: 'locked' as const };
           }
-          const syncSeq = syncStampSeq;
-          const syncKey = `${syncSeq}:${loc.syncStamp ?? 'unstamped'}`;
+          const syncKey = `${syncStampSeq}:${loc.syncStamp ?? 'unstamped'}`;
           return {
             status: 'ok' as const,
             sessionGen,
             lockWipeGen: startLockWipeGen,
-            syncSeq,
             syncKey,
             userKey: session.userKey,
-            ciphers: Array.isArray(loc.syncCache?.ciphers)
-              ? (loc.syncCache.ciphers as RawCipher[])
-              : null,
-            profile: loc.syncCache?.profile,
-            syncedAt: loc.syncCache?.syncedAt ?? 0,
           };
         });
       } catch (err) {
@@ -2319,19 +2302,44 @@ export function createBackgroundController(
         };
       }
 
+      // On cold builds, read ciphers, profile, syncedAt, and syncSeq ONCE together.
+      // Warm queries never read syncCache from storage.local.
+      let coldSyncData: {
+        ciphers: RawCipher[] | null;
+        profile?: StoredSyncProfile;
+        syncedAt: number;
+        syncSeq: number;
+      } | null = null;
+      const loadColdSyncDataOnce = async () => {
+        if (coldSyncData) return coldSyncData;
+        const seqBefore = syncStampSeq;
+        const raw = await ext.storage.local.get(LOCAL_SYNC_CACHE);
+        const cache = raw[LOCAL_SYNC_CACHE] as StoredSyncCache | undefined;
+        coldSyncData = {
+          ciphers:
+            syncStampSeq === seqBefore && Array.isArray(cache?.ciphers)
+              ? (cache.ciphers as RawCipher[])
+              : null,
+          profile: syncStampSeq === seqBefore ? cache?.profile : undefined,
+          syncedAt: cache?.syncedAt ?? 0,
+          syncSeq: seqBefore,
+        };
+        return coldSyncData;
+      };
+
       const out = await coreIndex.query({
         sessionGen: snapshot.sessionGen,
         expectedLockWipeGen: snapshot.lockWipeGen,
         syncKey: snapshot.syncKey,
-        // Read ciphers, profile, and syncSeq from the single atomic snapshot above.
-        loadCiphers: async () => snapshot.ciphers,
+        loadCiphers: async () => (await loadColdSyncDataOnce()).ciphers,
         getSharedLogins: async () => {
-          const cacheKey = `${snapshot.sessionGen}:${snapshot.lockWipeGen}:${snapshot.syncedAt}:${snapshot.syncSeq}`;
+          const data = await loadColdSyncDataOnce();
+          const cacheKey = `${snapshot.sessionGen}:${snapshot.lockWipeGen}:${data.syncedAt}:${data.syncSeq}`;
           return getOrOpenShared(
-            snapshot.profile,
+            data.profile,
             snapshot.userKey,
             cacheKey,
-            snapshot.syncSeq,
+            data.syncSeq,
             snapshot.sessionGen,
             snapshot.lockWipeGen,
           );

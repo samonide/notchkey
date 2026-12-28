@@ -240,7 +240,7 @@ async function runBrowserSuite(bname, server) {
     await popup.realClick('.foot [data-act="gen"]');
     await ready('from an item');
     await popup.realKey('Escape');
-    await until(`document.querySelector(".ttl h1")?.textContent === ${JSON.stringify(title)}`, 'back to the item');
+    await until(`Boolean(document.querySelector('[data-act="copyDetail"]')) && document.querySelector(".ttl h1")?.textContent === ${JSON.stringify(title)}`, 'back to the item');
     await popup.realClick('.foot [data-act="settings"]');
     await until('Boolean(document.getElementById("stay"))', 'Settings');
     await popup.realClick('.foot [data-act="gen"]');
@@ -336,7 +336,7 @@ async function runScreensOnTop(bname, server) {
     const otherPopupSync = () =>
       js('(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: "sync", syncOriginId: "another-popup" }).then(() => true)');
     const screens = [
-      ['item', () => popup.realKey('Enter', '#q'), '.ttl h1', footerSync],
+      ['item', () => popup.realKey('Enter', '#q'), '[data-act="copyDetail"]', footerSync],
       ['settings', () => popup.realClick('.foot [data-act="settings"]'), '#stay', otherPopupSync],
       ['generator', () => popup.realClick('.foot [data-act="gen"]'), '#gout', footerSync],
     ];
@@ -368,7 +368,7 @@ async function runScreensOnTop(bname, server) {
         await until('document.body.textContent.includes("Password copied")', 'copied');
         assert((await browser.readClipboard(popup)) === 'Pass-Sync-B!', `${bname}: Copy took another login`);
         await popup.realKey('Enter', '#q');
-        await until('document.querySelector(".ttl h1")?.textContent.includes("Sync Beta")', 'Enter opens the same login', 5000);
+        await until('Boolean(document.querySelector(\'[data-act="copyDetail"]\')) && document.querySelector(".ttl h1")?.textContent.includes("Sync Beta")', 'Enter opens the same login', 5000);
       });
       acct.ciphers = original;
       await goHome();

@@ -162,16 +162,17 @@ async function start(server, beforeSignIn) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-focus-prof-'));
   let args;
   if (BROWSER === 'chrome') {
-    args = ['--no-sandbox', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--password-store=basic', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', `--user-data-dir=${profile}`, `--window-size=${WIDTH},${HEIGHT}`, '--window-position=0,0', 'about:blank'];
+    args = ['--no-sandbox', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--password-store=basic', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', `--user-data-dir=${profile}`, `--window-size=${WIDTH},${HEIGHT}`, '--window-position=0,0', ...(CASE === 'scale' ? ['--force-device-scale-factor=2'] : []), 'about:blank'];
   } else {
     fs.writeFileSync(path.join(profile, 'user.js'), Object.entries({
       'remote.prefs.recommended': false, // these would switch on focusmanager.testmode and fake the focus answers
       'extensions.webextensions.uuids': JSON.stringify({ [EXT_ID]: EXT_UUID }),
+      ...(CASE === 'scale' && { 'layout.css.devPixelsPerPx': '2' }),
       'xpinstall.signatures.required': false, 'browser.aboutwelcome.enabled': false, 'browser.shell.checkDefaultBrowser': false,
       'termsofuse.bypassNotification': true, 'datareporting.policy.dataSubmissionEnabled': false,
       'browser.startup.homepage_override.mstone': 'ignore', 'trailhead.firstrun.didSeeAboutWelcome': true,
     }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n'));
-    args = ['--no-remote', '--profile', profile, '--width', String(WIDTH), '--height', String(HEIGHT), '--remote-debugging-port=0', 'about:blank'];
+    args = ['--no-remote', '--profile', profile, '--width', String(WIDTH), '--height', String(HEIGHT), '--remote-debugging-port=0', '--remote-allow-system-access', 'about:blank'];
   }
   const proc = spawn(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, args, { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } });
   const stop = async () => {
@@ -188,8 +189,6 @@ async function start(server, beforeSignIn) {
       await connectInPopup({ evalJs }, server.url, 'v1@example.test', 'Copy2d2-V1-Password!');
       if (SCREEN === 'locked' && !(await evalJs(secret))) throw new Error('lock failed');
     };
-    // The browser keeps the zoom per extension, so the popup gets it too
-    const zoomIn = (evalJs) => evalJs(`(async () => { const api = globalThis.browser ?? chrome; await api.tabs.setZoom((await api.tabs.getCurrent()).id, 2); return true; })()`);
     if (BROWSER === 'chrome') {
       const cdp = new CDP(ws);
       await cdp.open();
@@ -207,7 +206,8 @@ async function start(server, beforeSignIn) {
       };
       await cdp.send('Target.createTarget', { url: NOTES });
       await inTab(`chrome://extensions/?id=${id}`, (js) => js(`chrome.developerPrivate.updateExtensionConfiguration({ extensionId: ${JSON.stringify(id)}, pinnedToToolbar: true })`));
-      if (CASE === 'zoom') await inTab(`chrome-extension://${id}/popup.html`, zoomIn);
+      // The browser's own setting "Page zoom", which popups follow too
+      if (CASE === 'zoom') await inTab('chrome://settings/', (js) => js(`new Promise((done) => chrome.settingsPrivate.setDefaultZoom(2, done))`));
       await sleep(500);
       await beforeSignIn?.();
       await inTab(`chrome-extension://${id}/popup.html`, signIn);
@@ -229,7 +229,15 @@ async function start(server, beforeSignIn) {
         await bidi.send('browsingContext.close', { context });
         await bidi.send('browsingContext.activate', { context: page });
       };
-      if (CASE === 'zoom') await inTab(zoomIn);
+      if (CASE === 'zoom') { // The browser's own setting "Default zoom"
+        const { contexts } = await bidi.send('browsingContext.getTree', { 'moz:scope': 'chrome' });
+        const r = await bidi.send('script.evaluate', {
+          expression: `new Promise((done) => Cc['@mozilla.org/content-pref/service;1'].getService(Ci.nsIContentPrefService2).setGlobal('browser.content.full-zoom', 2, null, { handleCompletion: done }))`,
+          awaitPromise: true, target: { context: contexts.find((c) => c.url.endsWith('browser.xhtml')).context },
+        });
+        if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
+      }
+      x('search', '--onlyvisible', '--name', 'Mozilla Firefox', 'windowmove', 0, 0); // the window manager puts it in the middle
       await sleep(500);
       await beforeSignIn?.();
       await inTab(signIn);

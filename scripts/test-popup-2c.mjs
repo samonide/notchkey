@@ -1469,8 +1469,8 @@ async function runStageA(browserName, servers) {
     }
   } finally {
     await inst?.stop().catch(() => {});
-    fs.rmSync(cleanCopy, { recursive: true, force: true });
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    try { fs.rmSync(cleanCopy, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -2256,8 +2256,8 @@ async function runPopup2cSuite(browserName, servers) {
     console.log(`  [ok] ${browserName}: favourites empty, 40+ list headings, zero console errors`);
   } finally {
     await inst?.stop().catch(() => {});
-    fs.rmSync(extCopy, { recursive: true, force: true });
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    try { fs.rmSync(extCopy, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -2346,10 +2346,10 @@ async function runPopupPerf(browserName, servers) {
       await popup.close();
     } finally {
       await inst.stop().catch(() => {});
-      fs.rmSync(profileDir, { recursive: true, force: true });
+      try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
     }
   }
-  fs.rmSync(extCopy, { recursive: true, force: true });
+  try { fs.rmSync(extCopy, { recursive: true, force: true }); } catch {}
 }
 
 // Main

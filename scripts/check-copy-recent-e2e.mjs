@@ -643,6 +643,7 @@ async function runSuite(bname) {
       ? await launchChrome(extDir, profileDir, mock.pasteUrl)
       : await launchFirefox(extDir, profileDir, mock.pasteUrl);
 
+  const failures = [];
   try {
     let popup = await browser.openPopup();
     await signIn(popup, mock.url, DATA.acct1Email, DATA.acct1Pass);
@@ -734,6 +735,7 @@ async function runSuite(bname) {
       () => popup.evalJs(`document.body.innerText.includes(${JSON.stringify(DATA.siteB.name)}) && Boolean(document.querySelector('[data-act="back"]'))`),
       'Enter opened siteB detail',
     );
+    await sleep(150);
     await popup.realClick('[data-act="back"]');
     await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home');
 
@@ -754,26 +756,40 @@ async function runSuite(bname) {
     })`);
     console.log(`  [info] ${bname}: after sync removed siteB: ${JSON.stringify(remainingState)}`);
     assert(remainingState.onId === DATA.siteA.id, `${bname}: expected siteA selected after siteB removed, got ${remainingState.onId}`);
-    if (remainingState.curId !== null) {
-      assert(
-        remainingState.curId === remainingState.onId,
-        `${bname}: highlight mismatch after sync removed chosen login! .on=${remainingState.onId} .cur=${remainingState.curId}`,
-      );
-    }
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await sleep(150);
-    assert((await browser.readClipboard(popup)) === DATA.siteA.password, `${bname}: copy after removing chosen login did not copy highlighted siteA`);
-    // Press Enter on the highlighted login (focus search first if needed; if no .cur, ArrowDown once to highlight first)
-    if (!remainingState.curId) {
-      await popup.realKey('ArrowDown', '#q');
-      await sleep(60);
-    }
+    const copiedAfterRemove = await browser.readClipboard(popup);
+    assert(copiedAfterRemove === DATA.siteA.password, `${bname}: copy after removing chosen login did not copy siteA`);
+
+    // Prove what Enter opens right after sync removed siteB (while #q is focused)
     await popup.realKey('Enter', '#q');
     await waitFor(
-      () => popup.evalJs(`document.body.innerText.includes(${JSON.stringify(DATA.siteA.name)}) && Boolean(document.querySelector('[data-act="copyDetail"][data-kind="notes"]'))`),
-      'Enter opened siteA detail',
+      () => popup.evalJs(`Boolean(document.querySelector('[data-act="back"]'))`),
+      'Enter opened a detail page after sync removal',
     );
-    console.log(`  [ok] ${bname}: site picker Arrow/click/Enter, reprompt, and sync-removes-chosen`);
+    const openedHeading = await popup.evalJs(`(document.querySelector('h1, .detail-title, .head h2, .hd-t')?.textContent || document.body.innerText.slice(0, 120)).trim()`);
+    console.log(`  [info] ${bname}: Enter after sync-removal opened: ${JSON.stringify(openedHeading)}`);
+    if (remainingState.curId !== null && remainingState.curId !== remainingState.onId) {
+      failures.push(
+        `${bname}: sync removing chosen login leaves highlight split (.on=${remainingState.onId} copied, .cur=${remainingState.curId}, Enter opened ${JSON.stringify(openedHeading)})`,
+      );
+    } else if (!openedHeading.includes(DATA.siteA.name)) {
+      failures.push(
+        `${bname}: Enter after sync-removal opened ${JSON.stringify(openedHeading)} instead of ${DATA.siteA.name}`,
+      );
+    }
+    // Ensure we are on siteA detail for section 2 (detail copy checks)
+    if (!openedHeading.includes(DATA.siteA.name)) {
+      await sleep(150);
+      await popup.realClick('[data-act="back"]');
+      await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home after split-highlight check');
+      await popup.realClick(`#site-accts [data-item-id="${DATA.siteA.id}"]`);
+      await waitFor(
+        () => popup.evalJs(`document.body.innerText.includes(${JSON.stringify(DATA.siteA.name)}) && Boolean(document.querySelector('[data-act="copyDetail"][data-kind="notes"]'))`),
+        'opened siteA detail',
+      );
+    }
+    console.log(`  [ok] ${bname}: site picker Arrow/click/Enter, reprompt, and sync-removes-chosen checked`);
 
     // 2. Detail page: copy username, password, 2FA code, notes, website; compare each pasted value
     await popup.realClick('[data-act="copyDetail"][data-kind="username"]');
@@ -953,6 +969,10 @@ async function runSuite(bname) {
     console.log(`  [ok] ${bname}: Recent order, limit 20, encrypted storage, gone on sign-out & second account`);
 
     await popup.close();
+    if (failures.length > 0) {
+      console.error(`FAIL (${bname}): ${failures.join(' | ')}`);
+      throw new Error(failures.join(' | '));
+    }
     console.log(`PASS: ${bname} independent copy & Recent suite`);
   } finally {
     await browser.close().catch(() => {});

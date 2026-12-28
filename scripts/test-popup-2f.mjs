@@ -62,6 +62,9 @@ const SECRETS = {
   deniedPass: 'Denied-Org-Pass-2f!',
   deniedHidden: 'Hidden-Recovery-Word-2f!',
   repromptPass: 'Reprompt-Shared-Pass-2f!',
+  repromptPass2: 'Reprompt-Shared-Pass-2-2f!',
+  longOrgPass: 'Long-Org-Pass-2f!',
+  longSitePass: 'Long-Site-Pass-2f!',
   totpKey: 'JBSWY3DPEHPK3PXP',
   personalPass: 'Personal-GitHub-Pass-2f!',
 };
@@ -160,8 +163,8 @@ async function makeFixture(c) {
   });
   const sharedGrafana = await makeSharedLogin('org-lab', orgLab, 's-grafana', 'Grafana', 'admin', SECRETS.sharedPass, 'https://grafana.lab.holt.example/login', { totp: SECRETS.totpKey });
   const sharedReprompt = await makeSharedLogin('org-lab', orgLab, 's-reprompt', 'Vault Ops', 'ops@holt.example', SECRETS.repromptPass, 'https://ops.lab.holt.example', { reprompt: 1 });
-  const sharedReprompt2 = await makeSharedLogin('org-lab', orgLab, 's-reprompt-2', 'Vault Ops 2', 'ops2@holt.example', 'Reprompt-Shared-Pass-2-2f!', 'https://ops2.lab.holt.example', { reprompt: 1 });
-  const sharedLong = await makeSharedLogin('org-long', orgLong, 's-long', 'Instrumentenverleih und Notenarchiv', 'ausleihe@musikschule.example', 'Long-Org-Pass-2f!', 'https://verleih.musikschule.example');
+  const sharedReprompt2 = await makeSharedLogin('org-lab', orgLab, 's-reprompt-2', 'Vault Ops 2', 'ops2@holt.example', SECRETS.repromptPass2, 'https://ops2.lab.holt.example', { reprompt: 1 });
+  const sharedLong = await makeSharedLogin('org-long', orgLong, 's-long', 'Instrumentenverleih und Notenarchiv', 'ausleihe@musikschule.example', SECRETS.longOrgPass, 'https://verleih.musikschule.example');
 
   const syncOpen = {
     profile: { privateKey: wrappedPrivateKey, organizations: baseOrgs },
@@ -203,7 +206,7 @@ async function makeFixture(c) {
     's-long-site',
     'Mitgliederverwaltung und Raumbuchung',
     'vorstand-kassenfuehrung+raumbuchung@musikschule.example',
-    'Long-Site-Pass-2f!',
+    SECRETS.longSitePass,
     `https://${HOST}/login`,
     { viewPassword: false, totp: SECRETS.totpKey },
   );

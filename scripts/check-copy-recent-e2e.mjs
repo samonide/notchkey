@@ -346,9 +346,9 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
     const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
     if (m) wsUrl = m[1];
   });
-  const deadline = Date.now() + 20000;
+  const deadline = Date.now() + 40000;
   while (!wsUrl && Date.now() < deadline) await sleep(50);
-  if (!wsUrl) throw new Error('Chrome did not start');
+  if (!wsUrl) throw new Error(`Chrome did not start (stderr=${stderr.slice(0, 200)})`);
 
   const cdp = new CDP(wsUrl);
   await cdp.open();

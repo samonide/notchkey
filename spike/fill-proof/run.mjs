@@ -238,7 +238,8 @@ const groups = {
       if (field) await clickField(name, field);
       const before = await page(name, 'state()');
       await openPopup();
-      if (field) shot('popup-open');
+      await sleep(1000); // Chrome shows the popup a moment after its script starts: read only once it is on screen
+      shot(field ? 'popup-open' : 'popup-open-nothing-focused');
       return { before, pageSaysWhileOpen: await page(name, 'state()'), popupScriptReads: short(await inj('popup', { tabId, func: 'probe' })), backgroundScriptReads: short(await inj('bg', { tabId, func: 'probe' })) };
     });
     const after = async (name) => {
@@ -262,6 +263,7 @@ const groups = {
       await openPopup();
       const fill = short(await inj(who, { tabId, func: 'fill', arg: { focus } }));
       await sleep(1200); // the "Filled" moment of the design
+      if (key.endsWith('Escape')) shot('after-fill-popup-still-open');
       const popupStillOpen = await popupOpen();
       const popupSelf = (await ask('popup', 'self')).ok;
       if (how === 'close') { await ask('popup', 'close'); await closed('window.close'); } else await escape();

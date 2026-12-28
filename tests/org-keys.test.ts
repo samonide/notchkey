@@ -256,9 +256,13 @@ describe('shared logins: opening', () => {
     const v2 = await twoOrgs(v2UserKey());
     const v2Item = {
       ...v2.a,
+      key: null,
+      name: await enc('No item key', v2.keyA),
+      notes: null,
+      fields: null,
       login: {
-        ...v2.a.login,
-        uris: [{ uri: v2.a.login!.uris![0]!.uri, match: null }],
+        username: await enc('sam', v2.keyA),
+        uris: [{ uri: await enc('https://login.example.test/', v2.keyA), match: null }],
       },
     } as RawCipher;
     const v2Shared = await open(v2.profile, v2.userKey);

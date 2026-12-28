@@ -327,7 +327,7 @@ const suffix = Date.now();
   });
 
   const sync = await app.fetchSync(VW_URL, tok.accessToken);
-  const items = await app.decryptVaultItems(sync.ciphers, userKey);
+  const items = await app.decryptVaultItems(sync.ciphers, userKey, userKey.version);
   assert(items.length === 1 && items[0].name === 'V2 Cloud App', 'V2 sync/decrypt mismatch');
   assert(items[0].username === 'v2alice@example.test', 'V2 username mismatch');
   console.log('  [ok] Vaultwarden 1.38.0: V2 + PBKDF2 login, sync, and decrypt');
@@ -525,7 +525,7 @@ const suffix = Date.now();
   });
 
   const sync = await app.fetchSync(VW_URL, tok.accessToken);
-  const items = await app.decryptVaultItems(sync.ciphers, userKey);
+  const items = await app.decryptVaultItems(sync.ciphers, userKey, userKey.version);
   assert(items.length === 1 && items[0].name === 'V1 Argon Login', 'V1 Argon2id decrypt mismatch');
   console.log('  [ok] Vaultwarden 1.38.0: V1 + Argon2id login, sync, and decrypt');
 
@@ -949,11 +949,11 @@ const suffix = Date.now();
     typeof syncedUris[0]?.uriChecksum === 'string' && syncedUris[0].uriChecksum.startsWith('2.'),
     `Vaultwarden 1.38.0 did not preserve uriChecksum: ${JSON.stringify(syncedUris)}`,
   );
-  const [coreItem] = await app.decryptVaultForCore(rawCiphers, { version: 1, rawKey: rawUserKey });
+  const [coreItem] = await app.decryptVaultForCore(rawCiphers, { version: 1, rawKey: rawUserKey }, 1);
   assert(coreItem && !coreItem.failed, 'Item with one bad uriChecksum must still decrypt and show');
   const keptUris = coreItem.uris.map((u) => u.uri);
   assert(keptUris.includes(goodUri), 'Valid uriChecksum must be kept');
-  assert(keptUris.includes(missingUri), 'Missing uriChecksum must be kept for now');
+  assert(keptUris.includes(missingUri), 'Missing uriChecksum must be kept for an old login');
   assert(!keptUris.includes(badUri), 'Mismatched uriChecksum must be excluded from matching');
   console.log('  [ok] Vaultwarden 1.38.0: V1 uriChecksum preserved on sync; valid/missing kept, wrong rejected');
 }

@@ -216,7 +216,11 @@ export class BackgroundCoreIndex {
         if (v1 !== 'ok') return v1;
         if (!ciphers) return 'stale';
 
-        const coreItems = await decryptVaultForCore(ciphers, params.userKey);
+        const coreItems = await decryptVaultForCore(
+          ciphers,
+          params.userKey,
+          params.userKey.version,
+        );
         const v2 = checkValid();
         if (v2 !== 'ok') return v2;
 

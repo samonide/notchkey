@@ -724,11 +724,7 @@ export function createBackgroundController(
     await writeSigningOutMark(effectiveEpoch);
     const backupStatus = await healer.clearBackupsChecked();
     if (backupStatus !== 'ok' && healer.enabled) {
-      const mergedEpoch = await healer.markSigningOut(effectiveEpoch, storageAccount);
-      if (mergedEpoch > effectiveEpoch) {
-        effectiveEpoch = mergedEpoch;
-        highestEpoch = Math.max(highestEpoch, effectiveEpoch);
-      }
+      await healer.markSigningOut(effectiveEpoch, storageAccount);
     }
     await ext.storage.local.clear().catch(async () => {
       if (healer.enabled) await healer.markDamaged();

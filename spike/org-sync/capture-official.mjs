@@ -200,7 +200,12 @@ try {
     const addLater = page.getByText(/add it later/i).first();
     if ((await addLater.count()) > 0 && (await addLater.isVisible())) {
       await addLater.click();
-      await page.waitForTimeout(3000);
+      await page.waitForTimeout(1000);
+      const skipModal = page.getByText(/skip to web app/i).first();
+      if ((await skipModal.count()) > 0 && (await skipModal.isVisible())) {
+        await skipModal.click();
+        await page.waitForTimeout(2000);
+      }
     }
     await shot('logged-in-vault');
 
@@ -291,6 +296,7 @@ try {
 const ownerSync = capturedSyncs[ownerEmail];
 if (ownerSync) {
   saveJson('real-sync-owner.json', ownerSync);
+  saveJson('real-owner-creds.json', { email: ownerEmail, password, kdf: { kdf: 0, iterations: 600000 } });
   report.realOwnerFormats = {
     email: ownerSync.profile?.email,
     keyFormat: descEnc(ownerSync.profile?.key),

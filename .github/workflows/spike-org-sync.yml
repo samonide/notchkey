@@ -24,6 +24,7 @@ jobs:
           SIGNUPS_ALLOWED: "true"
           SIGNUPS_VERIFY: "false"
           SHOW_PASSWORD_HINT: "false"
+          SUPPRESS_ONBOARDING_INTERSTITIALS: "true"
           ORG_CREATION_USERS: "all"
           DISABLE_ADMIN_TOKEN: "true"
           LOGIN_RATELIMIT_MAX_BURST: "1000"

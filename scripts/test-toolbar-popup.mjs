@@ -1,11 +1,13 @@
-// Is the cursor in the search box (or the password field) when the REAL toolbar popup opens?
+// The REAL toolbar popup: is the cursor in the search box (or the password field) when it opens, and is it tall enough?
+// The other popup tests open popup.html in a tab, where the browser never has to choose a size.
 // Clicks the toolbar icon with a real mouse in a headed browser on a virtual screen, then types on a real keyboard.
-// No debugger is attached to the popup. Needs Xvfb, openbox, xdotool and ImageMagick: use test-popup-focus.sh.
+// No debugger is attached to the popup. Needs Xvfb, openbox, xdotool and ImageMagick: use test-toolbar-popup.sh.
 // --browser chrome|firefox --screen home|locked --start warm|fresh --type shown|stream --opens 20 --out dir
 //   warm: one browser, opened again and again. fresh: a new browser and profile for every opening.
 //   --chosen (Firefox): drops the first focus every time, then something else takes the cursor as the popup opens.
 //     It must keep it. In Chrome the popup has the keyboard before anything is drawn, so this cannot happen there.
 //   shown: types a word once the popup is on screen. stream: types without a pause from the click on.
+// --type size: opens every screen and reads the popup's height from the screen. --case normal|zoom|small (see CASES)
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -21,6 +23,8 @@ const LABEL = opt('label', BROWSER);
 const SCREEN = opt('screen', 'home');
 const START = opt('start', 'warm');
 const TYPE = opt('type', 'shown');
+const CASE = opt('case', 'normal');
+const [WIDTH, HEIGHT] = CASE === 'small' ? [1100, 420] : [1100, 800]; // of the browser window
 const CHOSEN = process.argv.includes('--chosen');
 const OPENS = Number(opt('opens', '20'));
 const OUT = path.resolve(opt('out', 'out/popup-focus'));
@@ -30,17 +34,18 @@ const WORD = 'atlas7';
 const EXT_ID = 'notchkey@notchkey.example';
 const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 fs.mkdirSync(OUT, { recursive: true });
-const NAME = `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
+const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}` : `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
 
 // ---------- notes from the popup and the page ----------
-const events = [];
+const events = [], orders = []; // orders go to the popup in the answer to its notes
 const notes = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   if (req.method === 'POST') {
     let body = '';
     for await (const c of req) body += c;
-    events.push(...JSON.parse(body));
-    return res.end();
+    const list = JSON.parse(body);
+    events.push(...list);
+    return res.end(JSON.stringify(orders.filter((o) => o.to === req.url.slice(1) && !o.sent).map((o) => { o.sent = true; return o; })));
   }
   res.setHeader('Content-Type', 'text/html');
   // Green, so the popup is easy to see on it. Its field has the cursor, like a login page.
@@ -50,17 +55,66 @@ const notes = http.createServer(async (req, res) => {
 await new Promise((r) => notes.listen(0, '127.0.0.1', r));
 const NOTES = `http://127.0.0.1:${notes.address().port}/`;
 
+// What the popup does on request, only in the size runs
+const OPS = String.raw`
+  const frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const name = (el) => (el.id && '#' + el.id) || (el.dataset?.act && '[' + el.dataset.act + ']') || el.tagName + ' ' + el.textContent.trim().slice(0, 30);
+  const ops = {
+    has: (sel) => Boolean(document.querySelector(sel)),
+    click: (sel) => { const el = document.querySelector(sel); el?.click(); return Boolean(el); },
+    theme: async (theme) => { document.documentElement.dataset.theme = theme; await frame(); return true; },
+    end: async (bottom) => { for (const el of document.querySelectorAll('#app, #app *')) if (/auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = bottom ? 1e6 : 0; await frame(); return true; },
+    page: () => ({ height: innerHeight, width: innerWidth, dpr: devicePixelRatio }),
+    // Brings every control and text into view like a scrolling person, and reports what stays hidden or cut off
+    async scan() {
+      const wrong = [], app = document.getElementById('app'), foot = app.querySelector('.foot');
+      const root = document.scrollingElement;
+      const footStays = (when) => {
+        if (!foot) return;
+        const b = foot.getBoundingClientRect();
+        const hit = document.elementFromPoint(b.x + 8, b.y + b.height / 2);
+        if (Math.abs(b.bottom - innerHeight) > 1 || !foot.contains(hit)) wrong.push('bottom bar ' + when + ': ' + Math.round(b.bottom) + ' of ' + innerHeight);
+      };
+      await ops.end(false); footStays('at the top');
+      if (app.scrollWidth > app.clientWidth + 1 || root.scrollWidth > innerWidth + 1) wrong.push('wider than the popup');
+      let seen = 0;
+      const row = (n) => app.querySelector('[data-nav-i="' + n + '"]');
+      for (const el of app.querySelectorAll('button,input,select,textarea,h1,h2,p,b')) {
+        if (!el.isConnected || el.closest('#list')) continue;
+        const s = getComputedStyle(el);
+        const size = el.getBoundingClientRect();
+        if (size.width < 3 || size.height < 3 || s.visibility === 'hidden' || s.opacity === '0') continue;
+        seen++;
+        el.scrollIntoView({ block: 'center' });
+        if (root.scrollTop || document.body.scrollTop) { wrong.push('page itself scrolled for ' + name(el)); root.scrollTop = 0; document.body.scrollTop = 0; }
+        const b = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(b.x + b.width / 2, b.y + Math.min(b.height / 2, 20));
+        const cut = b.left < -1 || b.right > innerWidth + 1 || b.top < -1 || (b.bottom > innerHeight + 1 && b.height < innerHeight / 2);
+        if (cut || !hit || !(el.contains(hit) || hit.contains(el) && hit !== app)) wrong.push(name(el) + ' at ' + [b.left, b.top, b.right, b.bottom].map(Math.round) + ' under ' + (hit ? name(hit) : 'nothing'));
+      }
+      await ops.end(true); await frame(); footStays('at the end');
+      const rows = [...app.querySelectorAll('#list .row')], last = rows.at(-1)?.getBoundingClientRect();
+      if (last && last.bottom > (foot?.getBoundingClientRect().top ?? innerHeight) + 1) wrong.push('last login under the bottom bar');
+      const out = { seen, wrong, lastRow: rows.at(-1)?.textContent ?? null };
+      await ops.end(false);
+      return out;
+    },
+  };`;
+
 const PROBE = `(() => { // Only watches
   const from = Math.random().toString(36).slice(2), out = [];
   const say = (type, x) => out.push({ from, type, at: Date.now(), ...x });
   const active = () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; };
   say('start');
+  ${TYPE === 'size' ? OPS : 'const ops = {};'}
   const realFocus = HTMLElement.prototype.focus;
   if (${CHOSEN}) HTMLElement.prototype.focus = () => {};
   if (${CHOSEN}) addEventListener('focus', () => { HTMLElement.prototype.focus = realFocus; document.querySelector('#app button:not([hidden]):not(:disabled)')?.focus(); say('chose', { active: active() }); }, { once: true });
   (async function send() {
     const batch = out.splice(0);
-    if (batch.length) await fetch(${JSON.stringify(NOTES)}, { method: 'POST', body: JSON.stringify(batch) }).catch(() => out.unshift(...batch));
+    if (batch.length || ${TYPE === 'size'}) await fetch(${JSON.stringify(NOTES)} + from, { method: 'POST', body: JSON.stringify(batch) })
+      .then(async (res) => { for (const o of await res.json()) say('done', { id: o.id, answer: await ops[o.op](o.arg) }); })
+      .catch(() => out.unshift(...batch));
     setTimeout(send, 50);
   })();
   let last = '';
@@ -104,11 +158,11 @@ if (BROWSER === 'firefox') {
 }
 
 // ---------- browser ----------
-async function start(server) {
+async function start(server, beforeSignIn) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-focus-prof-'));
   let args;
   if (BROWSER === 'chrome') {
-    args = ['--no-sandbox', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--password-store=basic', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', `--user-data-dir=${profile}`, '--window-size=1100,800', '--window-position=0,0', 'about:blank'];
+    args = ['--no-sandbox', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--password-store=basic', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', `--user-data-dir=${profile}`, `--window-size=${WIDTH},${HEIGHT}`, '--window-position=0,0', 'about:blank'];
   } else {
     fs.writeFileSync(path.join(profile, 'user.js'), Object.entries({
       'remote.prefs.recommended': false, // these would switch on focusmanager.testmode and fake the focus answers
@@ -117,7 +171,7 @@ async function start(server) {
       'termsofuse.bypassNotification': true, 'datareporting.policy.dataSubmissionEnabled': false,
       'browser.startup.homepage_override.mstone': 'ignore', 'trailhead.firstrun.didSeeAboutWelcome': true,
     }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n'));
-    args = ['--no-remote', '--profile', profile, '--width', '1100', '--height', '800', '--remote-debugging-port=0', 'about:blank'];
+    args = ['--no-remote', '--profile', profile, '--width', String(WIDTH), '--height', String(HEIGHT), '--remote-debugging-port=0', 'about:blank'];
   }
   const proc = spawn(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, args, { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } });
   const stop = async () => {
@@ -134,6 +188,8 @@ async function start(server) {
       await connectInPopup({ evalJs }, server.url, 'v1@example.test', 'Copy2d2-V1-Password!');
       if (SCREEN === 'locked' && !(await evalJs(secret))) throw new Error('lock failed');
     };
+    // The browser keeps the zoom per extension, so the popup gets it too
+    const zoomIn = (evalJs) => evalJs(`(async () => { const api = globalThis.browser ?? chrome; await api.tabs.setZoom((await api.tabs.getCurrent()).id, 2); return true; })()`);
     if (BROWSER === 'chrome') {
       const cdp = new CDP(ws);
       await cdp.open();
@@ -151,6 +207,9 @@ async function start(server) {
       };
       await cdp.send('Target.createTarget', { url: NOTES });
       await inTab(`chrome://extensions/?id=${id}`, (js) => js(`chrome.developerPrivate.updateExtensionConfiguration({ extensionId: ${JSON.stringify(id)}, pinnedToToolbar: true })`));
+      if (CASE === 'zoom') await inTab(`chrome-extension://${id}/popup.html`, zoomIn);
+      await sleep(500);
+      await beforeSignIn?.();
       await inTab(`chrome-extension://${id}/popup.html`, signIn);
     } else {
       const bidi = new BiDi(`${ws}/session`);
@@ -159,15 +218,21 @@ async function start(server) {
       await bidi.send('webExtension.install', { extensionData: { type: 'path', path: EXT } });
       const page = (await bidi.send('browsingContext.getTree', {})).contexts[0].context;
       await bidi.send('browsingContext.navigate', { context: page, url: NOTES, wait: 'complete' });
-      const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
-      await bidi.send('browsingContext.navigate', { context, url: `moz-extension://${EXT_UUID}/popup.html`, wait: 'complete' });
-      await signIn(async (expression) => {
-        const r = await bidi.send('script.evaluate', { expression, awaitPromise: true, target: { context } });
-        if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
-        return unwrapBiDiValue(r.result);
-      });
-      await bidi.send('browsingContext.close', { context });
-      await bidi.send('browsingContext.activate', { context: page });
+      const inTab = async (fn) => {
+        const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
+        await bidi.send('browsingContext.navigate', { context, url: `moz-extension://${EXT_UUID}/popup.html`, wait: 'complete' });
+        await fn(async (expression) => {
+          const r = await bidi.send('script.evaluate', { expression, awaitPromise: true, target: { context } });
+          if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
+          return unwrapBiDiValue(r.result);
+        });
+        await bidi.send('browsingContext.close', { context });
+        await bidi.send('browsingContext.activate', { context: page });
+      };
+      if (CASE === 'zoom') await inTab(zoomIn);
+      await sleep(500);
+      await beforeSignIn?.();
+      await inTab(signIn);
     }
     await sleep(1000);
     return stop;
@@ -205,15 +270,20 @@ function popupHeight() { // 0 while the popup is not on screen
   return h;
 }
 
+async function aimAtIcon() {
+  // Closes an open popup and puts the cursor in the page, like a person
+  x('mousemove', 60, 330, 'click', 1);
+  await sleep(500);
+  let icon;
+  await waitFor(async () => { icon = findIcon(); await sleep(120); return icon && String(icon) === String(findIcon()); }, 'icon standing still');
+  strip = findPageTop(icon);
+  x('mousemove', ...icon);
+  await sleep(100);
+}
+
 async function openAndType(mode) {
   for (let clicks = 1; clicks <= 3; clicks++) {
-    x('mousemove', 300, 500, 'click', 1); // closes an open popup and puts the cursor in the page, like a person
-    await sleep(500);
-    let icon;
-    await waitFor(async () => { icon = findIcon(); await sleep(120); return icon && String(icon) === String(findIcon()); }, 'icon standing still');
-    strip = findPageTop(icon);
-    x('mousemove', ...icon);
-    await sleep(100);
+    await aimAtIcon();
     const t0 = Date.now();
     let typing = Promise.resolve(), shown = null;
     if (mode === 'stream') typing = new Promise((r) => spawn('xdotool', ['click', '1', 'type', '--delay', '40', STREAM]).on('close', r));
@@ -254,12 +324,78 @@ async function openAndType(mode) {
   throw new Error('popup did not stay open in 3 clicks');
 }
 
+// ---------- height of the popup, screen by screen ----------
+const sizes = [];
+let popupId;
+async function ask(op, arg) {
+  const o = { to: popupId, id: orders.length + 1, op, arg };
+  orders.push(o);
+  let done;
+  await waitFor(() => (done = events.find((e) => e.type === 'done' && e.id === o.id)), `popup answers ${op} ${arg ?? ''}`, 8000);
+  return done.answer;
+}
+async function openReal() {
+  for (let clicks = 1; clicks <= 3; clicks++) {
+    await aimAtIcon();
+    const t0 = Date.now();
+    x('click', 1);
+    await waitFor(() => popupHeight(), 'popup on screen', 4000).catch(() => {});
+    await sleep(400);
+    popupId = events.findLast((e) => e.type === 'start' && e.at >= t0)?.from;
+    if (popupId && popupHeight()) return;
+  }
+  throw new Error('popup did not open in 3 clicks');
+}
+async function measure(screen, sel) {
+  await waitFor(() => ask('has', sel), `${screen}: ${sel}`);
+  let height = -1;
+  await waitFor(async () => { const before = height; await sleep(150); return (height = popupHeight()) === before; }, `${screen}: size stands still`);
+  const page = await ask('page');
+  const shotFirst = !sizes.some((m) => m.screen === screen);
+  const scan = await ask('scan');
+  if (shotFirst) for (const theme of ['light', 'dark']) {
+    await ask('theme', theme);
+    shot(`${screen}-${theme}`);
+    if (CASE !== 'normal') { await ask('end', true); await sleep(100); shot(`${screen}-${theme}-end`); await ask('end', false); }
+  }
+  if (shotFirst) await ask('theme', 'light');
+  const m = { screen, height, page, ...scan };
+  sizes.push(m);
+  console.log(`${NAME} ${screen}: ${JSON.stringify(m)}`);
+}
+async function sizeRun(server) {
+  const go = async (sel, screen, wait) => { if (!(await ask('click', sel))) throw new Error(`no ${sel}`); await measure(screen, wait); };
+  const stop = await start(server, async () => {
+    await openReal();
+    await measure('setup', '#srv');
+    await openReal();
+    await measure('setup again', '#srv');
+  });
+  try {
+    await openReal();
+    await measure('home', '#list .row');
+    await go('#list .row .open', 'item', '#detail-scroll');
+    await go('[data-act=back]', 'home after item', '#list .row');
+    await go('[data-act=settings]', 'settings', '#theme, [data-act=signOut]');
+    await go('[data-act=back]', 'home after settings', '#list .row');
+    await go('.foot [data-act=gen]', 'generator', '[data-act=copyGen]:not(:disabled)');
+    await openReal();
+    await measure('home again', '#list .row');
+    await go('[data-act=lock]', 'locked', '#mp');
+    await openReal();
+    await measure('locked again', '#mp');
+  } finally {
+    await stop();
+  }
+}
+
 const dropped = [], opens = [];
 let failure = null, stop = null;
 await loadCryptoHelper();
 const server = await startMockServer();
 try {
-  for (let i = 1; i <= OPENS; i++) {
+  if (TYPE === 'size') await sizeRun(server);
+  else for (let i = 1; i <= OPENS; i++) {
     if (START === 'fresh' || !stop) { await stop?.(); stop = null; stop = await start(server); }
     const r = await openAndType(TYPE);
     opens.push(r);
@@ -275,6 +411,14 @@ try {
   notes.close();
   await server.close();
   fs.rmSync(EXT, { recursive: true, force: true });
+}
+if (TYPE === 'size') {
+  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, sizes }, null, 2));
+  const bad = sizes.filter((m) => m.height < 590 || m.wrong.length);
+  console.log(`SUMMARY ${NAME} ${sizes.map((m) => `${m.screen} ${m.height}`).join(', ')}`);
+  for (const m of bad) console.error(`WRONG ${m.screen}: ${m.height} px, ${m.wrong.join('; ')}`);
+  if (failure) console.error(failure);
+  process.exit(failure || bad.length ? 1 : 0);
 }
 const spread = (list) => { const s = list.filter((n) => n !== null).sort((a, b) => a - b); return s.length ? { min: s[0], median: s[Math.floor(s.length / 2)], max: s.at(-1) } : null; };
 const summary = {

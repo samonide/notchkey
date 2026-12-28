@@ -1289,6 +1289,7 @@ export function createBackgroundController(
                 ...(row.hasTotp ? { hasTotp: true } : {}),
                 shared: true,
                 ...(orgName ? { organisation: orgName } : {}),
+                ...(rawCipher?.viewPassword !== true ? { viewPassword: false } : {}),
               });
             }
           }

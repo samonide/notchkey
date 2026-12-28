@@ -42,17 +42,23 @@ import {
   buildRecentList,
   buildVirtualEntries,
   BusyGate,
+  closedOrgNoticeParts,
   esc,
   fetchStateWithRetry,
   findEntryByItemIndex,
   findVisibleSlice,
   formatItemSubtitle,
+  formatOrgList,
   formatSearchResultCount,
+  getClosedOrganisations,
   groupItemsByTab,
   highlightMatches,
   hostEnd,
+  isClosedSharedItem,
   itemTypeLabel,
   mayShowVaultItems,
+  noSeeFieldText,
+  noSeeText,
   PendingSearchEnter,
   queryCoreWithRetry,
   readActiveTab,
@@ -128,6 +134,7 @@ const ui = {
   // Home / search / item state — lives strictly in popup memory, never stored or logged.
   tab: 'logins' as HomeTab,
   tabUserChosen: false,
+  syncedAfterClosed: false,
   homeRepromptOpen: false,
   homeRepromptItemId: null as string | null,
   homeRepromptTarget: null as CopyTarget | null,
@@ -458,7 +465,7 @@ function leaveGenerator(): void {
   }
   ui.view = genReturnView;
   const item = ui.selectedItemId ? ui.itemsById.get(ui.selectedItemId) : undefined;
-  if (ui.view === 'item' && item?.type === 1 && !item.error && !item.shared) {
+  if (ui.view === 'item' && item?.type === 1 && !item.error && !isClosedSharedItem(item)) {
     void loadLoginDetail(item.id, { focusSelector: '[data-act=gen]' });
   } else {
     render('[data-act=gen]');
@@ -486,6 +493,7 @@ function clearHomeMemory(): void {
   ui.searchKeptId = null;
   ui.tab = 'logins';
   ui.tabUserChosen = false;
+  ui.syncedAfterClosed = false;
   ui.query = '';
   ui.isComposing = false;
   home.clear();
@@ -644,11 +652,8 @@ function renderFooter(st: PopupStateSnapshot): string {
 }
 
 function renderItemTile(item: VaultItemSummary): string {
-  if (item.shared) {
-    return tile('', '', { blank: true, glyph: 'user' });
-  }
-  if (item.error) {
-    return tile('', '', { blank: true, glyph: 'alert-triangle' });
+  if (item.error || isClosedSharedItem(item)) {
+    return tile('', '', { blank: true, glyph: item.error ? 'alert-triangle' : 'user' });
   }
   if (item.type === 2) {
     return tile(item.host || item.name, '', { glyph: 'note' });
@@ -898,13 +903,28 @@ function searchPlaceholder(count: number): string {
   return `Search ${count.toLocaleString('en')} items`;
 }
 
+function getVisibleItemCount(): number {
+  const st = ui.state;
+  if (!st) return 0;
+  let count = 0;
+  for (const item of st.items) {
+    if (!isClosedSharedItem(item)) count++;
+  }
+  return count;
+}
+
 function getVisibleSiteMatches(): Array<{ match: CoreMatchResultItem; item: VaultItemSummary }> {
   const out: Array<{ match: CoreMatchResultItem; item: VaultItemSummary }> = [];
   for (const m of ui.siteMatches) {
     const item = ui.itemsById.get(m.id);
-    if (item) out.push({ match: m, item });
+    if (item && !isClosedSharedItem(item)) out.push({ match: m, item });
   }
   return out;
+}
+
+function orgTag(item: VaultItemSummary, size = 13): string {
+  if (!item.organisation) return '';
+  return `<span class="org" title="Shared from ${esc(item.organisation)}">${icon('users', size)}<span>${esc(item.organisation)}</span></span>`;
 }
 
 function getRecentItems(): VaultItemSummary[] {
@@ -949,7 +969,7 @@ function mountHomeShell(): void {
     <div class="top">
       <label class="search">
         ${icon('search')}
-        <input id="q" type="text" placeholder="${esc(searchPlaceholder(ui.state?.items.length ?? 0))}" aria-label="Search the vault" aria-describedby="sr-status" autocomplete="off" spellcheck="false">
+        <input id="q" type="text" placeholder="${esc(searchPlaceholder(getVisibleItemCount()))}" aria-label="Search the vault" aria-describedby="sr-status" autocomplete="off" spellcheck="false">
         <button type="button" class="ib" id="q-clear" data-act="clear" aria-label="Clear search" title="Clear search" hidden>${icon('x')}</button>
       </label>
     </div>
@@ -1005,7 +1025,7 @@ function mountHomeShell(): void {
 function updateSearchInputChrome(): void {
   const qEl = document.getElementById('q') as HTMLInputElement | null;
   if (qEl && ui.state) {
-    qEl.placeholder = searchPlaceholder(ui.state.items.length);
+    qEl.placeholder = searchPlaceholder(getVisibleItemCount());
   }
   const clearBtn = document.getElementById('q-clear') as HTMLButtonElement | null;
   if (clearBtn && !ui.isComposing) {
@@ -1026,7 +1046,7 @@ function updateHomePlate(): void {
   const edgeSlot = document.getElementById('edge-slot');
   if (!plate || !siteSlot || !edgeSlot || !ui.state) return;
 
-  if (ui.state.items.length === 0) {
+  if (getVisibleItemCount() === 0 && getClosedOrganisations(ui.state.organizations).length === 0) {
     if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue own';
     plate.removeAttribute('style');
@@ -1095,9 +1115,12 @@ function updateHomePlate(): void {
   if (siteState.kind === 'empty') {
     if (ui.homeRepromptOpen) clearHomeReprompt();
     const hadGenFocus = Boolean(siteSlot.querySelector('[data-act=gen]:focus'));
+    const closedOrgs = getClosedOrganisations(ui.state.organizations);
+    const emptyText =
+      closedOrgs.length > 0 ? 'No login found for this site.' : 'No login for this site yet.';
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
-    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">No login for this site yet.</p><div class="trio" style="grid-template-columns:1fr;margin-top:12px"><button type="button" class="btn tint" data-act="gen">${icon('dice', 16)}New password</button></div></div>`;
+    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">${emptyText}</p><div class="trio" style="grid-template-columns:1fr;margin-top:12px"><button type="button" class="btn tint" data-act="gen">${icon('dice', 16)}New password</button></div></div>`;
     if (hadGenFocus) siteSlot.querySelector<HTMLElement>('[data-act=gen]')?.focus({ preventScroll: true });
     edgeSlot.innerHTML = plateEdge(siteState.host, 400, { blank: true });
     return;
@@ -1127,14 +1150,17 @@ function updateHomePlate(): void {
       const downgradeTag = match.httpDowngrade && mixed
         ? '<span class="http-tag">Not secure</span>'
         : '';
-      const label = `${item.name}${item.username ? `, ${item.username}` : ''}${match.httpDowngrade ? ', page is not secure (HTTP)' : ''}`;
+      const label = `${item.name}${item.username ? `, ${item.username}` : ''}${item.organisation ? `, shared from ${item.organisation}` : ''}${match.httpDowngrade ? ', page is not secure (HTTP)' : ''}`;
       const act = visibleMatches.length > 1 && !isSelected ? 'selectSiteAcct' : 'open';
       const xVal = item.id;
-      return `<button type="button" id="site-opt-${i}" class="acct${isSelected ? ' on' : ''}${isCur ? ' cur' : ''}" data-act="${act}" data-x="${esc(xVal)}" data-item-id="${esc(item.id)}" data-site-i="${i}" ${isSelected ? 'aria-current="true"' : ''} aria-label="${isSelected ? 'Open' : 'Choose'} ${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${icon('chevron-right', 15)}</span></button>`;
+      return `<button type="button" id="site-opt-${i}" class="acct${isSelected ? ' on' : ''}${isCur ? ' cur' : ''}" data-act="${act}" data-x="${esc(xVal)}" data-item-id="${esc(item.id)}" data-site-i="${i}" ${isSelected ? 'aria-current="true"' : ''} aria-label="${isSelected ? 'Open' : 'Choose'} ${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${orgTag(item, 12)}${icon('chevron-right', 15)}</span></button>`;
     })
     .join('');
 
   const cpHomeBtn = (kind: 'username' | 'password' | 'totp', label: string) => {
+    if (kind === 'password' && selItem.viewPassword === false) {
+      return `<button type="button" class="btn tint" aria-disabled="true" aria-describedby="nosee" aria-label="Copy password, not allowed">${icon('lock', 15)}${label}</button>`;
+    }
     const key = `home:${kind}:${selItem.id}`;
     const isOk = ui.copiedKey === key;
     return `<button type="button" class="btn tint" data-act="copyHome" data-kind="${kind}" data-x="${esc(selItem.id)}" aria-label="Copy ${kind === 'totp' ? '2FA code' : kind}" ${kind === 'username' && !selItem.username ? 'disabled' : ''}>${icon(isOk ? 'check' : 'copy', 16)}${isOk ? 'Copied' : label}</button>`;
@@ -1143,6 +1169,10 @@ function updateHomePlate(): void {
     ? cpHomeBtn('totp', '2FA code')
     : `<button type="button" class="btn tint" data-act="open" data-x="${esc(selItem.id)}">${icon('arrow-right', 16)}Details</button>`;
   const trioHtml = `<div class="trio">${cpHomeBtn('username', 'Username')}${cpHomeBtn('password', 'Password')}${thirdBtn}</div>`;
+  const noSeeHintHtml =
+    selItem.viewPassword === false && !(ui.homeRepromptOpen && ui.homeRepromptItemId === selItem.id)
+      ? `<p class="plate-hint" id="nosee">${esc(noSeeText(selItem.organisation ?? ''))}</p>`
+      : '';
 
   const homeRepromptHtml =
     ui.homeRepromptOpen && ui.homeRepromptItemId === selItem.id
@@ -1185,7 +1215,7 @@ function updateHomePlate(): void {
     return null;
   })();
   const acctScroll = document.getElementById('site-accts')?.scrollTop ?? 0;
-  siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${homeRepromptHtml}${warnHtml}`;
+  siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${noSeeHintHtml}${homeRepromptHtml}${warnHtml}`;
   edgeSlot.innerHTML = plateEdge(siteState.host, 400);
   const nextAccts = document.getElementById('site-accts');
   if (nextAccts) nextAccts.scrollTop = acctScroll;
@@ -1244,6 +1274,13 @@ function updateHomeNotes(): void {
   if (st.keyRotationWarning) {
     parts.push(
       `<div class="note" role="status">${icon('alert-triangle')}<p><b>Your vault key changed on the server</b>Still using the last key checked here. If you changed it, sign out and connect again.</p><button type="button" class="btn" data-act="settings">Settings</button></div>`,
+    );
+  }
+  const closedOrgs = getClosedOrganisations(st.organizations);
+  if (closedOrgs.length > 0) {
+    const notice = closedOrgNoticeParts(closedOrgs, ui.syncedAfterClosed);
+    parts.push(
+      `<div class="note" role="status">${icon('alert-triangle')}<p>${notice.title ? `<b>${esc(notice.title)}</b>` : ''}${esc(notice.body)}</p>${notice.showSync && !st.needsSignIn ? '<button type="button" class="btn" data-act="sync">Sync</button>' : ''}</div>`,
     );
   }
   notesSlot.innerHTML = parts.join('');
@@ -1311,7 +1348,10 @@ function renderListRow(item: VaultItemSummary, navIndex: number, query: string):
     : query
       ? highlightMatches(subtitle, query)
       : esc(subtitle);
-  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block">${subHtml}</span></span></button></div>`;
+  const ariaLabel = item.organisation
+    ? ` aria-label="${esc(`${item.name}${item.username ? `, ${item.username}` : ''}, shared from ${item.organisation}`)}"`
+    : '';
+  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}${ariaLabel}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block">${subHtml}</span></span>${orgTag(item)}</button></div>`;
 }
 
 function renderVirtualSlice(force: boolean): void {
@@ -1458,9 +1498,14 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
     if (pinEl) pinEl.hidden = true;
     if (searching) {
       const q = ui.query.trim();
+      const closedOrgs = getClosedOrganisations(st.organizations);
+      const emptyDetail =
+        closedOrgs.length > 0
+          ? `Shared logins from ${esc(formatOrgList(closedOrgs))} aren’t included.`
+          : 'Search looks at names, sites and usernames.';
       listEl.innerHTML = `<div class="empty">
         <h2>Nothing matches “${esc(q)}”</h2>
-        <p>Search looks at names, sites and usernames.</p>
+        <p>${emptyDetail}</p>
       </div>`;
       updateSrStatus(formatSearchResultCount(0, q));
     } else if (ui.tab === 'recent') {
@@ -1617,7 +1662,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
   if (detail.hasPassword) {
     if (!detail.viewPassword) {
       parts.push(
-        `<div class="f"><div class="b"><div class="k">Password</div><div class="detail-totp-err">The owner of this shared item doesn’t let you see the password.</div></div></div>`,
+        `<div class="f"><div class="b"><div class="k">Password</div><div class="detail-totp-err">${esc(noSeeText(detail.organisation ?? ''))}</div></div></div>`,
       );
     } else {
       const shown = detailState.shownPassword !== null;
@@ -1702,7 +1747,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
       if (!field.hasValue) continue;
       if (!detail.viewPassword) {
         secondaryParts.push(
-          `<div class="f"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="detail-totp-err">The owner of this shared item doesn’t let you see this value.</div></div></div>`,
+          `<div class="f"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="detail-totp-err">${esc(noSeeFieldText(detail.organisation ?? ''))}</div></div></div>`,
         );
         continue;
       }
@@ -1761,16 +1806,26 @@ function renderItemPage(): string {
   const detail = detailState.itemId === item.id ? detailState.detail : null;
   const displayName = detail ? detail.name : item.name;
   const displayHost = detail ? detail.host : item.host;
-  const hueKey = item.error || item.shared ? '' : displayHost || displayName;
-  const plateClass = item.error || item.shared ? 'plate hue blank' : 'plate hue';
-  const styleAttr = item.error || item.shared ? '' : `style="${hueStyle(hueKey)}"`;
+  const displayOrg = detail?.organisation ?? item.organisation ?? '';
+  const isClosed = isClosedSharedItem(item);
+  const hueKey = item.error || isClosed ? '' : displayHost || displayName;
+  const plateClass = item.error || isClosed ? 'plate hue blank' : 'plate hue';
+  const styleAttr = item.error || isClosed ? '' : `style="${hueStyle(hueKey)}"`;
   const subHost = displayHost
     ? `<div class="subhost soft" title="${esc(displayHost)}">${hostEnd(displayHost)}</div>`
     : `<div class="subhost soft">${esc(itemTypeLabel(item.type))}</div>`;
+  const sharedFromHtml =
+    displayOrg && !isClosed
+      ? `<p class="shared-from">${icon('users', 16)}<span dir="auto">Shared from ${esc(displayOrg)}</span></p>`
+      : '';
 
   let bodyHtml = '';
-  if (item.shared) {
-    bodyHtml = `<div class="note tall" role="status" style="margin-top:8px">${icon('user')}<p><b>Can’t be opened here yet</b>Use your server’s web vault for shared items.</p></div>`;
+  if (isClosed) {
+    const notice = closedOrgNoticeParts(
+      displayOrg ? [displayOrg] : [],
+      ui.syncedAfterClosed,
+    );
+    bodyHtml = `<div class="note tall" role="status" style="margin-top:8px">${icon('alert-triangle')}<p>${notice.title ? `<b>${esc(notice.title)}</b>` : ''}${esc(notice.body)}</p>${notice.showSync && !st.needsSignIn ? '<button type="button" class="btn" data-act="sync">Sync</button>' : ''}</div>`;
   } else if (item.error) {
     bodyHtml = `<div class="note tall" role="alert" style="margin-top:8px">${icon('alert-triangle')}<p><b>It may be damaged</b>Nothing was changed. Try opening it in your server’s web vault.</p></div>`;
   } else if (item.type !== 1) {
@@ -1801,8 +1856,8 @@ function renderItemPage(): string {
 
   return `<section class="${plateClass}" ${styleAttr}>
     <div class="dh">${ib('back', 'arrow-left', 'Back (Esc)')}</div>
-    <div class="ttl"><div style="min-width:0"><h1 dir="auto">${esc(displayName)}</h1>${subHost}</div></div>
-    ${plateEdge(hueKey, 400, { blank: Boolean(item.error) })}
+    <div class="ttl"><div style="min-width:0"><h1 dir="auto">${esc(displayName)}</h1>${subHost}${sharedFromHtml}</div></div>
+    ${plateEdge(hueKey, 400, { blank: Boolean(item.error || isClosed) })}
   </section>
   <div class="scroll under" id="detail-scroll">${bodyHtml}</div>
   ${renderFooter(st)}`;
@@ -3215,7 +3270,7 @@ function refreshOpenItemAfterSync(): void {
     render('[data-act=back]');
     return;
   }
-  if (item.type === 1 && !item.error && !item.shared) {
+  if (item.type === 1 && !item.error && !isClosedSharedItem(item)) {
     void loadLoginDetail(item.id, { preserveScroll: true, focusSelector: null, silent: true });
   } else {
     clearDetailMemory({ notifyBackground: true });
@@ -3240,7 +3295,7 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   ui.selectedItemId = itemId;
   clearStatusBanner();
   ui.view = 'item';
-  if (item.type === 1 && !item.error && !item.shared) {
+  if (item.type === 1 && !item.error && !isClosedSharedItem(item)) {
     void loadLoginDetail(itemId, { focusSelector: '[data-act=back]' });
   } else {
     render('[data-act=back]');
@@ -3289,6 +3344,9 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
   ui.unlockStay = st.stayDuration;
   applyTheme(st.theme);
   indexItemsById(st.items);
+  if (getClosedOrganisations(st.organizations).length === 0) {
+    ui.syncedAfterClosed = false;
+  }
   if (st.screen !== 'unlocked') {
     clearHomeMemory();
   }
@@ -3866,6 +3924,7 @@ app.addEventListener('click', (e) => {
     void send({ type: 'sync', syncOriginId: POPUP_ORIGIN_ID }).then((res) => {
       if (started !== visit) return;
       if (res.ok) {
+        ui.syncedAfterClosed = getClosedOrganisations(res.state.organizations).length > 0;
         applyVaultUpdate(res.state);
         const inPlace =
           ui.view === 'item' || ui.view === 'generator' || (ui.view === 'unlocked' && ui.homeMounted);

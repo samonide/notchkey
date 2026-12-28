@@ -304,6 +304,40 @@ jobs:
           path: out/toolbar-popup/
           retention-days: 7
 
+  browser-2f:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Run ${{ matrix.browser }} Step 2f shared logins popup tests and screenshots
+        run: node scripts/test-popup-2f.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2f-${{ matrix.browser }}
+      - name: Upload Step 2f ${{ matrix.browser }} screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: popup-2f-screenshots-${{ matrix.browser }}
+          path: screenshots-2f-${{ matrix.browser }}/
+          retention-days: 7
+          if-no-files-found: warn
+
   vaultwarden-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

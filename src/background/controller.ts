@@ -1482,7 +1482,7 @@ export function createBackgroundController(
 
         const syncedAt = Date.now();
         const profile = sanitizeSyncProfile(syncData.profile);
-        const ciphersArr = Array.isArray(syncData.ciphers) ? syncData.ciphers : [];
+        const ciphersArr = syncData.ciphers;
         const cache: StoredSyncCache = {
           syncedAt,
           ciphers: ciphersArr,

@@ -83,7 +83,7 @@ export interface SyncResponse {
     privateKey?: unknown;
     organizations?: unknown[];
   };
-  ciphers?: unknown[];
+  ciphers: unknown[];
 }
 
 export async function parseJsonOrNetworkError(res: Response): Promise<Record<string, unknown>> {
@@ -440,5 +440,24 @@ export async function fetchSync(
     throw new ServerError(`Sync failed (${res.status}).`);
   }
 
-  return (await parseJsonOrNetworkError(res)) as unknown as SyncResponse;
+  const ct = res.headers.get('content-type') || '';
+  const text = await res.text();
+  if (ct && !/json/i.test(ct)) {
+    throw new NetworkError('Unexpected response from server. Check your network or VPN.');
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new NetworkError('Unexpected response from server. Check your network or VPN.');
+  }
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    Array.isArray(data) ||
+    !Array.isArray((data as { ciphers?: unknown }).ciphers)
+  ) {
+    throw new ServerError('The server sent an incomplete answer. Your saved logins were kept.');
+  }
+  return data as SyncResponse;
 }

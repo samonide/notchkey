@@ -1,3 +1,4 @@
+import * as esbuild from 'esbuild';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,7 +10,6 @@ import {
   DIST_FIREFOX,
   launchChrome,
   launchFirefox,
-  loadCryptoHelper,
   makeTestExtCopy,
   proveConsoleIsRead,
   shotBothThemes,
@@ -17,6 +17,31 @@ import {
   verifyManifestPermissions,
   waitFor,
 } from './test-popup-2d2.mjs';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+async function loadCryptoHelper() {
+  const helperOut = path.join(ROOT, 'out', 'test-popup-2f-crypto.mjs');
+  fs.mkdirSync(path.dirname(helperOut), { recursive: true });
+  await esbuild.build({
+    stdin: {
+      contents: `
+        export * from './src/crypto/bytes.ts';
+        export * from './src/crypto/kdf.ts';
+        export * from './src/crypto/enc-v1.ts';
+      `,
+      resolveDir: ROOT,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    packages: 'external',
+    outfile: helperOut,
+  });
+  return import(helperOut);
+}
 
 const EMAIL = 'shared2f@example.test';
 const PASSWORD = 'Shared2f-Master-Password!';

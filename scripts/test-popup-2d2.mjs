@@ -1382,21 +1382,16 @@ async function runBrowserSuite(bname, server) {
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from damaged item`);
 
-    // Scroll virtualized list to bottom so "Shared item" (alphabetically under S) is in the rendered slice.
+    // Closed/unreadable shared org items are omitted from the list (never shown as damaged).
     await popup.evalJs('(() => { const l = document.getElementById("list"); if (l) { l.scrollTop = l.scrollHeight; l.dispatchEvent(new Event("scroll")); } })()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Shared item")'), `${bname}: shared item in list`);
-    await popup.evalJs('document.querySelector(\'[data-x="org-unreadable"]\').click()');
-    await waitFor(
-      () => popup.evalJs('document.body.textContent.includes("Can’t be opened here yet") && document.body.textContent.includes("Use your server’s web vault for shared items.")'),
-      `${bname}: shared item page text`,
+    assert(
+      !(await popup.evalJs('Boolean(document.querySelector(\'[data-x="org-unreadable"]\'))')),
+      `${bname}: closed shared org item must stay hidden from the list`,
     );
     assert(
-      !(await popup.evalJs('document.body.textContent.includes("It may be damaged")')),
-      `${bname}: shared org item must not say damaged`,
+      !(await popup.evalJs('document.body.textContent.includes("Shared item")')),
+      `${bname}: closed shared placeholder must not appear in the list`,
     );
-    await shotBothThemes(popup, `${bname}-shared-item`);
-    await popup.realKey('Escape');
-    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from shared item`);
 
     // 6. Copy from a non-site login (extra-1) so Recent tab becomes non-empty & default on fresh popup!
     await popup.evalJs('(() => { const q = document.getElementById("q"); q.value = "Service 01"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');

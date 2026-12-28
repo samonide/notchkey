@@ -166,6 +166,22 @@ describe('Password generator screen', () => {
     assert.equal(session.value, 'still-here');
   });
 
+  it('two copies in a row: the second one refused, the result stays', async () => {
+    let writes = 0;
+    const { session, calls } = setup({
+      clipboard: async () => {
+        if (++writes > 1) throw new Error('refused');
+      },
+    });
+    void session.request();
+    calls[0]!.answer(good('same-one'));
+    await settle();
+    assert.equal(await session.copy(), 'copied');
+    assert.equal(await session.copy(), 'refused');
+    assert.equal(session.value, 'same-one');
+    assert.equal(session.status, 'ready');
+  });
+
   it('says nothing about a copy that ends after the result changed', async () => {
     let finish = () => {};
     const { session, calls } = setup({

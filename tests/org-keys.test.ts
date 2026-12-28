@@ -280,6 +280,37 @@ describe('shared logins: opening', () => {
   }
 });
 
+describe('shared logins: after leaving an organisation', () => {
+  for (const acct of official.leaving) {
+    for (const after of acct.after) {
+      it(`keeps nothing open for a ${after.state} member: ${acct.account}`, async () => {
+        const master = await deriveMasterKey(acct.masterPassword, acct.email, {
+          kdf: 0,
+          iterations: acct.iterations,
+        });
+        const stretched = await stretchMasterKey(master);
+        const oldItem = acct.before.ciphers[0] as RawCipher;
+        const before = await open(
+          acct.before.profile,
+          await unwrapUserKey(acct.before.profile.key, stretched),
+        );
+        assert.equal(before.organisations().length, 1);
+        assert.ok(await before.value(oldItem, { kind: 'password' }), 'it opened before');
+
+        const now = await open(
+          after.profile,
+          await unwrapUserKey(after.profile.key, stretched),
+        );
+        assert.deepEqual(now.organisations(), []);
+        assert.deepEqual(await now.listForCore(after.ciphers as RawCipher[]), []);
+        await refused(now.detail(oldItem), 'unknown-organisation');
+        await refused(now.value(oldItem, { kind: 'password' }), 'unknown-organisation');
+        await refused(now.totpKey(oldItem), 'unknown-organisation');
+      });
+    }
+  }
+});
+
 describe('shared logins: wrong keys stay closed', () => {
   it('never tries the personal key on a shared item', async () => {
     const t = await twoOrgs();

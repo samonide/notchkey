@@ -129,7 +129,23 @@ async function login(
       username: await enc('sam', itemKey),
       password: await enc(PASSWORD, itemKey),
       totp: await enc(TOTP, itemKey),
-      uris: [{ uri: await enc('https://login.example.test/', itemKey), match: null }],
+      uris: [
+        {
+          uri: await enc('https://login.example.test/', itemKey),
+          uriChecksum: await enc(
+            bytesToBase64(
+              new Uint8Array(
+                await crypto.subtle.digest(
+                  'SHA-256',
+                  toArrayBuffer(utf8ToBytes('https://login.example.test/')),
+                ),
+              ),
+            ),
+            itemKey,
+          ),
+          match: null,
+        },
+      ],
     },
     ...extra,
   } as RawCipher;
@@ -236,6 +252,47 @@ describe('shared logins: opening', () => {
     assert.equal((await shared.detail(item)).name, 'No item key');
   });
 
+  it('uses the account version, not the organisation key version, for missing uriChecksum', async () => {
+    const v2 = await twoOrgs(v2UserKey());
+    const v2Item = {
+      ...v2.a,
+      login: {
+        ...v2.a.login,
+        uris: [{ uri: v2.a.login!.uris![0]!.uri, match: null }],
+      },
+    } as RawCipher;
+    const v2Shared = await open(v2.profile, v2.userKey);
+    const [v2Row] = await v2Shared.listForCore([v2Item]);
+    assert.deepEqual(v2Row?.uris, []);
+    const v2Detail = await v2Shared.detail(v2Item);
+    assert.deepEqual(v2Detail.uris, []);
+    assert.equal(v2Detail.omittedUriCount, 1);
+    assert.equal(await v2Shared.value(v2Item, { kind: 'uri', index: 0 }), null);
+
+    const v1 = await twoOrgs();
+    const v1Item = {
+      ...v1.a,
+      key: null,
+      name: await enc('No item key', v1.keyA),
+      notes: null,
+      fields: null,
+      login: {
+        username: await enc('sam', v1.keyA),
+        uris: [{ uri: await enc('https://login.example.test/', v1.keyA), match: null }],
+      },
+    } as RawCipher;
+    const v1Shared = await open(v1.profile, v1.userKey);
+    const [v1Row] = await v1Shared.listForCore([v1Item]);
+    assert.equal(v1Row?.uris[0]?.uri, 'https://login.example.test/');
+    const v1Detail = await v1Shared.detail(v1Item);
+    assert.equal(v1Detail.uris[0]?.uri, 'https://login.example.test/');
+    assert.equal(v1Detail.omittedUriCount, 0);
+    assert.equal(
+      await v1Shared.value(v1Item, { kind: 'uri', index: 0 }),
+      'https://login.example.test/',
+    );
+  });
+
   for (const acct of official.accounts) {
     it(`opens what the official apps saved: ${acct.account}`, async () => {
       const master = await deriveMasterKey(acct.masterPassword, acct.email, {
@@ -272,7 +329,7 @@ describe('shared logins: opening', () => {
           await refused(shared.value(item, { kind: 'field', index: 0 }), 'not-allowed');
         }
         await assert.rejects(
-          decryptLoginDetailMeta(item, userKey, { reprompt: false, viewPassword: true }),
+          decryptLoginDetailMeta(item, userKey, { reprompt: false, viewPassword: true }, userKey.version),
           'the personal key does not open it',
         );
       }

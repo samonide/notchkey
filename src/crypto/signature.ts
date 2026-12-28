@@ -1,3 +1,7 @@
+import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
+import { base64ToBytes, bytesToBase64, constantTimeEqual } from './bytes.js';
+import { cborDecode, cborEncode, type CborValue } from './cose.js';
+
 export type AccountSignatureProblem =
   | 'mixed'
   | 'malformed'
@@ -35,6 +39,138 @@ export interface VerifiedV2Account {
   securityVersion: number;
 }
 
-export function verifyAccountKeys(_fields: AccountKeyFields): VerifiedV2Account | null {
-  throw new Error('Not built yet');
+type CborMap = Map<CborValue, CborValue>;
+
+const KTY_AKP = 7;
+const ALG_ML_DSA_44 = -48;
+const KEY_OP_VERIFY = 2;
+const CONTENT_CBOR = 60;
+const HDR_NAMESPACE = -80000;
+const NAMESPACE_PUBLIC_KEY = 1;
+const NAMESPACE_SECURITY_STATE = 2;
+// The largest real field, a signed post-quantum public key, is about 5,600 characters.
+const MAX_FIELD_CHARS = 16_384;
+
+function check(ok: boolean, problem: AccountSignatureProblem): asserts ok {
+  if (!ok) throw new AccountSignatureError(problem);
+}
+
+function decodeField(value: unknown): Uint8Array {
+  check(
+    typeof value === 'string' &&
+      value.length > 0 &&
+      value.length <= MAX_FIELD_CHARS &&
+      value.length % 4 === 0 &&
+      /^[A-Za-z0-9+/]+={0,2}$/.test(value),
+    'malformed',
+  );
+  return base64ToBytes(value);
+}
+
+function decodeCbor(bytes: Uint8Array): CborValue {
+  try {
+    return cborDecode(bytes);
+  } catch {
+    throw new AccountSignatureError('malformed');
+  }
+}
+
+function decodeMap(bytes: Uint8Array): CborMap {
+  const map = decodeCbor(bytes);
+  check(map instanceof Map, 'malformed');
+  return map;
+}
+
+function parseVerifyingKey(bytes: Uint8Array): { kid: Uint8Array; pub: Uint8Array } {
+  const key = decodeMap(bytes);
+  const kid = key.get(2);
+  const ops = key.get(4);
+  const pub = key.get(-1);
+  check(kid instanceof Uint8Array && kid.length === 16, 'malformed');
+  check(Array.isArray(ops) && ops.includes(KEY_OP_VERIFY), 'malformed');
+  check(pub instanceof Uint8Array && pub.length === ml_dsa44.lengths.publicKey, 'malformed');
+  check(key.get(1) === KTY_AKP && key.get(3) === ALG_ML_DSA_44, 'algorithm');
+  return { kid, pub };
+}
+
+/** Checks a COSE_Sign1 message (RFC 9052) and only then returns what it says. */
+function openSigned(
+  value: unknown,
+  key: { kid: Uint8Array; pub: Uint8Array },
+  namespace: number,
+): CborMap {
+  const parts = decodeCbor(decodeField(value));
+  check(Array.isArray(parts) && parts.length === 4, 'malformed');
+  const [rawHeader, unprotectedHeader, payload, signature] = parts;
+  check(
+    rawHeader instanceof Uint8Array &&
+      unprotectedHeader instanceof Map &&
+      payload instanceof Uint8Array &&
+      signature instanceof Uint8Array &&
+      signature.length === ml_dsa44.lengths.signature,
+    'malformed',
+  );
+
+  const header = decodeMap(rawHeader);
+  const kid = header.get(4);
+  check(header.get(1) === ALG_ML_DSA_44, 'algorithm');
+  check(kid instanceof Uint8Array && constantTimeEqual(kid, key.kid), 'key_id');
+  check(header.get(3) === CONTENT_CBOR, 'content_type');
+  check(header.get(HDR_NAMESPACE) === namespace, 'namespace');
+
+  // The bytes as they arrived, never encoded again: that is what was signed.
+  const message = cborEncode(['Signature1', rawHeader, new Uint8Array(), payload]);
+  check(ml_dsa44.verify(signature, message, key.pub), 'signature');
+  return decodeMap(payload);
+}
+
+/** The signed kind must be one we know, and the key must really be of that kind. */
+function isLabelledRight(signed: CborMap, publicKey: Uint8Array): boolean {
+  const algorithm = signed.get('algorithm');
+  if (signed.get('contentFormat') !== algorithm) return false;
+  if (algorithm === 0) return publicKey[0] === 0x30; // RSA, as a DER sequence
+  if (algorithm !== 1) return false;
+  try {
+    return cborDecode(publicKey) instanceof Map; // Post-quantum, as a COSE key
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks the two signatures of a V2 account: one over its security version, one over its public key.
+ * Returns null for a V1 account, which has none. Throws for anything in between or not valid.
+ */
+export function verifyAccountKeys(fields: AccountKeyFields): VerifiedV2Account | null {
+  const isV2Value = (v: unknown): boolean => typeof v === 'string' && v.startsWith('7.');
+  const v2Parts = [
+    fields.signedPublicKey,
+    fields.wrappedSigningKey,
+    fields.verifyingKey,
+    fields.securityState,
+    fields.securityVersion,
+  ];
+  if (!isV2Value(fields.wrappedPrivateKey)) {
+    check(v2Parts.every((part) => part == null), 'mixed');
+    return null;
+  }
+  check([fields.publicKey, ...v2Parts].every((part) => part != null), 'mixed');
+  check(isV2Value(fields.wrappedSigningKey), 'mixed');
+
+  const verifyingKey = decodeField(fields.verifyingKey);
+  const key = parseVerifyingKey(verifyingKey);
+
+  const version = openSigned(fields.securityState, key, NAMESPACE_SECURITY_STATE).get('version');
+  check(typeof version === 'number' && version > 0 && version === fields.securityVersion, 'version');
+
+  const signed = openSigned(fields.signedPublicKey, key, NAMESPACE_PUBLIC_KEY);
+  const signedKey = signed.get('publicKey');
+  check(
+    signedKey instanceof Uint8Array &&
+      constantTimeEqual(signedKey, decodeField(fields.publicKey)) &&
+      isLabelledRight(signed, signedKey),
+    'public_key',
+  );
+
+  return { verifyingKey: bytesToBase64(verifyingKey), securityVersion: version };
 }

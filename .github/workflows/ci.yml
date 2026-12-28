@@ -95,8 +95,6 @@ jobs:
         run: node scripts/test-popup-2c.mjs --browser chrome --screenshots screenshots-2c
       - name: Run Chrome Step 2d1 item detail, 2FA, and reprompt tests and screenshots
         run: node scripts/test-popup-2d1.mjs --browser chrome --screenshots screenshots-2d1-chrome
-      - name: Run Chrome Step 2d2 copy and Recent tab tests and screenshots
-        run: node scripts/test-popup-2d2.mjs --browser chrome --screenshots screenshots-2d2-chrome
       - name: Upload screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -114,12 +112,6 @@ jobs:
         with:
           name: popup-2d1-screenshots-chrome
           path: screenshots-2d1-chrome/
-          retention-days: 7
-      - name: Upload Step 2d2 Chrome screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: popup-2d2-screenshots-chrome
-          path: screenshots-2d2-chrome/
           retention-days: 7
 
   browser-firefox:
@@ -153,8 +145,6 @@ jobs:
         run: node scripts/test-popup-2c.mjs --browser firefox --screenshots screenshots-2c-firefox
       - name: Run Firefox Step 2d1 item detail, 2FA, and reprompt tests and screenshots
         run: node scripts/test-popup-2d1.mjs --browser firefox --screenshots screenshots-2d1-firefox
-      - name: Run Firefox Step 2d2 copy and Recent tab tests and screenshots
-        run: node scripts/test-popup-2d2.mjs --browser firefox --screenshots screenshots-2d2-firefox
       - name: Upload Firefox Step 2c screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -167,12 +157,40 @@ jobs:
           name: popup-2d1-screenshots-firefox
           path: screenshots-2d1-firefox/
           retention-days: 7
-      - name: Upload Step 2d2 Firefox screenshots
+
+  browser-2d2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Run ${{ matrix.browser }} Step 2d2 copy and Recent tab tests and screenshots
+        run: node scripts/test-popup-2d2.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2d2-${{ matrix.browser }}
+      - name: Upload Step 2d2 ${{ matrix.browser }} screenshots
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: popup-2d2-screenshots-firefox
-          path: screenshots-2d2-firefox/
+          name: popup-2d2-screenshots-${{ matrix.browser }}
+          path: screenshots-2d2-${{ matrix.browser }}/
           retention-days: 7
+          if-no-files-found: warn
 
   vaultwarden-e2e:
     runs-on: ubuntu-24.04

@@ -469,7 +469,7 @@ async function launchChrome(extDir, userDataDir) {
       await page.close();
       assert(!res.ok || res.r === undefined, `Another extension must be rejected, got: ${JSON.stringify(res)}`);
     } finally {
-      fs.rmSync(otherDir, { recursive: true, force: true });
+      try { fs.rmSync(otherDir, { recursive: true, force: true }); } catch {}
     }
   }
 
@@ -651,7 +651,7 @@ async function launchFirefox(extDir, profileDir) {
       await page.close();
       assert(!res.ok || res.r === undefined, `Firefox: another extension must be rejected, got: ${JSON.stringify(res)}`);
     } finally {
-      fs.rmSync(otherDir, { recursive: true, force: true });
+      try { fs.rmSync(otherDir, { recursive: true, force: true }); } catch {}
     }
   }
 
@@ -1285,8 +1285,8 @@ try {
       await runSuite(chrome, mock);
     } finally {
       await chrome.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
-      fs.rmSync(extCopy, { recursive: true, force: true });
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(extCopy, { recursive: true, force: true }); } catch {}
     }
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
@@ -1297,8 +1297,8 @@ try {
       await runSuite(ff, mock);
     } finally {
       await ff.stop();
-      fs.rmSync(dir, { recursive: true, force: true });
-      fs.rmSync(extCopy, { recursive: true, force: true });
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(extCopy, { recursive: true, force: true }); } catch {}
     }
   }
 } finally {

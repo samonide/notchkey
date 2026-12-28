@@ -4,6 +4,7 @@ import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
   KdfParams,
   LockReason,
+  SharedOrganisationSummary,
   StayDuration,
   ThemeMode,
   VaultItemSummary,
@@ -37,6 +38,8 @@ export interface PopupStateSnapshot {
   items: VaultItemSummary[];
   /** Newest-first IDs of recently used logins on this device (max 20); empty when locked. */
   recentIds?: string[];
+  /** Organisation names and open/closed states (never keys). */
+  organizations?: SharedOrganisationSummary[];
 }
 
 export interface CoreMatchResultItem {

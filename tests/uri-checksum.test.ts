@@ -176,4 +176,11 @@ describe('Address checksum: missing counts as wrong for item keys and V2 account
     };
     await assertAddresses(cipher, key, 2, [ADDRESS], 0);
   });
+
+  it('checks V1 uriChecksum on the untrimmed address in both site matching and item detail, trimming only for display', async () => {
+    const key = accountKey(2);
+    const padded = `  ${ADDRESS}  `;
+    const cipher = await login(key, false, [[padded, 'right']]);
+    await assertAddresses(cipher, key, 2, [ADDRESS], 0);
+  });
 });

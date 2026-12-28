@@ -518,7 +518,51 @@ describe('Shared logins background sync races and strict protection checks', () 
     }
   });
 
-  it('sync bumping stamp only after saveLocal: paused saveLocal cannot let cold query tag old cache as new, and failed save keeps open keys', async () => {
+  it('a failed save keeps the open keys', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKeyA = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const cipherA = await makeSharedLoginCipher({
+      id: 's-old-a',
+      orgId: 'org-a',
+      orgKey: orgKeyA,
+      name: 'Org A Old',
+      username: 'a',
+      password: 'pwA',
+      viewPassword: true,
+    });
+    let syncState = {
+      profile: {
+        privateKey: wrappedPrivateKey,
+        organizations: [{ id: 'org-a', name: 'Org A', status: 2, enabled: true, key: await wrapOrgKey(rsa.publicKey, orgKeyA) }],
+      },
+      ciphers: [cipherA],
+    };
+
+    const { ext } = makeMockExt();
+    const ctrl = createBackgroundController(ext, makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }));
+    await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
+    await ctrl.handleMessage({ type: 'sync' });
+
+    const origSet = ext.storage.local.set.bind(ext.storage.local);
+    ext.storage.local.set = async (items) => {
+      if (LOCAL_SYNC_CACHE in items) throw new Error('disk full');
+      return origSet(items);
+    };
+    syncState = {
+      profile: { privateKey: wrappedPrivateKey, organizations: [] },
+      ciphers: [],
+    };
+    const failedSync = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(failedSync.ok, true);
+    ext.storage.local.set = origSet;
+
+    const stillOpenA = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 's-old-a' });
+    assert.equal(stillOpenA.ok, true, 'failed save must leave Org A open and usable');
+  });
+
+  it('a cold search that read the old vault during a save never opens the old organisation', async () => {
     const acct = await makeV1AccountData();
     const rsa = await rsaPair();
     const orgKeyA = randomBytes(64);
@@ -556,34 +600,9 @@ describe('Shared logins background sync races and strict protection checks', () 
     await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
     await ctrl.handleMessage({ type: 'sync' });
 
-    // 1. Failed saveLocal leaves open Org A keys untouched
-    const origSet = ext.storage.local.set.bind(ext.storage.local);
-    ext.storage.local.set = async (items) => {
-      if (LOCAL_SYNC_CACHE in items) throw new Error('disk full');
-      return origSet(items);
-    };
-    syncState = {
-      profile: { privateKey: wrappedPrivateKey, organizations: [] },
-      ciphers: [],
-    };
-    const failedSync = await ctrl.handleMessage({ type: 'sync' });
-    assert.equal(failedSync.ok, true);
-    ext.storage.local.set = origSet;
-    const stillOpenA = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 's-old-a' });
-    assert.equal(stillOpenA.ok, true, 'failed save must leave Org A open and usable');
-
-    // 2. Paused saveLocal during sync B + cold queryCore that enters loadColdSyncDataOnce during the pause.
-    // On the buggy code, ++syncStampSeq ran before saveLocal, so loadColdSyncDataOnce tags old Org A cache
-    // with the new syncSeq and opens Org A even after sync B finishes!
-    const assetsEntered = deferred();
     const releaseAssets = deferred();
-    let armAssetPause = true;
     const fakeLoader = async () => {
-      if (armAssetPause) {
-        armAssetPause = false;
-        assetsEntered.resolve();
-        await releaseAssets.promise;
-      }
+      await releaseAssets.promise;
       return { wasmBytes: new Uint8Array(), pslBytes: new Uint8Array() };
     };
     const ctrl2 = createBackgroundController(
@@ -591,17 +610,23 @@ describe('Shared logins background sync races and strict protection checks', () 
       makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }),
       { coreAssetLoader: fakeLoader },
     );
+
+    const origSet = ext.storage.local.set.bind(ext.storage.local);
+    const origGet = ext.storage.local.get.bind(ext.storage.local);
+    const origOpen = SharedLogins.open.bind(SharedLogins);
     const saveEntered = deferred();
     const releaseSave = deferred();
+    const getEntered = deferred();
+    const releaseGet = deferred();
     let armSavePause = true;
+    let armGetPause = true;
     const openedOrgs: string[][] = [];
-    const origOpen = SharedLogins.open.bind(SharedLogins);
+
     SharedLogins.open = async (profile, userKey, signal) => {
       const p = profile as { organizations?: Array<{ id: string }> } | null;
       openedOrgs.push((p?.organizations ?? []).map((o) => o.id));
       return origOpen(profile, userKey, signal);
     };
-
     ext.storage.local.set = async (items) => {
       if (armSavePause && LOCAL_SYNC_CACHE in items) {
         armSavePause = false;
@@ -610,28 +635,19 @@ describe('Shared logins background sync races and strict protection checks', () 
       }
       return origSet(items);
     };
+    ext.storage.local.get = async (keys) => {
+      if (armGetPause && keys === LOCAL_SYNC_CACHE) {
+        armGetPause = false;
+        getEntered.resolve();
+        await releaseGet.promise;
+      }
+      return origGet(keys);
+    };
 
     try {
-      // First load Org A cleanly via sync on ctrl2? No, ctrl2 shares ext storage which already has Org A!
-      // Start a cold queryCore: it finishes enqueueWrite, pauses in loadAssets (so loadColdSyncDataOnce hasn't run yet?
-      // Wait: loadAssets and loadCiphers run in Promise.all! So pause BEFORE loadColdSyncDataOnce reads LOCAL_SYNC_CACHE).
-      const oldGet = ext.storage.local.get.bind(ext.storage.local);
-      let armGetPause = true;
-      const getEntered = deferred();
-      const releaseGet = deferred();
-      ext.storage.local.get = async (keys) => {
-        if (armGetPause && keys === LOCAL_SYNC_CACHE) {
-          armGetPause = false;
-          getEntered.resolve();
-          await releaseGet.promise;
-        }
-        return oldGet(keys);
-      };
-
       const queryP = ctrl2.handleCoreQuery({ type: 'queryCore', query: 'Org', pageUrl: null });
       await getEntered.promise;
 
-      // Now start sync B: on buggy code it bumps syncStampSeq BEFORE pausing inside saveLocal!
       syncState = {
         profile: {
           privateKey: wrappedPrivateKey,
@@ -642,9 +658,7 @@ describe('Shared logins background sync races and strict protection checks', () 
       const syncBP = ctrl2.handleMessage({ type: 'sync' });
       await saveEntered.promise;
 
-      // Release queryP's storage read WHILE syncB is paused in saveLocal (so it reads OLD Org A cache!)
       releaseGet.resolve();
-      // Finish sync B (writes Org B and closes old keys)
       releaseSave.resolve();
       await syncBP;
       releaseAssets.resolve();
@@ -653,13 +667,14 @@ describe('Shared logins background sync races and strict protection checks', () 
       assert.equal(
         openedOrgs.some((ids) => ids.includes('org-a')),
         false,
-        'cold query that read old Org A cache while saveLocal was paused must NEVER open Org A after sync B',
+        'cold search that read old Org A cache during save must not open Org A after sync B',
       );
       const bDetail = await ctrl2.handleItemMessage({ type: 'getItemDetail', itemId: 's-new-b' });
       assert.equal(bDetail.ok, true, 'Org B must stay open');
     } finally {
       SharedLogins.open = origOpen;
       ext.storage.local.set = origSet;
+      ext.storage.local.get = origGet;
     }
   });
 

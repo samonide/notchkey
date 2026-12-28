@@ -471,7 +471,7 @@ async function runBrowserSuite(bname, server, fixture) {
 
     server.setSync(fixture.syncOpen);
     await popup.realClick('.foot [data-act="sync"]');
-    await until('document.querySelector(".ttl h1") === null || document.body.textContent.includes("Item not available")', 'synced back to open fixture');
+    await until('document.querySelector(".ttl h1")?.textContent.includes("GitHub deploys")', 'synced back to open fixture');
 
     await popup.realClick('[data-act="back"]');
     await until('Boolean(document.getElementById("q"))', 'back to home after removal');

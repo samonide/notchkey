@@ -1122,11 +1122,12 @@ async function runBrowserSuite(bname, server) {
 
     // Case 4: Highlighted list row below while site count changes -> Enter still opens same list item
     await popup.evalJs('document.getElementById("tab-logins").click()');
+    const firstListRow = await popup.evalJs('document.querySelector("#list .row").dataset.itemId');
     await popup.realKey('ArrowDown', '#q');
     await popup.realKey('ArrowDown');
     await popup.realKey('ArrowDown');
     await popup.realKey('ArrowDown');
-    await waitFor(() => popup.evalJs('Boolean(document.querySelector("#list .row.cur"))'), `${bname}: list row highlighted`);
+    await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(firstListRow)}`), `${bname}: first list row highlighted`);
     const listRowBefore = await popup.evalJs(`(() => {
       const r = document.querySelector('#list .row.cur [data-act="open"]');
       const name = document.querySelector('#list .row.cur .n')?.textContent || '';
@@ -1149,9 +1150,9 @@ async function runBrowserSuite(bname, server) {
     // Case 5: Sync during search keeps highlight on the same search result
     await popup.evalJs('(() => { const q = document.getElementById("q"); q.value = "Service 0"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#list .row").length >= 3'), `${bname}: search results for Service 0`);
+    const searchCurBefore = await popup.evalJs('document.querySelectorAll("#list .row")[1].dataset.itemId');
     await popup.realKey('ArrowDown', '#q');
-    const searchCurBefore = await popup.evalJs('document.querySelector(\'#list .row.cur [data-act="open"]\')?.dataset.x || ""');
-    assert(Boolean(searchCurBefore), `${bname}: 2nd search result highlighted`);
+    await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(searchCurBefore)}`), `${bname}: 2nd search result highlighted`);
     await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync during search`);
     await sleep(150);

@@ -13,6 +13,9 @@ Third-party attributions:
    Copyright (c) 2022 Paul Miller (https://paulmillr.com)
    Licensed under the MIT License.
    Used for Argon2id key derivation.
+   @noble/post-quantum (https://github.com/paulmillr/noble-post-quantum) and the
+   @noble/curves package it needs, same author and licence.
+   Used to check ML-DSA-44 account signatures.
 
 3. Tabler Icons 3.2.0 (https://tabler.io/icons)
    Licensed under the MIT License. See design/LICENSE-tabler.txt.

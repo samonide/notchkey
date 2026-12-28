@@ -281,6 +281,7 @@ function makeExtCopy(srcDir) {
       window.__nkTestTabUrl = ${JSON.stringify(SITE_URL)};
       window.__nkBlockTabActivated = true;
       window.__nkTabActivatedCount = 0;
+      window.__nkBlockStateChanged = false;
       const orig = api.tabs.query.bind(api.tabs);
       api.tabs.query = async (q) => {
         if (window.__nkTestTabUrl) return [{ id: 101, windowId: 1, url: window.__nkTestTabUrl, active: true }];
@@ -293,6 +294,15 @@ function makeExtCopy(srcDir) {
             if (window.__nkBlockTabActivated) return;
             window.__nkTabActivatedCount++;
             fn(info);
+          });
+        };
+      }
+      if (api.runtime?.onMessage && typeof api.runtime.onMessage.addListener === 'function') {
+        const origMsgAdd = api.runtime.onMessage.addListener.bind(api.runtime.onMessage);
+        api.runtime.onMessage.addListener = (fn) => {
+          return origMsgAdd((msg, sender, sendResponse) => {
+            if (window.__nkBlockStateChanged && msg && msg.type === 'stateChanged') return;
+            return fn(msg, sender, sendResponse);
           });
         };
       }
@@ -623,7 +633,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
   };
 }
 
-async function waitFor(fn, desc, timeoutMs = 15000) {
+async function waitFor(fn, desc, timeoutMs = 15000, popup = null) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     try {
@@ -631,7 +641,10 @@ async function waitFor(fn, desc, timeoutMs = 15000) {
     } catch {}
     await sleep(60);
   }
-  throw new Error(`Timed out waiting for: ${desc}`);
+  const snap = popup
+    ? await popup.evalJs(`(document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 260)`).catch(() => '<eval failed>')
+    : '';
+  throw new Error(`Timed out waiting for: ${desc}${snap ? `; page=${JSON.stringify(snap)}` : ''}`);
 }
 
 async function signIn(popup, url, email, password) {
@@ -917,42 +930,56 @@ async function runSuite(bname) {
     })()`);
     console.log(`  [ok] ${bname}: switching logins mid-copy dropped first login copy`);
 
-    // 7. Deleted login says "This login is no longer in your vault."
-    // Open siteB detail, remove siteB on server, then sync right as Copy Password is clicked so copyItemValue hits real not_found
+    // 7. Deleted login:
+    // 7a. Hold stateChanged so popup still shows old login when background answers not_found -> "This login is no longer in your vault."
     const siteBForDelete = mock.acct1.ciphers.find((c) => c.id === DATA.siteB.id);
     await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
-    await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="password"]'))`), 'siteB detail open');
+    await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="password"]'))`), 'siteB detail open', 15000, popup);
+    const clipBeforeDelete = await browser.readClipboard(popup);
+    await popup.evalJs(`window.__nkBlockStateChanged = true;`);
     mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);
-    await popup.evalJs(`(() => {
-      const api = globalThis.browser || globalThis.chrome;
-      window.__origSendDel = api.runtime.sendMessage.bind(api.runtime);
-      api.runtime.sendMessage = async (msg) => {
-        if (msg && msg.type === 'copyItemValue' && msg.itemId === ${JSON.stringify(DATA.siteB.id)}) {
-          await window.__origSendDel({ type: 'sync' });
-          return window.__origSendDel(msg);
-        }
-        return window.__origSendDel(msg);
-      };
-    })()`);
+    await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
     await popup.realClick('[data-act="copyDetail"][data-kind="password"]');
     await waitFor(
       () => popup.evalJs(`document.body.innerText.includes('This login is no longer in your vault.')`),
       'deleted login message shown',
+      15000,
+      popup,
     );
-    await popup.evalJs(`(() => {
-      const api = globalThis.browser || globalThis.chrome;
-      if (window.__origSendDel) api.runtime.sendMessage = window.__origSendDel;
-    })()`);
+    assert((await browser.readClipboard(popup)) === clipBeforeDelete, `${bname}: deleted login copy changed clipboard`);
+    await popup.evalJs(`window.__nkBlockStateChanged = false;`);
+
+    // 7b. Normal case (unblocked stateChanged): open siteB detail, delete on server, sync -> page redraws "Item not available", clipboard unchanged
+    mock.acct1.ciphers.push(siteBForDelete);
+    await sleep(100);
+    await popup.realClick('[data-act="back"]');
+    await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home before 7b', 15000, popup);
+    await popup.realClick('[data-act="sync"]');
+    await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'siteB restored for 7b', 15000, popup);
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+    await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`), 'siteB selected for 7b', 15000, popup);
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+    await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="password"]'))`), 'siteB detail open for 7b', 15000, popup);
+    mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);
+    await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
+    await waitFor(
+      () => popup.evalJs(`document.body.innerText.includes('Item not available')`),
+      'Item not available shown on unblocked sync',
+      15000,
+      popup,
+    );
+    assert((await browser.readClipboard(popup)) === clipBeforeDelete, `${bname}: unblocked deleted-item sync changed clipboard`);
+
     // Restore siteB and return to Home
     mock.acct1.ciphers.push(siteBForDelete);
     if (await popup.evalJs(`Boolean(document.querySelector('[data-act="back"]'))`)) {
       await sleep(100);
       await popup.realClick('[data-act="back"]');
-      await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home after deleted login');
+      await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home after deleted login', 15000, popup);
     }
     await popup.realClick('[data-act="sync"]');
-    await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'siteB restored after deleted check');
-    console.log(`  [ok] ${bname}: deleted login shows "This login is no longer in your vault."`);
+    await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'siteB restored after deleted check', 15000, popup);
+    console.log(`  [ok] ${bname}: deleted login shows "This login is no longer in your vault." and unblocked redraws "Item not available"`);
 
     // 8. Master password prompt: empty after wrong password + sync, but typing survives sync
     await popup.realClick(`#site-accts [data-item-id="${DATA.siteC.id}"]`);

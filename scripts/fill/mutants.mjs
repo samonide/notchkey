@@ -1,4 +1,5 @@
 // Takes one safety check out at a time. The named test has to notice, or it proves nothing.
+// `browser`: the check only matters there (Firefox shows extensions the real form.action).
 // `unit`: name pattern in tests/fill.test.ts. `page`: case id in cases.mjs. `popup` tests need no entry here.
 import * as esbuild from 'esbuild';
 import { spawn } from 'node:child_process';
@@ -32,12 +33,12 @@ export const MUTANTS = [
   { name: 'same fields not compared', file: PAGE, swap: [['now.form === form &&', ''], ['now.user === user &&', ''], ['now.pass === pass &&', '']], page: 'A form swapped for a copy, held at fill' },
   { name: 'destination not compared', file: PAGE, swap: [['destinationsOf(now.form).every((d) => args.destinations.includes(d))', 'true']], page: 'A action changed, held at fill' },
   { name: 'opacity not checked', file: PAGE, swap: [['return opacity >= 0.5;', 'return true;']], page: 'B opacity 0.01 on a parent' },
-  { name: 'size not checked', file: PAGE, swap: [['if (box.width < 20 || box.height < 10) return false;\n    const options', 'const options']], page: 'B 1x1 on the fields' },
+  { name: 'size not checked', file: PAGE, swap: [['if (box.width < 20 || box.height < 10) return false;\n    const options', 'const options']], page: 'B 16x8 on the fields' },
   { name: 'cover not checked', file: PAGE, swap: [['isShown(el) && isOnTop(el);', 'isShown(el);']], page: 'B covered by a box' },
   { name: 'sign-up not recognised', file: PAGE, swap: [["if (own.length > 1 || tokens(pass).includes('new-password')) signup = true;\n      else if", 'if']], page: 'E change password, three' },
   { name: 'first of several forms', file: PAGE, swap: [['if (found.length > 1) {', 'if (found.length > 9) {']], page: 'F header login and page login' },
   { name: 'formaction ignored', file: PAGE, swap: [["attr(b, 'formaction') ?? action", 'action']], page: 'D formaction on the button' },
-  { name: 'form.action used', file: PAGE, swap: [["const action = attr(form, 'action');", 'const action = String(form.action);']], page: 'D input named action' },
+  { name: 'form.action used', file: PAGE, swap: [["const action = attr(form, 'action');", 'const action = String(form.action);']], page: 'D input named action', browser: 'chrome' },
   { name: 'blocked pages not recognised', file: PAGE, swap: [["if (isBlocked()) return { stop: 'blocked' };", '']], page: 'O sandboxed page' },
 
   { name: 'tab not checked again', file: BG, swap: [["if (!tab?.active || cleanUrl(tab.url) !== cleanUrl(page.url)) return stop('changed');", '']], unit: 'tab switch at step "tab"' },

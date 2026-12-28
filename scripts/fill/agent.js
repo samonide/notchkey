@@ -68,6 +68,9 @@
         heard.push(m);
         waiting.get(m.id)?.(m.result);
       });
+      port.onDisconnect.addListener(() => {
+        for (const done of waiting.values()) done({ kind: 'dropped' });
+      });
     },
     disconnect: () => {
       port?.disconnect();

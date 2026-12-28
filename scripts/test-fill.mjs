@@ -117,6 +117,8 @@ async function startOrders() {
     if (url.pathname === '/next') {
       const who = url.searchParams.get('who');
       waiters[who] = res;
+      // Chrome stops a background part whose request stays open for 30 s
+      setTimeout(() => res.writableEnded || res.end('{}'), 20000).unref();
       res.on('close', () => {
         if (waiters[who] === res) delete waiters[who];
       });
@@ -263,7 +265,11 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
     ...orders, call, say, sock, ownTab: own.id,
     async goto(url) {
       const tab = await call('tabs.create', { url, active: true });
-      await until(async () => (await call('tabs.get', tab.id)).status === 'complete', `load ${url}`);
+      // Firefox calls a new tab complete while it is still blank
+      await until(async () => {
+        const now = await call('tabs.get', tab.id);
+        return now.status === 'complete' && (now.url !== 'about:blank' || url === 'about:blank');
+      }, `load ${url}`);
       return tab.id;
     },
     async stop() {
@@ -336,8 +342,11 @@ async function runCase(b, c, index) {
 
     if (c.hold?.loads || c.needsNavigation) await sleep(300);
     if (!c.noFields) {
-      const fields = await b.ask('tab', 'fields', { tabId, allFrames: true });
-      const wrote = fields.filter(([, v]) => isSecret(v));
+      const fields = await b.ask('tab', 'fields', { tabId, allFrames: true }).catch((e) => {
+        if (c.id === 'O sandboxed page') return []; // older Firefox keeps every extension out of it
+        throw e;
+      });
+      const wrote = fields.filter(([id, v]) => isSecret(v) && (!c.only || c.only.includes(id)));
       const final = c.again && !c.again.startsWith('done') ? {} : (c.filled ?? {});
       const want = [...(final.u ? [['u', USER]] : []), ...(final.p ? [['p', PASS]] : [])];
       same(wrote, want, 'fields with a value');
@@ -367,7 +376,7 @@ async function attempt(id, fn) {
   } catch (e) {
     failures.push(id);
     report.push({ id, ok: false, error: e.message });
-    console.log(`FAIL ${id}: ${e.message}`);
+    console.log(`FAIL ${id} (${Date.now() - t0} ms, at ${Math.round(performance.now() / 1000)} s): ${e.message}`);
   }
 }
 
@@ -406,7 +415,7 @@ const groups = {
   },
 
   async mutants() {
-    const list = MUTANTS.filter((m) => m.page && m.name.includes(ONLY));
+    const list = MUTANTS.filter((m) => m.page && m.name.includes(ONLY) && (!m.browser || m.browser === BROWSER));
     const worker = async () => {
       for (let m; (m = list.shift()); ) {
         const index = cases.findIndex((c) => c.id === m.page);

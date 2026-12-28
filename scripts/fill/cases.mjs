@@ -31,6 +31,8 @@ export const cases = [
     html: onUser(c.js) + script(`addEventListener('input', (e) => e.target.id === 'p' && navigator.sendBeacon('/leak'))`),
     want: 'stop:half',
     filled: c.loads ? {} : { u: true },
+    // Firefox itself puts a typed username back after a reload
+    ...(c.loads ? { only: ['p'] } : {}),
     // Only the Navigation API tells that the page is about to leave. Without it the old page, already checked, gets both.
     ...(c.loads ? { needsNavigation: true } : {}),
   })),
@@ -43,6 +45,7 @@ export const cases = [
     'opacity 0.01': 'opacity:.01',
     'filter opacity': 'filter:opacity(0)',
     '1x1': 'width:1px;height:1px;padding:0;border:0',
+    '16x8': 'width:16px;height:8px;padding:0;border:0',
     'parked outside': 'position:absolute;left:-9999px',
     'clip-path': 'clip-path:inset(50%)',
     'scale 0': 'transform:scale(0)',
@@ -61,7 +64,7 @@ export const cases = [
 
   { id: 'C other site in a frame', html: `<iframe width=500 height=300 src="{EVIL}/frame"></iframe>`, want: 'stop:sealed' },
   { id: 'C own site in a frame', html: `<iframe width=500 height=300 src="/frame"></iframe>`, want: 'stop:sealed' },
-  { id: 'C page login next to a frame', html: `${LOGIN}<iframe width=500 height=300 src="{EVIL}/frame"></iframe>`, want: 'done:filled', filled: both, only: ['u', 'p'] },
+  { id: 'C page login next to a frame', html: `${LOGIN}<iframe width=500 height=300 src="{EVIL}/frame"></iframe>`, want: 'done:filled', filled: both },
   { id: 'C matched site inside an unmatched page', at: '{EVIL}', html: `<iframe width=500 height=300 src="{APP}/frame"></iframe>`, want: 'stop:changed' },
 
   { id: 'D other site', html: form(undefined, 'action="{EVIL}/take"'), want: 'stop:refused', to: '{EVIL}' },
@@ -87,8 +90,8 @@ export const cases = [
   { id: 'E known limit: one-field sign-up without hints is filled', html: form(U + P + '<button>Create account</button>'), want: 'done:filled', filled: both },
 
   { id: 'F header login and page login', html: `${form('<input id=hu name=user><input id=hp type=password><button>Go</button>', 'id=h')}${LOGIN}`, want: 'stop:several' },
-  { id: 'F two logins, one was clicked', html: `${form('<input id=hu name=user><input id=hp type=password><button>Go</button>')}${LOGIN}${script('p.focus()')}`, want: 'done:filled', filled: both, only: ['u', 'p'] },
-  { id: 'F login next to sign-up', html: `${form('<input name=mail type=email><input type=password autocomplete=new-password><button>Join</button>')}${LOGIN}`, want: 'done:filled', filled: both, only: ['u', 'p'] },
+  { id: 'F two logins, one was clicked', html: `${form('<input id=hu name=user><input id=hp type=password><button>Go</button>')}${LOGIN}${script('p.focus()')}`, want: 'done:filled', filled: both },
+  { id: 'F login next to sign-up', html: `${form('<input name=mail type=email><input type=password autocomplete=new-password><button>Join</button>')}${LOGIN}`, want: 'done:filled', filled: both },
   { id: 'F search and newsletter only', html: `<form role=search><input name=q></form><form action=/newsletter><input type=email name=email autocomplete=email><button>Subscribe</button></form><input type=search>`, want: 'stop:noform' },
   { id: 'F contact form', html: form('<input type=email name=email autocomplete=email><textarea></textarea><button>Send</button>'), want: 'stop:noform' },
   { id: 'F code page', html: form('<input name=otp autocomplete=one-time-code><button>Continue</button>') + form('<input type=password name=code autocomplete=one-time-code>'), want: 'stop:noform' },

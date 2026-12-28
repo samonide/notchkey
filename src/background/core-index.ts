@@ -237,7 +237,17 @@ export class BackgroundCoreIndex {
           if (shared === 'stale') return 'stale';
           if (shared) {
             try {
-              sharedItems = await shared.listForCore(sharedCiphers);
+              const rawById = new Map<string, RawCipher>();
+              for (const c of sharedCiphers) {
+                if (c?.id) rawById.set(c.id, c);
+              }
+              const listed = await shared.listForCore(sharedCiphers);
+              sharedItems = listed.filter((row) => {
+                if (!row.failed) return true;
+                const raw = rawById.get(row.id);
+                const orgInfo = raw ? shared.organisationFor(raw) : null;
+                return orgInfo !== null && orgInfo.problem === null;
+              });
             } catch (err) {
               const v = checkValid();
               if (v !== 'ok') return v;
@@ -245,18 +255,7 @@ export class BackgroundCoreIndex {
               sharedItems = [];
             }
           } else {
-            sharedItems = sharedCiphers
-              .filter((c) => c.id && !c.deletedDate)
-              .map((c) => ({
-                id: c.id,
-                type: c.type ?? 1,
-                name: 'Shared item',
-                username: '',
-                uris: [],
-                favorite: Boolean(c.favorite),
-                shared: true,
-                failed: true,
-              }));
+            sharedItems = [];
           }
         }
         const coreItems = [...personalItems, ...sharedItems];

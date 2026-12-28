@@ -1370,12 +1370,7 @@ async function main() {
           const ext = createFaultableExt(distDir, sig.port);
           try {
             ext.configure({ bg: {} });
-            return await withSession(ext.extDir, async ({ session, popup, profileDir }) => {
-              const clearSwCache = () => {
-                try {
-                  fs.rmSync(path.join(profileDir, 'Default', 'Service Worker', 'ScriptCache'), { recursive: true, force: true });
-                } catch {}
-              };
+            return await withSession(ext.extDir, async ({ session, popup }) => {
               let p = popup;
               // 1. Sign in as Account A and seed backup + unfinished sign-out state + higher-epoch mark on disk
               await connectViaUi(p, proxy.url, a7);
@@ -1395,14 +1390,11 @@ async function main() {
 
               // 2. Cold start Chrome with first nk-signing-out read failing and nk-backup.json undeletable
               p = await restartBrowser(session, {
-                kill: false,
-                beforeLaunch: () => {
-                  clearSwCache();
-                  ext.configure({ bg: { blockBackupDel: true, failMarkReadCount: 1 } });
-                },
+                kill: true,
+                beforeLaunch: () => ext.configure({ bg: { blockBackupDel: true, failMarkReadCount: 1 } }),
               });
               const gotSt1 = await waitUntil(async () => Boolean((await getState(p))?.state), 15000, 100);
-              expect(gotSt1, 'getState never returned after cold start');
+              expect(gotSt1, `getState never returned after cold start: ${JSON.stringify(await getState(p))}`);
               const st1 = (await getState(p))?.state;
               const stats1 = await p.eval(`chrome.runtime.sendMessage({ type: '__qaGetBgStats' })`);
               const left1 = await getLocalRaw(p, ['account', 'syncCache', 'signingOut', 'stateEpoch']);
@@ -1431,11 +1423,8 @@ async function main() {
 
               // 3. Allow backup deletion (zero fault hooks) and cold start Chrome: sign-out must finish cleanly
               p = await restartBrowser(session, {
-                kill: false,
-                beforeLaunch: () => {
-                  clearSwCache();
-                  ext.configure({});
-                },
+                kill: true,
+                beforeLaunch: () => ext.configure({}),
               });
               await p.waitForSelector('#sf', 15000);
               const st2 = (await getState(p))?.state;

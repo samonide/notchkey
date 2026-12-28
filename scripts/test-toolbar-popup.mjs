@@ -398,7 +398,9 @@ async function sizeRun(server) {
 
 async function makeSharedToolbarServer(pageUrl) {
   const esbuild = await import('esbuild');
-  const helperOut = path.join(os.tmpdir(), `nk-toolbar-shared-crypto-${process.pid}.mjs`);
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const helperOut = path.join(rootDir, 'out', `nk-toolbar-shared-crypto-${process.pid}.mjs`);
+  fs.mkdirSync(path.dirname(helperOut), { recursive: true });
   await esbuild.build({
     stdin: {
       contents: `
@@ -406,7 +408,7 @@ async function makeSharedToolbarServer(pageUrl) {
         export * from './src/crypto/kdf.ts';
         export * from './src/crypto/enc-v1.ts';
       `,
-      resolveDir: path.resolve(import.meta.dirname, '..'),
+      resolveDir: rootDir,
       loader: 'ts',
     },
     bundle: true,

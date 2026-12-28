@@ -294,7 +294,8 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
     const sharedSummary = synced.state?.items.find((i) => i.id === 'login-real-shared-org');
     assert.equal(sharedSummary?.name, 'Shared item');
     assert.equal(sharedSummary?.shared, true);
-    assert.equal(sharedSummary?.error, undefined);
+    assert.equal(sharedSummary?.sharedState, 'closed');
+    assert.equal(sharedSummary?.error, "Can't open shared logins. Try syncing.");
 
     const damagedSummary = synced.state?.items.find((i) => i.id === 'login-real-damaged');
     assert.equal(damagedSummary?.error, 'Can’t read this item');
@@ -304,7 +305,7 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
     assert.equal(sharedDetail.ok, false);
     if (!sharedDetail.ok) {
       assert.equal(sharedDetail.reason, 'shared_unsupported');
-      assert.equal(sharedDetail.error, 'Shared items can’t be opened here yet. Use your server’s web vault.');
+      assert.equal(sharedDetail.error, "Can't open shared logins. Try syncing.");
     }
 
     // Opening item detail alone must NOT record Recent

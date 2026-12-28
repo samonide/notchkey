@@ -478,6 +478,25 @@ describe('shared logins: keys stay inside', () => {
     await refused(shared.detail(t.b), 'closed');
     await refused(shared.listForCore([]), 'closed');
   });
+
+  it('drops a value that was opened just before closing', async () => {
+    const t = await twoOrgs();
+    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const real = crypto.subtle.decrypt.bind(crypto.subtle);
+    let calls = 0;
+    const decrypt = mock.method(crypto.subtle, 'decrypt', async (...args: Parameters<typeof real>) => {
+      const plain = await real(...args);
+      // The item key comes first, the 2FA key second and last.
+      if (++calls === 2) shared.close();
+      return plain;
+    });
+    try {
+      await refused(shared.totpKey(t.a), 'closed');
+      assert.equal(calls, 2);
+    } finally {
+      decrypt.mock.restore();
+    }
+  });
 });
 
 describe('shared logins: speed', () => {

@@ -918,16 +918,31 @@ async function runSuite(bname) {
     console.log(`  [ok] ${bname}: switching logins mid-copy dropped first login copy`);
 
     // 7. Deleted login says "This login is no longer in your vault."
-    // Open siteB detail, then delete siteB on server and sync -> detail shows deleted message
+    // Open siteB detail, remove siteB on server, then sync right as Copy Password is clicked so copyItemValue hits real not_found
     const siteBForDelete = mock.acct1.ciphers.find((c) => c.id === DATA.siteB.id);
     await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
     await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="password"]'))`), 'siteB detail open');
     mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);
-    await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
+    await popup.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      window.__origSendDel = api.runtime.sendMessage.bind(api.runtime);
+      api.runtime.sendMessage = async (msg) => {
+        if (msg && msg.type === 'copyItemValue' && msg.itemId === ${JSON.stringify(DATA.siteB.id)}) {
+          await window.__origSendDel({ type: 'sync' });
+          return window.__origSendDel(msg);
+        }
+        return window.__origSendDel(msg);
+      };
+    })()`);
+    await popup.realClick('[data-act="copyDetail"][data-kind="password"]');
     await waitFor(
       () => popup.evalJs(`document.body.innerText.includes('This login is no longer in your vault.')`),
       'deleted login message shown',
     );
+    await popup.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      if (window.__origSendDel) api.runtime.sendMessage = window.__origSendDel;
+    })()`);
     // Restore siteB and return to Home
     mock.acct1.ciphers.push(siteBForDelete);
     if (await popup.evalJs(`Boolean(document.querySelector('[data-act="back"]'))`)) {

@@ -313,6 +313,11 @@ jobs:
             shared*) scripts/test-toolbar-popup.sh "$@" --type shared --case ${CHECK#shared } ;;
             cursor*) scripts/test-toolbar-popup.sh "$@" --screen "${CHECK#cursor }" --opens 20 ;;
           esac
+      - name: Escape key on every screen in the real toolbar popup
+        if: matrix.check == 'size normal'
+        env:
+          LABEL: ${{ matrix.browser }}
+        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-140}" --label "$LABEL" --type esc
       - name: Something else that takes the cursor first keeps it
         if: matrix.browser != 'chrome' && matrix.check == 'cursor locked' # home is often drawn too late to choose
         env:

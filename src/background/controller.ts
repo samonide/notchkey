@@ -1248,12 +1248,14 @@ export function createBackgroundController(
           for (const c of sharedCiphers) {
             if (c?.id) sharedById.set(c.id, c);
           }
+          let hasOrphanClosed = false;
           for (const row of sharedRows) {
             const rawCipher = sharedById.get(row.id);
             const orgInfo = rawCipher ? shared.organisationFor(rawCipher) : null;
             const orgName = orgInfo?.name ?? '';
             if (row.failed) {
               const closedProblem = orgInfo?.problem !== null && orgInfo !== null;
+              if (!orgInfo) hasOrphanClosed = true;
               items.push({
                 id: row.id,
                 type: row.type,
@@ -1289,12 +1291,52 @@ export function createBackgroundController(
                 ...(row.hasTotp ? { hasTotp: true } : {}),
                 shared: true,
                 ...(orgName ? { organisation: orgName } : {}),
+                ...(rawCipher?.viewPassword !== true ? { viewPassword: false } : {}),
               });
             }
           }
+          if (!hasOrphanClosed) {
+            for (const c of sharedCiphers) {
+              if (!c?.id || c.deletedDate) continue;
+              if (!shared.organisationFor(c)) {
+                hasOrphanClosed = true;
+                break;
+              }
+            }
+          }
+          if (hasOrphanClosed) {
+            organizations = [
+              ...(organizations ?? []),
+              {
+                id: '__shared_closed__',
+                name: '',
+                state: 'closed',
+                message: closedOrganisationMessage(''),
+              },
+            ];
+          }
         } else {
+          const closedOrgs: SharedOrganisationSummary[] = [];
+          const seenOrgIds = new Set<string>();
+          for (const org of syncCache.profile?.organizations ?? []) {
+            if (!org || typeof org !== 'object') continue;
+            const id = typeof org.id === 'string' && org.id.length > 0 ? org.id : '';
+            if (!id || seenOrgIds.has(id)) continue;
+            seenOrgIds.add(id);
+            const name = typeof org.name === 'string' ? org.name : '';
+            closedOrgs.push({
+              id,
+              name,
+              state: 'closed',
+              message: closedOrganisationMessage(name),
+            });
+          }
+          let hasOrphanClosed = false;
           for (const c of sharedCiphers) {
             if (!c?.id || c.deletedDate) continue;
+            if (!c.organizationId || !seenOrgIds.has(c.organizationId)) {
+              hasOrphanClosed = true;
+            }
             items.push({
               id: c.id,
               type: c.type ?? 1,
@@ -1306,6 +1348,17 @@ export function createBackgroundController(
               sharedState: 'closed',
               error: closedOrganisationMessage(''),
             });
+          }
+          if (hasOrphanClosed) {
+            closedOrgs.push({
+              id: '__shared_closed__',
+              name: '',
+              state: 'closed',
+              message: closedOrganisationMessage(''),
+            });
+          }
+          if (closedOrgs.length > 0) {
+            organizations = closedOrgs;
           }
         }
       }

@@ -5,7 +5,7 @@ import type {
   BgResponse,
   CoreMatchResultItem,
 } from '../types/messages.js';
-import type { VaultItemSummary } from '../types/vault.js';
+import type { SharedOrganisationSummary, VaultItemSummary } from '../types/vault.js';
 
 export type HomeTab = 'recent' | 'logins' | 'fav' | 'cards' | 'notes' | 'other';
 
@@ -240,6 +240,60 @@ export function resolveSearchListState(
   return visibleCount > 0 ? 'results' : 'empty';
 }
 
+export function isClosedSharedItem(item: VaultItemSummary): boolean {
+  return item.sharedState === 'closed';
+}
+
+export function getClosedOrganisations(
+  organizations: readonly SharedOrganisationSummary[] | undefined,
+): string[] {
+  if (!organizations || organizations.length === 0) return [];
+  const names: string[] = [];
+  for (const org of organizations) {
+    if (org.state === 'closed') {
+      names.push(org.name.trim() || 'your organisation');
+    }
+  }
+  return names;
+}
+
+export function formatOrgList(names: readonly string[]): string {
+  if (names.length === 0) return 'your organisation';
+  if (names.length === 1) return names[0]!;
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.length} organisations`;
+}
+
+export function closedOrgNoticeParts(
+  names: readonly string[],
+  synced: boolean,
+): { title: string; body: string; showSync: boolean } {
+  const label = formatOrgList(names);
+  const head = `Can’t open shared logins from ${label}.`;
+  if (!synced) {
+    return {
+      title: '',
+      body: `${head} Try\u00a0syncing.`,
+      showSync: true,
+    };
+  }
+  return {
+    title: head,
+    body: `Syncing didn’t help. Ask whoever runs ${names.length > 2 ? 'them' : label}.`,
+    showSync: false,
+  };
+}
+
+export function noSeeText(org: string): string {
+  const name = org.trim() || 'This organisation';
+  return `${name} doesn’t let you see or copy this password.`;
+}
+
+export function noSeeFieldText(org: string): string {
+  const name = org.trim() || 'This organisation';
+  return `${name} doesn’t let you see this.`;
+}
+
 /**
  * Keeps held search results visible while a newer search is loading so
  * returning from an item or settings never flashes a false "Nothing matches".
@@ -253,7 +307,7 @@ export function resolveSearchListItems(
   const out: VaultItemSummary[] = [];
   for (const m of matches) {
     const item = itemsById.get(m.id);
-    if (item) out.push(item);
+    if (item && !isClosedSharedItem(item)) out.push(item);
   }
   return out;
 }
@@ -436,6 +490,7 @@ export function groupItemsByTab(items: VaultItemSummary[]): TabGroups {
   const other: VaultItemSummary[] = [];
 
   for (const item of items) {
+    if (isClosedSharedItem(item)) continue;
     if (item.favorite) fav.push(item);
     if (item.type === 1) logins.push(item);
     else if (item.type === 2) notes.push(item);
@@ -612,7 +667,7 @@ export function buildRecentList(
   for (const id of recentIds) {
     if (seen.has(id) || currentSiteIds.has(id)) continue;
     const item = itemsById.get(id);
-    if (!item || item.type !== 1 || item.error || item.shared) continue;
+    if (!item || item.type !== 1 || item.error || isClosedSharedItem(item)) continue;
     seen.add(id);
     out.push(item);
     if (out.length >= 20) break;
@@ -621,7 +676,7 @@ export function buildRecentList(
 }
 
 export function formatItemSubtitle(item: VaultItemSummary, query: string): string {
-  if (item.shared) return '';
+  if (isClosedSharedItem(item)) return '';
   if (item.error) return `${itemTypeLabel(item.type)}, may be damaged`;
   const words = splitSearchWords(query);
   if (words.length > 0 && item.host) {

@@ -511,7 +511,7 @@ export function whereLogged(logs, value) {
   return ['page', 'outside'].filter((k) => forms.some((f) => logs[k].includes(f)));
 }
 
-/** Fails when either console log is not being read, so that a clean leak check means something. */
+/** Fails when either console log (or Chrome's background worker console) is not being read. */
 export async function proveConsoleIsRead(popup, bname) {
   const probe = `__nk-console-probe-${bname}__`;
   await popup.evalJs(`console.log(${JSON.stringify(probe)})`);
@@ -522,6 +522,9 @@ export async function proveConsoleIsRead(popup, bname) {
   }, `${bname}: console probe`).catch(() => {
     throw new Error(`${bname}: the console is not being read, probe seen in: ${seen.join(', ') || 'nothing'}`);
   });
+  if (popup.probeBackgroundConsole) {
+    await popup.probeBackgroundConsole(bname);
+  }
   return probe;
 }
 
@@ -557,9 +560,78 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
   const cdp = new CDP(wsUrl);
   await cdp.open();
   const { id: extId } = await cdp.send('Extensions.loadUnpacked', { path: extDir });
+  const bgOutside = [];
+  const bgSessions = new Set();
+  const bgSessionTargets = new Map();
+  const attachedTargets = new Set();
+  const attachErrors = [];
+
+  async function attachWorker(targetInfo) {
+    if (!targetInfo || targetInfo.type !== 'service_worker') return;
+    if (!targetInfo.url || !targetInfo.url.startsWith(`chrome-extension://${extId}/`)) return;
+    if (attachedTargets.has(targetInfo.targetId)) return;
+    attachedTargets.add(targetInfo.targetId);
+    try {
+      const { sessionId: swSid } = await cdp.send('Target.attachToTarget', {
+        targetId: targetInfo.targetId,
+        flatten: true,
+      });
+      bgSessions.add(swSid);
+      bgSessionTargets.set(swSid, targetInfo.targetId);
+      await cdp.send('Runtime.enable', {}, swSid);
+    } catch (err) {
+      attachedTargets.delete(targetInfo.targetId);
+      attachErrors.push(String(err?.message || err));
+    }
+  }
+
+  async function probeBackgroundConsole(bname = 'chrome') {
+    if (bgSessions.size === 0) {
+      const extra = attachErrors.length ? ` (attach errors: ${attachErrors.join('; ')})` : '';
+      throw new Error(`${bname}: no Chrome background service_worker attached${extra}`);
+    }
+    const bgProbe = `__nk-bg-console-probe-${bname}-${Date.now()}__`;
+    const swSid = [...bgSessions][0];
+    await cdp.send('Runtime.evaluate', { expression: `console.log(${JSON.stringify(bgProbe)})` }, swSid);
+    await waitFor(
+      () => bgOutside.some((line) => line.includes(bgProbe)),
+      `${bname}: background console probe`,
+    ).catch(() => {
+      throw new Error(`${bname}: Chrome background console is not being read (probe ${bgProbe} missing)`);
+    });
+    return bgProbe;
+  }
+
+  cdp.ws.addEventListener('message', (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') {
+        void attachWorker(m.params?.targetInfo);
+      } else if (m.method === 'Target.detachedFromTarget' && m.params?.sessionId) {
+        const sid = m.params.sessionId;
+        bgSessions.delete(sid);
+        const tid = bgSessionTargets.get(sid);
+        if (tid) {
+          bgSessionTargets.delete(sid);
+          attachedTargets.delete(tid);
+        }
+      } else if (
+        bgSessions.has(m.sessionId) &&
+        (m.method === 'Runtime.consoleAPICalled' || m.method === 'Runtime.exceptionThrown')
+      ) {
+        bgOutside.push(JSON.stringify(m.params) + '\n');
+      }
+    } catch {}
+  });
+  await cdp.send('Target.setDiscoverTargets', { discover: true });
+
   for (let i = 0; i < 80; i++) {
     const { targetInfos } = await cdp.send('Target.getTargets');
-    if (targetInfos.some((t) => t.type === 'service_worker' && t.url.includes(extId))) break;
+    const sw = targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(extId));
+    if (sw) {
+      await attachWorker(sw);
+      break;
+    }
     await sleep(100);
   }
 
@@ -604,7 +676,8 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
       return r.result?.value;
     };
     return {
-      readConsole: () => readConsole(evalJs, outside),
+      readConsole: () => readConsole(evalJs, [...outside, ...bgOutside]),
+      probeBackgroundConsole,
       evalJs,
       async bringToFront() {
         await cdp.send('Page.bringToFront', {}, sessionId);
@@ -1055,27 +1128,28 @@ async function runBrowserSuite(bname, server) {
       inp.value = 'partial-secret';
       inp.setSelectionRange(7, 7);
     })()`);
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync redraw while home reprompt open`);
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Synced")'), `${bname}: sync redraw while home reprompt open`);
     const preserved = await popup.evalJs(`(() => {
       const inp = document.getElementById('hrmp');
       return { val: inp?.value, focused: document.activeElement === inp, pos: inp?.selectionStart };
     })()`);
     assert(preserved.val === 'partial-secret', `${bname}: home reprompt lost typed text on sync redraw (${preserved.val})`);
     assert(preserved.focused === true, `${bname}: home reprompt lost focus on sync redraw`);
+    assert(preserved.pos === 7, `${bname}: home reprompt lost cursor position on sync redraw (${preserved.pos})`);
 
     // Wrong password clears input and stays empty after a subsequent sync
     await popup.evalJs('document.getElementById("hrmp").value = "Wrong-Master-Password!"');
     await popup.realClick('#hrf button[type="submit"]');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmpe"))'), `${bname}: wrong password error shown`);
     assert((await popup.evalJs('document.getElementById("hrmp")?.value')) === '', `${bname}: wrong password must clear #hrmp`);
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync after wrong password`);
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Synced")'), `${bname}: sync after wrong password`);
     assert((await popup.evalJs('document.getElementById("hrmp")?.value')) === '', `${bname}: #hrmp must stay empty after wrong password + sync`);
 
     // Switching to a site with no logins clears open home reprompt
     await popup.evalJs('window.__nkSetTabUrl("https://empty.example/")');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("No login for this site yet.")'), `${bname}: switched to site with no logins`);
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("No login found for this site.")'), `${bname}: switched to site with no logins`);
     await popup.evalJs('window.__nkSetTabUrl("https://atlas.example/login")');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: switched back to atlas.example`);
     assert(!(await popup.evalJs('Boolean(document.getElementById("hrmp"))')), `${bname}: home reprompt must be cleared after leaving site`);
@@ -1129,7 +1203,7 @@ async function runBrowserSuite(bname, server) {
     await popup.realKey('ArrowDown');
     await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts .acct.on\')?.dataset.itemId === "sync-b"'), `${bname}: sync-b chosen`);
     v1SyncAcct.ciphers = v1SyncAcct.ciphers.filter((c) => c.id !== 'sync-b');
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: sync removed sync-b`);
     await assertOneSiteHighlight('sync-a', 'after removing chosen 2nd login');
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
@@ -1154,7 +1228,7 @@ async function runBrowserSuite(bname, server) {
         uris: [{ uri: await v1SyncAcct.enc('https://syncsite.example/0') }],
       },
     });
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 3'), `${bname}: sync added sync-0 above`);
     await assertOneSiteHighlight('sync-c', 'after adding login above chosen');
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
@@ -1171,7 +1245,7 @@ async function runBrowserSuite(bname, server) {
     const syncCCipher = v1SyncAcct.ciphers.find((c) => c.id === 'sync-c');
     syncCCipher.name = await v1SyncAcct.enc('Sync AAB');
     syncCCipher.login.username = await v1SyncAcct.enc('aab@syncsite.example');
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.getElementById("site-opt-2")?.dataset.itemId === "sync-a"'), `${bname}: sync reordered sync-a to slot 2`);
     await assertOneSiteHighlight('sync-a', 'after reorder');
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
@@ -1197,7 +1271,7 @@ async function runBrowserSuite(bname, server) {
     })()`);
     assert(Boolean(listRowBefore.id), `${bname}: captured highlighted list row id`);
     v1SyncAcct.ciphers = v1SyncAcct.ciphers.filter((c) => c.id !== 'sync-0');
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: site count dropped from 3 to 2`);
     const listRowAfterId = await popup.evalJs('document.querySelector(\'#list .row.cur [data-act="open"]\')?.dataset.x || ""');
     assert(listRowAfterId === listRowBefore.id, `${bname}: list row highlight shifted (before=${listRowBefore.id}, after=${listRowAfterId})`);
@@ -1215,8 +1289,8 @@ async function runBrowserSuite(bname, server) {
     const searchCurBefore = await popup.evalJs('document.querySelectorAll("#list .row")[1].dataset.itemId');
     await popup.realKey('ArrowDown', '#q');
     await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(searchCurBefore)}`), `${bname}: 2nd search result highlighted`);
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync during search`);
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Synced")'), `${bname}: sync during search`);
     await sleep(150);
     const searchCurAfter = await popup.evalJs('document.querySelector(\'#list .row.cur [data-act="open"]\')?.dataset.x || ""');
     assert(searchCurAfter === searchCurBefore, `${bname}: sync during search lost highlight (before=${searchCurBefore}, after=${searchCurAfter})`);
@@ -1340,21 +1414,16 @@ async function runBrowserSuite(bname, server) {
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from damaged item`);
 
-    // Scroll virtualized list to bottom so "Shared item" (alphabetically under S) is in the rendered slice.
+    // Closed/unreadable shared org items are omitted from the list (never shown as damaged).
     await popup.evalJs('(() => { const l = document.getElementById("list"); if (l) { l.scrollTop = l.scrollHeight; l.dispatchEvent(new Event("scroll")); } })()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Shared item")'), `${bname}: shared item in list`);
-    await popup.evalJs('document.querySelector(\'[data-x="org-unreadable"]\').click()');
-    await waitFor(
-      () => popup.evalJs('document.body.textContent.includes("Can’t be opened here yet") && document.body.textContent.includes("Use your server’s web vault for shared items.")'),
-      `${bname}: shared item page text`,
+    assert(
+      !(await popup.evalJs('Boolean(document.querySelector(\'[data-x="org-unreadable"]\'))')),
+      `${bname}: closed shared org item must stay hidden from the list`,
     );
     assert(
-      !(await popup.evalJs('document.body.textContent.includes("It may be damaged")')),
-      `${bname}: shared org item must not say damaged`,
+      !(await popup.evalJs('document.body.textContent.includes("Shared item")')),
+      `${bname}: closed shared placeholder must not appear in the list`,
     );
-    await shotBothThemes(popup, `${bname}-shared-item`);
-    await popup.realKey('Escape');
-    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from shared item`);
 
     // 6. Copy from a non-site login (extra-1) so Recent tab becomes non-empty & default on fresh popup!
     await popup.evalJs('(() => { const q = document.getElementById("q"); q.value = "Service 01"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
@@ -1397,9 +1466,9 @@ async function runBrowserSuite(bname, server) {
     extra1Cipher.name = await v1Acct.enc('Service 01 Updated');
     // Sync from popup1
     await popup.realKey('Escape');
-    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-act="sync"]\'))'), `${bname}: popup1 sync btn`);
-    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: popup1 sync finished`);
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'.foot [data-act="sync"]\'))'), `${bname}: popup1 sync btn`);
+    await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Synced")'), `${bname}: popup1 sync finished`);
     await waitFor(
       () => popup2.evalJs('document.body.textContent.includes("Service 01 Updated")'),
       `${bname}: popup2 must refresh open item from cross-popup sync broadcast`,
@@ -1430,8 +1499,8 @@ async function runBrowserSuite(bname, server) {
 
     // Delete extra-22 on server -> sync prunes it from Recent
     v1Acct.ciphers = v1Acct.ciphers.filter((c) => c.id !== 'extra-22');
-    await popupRec.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
-    await waitFor(() => popupRec.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync after delete`);
+    await popupRec.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
+    await waitFor(() => popupRec.evalJs('document.body.textContent.includes("Synced")'), `${bname}: sync after delete`);
     const recAfterDel = await popupRec.evalJs(`(async () => {
       const api = globalThis.browser || globalThis.chrome;
       const res = await api.runtime.sendMessage({ type: 'getState' });

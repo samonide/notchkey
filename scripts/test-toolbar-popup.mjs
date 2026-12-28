@@ -37,7 +37,7 @@ const WORD = 'atlas7';
 const EXT_ID = 'notchkey@notchkey.example';
 const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 fs.mkdirSync(OUT, { recursive: true });
-const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}${opt('zoom', '')}` : `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
+const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}${opt('zoom', '')}` : TYPE === 'shared' ? `${LABEL}-shared-${CASE}` : `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
 
 // ---------- notes from the popup and the page ----------
 const events = [], orders = []; // orders go to the popup in the answer to its notes
@@ -64,7 +64,11 @@ const OPS = String.raw`
   const name = (el) => (el.id && '#' + el.id) || (el.dataset?.act && '[' + el.dataset.act + ']') || el.tagName + ' ' + el.textContent.trim().slice(0, 30);
   const ops = {
     has: (sel) => Boolean(document.querySelector(sel)),
+    text: (sel) => document.querySelector(sel)?.textContent ?? '',
+    active: () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; },
+    activeInFootSync: () => Boolean(document.activeElement?.matches('.foot [data-act=sync]')),
     click: (sel) => { const el = document.querySelector(sel); el?.click(); return Boolean(el); },
+    focusClick: (sel) => { const el = document.querySelector(sel); if (!el) return false; el.focus(); el.click(); return true; },
     theme: async (theme) => { document.documentElement.dataset.theme = theme; await frame(); return true; },
     end: async (bottom) => { for (const el of document.querySelectorAll('#app, #app *')) if (/auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = bottom ? 1e6 : 0; await frame(); return true; },
     page: () => ({ height: innerHeight, width: innerWidth, dpr: devicePixelRatio, bars: innerWidth - document.documentElement.clientWidth + innerHeight - document.documentElement.clientHeight }),
@@ -109,13 +113,13 @@ const PROBE = `(() => { // Only watches
   const say = (type, x) => out.push({ from, type, at: Date.now(), ...x });
   const active = () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; };
   say('start');
-  ${TYPE === 'size' ? OPS : 'const ops = {};'}
+  ${TYPE === 'size' || TYPE === 'shared' ? OPS : 'const ops = {};'}
   const realFocus = HTMLElement.prototype.focus;
   if (${CHOSEN}) HTMLElement.prototype.focus = () => {};
   if (${CHOSEN}) addEventListener('focus', () => { HTMLElement.prototype.focus = realFocus; document.querySelector('#app button:not([hidden]):not(:disabled)')?.focus(); say('chose', { active: active() }); }, { once: true });
   (async function send() {
     const batch = out.splice(0);
-    if (batch.length || ${TYPE === 'size'}) await fetch(${JSON.stringify(NOTES)} + from, { method: 'POST', body: JSON.stringify(batch) })
+    if (batch.length || ${TYPE === 'size' || TYPE === 'shared'}) await fetch(${JSON.stringify(NOTES)} + from, { method: 'POST', body: JSON.stringify(batch) })
       .then(async (res) => { for (const o of await res.json()) say('done', { id: o.id, answer: await ops[o.op](o.arg) }); })
       .catch(() => out.unshift(...batch));
     setTimeout(send, 50);
@@ -392,12 +396,156 @@ async function sizeRun(server) {
   }
 }
 
+async function makeSharedToolbarServer(pageUrl) {
+  const esbuild = await import('esbuild');
+  const rootDir = path.resolve(import.meta.dirname, '..');
+  const helperOut = path.join(rootDir, 'out', `nk-toolbar-shared-crypto-${process.pid}.mjs`);
+  fs.mkdirSync(path.dirname(helperOut), { recursive: true });
+  await esbuild.build({
+    stdin: {
+      contents: `
+        export * from './src/crypto/bytes.ts';
+        export * from './src/crypto/kdf.ts';
+        export * from './src/crypto/enc-v1.ts';
+      `,
+      resolveDir: rootDir,
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    packages: 'external',
+    outfile: helperOut,
+  });
+  const c = await import(helperOut);
+  const enc = (text, key) => c.encryptV1(c.utf8ToBytes(text), key);
+  const email = 'v1@example.test';
+  const password = 'Copy2d2-V1-Password!';
+  const kdf = { kdf: 0, kdfIterations: 600000 };
+  const masterKey = await c.deriveMasterKey(password, email, { kdf: 0, iterations: kdf.kdfIterations });
+  const stretched = await c.stretchMasterKey(masterKey);
+  const rawUserKey = c.randomBytes(64);
+  const wrappedUserKey = await c.encryptV1(rawUserKey, stretched);
+  const pair = await crypto.subtle.generateKey(
+    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: Uint8Array.of(1, 0, 1), hash: 'SHA-1' },
+    true,
+    ['encrypt', 'decrypt'],
+  );
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
+  const wrappedPrivateKey = await c.encryptV1(pkcs8, rawUserKey);
+  const wrapOrg = async (k) => {
+    const ct = await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, pair.publicKey, c.toArrayBuffer(k));
+    return `4.${c.bytesToBase64(new Uint8Array(ct))}`;
+  };
+  const makeUri = async (uri, key) => {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', c.toArrayBuffer(c.utf8ToBytes(uri))));
+    return { uri: await enc(uri, key), uriChecksum: await enc(c.bytesToBase64(digest), key), match: 1 };
+  };
+  const orgLab = c.randomBytes(64);
+  const orgLong = c.randomBytes(64);
+  const longOrgName = 'Förderverein der Freunde & Ehemaligen <Musikschule> Langenhagen e. V.';
+  const makeShared = async (orgId, orgKey, id, name, username, pw, uri, extra = {}) => {
+    const itemKey = c.randomBytes(64);
+    return {
+      id,
+      type: 1,
+      organizationId: orgId,
+      reprompt: 0,
+      viewPassword: extra.viewPassword ?? true,
+      key: await c.encryptV1(itemKey, orgKey),
+      name: await enc(name, itemKey),
+      login: {
+        username: await enc(username, itemKey),
+        password: await enc(pw, itemKey),
+        uris: uri ? [await makeUri(uri, itemKey)] : [],
+        ...(extra.totp ? { totp: await enc(extra.totp, itemKey) } : {}),
+      },
+    };
+  };
+  const syncPayload = {
+    profile: {
+      privateKey: wrappedPrivateKey,
+      organizations: [
+        { id: 'org-lab', name: 'Holt Homelab', status: 2, enabled: true, key: await wrapOrg(orgLab) },
+        { id: 'org-long', name: longOrgName, status: 2, enabled: true, key: await wrapOrg(orgLong) },
+        { id: 'org-broken', name: 'Broken Lab', status: 2, enabled: true, key: '9.bad-key-type' },
+      ],
+    },
+    ciphers: [
+      {
+        id: 'p-1',
+        type: 1,
+        organizationId: null,
+        reprompt: 0,
+        viewPassword: true,
+        name: await enc('Personal Site', rawUserKey),
+        login: { username: await enc('mira@holt.example', rawUserKey), password: await enc('p-pass', rawUserKey), uris: [await makeUri(pageUrl, rawUserKey)] },
+      },
+      await makeShared('org-lab', orgLab, 's-site', 'Holt deploys', 'holt-deploy', 's-pass', pageUrl, { totp: 'JBSWY3DPEHPK3PXP' }),
+      await makeShared('org-long', orgLong, 's-long-site', 'Mitgliederverwaltung und Raumbuchung', 'vorstand-kassenfuehrung+raumbuchung@musikschule.example', 'l-pass', pageUrl, { viewPassword: false, totp: 'JBSWY3DPEHPK3PXP' }),
+      await makeShared('org-lab', orgLab, 's-grafana', 'Grafana', 'admin', 'g-pass', 'https://grafana.lab.holt.example'),
+      await makeShared('org-long', orgLong, 's-long', 'Instrumentenverleih und Notenarchiv', 'ausleihe@musikschule.example', 'i-pass', 'https://verleih.musikschule.example'),
+      { id: 's-broken', type: 1, organizationId: 'org-broken', reprompt: 0, viewPassword: true, name: '2.bad', login: {} },
+    ],
+  };
+  const srv = http.createServer((req, res) => {
+    const url = (req.url || '').split('?')[0];
+    if (url === '/identity/accounts/prelogin') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(kdf));
+    }
+    if (url === '/identity/connect/token') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ access_token: 'a', refresh_token: 'r', expires_in: 3600, token_type: 'Bearer', Key: wrappedUserKey, Kdf: kdf.kdf, KdfIterations: kdf.kdfIterations }));
+    }
+    if (url === '/api/sync') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(syncPayload));
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return {
+    url: `http://127.0.0.1:${srv.address().port}`,
+    close: () => new Promise((r) => srv.close(r)),
+  };
+}
+
+async function sharedRun(server) {
+  const stop = await start(server);
+  try {
+    await openReal();
+    await waitFor(() => ask('has', '#site-accts .acct'), 'matching site logins loaded');
+    await waitFor(() => ask('has', '#notes-slot [data-act="sync"]'), 'closed-org notice loaded');
+    await measure('shared-home', '#site-accts .acct');
+    await ask('click', '#tab-logins');
+    await waitFor(() => ask('has', '#list [data-item-id="s-long"]'), 's-long row in home list');
+    await measure('shared-long', '#site-accts [data-item-id="s-long-site"]');
+    // Sync from the closed-org notice: focus MUST move to the bottom Sync button.
+    await ask('focusClick', '#notes-slot [data-act="sync"]');
+    await waitFor(async () => (await ask('text', '#notes-slot')).includes('Syncing didn’t help'), 'closed-org notice switched after sync');
+    const focusedFootSync = await ask('activeInFootSync');
+    if (!focusedFootSync) throw new Error(`Expected focus on .foot [data-act=sync] after notice Sync, got: ${await ask('active')}`);
+    await measure('shared-closed-still', '#notes-slot .note');
+    // Shared item page
+    await ask('click', '#site-accts [data-item-id="s-site"]');
+    await ask('click', '#site-accts [data-item-id="s-site"]');
+    await waitFor(() => ask('has', '#detail-totp-code'), 'shared item page loaded');
+    await measure('shared-item', '#detail-scroll');
+  } finally {
+    await stop();
+  }
+}
+
 const dropped = [], opens = [];
 let failure = null, stop = null;
 await loadCryptoHelper();
-const server = await startMockServer();
+const server = TYPE === 'shared' ? await makeSharedToolbarServer(NOTES) : await startMockServer();
 try {
   if (TYPE === 'size') await sizeRun(server);
+  else if (TYPE === 'shared') await sharedRun(server);
   else for (let i = 1; i <= OPENS; i++) {
     if (START === 'fresh' || !stop) { await stop?.(); stop = null; stop = await start(server); }
     const r = await openAndType(TYPE);
@@ -415,7 +563,7 @@ try {
   await server.close();
   fs.rmSync(EXT, { recursive: true, force: true });
 }
-if (TYPE === 'size') {
+if (TYPE === 'size' || TYPE === 'shared') {
   fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, sizes }, null, 2));
   // 600 px, less the few that lie over the toolbar. At 200% Chrome stops at 570. A small window: down to its lower edge.
   // (On Linux, Chrome draws popups inside its window and cuts off the rest, also for a bare page. No CSS can see that.)

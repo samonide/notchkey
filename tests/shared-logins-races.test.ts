@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   bytesToBase64,
   randomBytes,
@@ -290,6 +292,101 @@ describe('Shared logins background sync races and strict protection checks', () 
     });
     assert.equal(out.coreAvailable, false);
     assert.equal(out.reason, 'stale', 'must return stale, not locked, when session is still valid');
+  });
+
+  it('core-index excludes closed-org items from search while keeping damaged items in open orgs', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const openOrgKey = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const wrappedOpenKey = await wrapOrgKey(rsa.publicKey, openOrgKey);
+    const openMatch = await makeSharedLoginCipher({
+      id: 's-open-match',
+      orgId: 'org-open',
+      orgKey: openOrgKey,
+      name: 'Shared Billing',
+      username: 'billing@team.test',
+      password: SHARED_PW,
+    });
+    const openDamaged: RawCipher = {
+      id: 's-open-damaged',
+      type: 1,
+      organizationId: 'org-open',
+      reprompt: 0,
+      viewPassword: true,
+      name: '2.bad',
+      login: {},
+    };
+    const closedA: RawCipher = {
+      id: 's-closed-a',
+      type: 1,
+      organizationId: 'org-closed',
+      reprompt: 0,
+      viewPassword: true,
+      name: '2.bad',
+      login: {},
+    };
+    const closedB: RawCipher = {
+      id: 's-closed-b',
+      type: 1,
+      organizationId: 'org-closed',
+      reprompt: 0,
+      viewPassword: true,
+      name: '2.bad',
+      login: {},
+    };
+    const profile = {
+      privateKey: wrappedPrivateKey,
+      organizations: [
+        { id: 'org-open', name: 'Open Org', status: 2, enabled: true, key: wrappedOpenKey },
+        { id: 'org-closed', name: 'Closed Org', status: 2, enabled: true, key: '9.bad' },
+      ],
+    };
+    const shared = await SharedLogins.open(profile, acct.userKey, new AbortController().signal);
+    const root = path.resolve(process.cwd());
+    const wasmBytes = new Uint8Array(fs.readFileSync(path.join(root, 'out', 'core', 'notchkey_core.wasm')));
+    const pslBytes = new Uint8Array(fs.readFileSync(path.join(root, 'out', 'core', 'psl.bin')));
+    const coreIndex = new BackgroundCoreIndex(async () => ({ wasmBytes, pslBytes }));
+    try {
+      const searchShared = await coreIndex.query({
+        sessionGen: 1,
+        expectedLockWipeGen: coreIndex.getLockWipeGen(),
+        syncKey: 'sync-closed-filter',
+        loadCiphers: async () => [openMatch, closedA, closedB],
+        getSharedLogins: async () => shared,
+        userKey: acct.userKey,
+        isSessionValid: () => true,
+        pageUrl: null,
+        searchQuery: 'shared',
+      });
+      assert.equal(searchShared.coreAvailable, true);
+      assert.equal(searchShared.totalMatched, 1, 'closed-org placeholders must not count in search total');
+      assert.deepEqual(
+        searchShared.matches.map((m) => m.id),
+        ['s-open-match'],
+      );
+
+      const searchDamaged = await coreIndex.query({
+        sessionGen: 1,
+        expectedLockWipeGen: coreIndex.getLockWipeGen(),
+        syncKey: 'sync-open-damaged',
+        loadCiphers: async () => [openDamaged, closedA, closedB],
+        getSharedLogins: async () => shared,
+        userKey: acct.userKey,
+        isSessionValid: () => true,
+        pageUrl: null,
+        searchQuery: 'damaged',
+      });
+      assert.equal(searchDamaged.coreAvailable, true);
+      assert.equal(searchDamaged.totalMatched, 1, 'damaged item in open org stays indexed while closed orgs are omitted');
+      assert.deepEqual(
+        searchDamaged.matches.map((m) => m.id),
+        ['s-open-damaged'],
+      );
+    } finally {
+      coreIndex.wipeAndInvalidate();
+      shared.close();
+    }
   });
 
   it('performSync prunes removed/revoked org item IDs from encrypted LOCAL_RECENT on disk', async () => {
@@ -820,5 +917,125 @@ describe('Shared logins background sync races and strict protection checks', () 
     if (!emptyRes.ok) return;
     assert.equal(emptyRes.state.items.length, 0);
     assert.equal(emptyRes.state.serverNote, null);
+  });
+
+  it('always emits a closed organisation entry when sharedState is closed (open failure or orphan organizationId)', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKey = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const wrappedOrgKey = await wrapOrgKey(rsa.publicKey, orgKey);
+
+    const openCipher = await makeSharedLoginCipher({
+      id: 's-open-p1',
+      orgId: 'org-open',
+      orgKey,
+      name: 'Open Shared',
+      username: 'open@team.test',
+      password: SHARED_PW,
+      viewPassword: true,
+    });
+    const orphanCipher = await makeSharedLoginCipher({
+      id: 's-orphan-p1',
+      orgId: 'org-missing',
+      orgKey,
+      name: 'Orphan Shared',
+      username: 'orphan@team.test',
+      password: SHARED_PW,
+      viewPassword: true,
+    });
+
+    let syncState: { profile: Record<string, unknown>; ciphers: unknown[] } = {
+      profile: {
+        privateKey: wrappedPrivateKey,
+        organizations: [
+          { id: 'org-open', name: 'Open Org', status: 2, enabled: true, key: wrappedOrgKey },
+        ],
+      },
+      ciphers: [openCipher, orphanCipher],
+    };
+
+    const { ext } = makeMockExt();
+    const ctrl = createBackgroundController(
+      ext,
+      makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }),
+    );
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: SERVER,
+      email: EMAIL,
+      masterPassword: PASSWORD,
+      stayDuration: '4h',
+    } as BgRequest);
+    const orphanRes: BgResponse = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(orphanRes.ok, true);
+    if (!orphanRes.ok) return;
+    assert.equal(
+      orphanRes.state.items.some((i) => i.id === 's-orphan-p1' && i.sharedState === 'closed'),
+      true,
+      'orphan shared cipher should be marked sharedState: closed',
+    );
+    assert.equal(
+      (orphanRes.state.organizations ?? []).some((o) => o.state === 'closed'),
+      true,
+      'orphan shared cipher must add a closed entry in state.organizations',
+    );
+
+    // Force getOrOpenShared to return null by making SharedLogins.open reject.
+    syncState = {
+      profile: {
+        privateKey: wrappedPrivateKey,
+        organizations: [
+          { id: 'org-open', name: 'Open Org', status: 2, enabled: true, key: wrappedOrgKey },
+        ],
+      },
+      ciphers: [openCipher],
+    };
+    const origOpen = SharedLogins.open;
+    (SharedLogins as unknown as { open: typeof SharedLogins.open }).open = async () => {
+      throw new Error('simulated open failure');
+    };
+    try {
+      const failRes: BgResponse = await ctrl.handleMessage({ type: 'sync' });
+      assert.equal(failRes.ok, true);
+      if (!failRes.ok) return;
+      assert.equal(
+        failRes.state.items.some((i) => i.id === 's-open-p1' && i.sharedState === 'closed'),
+        true,
+        'shared cipher should be marked sharedState: closed when SharedLogins.open fails',
+      );
+      assert.equal(
+        (failRes.state.organizations ?? []).some((o) => o.state === 'closed' && o.name === 'Open Org'),
+        true,
+        'profile org must be emitted as closed when SharedLogins.open fails',
+      );
+    } finally {
+      (SharedLogins as unknown as { open: typeof SharedLogins.open }).open = origOpen;
+    }
+
+    // Also prove fallback closed entry when no profile orgs exist and SharedLogins.open fails.
+    syncState = {
+      profile: { privateKey: wrappedPrivateKey, organizations: [] },
+      ciphers: [orphanCipher],
+    };
+    (SharedLogins as unknown as { open: typeof SharedLogins.open }).open = async () => {
+      throw new Error('simulated open failure 2');
+    };
+    try {
+      const fallbackRes: BgResponse = await ctrl.handleMessage({ type: 'sync' });
+      assert.equal(fallbackRes.ok, true);
+      if (!fallbackRes.ok) return;
+      assert.equal(
+        fallbackRes.state.items.some((i) => i.id === 's-orphan-p1' && i.sharedState === 'closed'),
+        true,
+      );
+      assert.equal(
+        (fallbackRes.state.organizations ?? []).some((o) => o.state === 'closed'),
+        true,
+        'fallback closed org entry must be emitted when profile.organizations is empty',
+      );
+    } finally {
+      (SharedLogins as unknown as { open: typeof SharedLogins.open }).open = origOpen;
+    }
   });
 });

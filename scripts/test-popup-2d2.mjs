@@ -557,6 +557,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
         await cdp.send('Page.bringToFront', {}, sessionId);
         if (focusSelector) {
           await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
+          await sleep(50);
         }
         const code = key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : key;
         const vkMap = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, Tab: 9 };
@@ -736,6 +737,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
         })()`);
         if (focusSelector) {
           await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
+          await sleep(50);
         }
         await chromeEval(`(() => {
           const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);

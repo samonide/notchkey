@@ -1488,8 +1488,10 @@ export function createBackgroundController(
           ciphers: ciphersArr,
           ...(profile ? { profile } : {}),
         };
-        const stamp = `${syncedAt}:${++syncStampSeq}`;
+        const nextSeq = syncStampSeq + 1;
+        const stamp = `${syncedAt}:${nextSeq}`;
         await saveLocal({ [LOCAL_SYNC_CACHE]: cache, [LOCAL_SYNC_STAMP]: stamp });
+        syncStampSeq = nextSeq;
         closeShared();
         coreIndex.invalidateIndex();
         // Best-effort prune of LOCAL_RECENT on disk so removed/revoked org item IDs don't linger.
@@ -2635,6 +2637,15 @@ export function createBackgroundController(
     return checkItemSnapshot(snap) !== 'locked';
   }
 
+  function staleOrLocked(
+    snap: UnlockedItemSnapshot,
+  ): 'stale' | { ok: false; reason: 'locked'; error: string } | null {
+    const snapState = checkItemSnapshot(snap);
+    if (snapState === 'stale') return 'stale';
+    if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+    return null;
+  }
+
   function itemLookupError(res: Exclude<ItemLookupResult, { status: 'ok' }>): {
     ok: false;
     reason: 'locked' | 'not_found' | 'not_login' | 'invalid_protection' | 'failed';
@@ -2759,11 +2770,7 @@ export function createBackgroundController(
             snap.sessionGen,
             snap.lockWipeGen,
           );
-          {
-            const snapState = checkItemSnapshot(snap);
-            if (snapState === 'stale') return 'stale';
-            if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
+          const bad = staleOrLocked(snap); if (bad) return bad;
           if (shared === 'stale') return 'stale';
           if (!shared) {
             return {
@@ -2776,11 +2783,7 @@ export function createBackgroundController(
           try {
             detail = await shared.detail(snap.cipher);
           } catch (err) {
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             return mapSharedLoginError(err, orgName);
           }
         } else {
@@ -2792,11 +2795,7 @@ export function createBackgroundController(
               snap.userKey.version,
             );
           } catch {
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             return {
               ok: false,
               reason: 'unreadable',
@@ -2804,11 +2803,7 @@ export function createBackgroundController(
             };
           }
         }
-        {
-          const snapState = checkItemSnapshot(snap);
-          if (snapState === 'stale') return 'stale';
-          if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-        }
+        const bad = staleOrLocked(snap); if (bad) return bad;
         const repromptGranted =
           !snap.protection.reprompt ||
           hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen);
@@ -2857,11 +2852,7 @@ export function createBackgroundController(
             snap.sessionGen,
             snap.lockWipeGen,
           );
-          {
-            const snapState = checkItemSnapshot(snap);
-            if (snapState === 'stale') return 'stale';
-            if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
+          const bad = staleOrLocked(snap); if (bad) return bad;
           if (shared === 'stale') return 'stale';
           if (!shared) {
             return {
@@ -2874,22 +2865,14 @@ export function createBackgroundController(
           try {
             value = await shared.value(snap.cipher, req.target);
           } catch (err) {
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             return mapSharedLoginError(err, orgName);
           }
         } else {
           try {
             value = await decryptLoginSecret(snap.cipher, snap.userKey, req.target);
           } catch {
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             return {
               ok: false,
               reason: 'unreadable',
@@ -2897,11 +2880,7 @@ export function createBackgroundController(
             };
           }
         }
-        {
-          const snapState = checkItemSnapshot(snap);
-          if (snapState === 'stale') return 'stale';
-          if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-        }
+        const bad = staleOrLocked(snap); if (bad) return bad;
         if (
           snap.protection.reprompt &&
           !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
@@ -2971,13 +2950,9 @@ export function createBackgroundController(
               snap.sessionGen,
               snap.lockWipeGen,
             );
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             if (shared === 'stale') return 'stale';
-          if (!shared) {
+            if (!shared) {
               return {
                 ok: false,
                 reason: 'shared_unsupported',
@@ -2988,18 +2963,14 @@ export function createBackgroundController(
             try {
               rawTotp = await shared.totpKey(snap.cipher);
             } catch (err) {
-              if (!isItemSnapshotValid(snap)) {
-                return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-              }
+              const bad = staleOrLocked(snap); if (bad) return bad;
               return mapSharedLoginError(err, orgName);
             }
           } else {
             try {
               rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
             } catch {
-              if (!isItemSnapshotValid(snap)) {
-                return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-              }
+              const bad = staleOrLocked(snap); if (bad) return bad;
               return {
                 ok: false,
                 reason: 'unreadable',
@@ -3007,20 +2978,12 @@ export function createBackgroundController(
               };
             }
           }
-          {
-            const snapState = checkItemSnapshot(snap);
-            if (snapState === 'stale') return 'stale';
-            if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
+          { const bad = staleOrLocked(snap); if (bad) return bad; }
           if (!rawTotp) {
             return { ok: false, reason: 'totp_missing', error: 'This login has no 2FA key.' };
           }
           const totpRes = await computeTotp(rawTotp, nowFn());
-          {
-            const snapState = checkItemSnapshot(snap);
-            if (snapState === 'stale') return 'stale';
-            if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
+          { const bad = staleOrLocked(snap); if (bad) return bad; }
           if (
             snap.protection.reprompt &&
             !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
@@ -3058,11 +3021,7 @@ export function createBackgroundController(
             snap.sessionGen,
             snap.lockWipeGen,
           );
-          {
-            const snapState = checkItemSnapshot(snap);
-            if (snapState === 'stale') return 'stale';
-            if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
+          const bad = staleOrLocked(snap); if (bad) return bad;
           if (shared === 'stale') return 'stale';
           if (!shared) {
             return {
@@ -3075,11 +3034,7 @@ export function createBackgroundController(
           try {
             value = await shared.value(snap.cipher, req.target);
           } catch (err) {
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             return mapSharedLoginError(err, orgName);
           }
         } else {
@@ -3091,11 +3046,7 @@ export function createBackgroundController(
               snap.userKey.version,
             );
           } catch {
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             return {
               ok: false,
               reason: 'unreadable',
@@ -3103,11 +3054,7 @@ export function createBackgroundController(
             };
           }
         }
-        {
-          const snapState = checkItemSnapshot(snap);
-          if (snapState === 'stale') return 'stale';
-          if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-        }
+        const bad = staleOrLocked(snap); if (bad) return bad;
         if (
           needsReprompt &&
           snap.protection.reprompt &&
@@ -3149,11 +3096,7 @@ export function createBackgroundController(
             snap.sessionGen,
             snap.lockWipeGen,
           );
-          {
-            const snapState = checkItemSnapshot(snap);
-            if (snapState === 'stale') return 'stale';
-            if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-          }
+          const bad = staleOrLocked(snap); if (bad) return bad;
           if (shared === 'stale') return 'stale';
           if (!shared) {
             return {
@@ -3166,22 +3109,14 @@ export function createBackgroundController(
           try {
             rawTotp = await shared.totpKey(snap.cipher);
           } catch (err) {
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             return mapSharedLoginError(err, orgName);
           }
         } else {
           try {
             rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
           } catch {
-            {
-              const snapState = checkItemSnapshot(snap);
-              if (snapState === 'stale') return 'stale';
-              if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-            }
+            const bad = staleOrLocked(snap); if (bad) return bad;
             return {
               ok: false,
               reason: 'unreadable',
@@ -3189,20 +3124,12 @@ export function createBackgroundController(
             };
           }
         }
-        {
-          const snapState = checkItemSnapshot(snap);
-          if (snapState === 'stale') return 'stale';
-          if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-        }
+        { const bad = staleOrLocked(snap); if (bad) return bad; }
         if (!rawTotp) {
           return { ok: false, reason: 'totp_missing', error: 'This login has no 2FA key.' };
         }
         const totpRes = await computeTotp(rawTotp, nowFn());
-        {
-          const snapState = checkItemSnapshot(snap);
-          if (snapState === 'stale') return 'stale';
-          if (snapState !== 'ok') return { ok: false, reason: 'locked', error: 'Vault is locked.' };
-        }
+        { const bad = staleOrLocked(snap); if (bad) return bad; }
         if (
           snap.protection.reprompt &&
           !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)

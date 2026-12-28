@@ -920,11 +920,17 @@ async function runSuite(bname) {
     `);
     assert(rTop && rTop.ok, `${bname}: recordRecent other-05 re-bump failed`);
 
-    // Check storage.local has nothing readable from Recent
-    const storageDump = await popup.evalJs(`(globalThis.browser || globalThis.chrome).storage.local.get(null).then((r) => JSON.stringify(r))`);
-    assert(storageDump.includes('recentUsed'), `${bname}: expected encrypted recentUsed key in storage.local`);
-    for (const needle of ['other-05', 'other-22', 'other-03', 'Service 22', 'Pass-Svc-22!', DATA.siteA.id, DATA.siteA.password]) {
-      assert(!storageDump.includes(needle), `${bname}: plaintext leak in storage.local: ${needle}`);
+    // Check storage.local: recentUsed must be encrypted v1.<iv>.<ct> with no readable IDs/timestamps,
+    // and full storage.local must have zero plaintext names/usernames/passwords.
+    const storageObj = await popup.evalJs(`(globalThis.browser || globalThis.chrome).storage.local.get(null)`);
+    const recentRaw = JSON.stringify(storageObj.recentUsed ?? null);
+    assert(typeof storageObj.recentUsed === 'string' && /^v1\.[A-Za-z0-9+/=]+\.[A-Za-z0-9+/=]+$/.test(storageObj.recentUsed), `${bname}: expected encrypted v1 recentUsed blob, got ${recentRaw.slice(0, 80)}`);
+    for (const needle of ['other-05', 'other-22', 'other-03', DATA.siteA.id, '2026']) {
+      assert(!recentRaw.includes(needle), `${bname}: readable Recent metadata in recentUsed: ${needle}`);
+    }
+    const storageDump = JSON.stringify(storageObj);
+    for (const needle of ['Service 22', 'Pass-Svc-22!', DATA.siteA.name, DATA.siteA.password, DATA.siteA.username]) {
+      assert(!storageDump.includes(needle), `${bname}: plaintext secret leak in storage.local: ${needle}`);
     }
 
     // Reopen popup -> Recent tab should be default, limit 20, newest-first: other-05, other-22 .. other-03

@@ -1113,7 +1113,7 @@ function updateHomePlate(): void {
   // The warning below already covers every login; the tag only helps to tell them apart.
   const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
   const selId = home.siteLogin();
-  const selItem = visibleMatches.find((x) => x.item.id === selId)!.item;
+  const selItem = (visibleMatches.find((x) => x.item.id === selId) ?? visibleMatches[0]!).item;
   if (ui.homeRepromptOpen && ui.homeRepromptItemId !== selItem.id) {
     clearHomeReprompt();
   }

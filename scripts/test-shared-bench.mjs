@@ -179,7 +179,7 @@ async function runBenchmarkInPage(evalJs, serverUrl, consoleLogs) {
     const searchMs = Math.round(performance.now() - tSearch);
 
     const tMatch = performance.now();
-    const matchRes = await send({ type: 'queryCore', query: '', pageUrl: 'https://shared-420.example.test/login' });
+    const matchRes = await send({ type: 'queryCore', query: '', pageUrl: 'https://shared-420.example.test/login', pageOnly: true });
     const siteMatchMs = Math.round(performance.now() - tMatch);
 
     const tDetail = performance.now();

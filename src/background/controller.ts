@@ -719,11 +719,16 @@ export function createBackgroundController(
       const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
       return Object.keys(left).length === 0;
     };
+    let effectiveEpoch = epoch;
     // Write a tiny signingOut marker before touching OPFS or clearing storage so a kill finishes sign-out.
-    await writeSigningOutMark(epoch);
+    await writeSigningOutMark(effectiveEpoch);
     const backupStatus = await healer.clearBackupsChecked();
     if (backupStatus !== 'ok' && healer.enabled) {
-      await healer.markSigningOut(epoch, storageAccount);
+      const mergedEpoch = await healer.markSigningOut(effectiveEpoch, storageAccount);
+      if (mergedEpoch > effectiveEpoch) {
+        effectiveEpoch = mergedEpoch;
+        highestEpoch = Math.max(highestEpoch, effectiveEpoch);
+      }
     }
     await ext.storage.local.clear().catch(async () => {
       if (healer.enabled) await healer.markDamaged();
@@ -740,14 +745,14 @@ export function createBackgroundController(
     try {
       await ext.storage.local.set({
         [LOCAL_PREFS]: prefs,
-        [LOCAL_EPOCH]: epoch,
+        [LOCAL_EPOCH]: effectiveEpoch,
         ...(healer.enabled && { [LOCAL_STORAGE_GEN]: nextGen }),
         ...(stillMarked && { [LOCAL_SIGNING_OUT]: true }),
       });
       if (stillMarked) {
-        unsaved = { epoch, signingOut: true, signOutReason };
+        unsaved = { epoch: effectiveEpoch, signingOut: true, signOutReason };
         await ext.storage.session
-          .set({ [SESSION_UNSAVED]: { epoch, signingOut: true, signOutReason } })
+          .set({ [SESSION_UNSAVED]: { epoch: effectiveEpoch, signingOut: true, signOutReason } })
           .catch(() => {});
         return signOutReason;
       }
@@ -760,8 +765,8 @@ export function createBackgroundController(
     } catch {
       if (healer.enabled) await healer.markDamaged();
       const rec: Unsaved = stillMarked
-        ? { epoch, signingOut: true, signOutReason }
-        : { epoch };
+        ? { epoch: effectiveEpoch, signingOut: true, signOutReason }
+        : { epoch: effectiveEpoch };
       unsaved = rec;
       await ext.storage.session.set({ [SESSION_UNSAVED]: rec }).catch(() => {});
       return stillMarked ? signOutReason : 'ok';
@@ -834,7 +839,7 @@ export function createBackgroundController(
     keyRotationWarning = false;
     const prevReloaded = await readReloadAttempted();
     const res = await eraseAccount(epoch, prefs, storageAccount);
-    if (res !== 'ok') await markUnfinishedSignOut(epoch, res);
+    if (res !== 'ok') await markUnfinishedSignOut(Math.max(epoch, highestEpoch), res);
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
     }
@@ -879,7 +884,7 @@ export function createBackgroundController(
       // Storage is unreadable; use a high epoch so no in-flight work can write back.
       prevEpoch = Math.max(prevEpoch, Date.now());
     }
-    const nextEpoch = prevEpoch + 1;
+    let nextEpoch = prevEpoch + 1;
     highestEpoch = nextEpoch;
     lastSyncOffline = false;
     keyRotationWarning = false;
@@ -902,7 +907,11 @@ export function createBackgroundController(
     await writeSigningOutMark(nextEpoch);
     const backupStatus = await healer.clearBackupsChecked();
     if (backupStatus !== 'ok' && healer.enabled) {
-      await healer.markSigningOut(nextEpoch, resetStorageAccount);
+      const mergedEpoch = await healer.markSigningOut(nextEpoch, resetStorageAccount);
+      if (mergedEpoch > nextEpoch) {
+        nextEpoch = mergedEpoch;
+        highestEpoch = Math.max(highestEpoch, nextEpoch);
+      }
     }
     let storageGone = false;
     try {

@@ -70,8 +70,8 @@ export interface StorageHealer {
   markDamaged(): Promise<void>;
   markClean(gen: number): Promise<void>;
   recordGen(gen: number): Promise<void>;
-  /** Writes the OPFS signing-out marker before clear() when backups could not be removed. */
-  markSigningOut(epoch: number, storageAccount: StorageAccountHint): Promise<void>;
+  /** Writes the OPFS signing-out marker before clear() when backups could not be removed. Returns the merged epoch. */
+  markSigningOut(epoch: number, storageAccount: StorageAccountHint): Promise<number>;
   /** Removes the OPFS signing-out marker once backups are confirmed gone and epoch is saved. */
   clearSigningOutMark(): Promise<void>;
   /** Highest epoch seen in or written to the OPFS signing-out marker. */
@@ -286,7 +286,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       markDamaged: async () => {},
       markClean: async () => {},
       recordGen: async () => {},
-      markSigningOut: async () => {},
+      markSigningOut: async (epoch: number) => epoch,
       clearSigningOutMark: async () => {},
       getSigningOutEpoch: () => 0,
       hasPendingSigningOut: () => false,
@@ -423,7 +423,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     return removed;
   }
 
-  async function markSigningOut(epoch: number, storageAccount: StorageAccountHint): Promise<void> {
+  async function markSigningOut(epoch: number, storageAccount: StorageAccountHint): Promise<number> {
     const merged = await mergeAndWriteSigningOutMark({
       epoch,
       inMemory: {
@@ -436,6 +436,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       onTimeout: tripTimeout,
     });
     recordInMemoryMark(merged.epoch, merged.deviceIds, merged.unknown);
+    return merged.epoch;
   }
 
   async function clearSigningOutMark(): Promise<void> {

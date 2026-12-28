@@ -5,7 +5,7 @@ import path from 'node:path';
 import { base64ToBytes } from '../../src/crypto/bytes.js';
 import { decryptV2LegacyKey, isV2Key, openV2Item, type CborValue } from '../../src/crypto/cose.js';
 import { decryptV1 } from '../../src/crypto/enc-v1.js';
-import { deriveMasterKey, hashMasterPassword, validateKdfParams } from '../../src/crypto/kdf.js';
+import { deriveMasterKey, hashMasterPassword, stretchMasterKey, validateKdfParams } from '../../src/crypto/kdf.js';
 import {
   decryptLoginDetailMeta,
   decryptLoginSecret,
@@ -103,7 +103,8 @@ async function main() {
   const wrappedUserKey =
     tok.UserDecryptionOptions?.masterPasswordUnlock?.masterKeyWrappedUserKey || tok.Key;
   if (!wrappedUserKey) throw new Error('Missing wrapped user key in token response');
-  const userKey = await unwrapUserKey(wrappedUserKey, masterKey);
+  const stretchedKey = await stretchMasterKey(masterKey);
+  const userKey = await unwrapUserKey(wrappedUserKey, stretchedKey);
 
   // 3. Sync and locate the target CLI-created personal login
   const syncRes = await fetch(`${VW_HTTPS}/api/sync`, {
@@ -154,9 +155,9 @@ async function main() {
     },
     notes: { got: meta.notes, expected: EXPECTED.notes, match: meta.notes === EXPECTED.notes },
     hiddenField: {
-      name: meta.customFields[0]?.name ?? null,
-      kind: meta.customFields[0]?.kind ?? null,
-      nameMatch: meta.customFields[0]?.name === EXPECTED.hiddenFieldName,
+      name: meta.fields[0]?.name ?? null,
+      kind: meta.fields[0]?.type ?? null,
+      nameMatch: meta.fields[0]?.name === EXPECTED.hiddenFieldName,
       valueMatch: revealedField === EXPECTED.hiddenFieldValue,
     },
   };
@@ -166,20 +167,10 @@ async function main() {
   const typeDataVal = rawContent.get('typeData');
   const typeDataKeys = typeDataVal instanceof Map ? Array.from(typeDataVal.keys()).map(String) : [];
 
-  const knownTop = new Set(['name', 'notes', 'typeData', 'fields', 'passwordHistory']);
-  const knownLogin = new Set([
-    'type',
-    'username',
-    'password',
-    'passwordRevisionDate',
-    'uris',
-    'totp',
-    'autofillOnPageLoad',
-    'httpAuthenticationEnabled',
-    'fido2Credentials',
-  ]);
-  const unknownTopKeys = topKeys.filter((k) => !knownTop.has(k));
-  const unknownLoginKeys = typeDataKeys.filter((k) => !knownLogin.has(k));
+  const handledTop = new Set(['name', 'notes', 'typeData', 'fields']);
+  const handledLogin = new Set(['type', 'username', 'password', 'uris', 'totp', 'fido2Credentials']);
+  const unknownTopKeys = topKeys.filter((k) => !handledTop.has(k));
+  const unknownLoginKeys = typeDataKeys.filter((k) => !handledLogin.has(k));
 
   // 6. Tamper test A: flip 1 byte in envelope ciphertext
   const tamperedEnv = envBytes.slice();

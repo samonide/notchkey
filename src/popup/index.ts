@@ -153,6 +153,8 @@ const ui = {
   searchMatches: [] as CoreMatchResultItem[],
   searchTotal: 0,
   activeSearchReqId: 0,
+  /** The login that was highlighted when a sync began to refresh this search; null for a new search. */
+  searchKeptId: null as string | null,
   itemsById: new Map<string, VaultItemSummary>(),
   virtualEntries: [] as VirtualEntry[],
   virtualTotalHeight: 0,
@@ -481,6 +483,7 @@ function clearHomeMemory(): void {
   searchTracker.invalidate();
   pendingSearchEnter.clear();
   ui.activeSearchReqId = 0;
+  ui.searchKeptId = null;
   ui.tab = 'logins';
   ui.tabUserChosen = false;
   ui.query = '';
@@ -1110,7 +1113,7 @@ function updateHomePlate(): void {
   // The warning below already covers every login; the tag only helps to tell them apart.
   const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
   const selId = home.siteLogin();
-  const selItem = visibleMatches.find((x) => x.item.id === selId)!.item;
+  const selItem = (visibleMatches.find((x) => x.item.id === selId) ?? visibleMatches[0]!).item;
   if (ui.homeRepromptOpen && ui.homeRepromptItemId !== selItem.id) {
     clearHomeReprompt();
   }
@@ -2155,10 +2158,10 @@ function syncHomeAfterSiteChange(): void {
 
 async function querySiteMatches(): Promise<void> {
   const st = ui.state;
-  if (!st || st.screen !== 'unlocked' || st.items.length === 0) return;
+  if (!st || st.screen !== 'unlocked') return;
 
   const reqId = siteTracker.next();
-  if (!ui.currentPageUrl) {
+  if (!ui.currentPageUrl || st.items.length === 0) {
     ui.siteMatches = [];
     ui.siteCoreStatus = 'ready';
     syncHomeAfterSiteChange();
@@ -2288,6 +2291,7 @@ async function runSearchQuery(
   const reqId = searchTracker.next();
   ui.activeSearchReqId = reqId;
   ui.searchCoreStatus = 'loading';
+  if (!opts?.preserveHighlight) ui.searchKeptId = null;
   if (transitionedToSearch) {
     updateHomePlate();
     updateHomeTabs();
@@ -2325,8 +2329,9 @@ async function runSearchQuery(
     const visible = getVisibleListItems();
     if (!opts?.preserveHighlight) home.choose(null);
     home.reconcile();
-    if (pendingSearchEnter.consumeIfMatches(reqId) && ui.view === 'unlocked' && visible[0]) {
-      openItem(visible[0].id, 'row');
+    const openId = pendingSearchEnter.consume(reqId, visible.map((x) => x.id));
+    if (openId !== null && ui.view === 'unlocked') {
+      openItem(openId, 'row');
       return;
     }
   }
@@ -3282,6 +3287,8 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
 
 /** Every new vault state that arrives while the vault is open, whichever screen is on top of home. */
 function applyVaultUpdate(st: PopupStateSnapshot): void {
+  // Before the new items move the highlight. A search still loading keeps what it had: a login, or null when new.
+  if (ui.searchCoreStatus !== 'loading') ui.searchKeptId = home.target?.itemId ?? null;
   applySnapshot(st, shouldKeepViewOnSync(ui.view, st.screen));
   if (st.screen !== 'unlocked') return;
   if (ui.view === 'unlocked' && ui.homeMounted) {
@@ -4185,6 +4192,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && onNavArea && !ui.isComposing) {
     pendingSearchEnter.clear();
     if (!home.move(e.key === 'ArrowDown' ? 1 : -1)) return;
+    if (ui.searchKeptId !== null) ui.searchKeptId = home.target?.itemId ?? null;
     e.preventDefault();
     refreshSelectionVisuals(true);
     document.getElementById('q')?.focus({ preventScroll: true });
@@ -4196,7 +4204,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     if (searching && (ui.searchCoreStatus === 'loading' || ui.searchCoreStatus === 'idle')) {
       // Never open an older search's result; wait for the newest search response.
       e.preventDefault();
-      if (ui.activeSearchReqId > 0) pendingSearchEnter.arm(ui.activeSearchReqId);
+      if (ui.activeSearchReqId > 0) pendingSearchEnter.arm(ui.activeSearchReqId, ui.searchKeptId);
       return;
     }
     const target = home.enterTarget();

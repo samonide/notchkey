@@ -98,8 +98,22 @@ export function makeTestExtCopy(srcDir, activeSiteUrl) {
   fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
   if (!activeSiteUrl) return copyDir; // Real tabs and real tab signals
 
-  // Inject a tiny tab URL override for testing current-site matching without touching real tabs.
+  // Runs before the popup: notes everything the page logs, and overrides the tab URL for current-site matching.
   const stubJs = `
+    (() => {
+      const said = (window.__nkConsole = []);
+      const asText = (x) => {
+        if (x instanceof Error) return x.message + ' ' + x.stack;
+        if (typeof x === 'string') return x;
+        try { return JSON.stringify(x) ?? String(x); } catch { return String(x); }
+      };
+      for (const k of ['log', 'info', 'warn', 'error', 'debug']) {
+        const orig = console[k].bind(console);
+        console[k] = (...a) => { said.push(a.map(asText).join(' ')); orig(...a); };
+      }
+      addEventListener('error', (e) => said.push(e.message + ' ' + asText(e.error)));
+      addEventListener('unhandledrejection', (e) => said.push(asText(e.reason)));
+    })();
     (() => {
       const api = globalThis.browser || globalThis.chrome;
       if (!api?.tabs) return;
@@ -484,6 +498,33 @@ export async function waitFor(fn, label, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for: ${label}`);
 }
 
+/** What the page logged, noted inside the page and read from outside the page. */
+async function readConsole(evalJs, outside) {
+  await sleep(300); // Console output reaches the outside log a moment later
+  const page = await evalJs('window.__nkConsole.join("\\n")');
+  return { page, outside: outside.join('') };
+}
+
+/** Where a value was logged, as it is or escaped inside a JSON string. */
+export function whereLogged(logs, value) {
+  const forms = [value, JSON.stringify(value).slice(1, -1)];
+  return ['page', 'outside'].filter((k) => forms.some((f) => logs[k].includes(f)));
+}
+
+/** Fails when either console log is not being read, so that a clean leak check means something. */
+export async function proveConsoleIsRead(popup, bname) {
+  const probe = `__nk-console-probe-${bname}__`;
+  await popup.evalJs(`console.log(${JSON.stringify(probe)})`);
+  let seen = [];
+  await waitFor(async () => {
+    seen = whereLogged(await popup.readConsole(), probe);
+    return seen.length === 2;
+  }, `${bname}: console probe`).catch(() => {
+    throw new Error(`${bname}: the console is not being read, probe seen in: ${seen.join(', ') || 'nothing'}`);
+  });
+  return probe;
+}
+
 export async function launchChrome(extDir, profileDir, pasteUrl) {
   const proc = spawn(
     CHROME_BIN,
@@ -532,14 +573,14 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
   async function openPopup() {
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    const consoleLogs = [];
+    const outside = [];
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
     cdp.ws.addEventListener('message', (ev) => {
       try {
         const m = JSON.parse(ev.data);
         if (m.sessionId === sessionId && m.method === 'Runtime.consoleAPICalled') {
-          consoleLogs.push((m.params?.args || []).map((a) => String(a.value ?? a.description ?? '')).join(' '));
+          outside.push(JSON.stringify(m.params) + '\n');
         }
       } catch {}
     });
@@ -563,7 +604,7 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
       return r.result?.value;
     };
     return {
-      consoleLogs,
+      readConsole: () => readConsole(evalJs, outside),
       evalJs,
       async bringToFront() {
         await cdp.send('Page.bringToFront', {}, sessionId);
@@ -660,6 +701,10 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
     [
       'user_pref("extensions.webextensions.uuids", ' + JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID })) + ');',
       'user_pref("xpinstall.signatures.required", false);',
+      // Firefox sends no log events for extension pages, so print their console to stdout
+      'user_pref("devtools.console.stdout.content", true);',
+      'user_pref("devtools.console.stdout.chrome", true);',
+      'user_pref("browser.dom.window.dump.enabled", true);',
     ].join('\n') + '\n',
   );
 
@@ -670,8 +715,11 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
   );
   let wsUrl = '';
   let stderr = '';
-  proc.stderr.on('data', (d) => {
-    stderr += d.toString();
+  const outside = [];
+  proc.stdout.setEncoding('utf8').on('data', (d) => outside.push(d));
+  proc.stderr.setEncoding('utf8').on('data', (d) => {
+    outside.push(d);
+    stderr += d;
     const m = stderr.match(/WebDriver BiDi listening on (ws:\/\/[^\s]+)/);
     if (m) wsUrl = m[1];
   });
@@ -682,6 +730,10 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
   const bidi = new BiDi(wsUrl + '/session');
   await bidi.open();
   await bidi.send('session.new', { capabilities: {} });
+  bidi.onEvent((m) => {
+    if (m.method === 'log.entryAdded') outside.push(JSON.stringify(m.params) + '\n');
+  });
+  await bidi.send('session.subscribe', { events: ['log.entryAdded'] });
   await bidi.send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
 
   async function chromeEval(expr) {
@@ -712,28 +764,6 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
     });
     await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
 
-    const consoleLogs = [];
-    const seenLogEvents = [];
-    await bidi.send('session.subscribe', { events: ['log.entryAdded'], contexts: [ctx] });
-    const offLog = bidi.onEvent((m) => {
-      if (m.method !== 'log.entryAdded') return;
-      const p = m.params;
-      if (seenLogEvents.length < 5) {
-        seenLogEvents.push({
-          ctx: p?.source?.context ?? null,
-          sameCtx: p?.source?.context === ctx,
-          type: p?.type ?? null,
-          level: p?.level ?? null,
-          hasText: typeof p?.text === 'string' && p.text.length > 0,
-          args: Array.isArray(p?.args) ? p.args.length : 0,
-        });
-      }
-      if (p?.source?.context && p.source.context !== ctx) return;
-      const text = typeof p?.text === 'string' ? p.text : '';
-      const argText = (p?.args || []).map((a) => String(a.value ?? '')).join(' ');
-      const line = [text, argText].filter(Boolean).join(' ');
-      if (line) consoleLogs.push(line);
-    });
     const evalJs = async (expr) => {
       const r = await bidi.send('script.evaluate', {
         expression: expr,
@@ -745,7 +775,7 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
       return unwrapBiDiValue(r.result);
     };
     return {
-      consoleLogs,
+      readConsole: () => readConsole(evalJs, outside),
       evalJs,
       async bringToFront() {
         await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
@@ -811,10 +841,8 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
         fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
       },
       async close() {
-        offLog();
         await bidi.send('browsingContext.close', { context: ctx }).catch(() => {});
       },
-      seenLogEvents,
     };
   }
 
@@ -889,7 +917,8 @@ async function assertNoSecretLeak(popup, secret, label) {
   assert(!dump.title.includes(secret), `${label}: secret leaked in document.title`);
   assert(!dump.loc.includes(secret), `${label}: secret leaked in storage.local`);
   assert(!dump.ses.includes(secret), `${label}: secret leaked in storage.session`);
-  assert(!popup.consoleLogs.join('\n').includes(secret), `${label}: secret leaked in console`);
+  const logged = whereLogged(await popup.readConsole(), secret);
+  assert(logged.length === 0, `${label}: secret leaked in console (${logged.join(', ')})`);
 }
 
 export async function connectInPopup(popup, serverUrl, email, password) {
@@ -919,24 +948,14 @@ async function runBrowserSuite(bname, server) {
   try {
     const popup = await browser.openPopup();
     // Prove console capture is wired for real and that assertNoSecretLeak rejects a logged value.
-    const logProbe = `__nk-console-probe-${bname}__`;
-    await popup.evalJs(`console.log(${JSON.stringify(logProbe)})`);
-    await waitFor(
-      () => popup.consoleLogs.some((l) => l.includes(logProbe)),
-      `${bname}: console capture must record page console.log`,
-    ).catch((err) => {
-      throw new Error(`${err.message} (seen=${JSON.stringify(popup.seenLogEvents ?? 'n/a')})`);
-    });
+    const logProbe = await proveConsoleIsRead(popup, bname);
     let probeCaught = false;
     try {
       await assertNoSecretLeak(popup, logProbe, `${bname} console probe`);
     } catch (err) {
-      probeCaught = String(err?.message || '').includes('console');
+      probeCaught = String(err?.message || '').includes('leaked in console');
     }
     assert(probeCaught, `${bname}: assertNoSecretLeak must fail when a value is logged`);
-    for (let i = popup.consoleLogs.length - 1; i >= 0; i--) {
-      if (popup.consoleLogs[i].includes(logProbe)) popup.consoleLogs.splice(i, 1);
-    }
 
     await connectInPopup(popup, server.url, 'v1@example.test', 'Copy2d2-V1-Password!');
 

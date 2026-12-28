@@ -1345,6 +1345,72 @@ function buildCases(b, server, extDir) {
     const n = await nameOf(p);
     assert(n === nameFor(a.row), `Enter opened "${n}" instead of highlighted "${nameFor(a.row)}"`);
   });
+  add('search open, sync deletes highlighted login, Enter while search answer is held back opens nothing', async (p) => {
+    await setups.search(p);
+    const a = await place(p);
+    assert(a.row && a.row !== 'other-01' && a.q === 'Service', `expected non-first search result highlighted: ${JSON.stringify(a)}`);
+    dropLogin(a.row);
+    const before = await p.evalJs('window.__qa.searchCalls');
+    await p.evalJs('window.__qa.searchDelay = 1200');
+    await syncNow(p);
+    await until(p, `window.__qa.searchCalls > ${before}`, 'the search refresh request to be sent');
+    await p.click('#q');
+    await p.key('Enter');
+    await sleep(2000);
+    const opened = await nameOf(p);
+    assert(!opened, `Enter opened "${opened}" after the highlighted login was deleted`);
+  });
+  add('new search typed and Enter before answer with a sync in between opens first result', async (p) => {
+    await addLogin(...added.search);
+    const before = await p.evalJs('window.__qa.searchCalls');
+    await p.evalJs('window.__qa.searchDelay = 1200');
+    await p.click('#q');
+    await p.evalJs(`(() => { const q = document.getElementById('q'); q.value = 'Service'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await until(p, `window.__qa.searchCalls > ${before}`, 'initial search request');
+    await syncNow(p);
+    await p.key('Enter');
+    await until(p, `Boolean(document.querySelector('.ttl h1'))`, 'Enter opens the first result after sync', 8000);
+    const n = await nameOf(p);
+    assert(n === 'Service 00', `Enter opened "${n}" instead of first result "Service 00"`);
+  });
+  add('search open, arrow key then Enter during sync refresh opens the newly highlighted login', async (p) => {
+    await setups.search(p);
+    const a = await place(p);
+    assert(a.row && a.q === 'Service', `expected search result highlighted: ${JSON.stringify(a)}`);
+    const nextRow = await p.evalJs(`(() => { const ids = [...document.querySelectorAll('#list .row')].map((r) => r.dataset.itemId); return ids[ids.indexOf(${JSON.stringify(a.row)}) + 1] ?? null; })()`);
+    assert(nextRow, 'a row below the highlighted one');
+    await addLogin(...added.search);
+    const before = await p.evalJs('window.__qa.searchCalls');
+    await p.evalJs('window.__qa.searchDelay = 1500');
+    await syncNow(p);
+    await until(p, `window.__qa.searchCalls > ${before}`, 'the search refresh request to be sent');
+    await p.click('#q');
+    await p.key('ArrowDown');
+    await p.key('Enter');
+    await until(p, `Boolean(document.querySelector('.ttl h1'))`, 'Enter opens the newly highlighted login', 8000);
+    const n = await nameOf(p);
+    assert(n === nameFor(nextRow), `Enter opened "${n}" instead of newly highlighted "${nameFor(nextRow)}"`);
+  });
+  add('sync removes the last login while site section is showing: nothing left to copy or open', async (p) => {
+    await until(p, `document.querySelectorAll('#site-accts .acct').length === 3`, 'three site logins');
+    server.dirty = true;
+    server.acct1.ciphers = [];
+    await syncNow(p);
+    await sleep(900);
+    const siteCount = await p.evalJs(`document.querySelectorAll('#site-accts .acct').length`);
+    const copyButtons = await p.evalJs(`document.querySelectorAll('[data-act="copyHome"]').length`);
+    const bodyText = await p.evalJs(`document.body.textContent`);
+    assert(siteCount === 0, `expected 0 site logins, found ${siteCount}`);
+    assert(copyButtons === 0, `expected 0 copy buttons, found ${copyButtons}`);
+    for (const oldName of [DATA.siteA.name, DATA.siteB.name, DATA.siteC.name]) {
+      assert(!bodyText.includes(oldName), `old site login "${oldName}" is still on screen`);
+    }
+    await p.click('#q');
+    await p.key('Enter');
+    await sleep(400);
+    const opened = await nameOf(p);
+    assert(!opened, `Enter opened "${opened}" on an empty vault`);
+  });
   add('open item renamed by a sync: Back shows the new name', async (p) => {
     await p.click(`#site-accts [data-item-id="${DATA.siteA.id}"]`);
     await until(p, `Boolean(document.querySelector('[data-act="copyDetail"]'))`, 'the item');

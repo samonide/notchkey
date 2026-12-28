@@ -419,14 +419,26 @@ describe('race guards, search loading, sync view, and retry helpers', () => {
 
   it('#5: PendingSearchEnter only fires for the newest matching request', () => {
     const pending = new PendingSearchEnter();
-    pending.arm(2);
-    assert.equal(pending.consumeIfMatches(1), false);
-    assert.equal(pending.consumeIfMatches(2), true);
-    assert.equal(pending.consumeIfMatches(2), false);
+    pending.arm(2, null);
+    assert.equal(pending.consume(1, ['a', 'b']), null);
+    assert.equal(pending.consume(2, ['a', 'b']), 'a');
+    assert.equal(pending.consume(2, ['a', 'b']), null);
 
-    pending.arm(3);
+    pending.arm(3, null);
     pending.clear();
-    assert.equal(pending.consumeIfMatches(3), false);
+    assert.equal(pending.consume(3, ['a', 'b']), null);
+  });
+
+  it('PendingSearchEnter opens the login that was highlighted when a sync refreshed the search', () => {
+    const pending = new PendingSearchEnter();
+    pending.arm(1, 'c');
+    assert.equal(pending.consume(1, ['b', 'c']), 'c', 'still there but moved');
+    pending.arm(2, 'c');
+    assert.equal(pending.consume(2, ['a', 'b']), null, 'deleted by the sync');
+    pending.arm(3, null);
+    assert.equal(pending.consume(3, ['a', 'c']), 'a', 'newly typed search');
+    pending.arm(4, null);
+    assert.equal(pending.consume(4, []), null);
   });
 
   it('#7: sync preserves unlocked, item, and settings views when still unlocked', () => {

@@ -277,7 +277,7 @@ export function closedOrgNoticeParts(
   if (!synced) {
     return {
       title: '',
-      body: `${head} Try syncing.`,
+      body: `${head} Try\u00a0syncing.`,
       showSync: true,
     };
   }

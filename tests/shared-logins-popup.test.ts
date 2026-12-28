@@ -158,7 +158,7 @@ describe('shared logins popup helpers', () => {
 
     const oneBefore = closedOrgNoticeParts(['Holt Homelab'], false);
     assert.equal(oneBefore.title, '');
-    assert.equal(oneBefore.body, 'Can’t open shared logins from Holt Homelab. Try syncing.');
+    assert.equal(oneBefore.body, 'Can’t open shared logins from Holt Homelab. Try\u00a0syncing.');
     assert.equal(oneBefore.showSync, true);
 
     const oneAfter = closedOrgNoticeParts(['Holt Homelab'], true);

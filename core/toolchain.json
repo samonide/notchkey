@@ -11,6 +11,13 @@
     "datSha256": "7ecd6f01abce58910eafb7c4c6995ef2110c2bb1c492e25744cc0c9f4546d041",
     "testSha256": "8f50ad958916d6a8f79fba2363501475571acce752757f9126fe9d2f17dd920d"
   },
+  "wordlist": {
+    "name": "EFF Large Wordlist",
+    "url": "https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt",
+    "license": "CC-BY-4.0",
+    "sha256": "addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e",
+    "wordCount": 7776
+  },
   "wasm": {
     "maxBytes": 65536,
     "maxMemoryPages": 512,
@@ -27,6 +34,9 @@
       "nk_index_build",
       "nk_query",
       "nk_wipe",
+      "nk_wordlist_validate",
+      "nk_gen_random",
+      "nk_gen_words",
       "nk_root"
     ]
   }

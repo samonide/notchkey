@@ -1,3 +1,4 @@
+import type { GeneratorErrorCode, GeneratorOptions } from '../core/generator.js';
 import type { MatchStrength } from '../core/url-parts.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
@@ -163,6 +164,15 @@ export type BgItemResponse =
   | BgVerifyRepromptResponse
   | BgClearRepromptResponse
   | BgRecordRecentResponse;
+
+export type BgGeneratorRequest = {
+  type: 'generatePassword';
+  options: GeneratorOptions;
+};
+
+export type BgGeneratorResponse =
+  | { ok: true; value: string }
+  | { ok: false; reason: GeneratorErrorCode; error: string };
 
 export type BgResponse =
   | { ok: true; state: PopupStateSnapshot }

@@ -1423,6 +1423,26 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     assert(coreCheck.search?.coreAvailable === true && coreCheck.search.matches?.[0]?.id === 'argon-item-1', `${browserName}: unexpected search match: ${JSON.stringify(coreCheck.search)}`);
     console.log(`  [ok] ${browserName}: Blood WebAssembly core loads and answers site match + search`);
 
+    // 10c. Blood WebAssembly generator core works in real packed extension (isolated from search)
+    const genCheck = await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? globalThis.chrome;
+      const [r1, r2, w1, bad] = await Promise.all([
+        api.runtime.sendMessage({ type: 'generatePassword', options: { kind: 'random' } }),
+        api.runtime.sendMessage({ type: 'generatePassword', options: { kind: 'random', length: 20 } }),
+        api.runtime.sendMessage({ type: 'generatePassword', options: { kind: 'words' } }),
+        api.runtime.sendMessage({ type: 'generatePassword', options: { kind: 'random', length: 7 } }),
+      ]);
+      const searchAfter = await api.runtime.sendMessage({ type: 'queryCore', query: 'argon' });
+      return { r1, r2, w1, bad, searchAfter };
+    })()`);
+    assert(genCheck?.r1?.ok === true && genCheck.r1.value.length === 20, `${browserName}: default random generation failed`);
+    assert(genCheck?.r2?.ok === true && genCheck.r2.value.length === 20 && genCheck.r2.value !== genCheck.r1.value, `${browserName}: concurrent random generation failed`);
+    assert(!/[0O1lI|]/.test(genCheck.r1.value), `${browserName}: look-alike character appeared in generated password`);
+    assert(genCheck?.w1?.ok === true && /-\d{2}$/.test(genCheck.w1.value), `${browserName}: default word phrase generation failed`);
+    assert(genCheck?.bad?.ok === false && genCheck.bad.reason === 'invalid_options', `${browserName}: invalid generator options were not refused`);
+    assert(genCheck?.searchAfter?.coreAvailable === true && genCheck.searchAfter.matches?.[0]?.id === 'argon-item-1', `${browserName}: search core affected by generator`);
+    console.log(`  [ok] ${browserName}: Blood WebAssembly generator core answers random + words + rejects bad options`);
+
     // 11. H3 race test: slow sync + signOut mid-sync + background stop/wake must not restore account/vault
     mock.state.syncDelayMs = 900;
     await popup.evalJs(`(async () => {

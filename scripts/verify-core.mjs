@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildCore, CORE_DIR, loadToolchain } from './build-core.mjs';
 import { buildPslBinary } from './build-psl.mjs';
+import { buildWordlistBinary } from './build-wordlist.mjs';
 
 function copyBloodSources(destDir) {
   fs.mkdirSync(destDir, { recursive: true });
@@ -45,11 +46,22 @@ try {
     console.error('PSL binary build is not reproducible!');
     process.exit(1);
   }
+  const wlOutA = path.join(tmpBase, 'out-a', 'wordlist.bin');
+  const wlOutB = path.join(tmpBase, 'out-b', 'wordlist.bin');
+  const wlA = buildWordlistBinary({ outPath: wlOutA });
+  const wlB = buildWordlistBinary({ outPath: wlOutB });
+  if (Buffer.compare(fs.readFileSync(wlOutA), fs.readFileSync(wlOutB)) !== 0) {
+    console.error('Wordlist binary build is not reproducible!');
+    process.exit(1);
+  }
   console.log(
     `[ok] Reproducible Blood ${tc.blood.version} WASM build verified: ${infoA.bytes} bytes (limit ${tc.wasm.maxBytes}), 0 imports, ${infoA.exports.length} exact exports, memory ${infoA.memory.initial}..${infoA.memory.maximum} pages, sha256 ${infoA.sha256}`,
   );
   console.log(
     `[ok] Reproducible PSL binary verified: ${pslA.count} rules, ${pslA.bytes} bytes, sha256 ${pslA.sha256}`,
+  );
+  console.log(
+    `[ok] Reproducible wordlist binary verified: ${wlA.count} words, ${wlA.bytes} bytes, sha256 ${wlA.sha256}`,
   );
 } finally {
   fs.rmSync(tmpBase, { recursive: true, force: true });

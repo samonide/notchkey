@@ -1,6 +1,12 @@
 import { ext } from '../platform/ext.js';
-import type { BgCoreRequest, BgItemRequest, BgRequest } from '../types/messages.js';
+import type {
+  BgCoreRequest,
+  BgGeneratorRequest,
+  BgItemRequest,
+  BgRequest,
+} from '../types/messages.js';
 import { createBackgroundController } from './controller.js';
+import { BackgroundGenerator, createGeneratorAssetLoader } from './generator.js';
 import { isAllowedSender } from './security.js';
 
 const ITEM_REQUEST_TYPES = new Set([
@@ -14,6 +20,7 @@ const ITEM_REQUEST_TYPES = new Set([
 ]);
 
 const controller = createBackgroundController(ext);
+const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
 void controller.ensureTrustedSessionAccess();
 
 ext.runtime.onStartup?.addListener(() => {
@@ -29,7 +36,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!isAllowedSender(sender, ext.runtime.id, ext.runtime.getURL(''))) {
     return false;
   }
-  const req = message as BgRequest | BgCoreRequest | BgItemRequest;
+  const req = message as BgRequest | BgCoreRequest | BgItemRequest | BgGeneratorRequest;
   if (!req || typeof req !== 'object' || typeof req.type !== 'string') {
     return false;
   }
@@ -37,9 +44,11 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const pending =
     req.type === 'queryCore'
       ? controller.handleCoreQuery(req as BgCoreRequest)
-      : ITEM_REQUEST_TYPES.has(req.type)
-        ? controller.handleItemMessage(req as BgItemRequest)
-        : controller.handleMessage(req as BgRequest);
+      : req.type === 'generatePassword'
+        ? generator.generate((req as BgGeneratorRequest).options)
+        : ITEM_REQUEST_TYPES.has(req.type)
+          ? controller.handleItemMessage(req as BgItemRequest)
+          : controller.handleMessage(req as BgRequest);
   void pending.then(sendResponse, () => sendResponse(undefined));
   return true;
 });

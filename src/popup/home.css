@@ -97,6 +97,7 @@
 /* Keep short windows usable (popup at 200% zoom) */
 @media (max-height:480px){
   .list-wrap{flex:none}
+  #foot-slot{display:contents} /* so the bottom bar can stick to the popup, not to its own slot */
   .scroll.vscroll{overflow:visible}
   .letter-pin{display:none!important}
 }

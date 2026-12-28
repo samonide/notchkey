@@ -61,37 +61,29 @@ async function makeV2UserKeyAndWrap() {
       [1, 4],
       [2, kid],
       [3, -70010],
+      [4, [3, 4]],
       [-1, raw32],
     ]),
   );
-  const rawKey = concatBytes(new Uint8Array([0xd2]), cborEncode([new Uint8Array(0), new Map(), body, new Uint8Array(0)]));
-  const userKey: UnwrappedUserKey = { version: 2, rawKey };
+  const pad = Math.max(65 - body.length, 1);
+  const userKey: UnwrappedUserKey = { version: 2, rawKey: concatBytes(body, new Uint8Array(pad).fill(pad)) };
   return { userKey, kid, raw32 };
 }
 
 async function wrapV2PrivateKey(pkcs8: Uint8Array, kid: Uint8Array, raw32: Uint8Array): Promise<string> {
-  // Build a minimal valid COSE_Encrypt0 message with content-type 284 (application/pkcs8)
-  const nonce = randomBytes(24);
-  const protectedMap = new Map<CborValue, CborValue>([
-    [1, -70010],
-    [3, 284], // application/pkcs8
-    [4, kid],
-    [5, nonce],
-  ]);
-  const protectedBytes = cborEncode(protectedMap);
-  const aad = cborEncode(['Encrypt0', protectedBytes, new Uint8Array(0)]);
-  const cek = await xaesDerive(raw32, nonce);
-  const aesKey = await crypto.subtle.importKey('raw', toArrayBuffer(cek), 'AES-GCM', false, ['encrypt']);
-  const iv = nonce.subarray(nonce.length - 12);
-  const ct = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData: toArrayBuffer(aad) },
-      aesKey,
-      toArrayBuffer(pkcs8),
-    ),
+  const header = cborEncode(
+    new Map<CborValue, CborValue>([[1, -70010], [3, 284], [4, kid]]),
   );
-  const cose = cborEncode([protectedBytes, new Map(), ct]);
-  return `7.${bytesToBase64(cose)}`;
+  const nonce = randomBytes(24);
+  const [key, iv] = await xaesDerive(raw32, nonce, 'encrypt');
+  const additionalData = toArrayBuffer(cborEncode(['Encrypt0', header, new Uint8Array()]));
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData },
+    key,
+    toArrayBuffer(pkcs8),
+  );
+  const nonceHeader = new Map<CborValue, CborValue>([[5, nonce]]);
+  return `7.${bytesToBase64(cborEncode([header, nonceHeader, new Uint8Array(ct)]))}`;
 }
 
 async function makeV1AccountData(email = EMAIL) {
@@ -234,17 +226,20 @@ function makeMockExt(sharedLocal?: Map<string, unknown>, sharedSession?: Map<str
     },
     runtime: {
       getURL: (p: string) => `chrome-extension://test/${p}`,
-      sendMessage: async (msg: unknown) => {
+      sendMessage: async <T = unknown>(msg: unknown): Promise<T> => {
         messages.push(msg);
-        return undefined;
+        return undefined as T;
       },
       getPlatformInfo: async () => ({ os: 'linux', arch: 'x86-64' }),
       onMessage: { addListener: () => {} },
       onStartup: { addListener: () => {} },
-      onInstalled: { addListener: () => {} },
     },
     tabs: {
       query: async () => [],
+    },
+    permissions: {
+      contains: async () => true,
+      request: async () => true,
     },
   };
 
@@ -257,8 +252,8 @@ function makeFakeFetch(opts: {
 }): typeof fetch {
   return async (input: string | URL | Request) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (url.endsWith('/api/accounts/prelogin')) {
-      return new Response(JSON.stringify(KDF), {
+    if (url.endsWith('/api/accounts/prelogin') || url.endsWith('/identity/accounts/prelogin')) {
+      return new Response(JSON.stringify({ kdf: KDF.kdf, kdfIterations: KDF.iterations }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -424,8 +419,8 @@ describe('Point 6: viewPassword strict handling + SECURITY.md honesty', () => {
     });
     const shared = await SharedLogins.open(profile, userKey, new AbortController().signal);
     await assert.rejects(
-      () => shared.detail(cipher),
-      (err: unknown) => err instanceof SharedLoginError && err.problem === 'unknown-protection',
+      () => shared.value(cipher, { kind: 'password' }),
+      (err: unknown) => err instanceof SharedLoginError && err.problem === 'not-allowed',
     );
     shared.close();
   });
@@ -518,11 +513,13 @@ describe('Points 1, 3, 4, 6, 7: Background controller shared logins integration'
       masterPassword: PASSWORD,
       stayDuration: '4h',
     } as BgRequest);
-    assert.equal(conn.ok, true);
-    if (!conn.ok) return;
+    assert.equal(conn.ok, true, JSON.stringify(conn));
+    const synced: BgResponse = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(synced.ok, true, JSON.stringify(synced));
+    if (!synced.ok) return;
 
     // Personal and good org open; bad org is closed with plain message
-    const byId = new Map(conn.state.items.map((i) => [i.id, i]));
+    const byId = new Map(synced.state.items.map((i) => [i.id, i]));
     assert.equal(byId.get('p-1')?.name, 'Personal Mail');
     assert.equal(byId.get('s-open')?.name, 'Team Prod');
     assert.equal(byId.get('s-open')?.shared, true);
@@ -616,7 +613,7 @@ describe('Points 1, 3, 4, 6, 7: Background controller shared logins integration'
     // No unwrapped keys or plaintext secrets leaked into storage
     assertNoSecretLeak(Array.from(local.values()), [SHARED_PW, SHARED_HIDDEN, SHARED_TOTP]);
     assertNoSecretLeak(Array.from(session.values()), [SHARED_PW, SHARED_HIDDEN, SHARED_TOTP]);
-    assertNoSecretLeak(conn.state, [SHARED_PW, SHARED_HIDDEN, SHARED_TOTP]);
+    assertNoSecretLeak(synced.state, [SHARED_PW, SHARED_HIDDEN, SHARED_TOTP]);
 
     // Lock clears everything
     const locked = await ctrl.handleMessage({ type: 'lock' });
@@ -669,7 +666,9 @@ describe('Points 1, 3, 4, 6, 7: Background controller shared logins integration'
       masterPassword: PASSWORD,
       stayDuration: '4h',
     } as BgRequest);
-    assert.equal(conn.ok, true);
+    assert.equal(conn.ok, true, JSON.stringify(conn));
+    const synced1 = await ctrl1.handleMessage({ type: 'sync' });
+    assert.equal(synced1.ok, true, JSON.stringify(synced1));
 
     // Simulate service worker restart: brand new controller sharing local + session storage
     const { ext: ext2 } = makeMockExt(local, session);

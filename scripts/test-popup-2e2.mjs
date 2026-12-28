@@ -11,11 +11,13 @@ import {
   launchFirefox,
   loadCryptoHelper,
   makeTestExtCopy,
+  proveConsoleIsRead,
   shotBothThemes,
   startMockServer,
   TARGET_BROWSER,
   verifyManifestPermissions,
   waitFor,
+  whereLogged,
 } from './test-popup-2d2.mjs';
 
 const EMAIL = 'v1@example.test';
@@ -81,6 +83,7 @@ async function runBrowserSuite(bname, server) {
       return m.height;
     };
 
+    await proveConsoleIsRead(popup, bname);
     await connectInPopup(popup, server.url, EMAIL, PASSWORD);
     await js(HOOK_JS);
 
@@ -274,7 +277,7 @@ async function runBrowserSuite(bname, server) {
     // Nothing is left anywhere after the popup closes
     await collect();
     const page = await js('({ title: document.title, url: location.href })');
-    const logs = popup.consoleLogs.join('\n');
+    const logs = await popup.readConsole();
     await popup.close();
     popup = await browser.openPopup();
     await until('Boolean(document.getElementById("uf"))', 'fresh popup');
@@ -285,7 +288,7 @@ async function runBrowserSuite(bname, server) {
     assert(made.size > 60, `${bname}: expected many results, got ${made.size}`);
     for (const v of made) {
       assert(!stored.includes(v), `${bname}: a result was left in storage`);
-      assert(!logs.includes(v) && !page.title.includes(v) && !page.url.includes(v), `${bname}: a result was left in logs, title or address`);
+      assert(whereLogged(logs, v).length === 0 && !page.title.includes(v) && !page.url.includes(v), `${bname}: a result was left in logs, title or address`);
     }
     await popup.close();
     ok(`none of ${made.size} results left in storage, logs, title or address`);

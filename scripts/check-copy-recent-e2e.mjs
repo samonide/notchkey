@@ -918,31 +918,12 @@ async function runSuite(bname) {
     console.log(`  [ok] ${bname}: switching logins mid-copy dropped first login copy`);
 
     // 7. Deleted login says "This login is no longer in your vault."
-    // Delete siteB on server and sync directly in background while popup still shows siteB selected
+    // Open siteB detail, then delete siteB on server and sync -> detail shows deleted message
     const siteBForDelete = mock.acct1.ciphers.find((c) => c.id === DATA.siteB.id);
+    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+    await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="password"]'))`), 'siteB detail open');
     mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);
-    await popup.evalJs(`(() => {
-      const api = globalThis.browser || globalThis.chrome;
-      return api.runtime.sendMessage({ type: 'sync' });
-    })()`);
-    // Ask background directly via performCopy path by clicking Copy on siteB if still present, or via copyHome
-    // Wait: stateChanged may update DOM; test clicking Copy right on a stale button or invoking copyItemValue after sync
-    const stillHasSiteBBtn = await popup.evalJs(`Boolean(document.querySelector('[data-act="copyHome"][data-x="${DATA.siteB.id}"]'))`);
-    if (stillHasSiteBBtn) {
-      await popup.realClick('[data-act="copyHome"][data-kind="password"]');
-    } else {
-      // Re-add siteB, sync, pause stateChanged render briefly so button stays mounted, delete & sync, then click real Copy button
-      mock.acct1.ciphers.push(siteBForDelete);
-      await popup.realClick('[data-act="sync"]');
-      await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'siteB back');
-      await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
-      await waitFor(() => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`), 'siteB selected');
-      // Open detail for siteB, then delete siteB on server and sync in background, then click Copy Password on siteB detail
-      await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
-      await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="copyDetail"][data-kind="password"]'))`), 'siteB detail open');
-      mock.acct1.ciphers = mock.acct1.ciphers.filter((c) => c.id !== DATA.siteB.id);
-      await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
-    }
+    await popup.evalJs(`(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'sync' })`);
     await waitFor(
       () => popup.evalJs(`document.body.innerText.includes('This login is no longer in your vault.')`),
       'deleted login message shown',
@@ -1092,6 +1073,7 @@ async function runSuite(bname) {
     console.log(`  [ok] ${bname}: lock during copy transitioned to Locked and did not copy`);
 
     // 13. Real tab switch (unblocked tabs.onActivated): highlight, Copy, and Enter must agree
+    await waitFor(() => popup.evalJs(`document.querySelectorAll('#site-accts .acct').length === 3`), 'site logins ready after unlock');
     await popup.realKey('ArrowDown', '#q');
     await sleep(50);
     await popup.realKey('ArrowDown', '#q');

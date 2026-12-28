@@ -520,19 +520,25 @@ async function runCoreAndTotp({ target, vwUrl, ssDir, results }) {
 
         // Case 9: shared item with viewPassword: false
         await runCase(results, `9-${label}`, `Shared viewPassword:false (${label})`, async () => {
-          // Part A: real Vaultwarden org-shared item (if created)
+          // Part A: real Vaultwarden org-shared item (if created) — org key isn't unwrapped yet,
+          // so its title isn't searchable; verify getItemDetail directly returns shared_unsupported.
           let realNote = realShared.ok ? 'org created' : `org create skipped (${realShared.reason})`;
           if (realShared.ok) {
             await syncViaPopup(page);
-            await sleep(300);
-            await searchAndOpenByClick(page, `${label} Real Org Shared`);
-            const realText = await page.eval(`document.getElementById('detail-scroll')?.textContent || ''`);
-            if (realText.includes('Shared items can’t be read here yet.')) {
-              realNote = 'real VW org item -> shared_unsupported (org key not unwrapped yet)';
+            await sleep(250);
+            const realDetail = await page.eval(`(async () => {
+              const api = globalThis.browser || globalThis.chrome;
+              return await api.runtime.sendMessage({ type: 'getItemDetail', itemId: ${JSON.stringify(realShared.cipherId)} });
+            })()`);
+            const badCount = await page.eval(`(() => {
+              const rows = Array.from(document.querySelectorAll('#list .row'));
+              return rows.filter(r => (r.textContent || '').includes('Can’t read') || (r.textContent || '').includes('damaged')).length;
+            })()`);
+            if (realDetail?.ok === false && realDetail.reason === 'shared_unsupported') {
+              realNote = `real VW org item -> shared_unsupported (org key not unwrapped yet; damagedRows=${badCount})`;
             } else {
-              realNote = `real VW org item text: ${realText.slice(0, 80)}`;
+              realNote = `real VW org item detail: ${JSON.stringify(realDetail?.reason || realDetail?.ok)}`;
             }
-            await backToHome(page);
           }
 
           // Part B: synthetic user-key-encrypted cipher with organizationId + viewPassword: false injected via /api/sync proxy
@@ -1046,50 +1052,126 @@ async function runSecurityAndLifecycle({ target, vwUrl, ssDir, results }) {
               await unlockPopup(page, acct.password);
             }
 
-            // 6d. Auto-lock (expired lockAt) while shown
-            await searchAndOpenByClick(page, `${label} Lifecycle B`);
-            await page.click('[data-act=togglePassword]');
-            await page.wait(`document.querySelector('[data-act=togglePassword]')?.getAttribute('aria-pressed') === 'true'`, 8000);
-            await page.eval(`(async () => {
-              const api = globalThis.browser || globalThis.chrome;
-              await api.storage.session.set({ lockAt: Date.now() - 1000 });
-              await api.runtime.sendMessage({ type: 'getItemDetail', itemId: ${JSON.stringify(itemB.id)} });
-            })()`);
-            // Trigger hide/show to hit locked check
-            await page.click('[data-act=togglePassword]');
-            await page.click('[data-act=togglePassword]').catch(() => {});
-            await page.waitForSelector('#uf', 12000);
-            await unlockPopup(page, acct.password);
+            // 6d. Auto-lock (expired lockAt) at loading / shown / reprompt
+            for (const phase of ['loading', 'shown', 'reprompt']) {
+              if (phase === 'loading') {
+                await page.eval(`window.__hp = window.__qa.holdNext('getItemDetail');`);
+                await page.fill('#q', `${label} Lifecycle B`);
+                await page.wait(
+                  `Array.from(document.querySelectorAll('#list .row')).some(r => r.textContent.includes('Lifecycle B') && r.querySelector('button.open'))`,
+                  8000,
+                );
+                await page.eval(`Array.from(document.querySelectorAll('#list .row')).find(r => r.textContent.includes('Lifecycle B')).querySelector('button.open').click()`);
+                await page.eval(`window.__hp.started`);
+                await page.eval(`(async () => {
+                  const api = globalThis.browser || globalThis.chrome;
+                  await api.storage.session.set({ lockAt: Date.now() - 1000 });
+                  await api.runtime.sendMessage({ type: 'getItemDetail', itemId: ${JSON.stringify(itemB.id)} });
+                })()`);
+                await page.eval(`window.__hp.release(); window.__qa.clearHandlers();`);
+              } else if (phase === 'shown') {
+                await searchAndOpenByClick(page, `${label} Lifecycle B`);
+                await page.click('[data-act=togglePassword]');
+                await page.wait(`document.querySelector('[data-act=togglePassword]')?.getAttribute('aria-pressed') === 'true'`, 8000);
+                await page.eval(`(async () => {
+                  const api = globalThis.browser || globalThis.chrome;
+                  await api.storage.session.set({ lockAt: Date.now() - 1000 });
+                  await api.runtime.sendMessage({ type: 'getItemDetail', itemId: ${JSON.stringify(itemB.id)} });
+                })()`);
+              } else {
+                await searchAndOpenByClick(page, `${label} Lifecycle A`);
+                await page.click('[data-act=togglePassword]');
+                await page.waitForSelector('#rf', 6000);
+                await page.eval(`window.__hp = window.__qa.holdNext('verifyReprompt');`);
+                await page.fill('#rmp', acct.password);
+                await page.click('#rf button[type=submit]');
+                await page.eval(`window.__hp.started`);
+                await page.eval(`(async () => {
+                  const api = globalThis.browser || globalThis.chrome;
+                  await api.storage.session.set({ lockAt: Date.now() - 1000 });
+                  await api.runtime.sendMessage({ type: 'getItemDetail', itemId: ${JSON.stringify(itemA.id)} });
+                })()`);
+                await page.eval(`window.__hp.release(); window.__qa.clearHandlers();`);
+              }
+              await page.waitForSelector('#uf', 12000);
+              const alHtml = await page.eval(`document.documentElement.outerHTML`);
+              assert(!alHtml.includes(pwA) && !alHtml.includes(pwB), `secret leaked after auto-lock during ${phase}`);
+              await unlockPopup(page, acct.password);
+            }
 
-            // 6e. Sign out while checking reprompt
-            await searchAndOpenByClick(page, `${label} Lifecycle A`);
-            await page.click('[data-act=togglePassword]');
-            await page.waitForSelector('#rf', 6000);
-            await page.eval(`window.__hp = window.__qa.holdNext('verifyReprompt');`);
-            await page.fill('#rmp', acct.password);
-            await page.click('#rf button[type=submit]');
-            await page.eval(`window.__hp.started`);
-            await signOutFromPopup(page);
-            await page.eval(`window.__hp.release(); window.__qa.clearHandlers();`);
-            await page.waitForSelector('#sf', 12000);
-            const soHtml = await page.eval(`document.documentElement.outerHTML`);
-            assert(!soHtml.includes(pwA) && !soHtml.includes(pwB), 'secret leaked after signOut mid-reprompt');
+            // 6e. Sign out at loading / shown / checking reprompt
+            for (const phase of ['loading', 'shown', 'reprompt']) {
+              if (phase === 'loading') {
+                await page.eval(`window.__hp = window.__qa.holdNext('getItemDetail');`);
+                await page.fill('#q', `${label} Lifecycle B`);
+                await page.wait(
+                  `Array.from(document.querySelectorAll('#list .row')).some(r => r.textContent.includes('Lifecycle B') && r.querySelector('button.open'))`,
+                  8000,
+                );
+                await page.eval(`Array.from(document.querySelectorAll('#list .row')).find(r => r.textContent.includes('Lifecycle B')).querySelector('button.open').click()`);
+                await page.eval(`window.__hp.started`);
+                await signOutFromPopup(page);
+                await page.eval(`window.__hp.release(); window.__qa.clearHandlers();`);
+              } else if (phase === 'shown') {
+                await searchAndOpenByClick(page, `${label} Lifecycle B`);
+                await page.click('[data-act=togglePassword]');
+                await page.wait(`document.querySelector('[data-act=togglePassword]')?.getAttribute('aria-pressed') === 'true'`, 8000);
+                await signOutFromPopup(page);
+              } else {
+                await searchAndOpenByClick(page, `${label} Lifecycle A`);
+                await page.click('[data-act=togglePassword]');
+                await page.waitForSelector('#rf', 6000);
+                await page.eval(`window.__hp = window.__qa.holdNext('verifyReprompt');`);
+                await page.fill('#rmp', acct.password);
+                await page.click('#rf button[type=submit]');
+                await page.eval(`window.__hp.started`);
+                await signOutFromPopup(page);
+                await page.eval(`window.__hp.release(); window.__qa.clearHandlers();`);
+              }
+              await page.waitForSelector('#sf', 12000);
+              const soHtml = await page.eval(`document.documentElement.outerHTML`);
+              assert(!soHtml.includes(pwA) && !soHtml.includes(pwB), `secret leaked after signOut during ${phase}`);
+              await connectPopup(page, proxyUrl, acct);
+            }
 
-            // 6f. Reset (resetLocal) while shown
-            await connectPopup(page, proxyUrl, acct);
-            await searchAndOpenByClick(page, `${label} Lifecycle B`);
-            await page.click('[data-act=togglePassword]');
-            await page.wait(`document.querySelector('[data-act=togglePassword]')?.getAttribute('aria-pressed') === 'true'`, 8000);
-            await page.eval(`(async () => {
-              const api = globalThis.browser || globalThis.chrome;
-              await api.runtime.sendMessage({ type: 'resetLocal' });
-            })()`);
-            await page.waitForSelector('#sf', 12000);
-            const rstLocal = await page.eval(`(async () => { const a = globalThis.browser||globalThis.chrome; return JSON.stringify(await a.storage.local.get(null)); })()`);
-            assert(!rstLocal.includes(acct.email), 'resetLocal left account email in storage.local');
-            return 'late/SW-stop/lock(3)/auto-lock/signOut/resetLocal all clean';
+            // 6f. Reset (resetLocal) at loading / shown / checking reprompt
+            for (const phase of ['loading', 'shown', 'reprompt']) {
+              if (phase === 'loading') {
+                await page.eval(`window.__hp = window.__qa.holdNext('getItemDetail');`);
+                await page.fill('#q', `${label} Lifecycle B`);
+                await page.wait(
+                  `Array.from(document.querySelectorAll('#list .row')).some(r => r.textContent.includes('Lifecycle B') && r.querySelector('button.open'))`,
+                  8000,
+                );
+                await page.eval(`Array.from(document.querySelectorAll('#list .row')).find(r => r.textContent.includes('Lifecycle B')).querySelector('button.open').click()`);
+                await page.eval(`window.__hp.started`);
+                await page.eval(`(async () => { const a = globalThis.browser||globalThis.chrome; await a.runtime.sendMessage({ type: 'resetLocal' }); })()`);
+                await page.eval(`window.__hp.release(); window.__qa.clearHandlers();`);
+              } else if (phase === 'shown') {
+                await searchAndOpenByClick(page, `${label} Lifecycle B`);
+                await page.click('[data-act=togglePassword]');
+                await page.wait(`document.querySelector('[data-act=togglePassword]')?.getAttribute('aria-pressed') === 'true'`, 8000);
+                await page.eval(`(async () => { const a = globalThis.browser||globalThis.chrome; await a.runtime.sendMessage({ type: 'resetLocal' }); })()`);
+              } else {
+                await searchAndOpenByClick(page, `${label} Lifecycle A`);
+                await page.click('[data-act=togglePassword]');
+                await page.waitForSelector('#rf', 6000);
+                await page.eval(`window.__hp = window.__qa.holdNext('verifyReprompt');`);
+                await page.fill('#rmp', acct.password);
+                await page.click('#rf button[type=submit]');
+                await page.eval(`window.__hp.started`);
+                await page.eval(`(async () => { const a = globalThis.browser||globalThis.chrome; await a.runtime.sendMessage({ type: 'resetLocal' }); })()`);
+                await page.eval(`window.__hp.release(); window.__qa.clearHandlers();`);
+              }
+              await page.waitForSelector('#sf', 12000);
+              const rstLocal = await page.eval(`(async () => { const a = globalThis.browser||globalThis.chrome; return JSON.stringify(await a.storage.local.get(null)); })()`);
+              assert(!rstLocal.includes(acct.email), `resetLocal left account email during ${phase}`);
+              if (phase !== 'reprompt') await connectPopup(page, proxyUrl, acct);
+            }
+            return 'late/SW-stop/lock(3)/auto-lock(3)/signOut(3)/resetLocal(3) all clean';
           });
         } finally {
+          await page.eval(`(async () => { const a = globalThis.browser||globalThis.chrome; await a.runtime.sendMessage({ type: 'resetLocal' }); })()`).catch(() => {});
           await page.close();
         }
       }

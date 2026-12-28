@@ -238,12 +238,12 @@ async function runBrowserSuite(bname, server) {
     await js('window.__nkSetTabUrl("https://atlas.example/login")');
     await until('document.querySelectorAll("#site-accts .acct").length === 2', 'site logins');
     await js('document.querySelector("#site-accts .acct.on").click()');
-    await until('Boolean(document.querySelector(\'[data-act="copyDetail"]\'))', 'item page');
+    await until('Boolean(document.querySelector(\'[data-act="copyDetail"]\')) && !document.querySelector(\'.detail-wait\')', 'item page');
     const title = await js('document.querySelector(".ttl h1").textContent');
     await popup.realClick('.foot [data-act="gen"]');
     await ready('from an item');
     await popup.realKey('Escape');
-    await until(`Boolean(document.querySelector('[data-act="copyDetail"]')) && document.querySelector(".ttl h1")?.textContent === ${JSON.stringify(title)}`, 'back to the item');
+    await until(`Boolean(document.querySelector('[data-act="copyDetail"]')) && !document.querySelector('.detail-wait') && document.querySelector(".ttl h1")?.textContent === ${JSON.stringify(title)}`, 'back to the item');
     await popup.realClick('.foot [data-act="settings"]');
     await until('Boolean(document.getElementById("stay"))', 'Settings');
     await popup.realClick('.foot [data-act="gen"]');
@@ -329,7 +329,7 @@ async function runScreensOnTop(bname, server) {
       `JSON.stringify([...document.querySelectorAll('#site-accts .acct')].map((r) => r.dataset.itemId)) === ${JSON.stringify(JSON.stringify(ids))}`;
     const goHome = async () => {
       if (!(await js('Boolean(document.getElementById("q"))'))) {
-        await until('!document.querySelector(".detail-loading")', 'item loaded');
+        await until('!document.querySelector(".detail-loading, .detail-wait")', 'item loaded');
         await popup.realClick('[data-act="back"]');
       }
       await until('Boolean(document.getElementById("q"))', 'home');

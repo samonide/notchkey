@@ -682,6 +682,7 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
   const bidi = new BiDi(wsUrl + '/session');
   await bidi.open();
   await bidi.send('session.new', { capabilities: {} });
+  await bidi.send('session.subscribe', { events: ['log.entryAdded'] });
   await bidi.send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
 
   async function chromeEval(expr) {
@@ -713,6 +714,15 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
     await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
 
     const consoleLogs = [];
+    const offLog = bidi.onEvent((m) => {
+      if (m.method !== 'log.entryAdded') return;
+      const p = m.params;
+      if (p?.source?.context && p.source.context !== ctx) return;
+      const text = typeof p?.text === 'string' ? p.text : '';
+      const argText = (p?.args || []).map((a) => String(a.value ?? '')).join(' ');
+      const line = [text, argText].filter(Boolean).join(' ');
+      if (line) consoleLogs.push(line);
+    });
     const evalJs = async (expr) => {
       const r = await bidi.send('script.evaluate', {
         expression: expr,
@@ -790,6 +800,7 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
         fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
       },
       async close() {
+        offLog();
         await bidi.send('browsingContext.close', { context: ctx }).catch(() => {});
       },
     };
@@ -895,6 +906,24 @@ async function runBrowserSuite(bname, server) {
 
   try {
     const popup = await browser.openPopup();
+    // Prove console capture is wired for real and that assertNoSecretLeak rejects a logged value.
+    const logProbe = `__nk-console-probe-${bname}__`;
+    await popup.evalJs(`console.log(${JSON.stringify(logProbe)})`);
+    await waitFor(
+      () => popup.consoleLogs.some((l) => l.includes(logProbe)),
+      `${bname}: console capture must record page console.log`,
+    );
+    let probeCaught = false;
+    try {
+      await assertNoSecretLeak(popup, logProbe, `${bname} console probe`);
+    } catch (err) {
+      probeCaught = String(err?.message || '').includes('console');
+    }
+    assert(probeCaught, `${bname}: assertNoSecretLeak must fail when a value is logged`);
+    for (let i = popup.consoleLogs.length - 1; i >= 0; i--) {
+      if (popup.consoleLogs[i].includes(logProbe)) popup.consoleLogs.splice(i, 1);
+    }
+
     await connectInPopup(popup, server.url, 'v1@example.test', 'Copy2d2-V1-Password!');
 
     // Wait for site matches on atlas.example

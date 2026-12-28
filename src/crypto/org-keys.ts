@@ -7,6 +7,7 @@ import {
   decryptLoginDetailMeta,
   decryptLoginTotpKey,
   decryptVaultForCore,
+  type AccountVersion,
   type CopyValueTarget,
   type LoginItemDetail,
   type RawCipher,
@@ -120,9 +121,12 @@ async function openOrganisationKey(
  */
 export class SharedLogins {
   #organisations = new Map<string, Organisation>();
+  #accountVersion: AccountVersion;
   #closed = false;
 
-  private constructor() {}
+  private constructor(accountVersion: AccountVersion) {
+    this.#accountVersion = accountVersion;
+  }
 
   /**
    * Never throws for bad server data: what can't be opened is listed with its problem.
@@ -134,7 +138,7 @@ export class SharedLogins {
     lock: AbortSignal,
   ): Promise<SharedLogins> {
     if (lock.aborted) throw new SharedLoginError('closed');
-    const shared = new SharedLogins();
+    const shared = new SharedLogins(userKey.version);
     lock.addEventListener('abort', () => shared.close(), { once: true });
     const raw = profile as { privateKey?: unknown; organizations?: unknown } | null | undefined;
     if (!Array.isArray(raw?.organizations)) return shared;
@@ -177,7 +181,11 @@ export class SharedLogins {
       if (!cipher?.id || cipher.deletedDate || !isSharedCipher(cipher)) continue;
       const key = this.#organisations.get(cipher.organizationId!)?.key;
       if (key) {
-        const opened = await decryptVaultForCore([withoutOrganisation(cipher)], key);
+        const opened = await decryptVaultForCore(
+          [withoutOrganisation(cipher)],
+          key,
+          this.#accountVersion,
+        );
         rows.push(...opened.map((row) => ({ ...row, shared: true })));
       } else {
         rows.push({
@@ -199,7 +207,7 @@ export class SharedLogins {
   /** Never includes the password, hidden values or 2FA key. */
   detail(cipher: RawCipher): Promise<LoginItemDetail & { organisation: string }> {
     return this.#use(cipher, async (item, org, protection) => ({
-      ...(await decryptLoginDetailMeta(item, org.key, protection)),
+      ...(await decryptLoginDetailMeta(item, org.key, protection, this.#accountVersion)),
       organisation: org.name,
     }));
   }
@@ -210,7 +218,7 @@ export class SharedLogins {
       if (!protection.viewPassword && (target.kind === 'password' || target.kind === 'field')) {
         throw new SharedLoginError('not-allowed');
       }
-      return decryptLoginCopyValue(item, org.key, target);
+      return decryptLoginCopyValue(item, org.key, target, this.#accountVersion);
     });
   }
 

@@ -1013,7 +1013,11 @@ export function createBackgroundController(
     let items: VaultItemSummary[] = [];
     let recentIds: string[] = [];
     if (resolved.state === 'unlocked' && session.userKey && syncCache?.ciphers) {
-      items = await decryptVaultItems(syncCache.ciphers as RawCipher[], session.userKey);
+      items = await decryptVaultItems(
+        syncCache.ciphers as RawCipher[],
+        session.userKey,
+        session.userKey.version,
+      );
       if (account) {
         try {
           const rawRecent = (await ext.storage.local.get(LOCAL_RECENT))[LOCAL_RECENT];
@@ -2356,7 +2360,12 @@ export function createBackgroundController(
         const { snap } = lookup;
         let detail;
         try {
-          detail = await decryptLoginDetailMeta(snap.cipher, snap.userKey, snap.protection);
+          detail = await decryptLoginDetailMeta(
+            snap.cipher,
+            snap.userKey,
+            snap.protection,
+            snap.userKey.version,
+          );
         } catch {
           if (!isItemSnapshotValid(snap)) {
             return { ok: false, reason: 'locked', error: 'Vault is locked.' };
@@ -2556,7 +2565,12 @@ export function createBackgroundController(
 
         let value: string | null;
         try {
-          value = await decryptLoginCopyValue(snap.cipher, snap.userKey, req.target);
+          value = await decryptLoginCopyValue(
+            snap.cipher,
+            snap.userKey,
+            req.target,
+            snap.userKey.version,
+          );
         } catch {
           if (!isItemSnapshotValid(snap)) {
             return { ok: false, reason: 'locked', error: 'Vault is locked.' };

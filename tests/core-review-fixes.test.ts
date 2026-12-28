@@ -134,7 +134,7 @@ describe('Review fix #1: unrecognized match types never fall back to Base Domain
       deletedDate: null,
     };
 
-    const [v1Item] = await decryptVaultForCore([v1Cipher], v1Key);
+    const [v1Item] = await decryptVaultForCore([v1Cipher], v1Key, 1);
     assert.ok(v1Item);
     assert.equal(v1Item.uris.length, 8);
     for (let i = 0; i < 6; i++) {
@@ -197,7 +197,7 @@ describe('Review fix #1: unrecognized match types never fall back to Base Domain
       deletedDate: null,
     };
 
-    const [v2Item] = await decryptVaultForCore([v2Cipher], v2Key);
+    const [v2Item] = await decryptVaultForCore([v2Cipher], v2Key, 2);
     assert.ok(v2Item);
     assert.equal(v2Item.uris.length, 6);
     for (let i = 0; i < 4; i++) {
@@ -386,7 +386,7 @@ describe('Review fix #2: over-4096-byte pathQuery / hash truncation never causes
 });
 
 describe('Review fix #3: V1 uriChecksum validation', () => {
-  it('allows valid or missing uriChecksum, rejects wrong or unreadable uriChecksum without hiding the item', async () => {
+  it('old login without an item key: allows valid or missing uriChecksum, rejects wrong or unreadable uriChecksum without hiding the item', async () => {
     const userKey: UnwrappedUserKey = { version: 1, rawKey: new Uint8Array(64).fill(0x55) };
     const otherKey = new Uint8Array(64).fill(0x99);
     const enc = (s: string, k = userKey.rawKey) => encryptV1(utf8ToBytes(s), k);
@@ -430,13 +430,13 @@ describe('Review fix #3: V1 uriChecksum validation', () => {
       deletedDate: null,
     };
 
-    const [coreItem] = await decryptVaultForCore([cipher], userKey);
+    const [coreItem] = await decryptVaultForCore([cipher], userKey, 1);
     assert.ok(coreItem);
     assert.equal(coreItem.failed, false);
     assert.equal(coreItem.name, 'Checksum Item');
 
     // Item still shows in plain vault list
-    const [summary] = await decryptVaultItems([cipher], userKey);
+    const [summary] = await decryptVaultItems([cipher], userKey, 1);
     assert.ok(summary);
     assert.equal(summary.error, undefined);
     assert.equal(summary.name, 'Checksum Item');
@@ -464,7 +464,7 @@ describe('Review fix #3: V1 uriChecksum validation', () => {
       );
 
       assert.equal(engine.query(validUri, '', { pageOnly: true })?.rows.length, 1, 'Valid checksum must match');
-      assert.equal(engine.query(missingUri, '', { pageOnly: true })?.rows.length, 1, 'Missing checksum must still match for now');
+      assert.equal(engine.query(missingUri, '', { pageOnly: true })?.rows.length, 1, 'An old login without a checksum must still match');
       assert.equal(engine.query(swappedUri, '', { pageOnly: true })?.rows.length, 0, 'Wrong checksum must never match');
       assert.equal(engine.query(unreadableUri, '', { pageOnly: true })?.rows.length, 0, 'Unreadable checksum must never match');
     } finally {

@@ -3924,7 +3924,7 @@ app.addEventListener('click', (e) => {
     void send({ type: 'sync', syncOriginId: POPUP_ORIGIN_ID }).then((res) => {
       if (started !== visit) return;
       if (res.ok) {
-        ui.syncedAfterClosed = getClosedOrganisations(res.state.organizations).length > 0;
+        if (!res.state.serverNote) ui.syncedAfterClosed = getClosedOrganisations(res.state.organizations).length > 0;
         applyVaultUpdate(res.state);
         const inPlace =
           ui.view === 'item' || ui.view === 'generator' || (ui.view === 'unlocked' && ui.homeMounted);

@@ -16,6 +16,8 @@ const argOf = (name, dflt) => {
 };
 const BNAME = argOf('--browser', 'chrome');
 const ONLY = argOf('--only', '');
+// Cases do not depend on each other, so parts can run at the same time: --shard 2/6
+const [SHARD, SHARDS] = argOf('--shard', '1/1').split('/').map(Number);
 const SHOTS = path.resolve(argOf('--screenshots', 'qa-shots'));
 fs.mkdirSync(SHOTS, { recursive: true });
 
@@ -1467,7 +1469,10 @@ async function main() {
   const prof = tmp('prof');
   let b = await launch(extDir, prof, server.pasteUrl);
   const only = (c) => !ONLY || c.name.includes(ONLY);
-  for (const c of buildCases(b, server, extDir).filter(only)) await runCase(c, b, server);
+  const cases = buildCases(b, server, extDir);
+  const mine = cases.filter((c, i) => i % SHARDS === SHARD - 1 && only(c));
+  console.log(`part ${SHARD} of ${SHARDS}: ${mine.length} of ${cases.length} cases`);
+  for (const c of mine) await runCase(c, b, server);
 
   await runCase({
     name: 'at the end: no result in stored data or console',
@@ -1493,35 +1498,37 @@ async function main() {
   results.push(r);
   console.log(`${r.status}  ${r.name}\n      ${r.note}`);
 
-  // A browser in which the generator is broken from the start
-  const ext2 = makeExt(true);
-  b = await launch(ext2, tmp('prof2'), server.pasteUrl);
-  await runCase({
-    name: 'really broken word list from the start: message in both kinds, search still works, repair helps',
-    fn: async (p2) => {
-      await p2.click(SEL.dice);
-      await until(p2, `document.getElementById('gout')?.textContent === ${JSON.stringify(FAILED)}`, 'the message');
-      assert(await p2.evalJs(`document.querySelector('[data-act="copyGen"]').disabled && document.activeElement.dataset.act === 'again'`), 'Copy off, focus on Try again');
-      await p2.shot('broken');
-      await p2.click('[data-x="words"]');
-      await until(p2, `document.getElementById('len').max === '8' && document.getElementById('gout').textContent === ${JSON.stringify(FAILED)}`, 'the message for words');
-      await p2.click(SEL.back);
-      await until(p2, `document.querySelectorAll('#site-accts .acct').length === 3`, 'site logins still work');
-      repairGenerator(ext2);
-      await p2.click(SEL.dice);
-      await ready(p2, 'a result after the repair');
-      await copyAndPaste(b, p2, true);
-    },
-  }, b, server);
-  await b.close();
+  if (SHARD === SHARDS) {
+    // A browser in which the generator is broken from the start
+    const ext2 = makeExt(true);
+    b = await launch(ext2, tmp('prof2'), server.pasteUrl);
+    await runCase({
+      name: 'really broken word list from the start: message in both kinds, search still works, repair helps',
+      fn: async (p2) => {
+        await p2.click(SEL.dice);
+        await until(p2, `document.getElementById('gout')?.textContent === ${JSON.stringify(FAILED)}`, 'the message');
+        assert(await p2.evalJs(`document.querySelector('[data-act="copyGen"]').disabled && document.activeElement.dataset.act === 'again'`), 'Copy off, focus on Try again');
+        await p2.shot('broken');
+        await p2.click('[data-x="words"]');
+        await until(p2, `document.getElementById('len').max === '8' && document.getElementById('gout').textContent === ${JSON.stringify(FAILED)}`, 'the message for words');
+        await p2.click(SEL.back);
+        await until(p2, `document.querySelectorAll('#site-accts .acct').length === 3`, 'site logins still work');
+        repairGenerator(ext2);
+        await p2.click(SEL.dice);
+        await ready(p2, 'a result after the repair');
+        await copyAndPaste(b, p2, true);
+      },
+    }, b, server);
+    await b.close();
+  }
   await server.close();
 
   const real = results.filter((x) => !x.info);
   const failed = real.filter((x) => x.status === 'FAIL');
-  console.log(`\n==== ${BNAME}: ${real.length - failed.length} of ${real.length} passed ====`);
+  console.log(`\n==== ${BNAME} part ${SHARD}/${SHARDS}: ${real.length - failed.length} of ${real.length} passed ====`);
   for (const f of failed) console.log(`FAIL  ${f.name}\n      ${f.note}`);
   for (const f of results.filter((x) => x.info)) console.log(`(comparison only) ${f.status}  ${f.name}\n      ${f.note ?? ''}`);
-  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## ${BNAME}: ${real.length - failed.length} of ${real.length} passed\n\n${results.map((x) => `- ${x.status}${x.info ? ' (comparison only)' : ''}: ${x.name}`).join('\n')}\n`);
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## ${BNAME} part ${SHARD}/${SHARDS}: ${real.length - failed.length} of ${real.length} passed\n\n${results.map((x) => `- ${x.status}${x.info ? ' (comparison only)' : ''}: ${x.name}`).join('\n')}\n`);
   process.exit(failed.length ? 1 : 0);
 }
 

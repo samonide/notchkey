@@ -5,6 +5,10 @@ on:
     branches:
       - spike/qa-generator
 
+concurrency:
+  group: generator-screen-check
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -52,6 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chrome, firefox]
+        part: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,12 +73,12 @@ jobs:
           name: dist-extensions-generator
           path: dist/
       - name: Run ${{ matrix.browser }} generator screen checks
-        run: node scripts/check-generator-e2e.mjs --browser ${{ matrix.browser }} --screenshots shots
+        run: node scripts/check-generator-e2e.mjs --browser ${{ matrix.browser }} --shard ${{ matrix.part }}/6 --screenshots shots
       - name: Upload pictures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: generator-shots-${{ matrix.browser }}
+          name: generator-shots-${{ matrix.browser }}-${{ matrix.part }}
           path: shots/
           retention-days: 7
           if-no-files-found: warn

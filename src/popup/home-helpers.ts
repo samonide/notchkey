@@ -240,10 +240,6 @@ export function resolveSearchListState(
   return visibleCount > 0 ? 'results' : 'empty';
 }
 
-/**
- * Keeps held search results visible while a newer search is loading so
- * returning from an item or settings never flashes a false "Nothing matches".
- */
 export function isClosedSharedItem(item: VaultItemSummary): boolean {
   return item.sharedState === 'closed';
 }
@@ -298,6 +294,10 @@ export function noSeeFieldText(org: string): string {
   return `${name} doesn’t let you see this.`;
 }
 
+/**
+ * Keeps held search results visible while a newer search is loading so
+ * returning from an item or settings never flashes a false "Nothing matches".
+ */
 export function resolveSearchListItems(
   itemsById: Map<string, VaultItemSummary>,
   matches: CoreMatchResultItem[],

@@ -66,7 +66,7 @@ const OPS = String.raw`
     click: (sel) => { const el = document.querySelector(sel); el?.click(); return Boolean(el); },
     theme: async (theme) => { document.documentElement.dataset.theme = theme; await frame(); return true; },
     end: async (bottom) => { for (const el of document.querySelectorAll('#app, #app *')) if (/auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = bottom ? 1e6 : 0; await frame(); return true; },
-    page: () => ({ height: innerHeight, width: innerWidth, dpr: devicePixelRatio, bars: innerWidth - document.documentElement.clientWidth + innerHeight - document.documentElement.clientHeight }),
+    page: () => ({ height: innerHeight, width: innerWidth, dpr: devicePixelRatio, ov: [document.documentElement, document.body, document.getElementById('app')].map((e) => [getComputedStyle(e).overflow, e.clientWidth, e.clientHeight, e.scrollWidth, e.scrollHeight].join(' ')), bars: innerWidth - document.documentElement.clientWidth + innerHeight - document.documentElement.clientHeight }),
     // Brings every control and text into view like a scrolling person, and reports what stays hidden or cut off
     async scan() {
       const wrong = [], app = document.getElementById('app'), foot = app.querySelector('.foot');

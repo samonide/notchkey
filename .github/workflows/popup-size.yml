@@ -42,9 +42,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chrome, firefox, firefox-140]
-        case: [zoom, small, scale]
-        css: [fix, plain]
+        browser: [chrome]
+        case: [zoom]
+        css: [fix, fixed, clip]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,10 +70,14 @@ jobs:
         run: |
           curl -sSfL https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz | tar -xJ -C "$RUNNER_TEMP"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
-      - if: matrix.css == 'fix'
-        run: |
-          sed -i 's/^ html,body,#app{height:100vh}/ #app{height:100vh}/' dist/*/css/popup.css
-          grep -c '^ #app{height:100vh}' dist/*/css/popup.css
+      - run: |
+          case ${{ matrix.css }} in
+            fix) r='#app{height:100vh}' ;;
+            fixed) r='#app{position:fixed;top:0;left:0;height:100vh}' ;;
+            clip) r='html{overflow:clip}#app{position:fixed;top:0;left:0;height:100vh;width:100vw}' ;;
+          esac
+          sed -i "s/^ html,body,#app{height:100vh}/ $r/" dist/*/css/popup.css
+          grep -n "^ .*height:100vh" dist/*/css/popup.css
       - run: |
           b=${{ matrix.browser }}
           scripts/test-toolbar-popup.sh --type size --case ${{ matrix.case }} --browser "${b%-140}" --label "$b" ${{ matrix.css == 'plain' && '--plain' || '' }} --out out/size

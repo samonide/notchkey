@@ -540,26 +540,39 @@ describe('Shared logins background sync races and strict protection checks', () 
       ciphers: [cipherA],
     };
 
-    const { ext } = makeMockExt();
-    const ctrl = createBackgroundController(ext, makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }));
-    await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
-    await ctrl.handleMessage({ type: 'sync' });
-
-    const origSet = ext.storage.local.set.bind(ext.storage.local);
-    ext.storage.local.set = async (items) => {
-      if (LOCAL_SYNC_CACHE in items) throw new Error('disk full');
-      return origSet(items);
+    const origOpen = SharedLogins.open.bind(SharedLogins);
+    let openCalls = 0;
+    SharedLogins.open = async (profile, userKey, signal) => {
+      openCalls++;
+      return origOpen(profile, userKey, signal);
     };
-    syncState = {
-      profile: { privateKey: wrappedPrivateKey, organizations: [] },
-      ciphers: [],
-    };
-    const failedSync = await ctrl.handleMessage({ type: 'sync' });
-    assert.equal(failedSync.ok, true);
-    ext.storage.local.set = origSet;
+    try {
+      const { ext } = makeMockExt();
+      const ctrl = createBackgroundController(ext, makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }));
+      await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
+      await ctrl.handleMessage({ type: 'sync' });
+      const openCallsBeforeFail = openCalls;
+      assert.ok(openCallsBeforeFail >= 1, 'organisation must be opened before the failed sync');
 
-    const stillOpenA = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 's-old-a' });
-    assert.equal(stillOpenA.ok, true, 'failed save must leave Org A open and usable');
+      const origSet = ext.storage.local.set.bind(ext.storage.local);
+      ext.storage.local.set = async (items) => {
+        if (LOCAL_SYNC_CACHE in items) throw new Error('disk full');
+        return origSet(items);
+      };
+      syncState = {
+        profile: { privateKey: wrappedPrivateKey, organizations: [] },
+        ciphers: [],
+      };
+      const failedSync = await ctrl.handleMessage({ type: 'sync' });
+      assert.equal(failedSync.ok, true);
+      ext.storage.local.set = origSet;
+
+      const stillOpenA = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 's-old-a' });
+      assert.equal(stillOpenA.ok, true, 'failed save must leave Org A open and usable');
+      assert.equal(openCalls, openCallsBeforeFail, 'failed save must not re-open organisation keys from disk');
+    } finally {
+      SharedLogins.open = origOpen;
+    }
   });
 
   it('a cold search that read the old vault during a save never opens the old organisation', async () => {
@@ -731,5 +744,81 @@ describe('Shared logins background sync races and strict protection checks', () 
     } finally {
       SharedLogins.prototype.totpKey = origTotpKey;
     }
+  });
+
+  it('fetchSync rejects incomplete /api/sync replies without wiping saved logins or Recent, and accepts ciphers: []', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKey = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const cipher = await makeSharedLoginCipher({
+      id: 's-keep',
+      orgId: 'org-1',
+      orgKey,
+      name: 'Keep Login',
+      username: 'keep@team.test',
+      password: SHARED_PW,
+      viewPassword: true,
+    });
+    const goodBody = JSON.stringify({
+      profile: {
+        privateKey: wrappedPrivateKey,
+        organizations: [{ id: 'org-1', name: 'Org One', status: 2, enabled: true, key: await wrapOrgKey(rsa.publicKey, orgKey) }],
+      },
+      ciphers: [cipher],
+    });
+    let syncBody = goodBody;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/accounts/prelogin') || url.endsWith('/identity/accounts/prelogin')) {
+        return new Response(JSON.stringify({ kdf: KDF.kdf, kdfIterations: KDF.iterations }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/identity/connect/token')) {
+        return new Response(
+          JSON.stringify({ access_token: 'tok-1', refresh_token: 'ref-1', Key: acct.wrappedUserKey }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/sync')) {
+        return new Response(syncBody, { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const { ext, local } = makeMockExt();
+    const ctrl = createBackgroundController(ext, fakeFetch);
+    await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PASSWORD, stayDuration: '4h' } as BgRequest);
+    const first = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(first.ok, true);
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 's-keep' });
+
+    const badReplies = ['{}', 'null', '[]', '{"ciphers":null}', '{"ciphers":{}}'];
+    const storedAcct = local.get(LOCAL_ACCOUNT) as StoredAccount;
+    const binding = { serverUrl: storedAcct.serverUrl, email: storedAcct.email, deviceId: storedAcct.deviceId };
+
+    for (const bad of badReplies) {
+      syncBody = bad;
+      const res: BgResponse = await ctrl.handleMessage({ type: 'sync' });
+      assert.equal(res.ok, true, `sync should not crash on ${bad}`);
+      if (!res.ok) return;
+      assert.equal(res.state.items.some((i) => i.id === 's-keep'), true, `saved login must remain on ${bad}`);
+      assert.equal(res.state.serverNote?.kind, 'problem', `should show problem note on ${bad}`);
+      if (res.state.serverNote?.kind === 'problem') {
+        assert.match(res.state.serverNote.message, /incomplete answer/i, `message on ${bad}`);
+      }
+      const recent = await decryptRecentList(local.get(LOCAL_RECENT), acct.userKey, binding);
+      assert.equal(recent.some((e) => e.id === 's-keep'), true, `Recent must remain on ${bad}`);
+    }
+
+    // Empty array stays valid (a really empty vault)
+    syncBody = JSON.stringify({ profile: { privateKey: wrappedPrivateKey, organizations: [] }, ciphers: [] });
+    const emptyRes: BgResponse = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(emptyRes.ok, true);
+    if (!emptyRes.ok) return;
+    assert.equal(emptyRes.state.items.length, 0);
+    assert.equal(emptyRes.state.serverNote, null);
   });
 });

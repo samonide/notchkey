@@ -384,15 +384,31 @@ async function runBrowserSuite(bname, server, fixture) {
     await until('Boolean(document.querySelector(\'#site-accts [data-item-id="s-long-site"]\'))', 'long org site row loaded');
     const longRowCheck = await js(`(() => {
       const btn = document.querySelector('#site-accts [data-item-id="s-long-site"]');
+      const trunc = btn?.querySelector('.trunc');
+      const meta = btn?.querySelector('.meta');
+      const org = btn?.querySelector('.meta .org');
       const sub = btn?.querySelector('.meta .sub');
+      const tr = trunc?.getBoundingClientRect();
+      const mr = meta?.getBoundingClientRect();
+      const or = org?.getBoundingClientRect();
+      const ghSub = document.querySelector('#site-accts [data-item-id="s-gh"] .meta .sub');
       return {
         hasSub: Boolean(sub),
         hidden: sub ? sub.hidden : null,
         aria: btn?.getAttribute('aria-label') ?? '',
+        truncWidth: tr ? tr.width : 0,
+        truncRight: tr ? tr.right : 0,
+        metaLeft: mr ? mr.left : 0,
+        orgLeft: or ? or.left : 0,
+        ghSubVisible: Boolean(ghSub && !ghSub.hidden && ghSub.getBoundingClientRect().width >= 48),
       };
     })()`);
     assert(longRowCheck.hasSub && longRowCheck.hidden === true, `s-long-site .sub should hide when < 48px (${JSON.stringify(longRowCheck)})`);
     assert(longRowCheck.aria.includes('Mitgliederverwaltung und Raumbuchung'), `s-long-site aria-label should keep full login name (${longRowCheck.aria})`);
+    assert(longRowCheck.truncWidth > 0, `s-long-site .trunc width must be > 0 (${JSON.stringify(longRowCheck)})`);
+    assert(longRowCheck.truncRight <= longRowCheck.metaLeft, `s-long-site .trunc overlaps .meta (${JSON.stringify(longRowCheck)})`);
+    assert(longRowCheck.orgLeft >= longRowCheck.metaLeft, `s-long-site .org overflows left of .meta (${JSON.stringify(longRowCheck)})`);
+    assert(longRowCheck.ghSubVisible, `holt-deploy .sub should stay visible on s-long (${JSON.stringify(longRowCheck)})`);
     await js('(() => { const r = document.querySelector(\'[data-item-id="s-long"]\'); if (r) r.scrollIntoView({ block: "center" }); })()');
     await shotBothThemes(popup, `${bname}-s-long`);
     server.setSync(fixture.syncOpen);

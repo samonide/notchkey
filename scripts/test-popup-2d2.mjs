@@ -1149,7 +1149,7 @@ async function runBrowserSuite(bname, server) {
 
     // Switching to a site with no logins clears open home reprompt
     await popup.evalJs('window.__nkSetTabUrl("https://empty.example/")');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("No login for this site yet.")'), `${bname}: switched to site with no logins`);
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("No login found for this site.")'), `${bname}: switched to site with no logins`);
     await popup.evalJs('window.__nkSetTabUrl("https://atlas.example/login")');
     await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: switched back to atlas.example`);
     assert(!(await popup.evalJs('Boolean(document.getElementById("hrmp"))')), `${bname}: home reprompt must be cleared after leaving site`);

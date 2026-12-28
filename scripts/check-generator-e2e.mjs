@@ -271,7 +271,7 @@ async function startMockServer() {
 // ---------- Extension copy with a watcher between the popup and the background ----------
 const STUB = `(() => {
   const api = globalThis.browser || globalThis.chrome;
-  const qa = (window.__qa = { log: [], delay: 0, mode: 'real', trace: [], bad: [], sr: [], foot: [], lastInput: performance.now(), repeats: 0 });
+  const qa = (window.__qa = { log: [], delay: 0, searchDelay: 0, searchCalls: 0, mode: 'real', trace: [], bad: [], sr: [], foot: [], lastInput: performance.now(), repeats: 0 });
   let url = ${JSON.stringify(SITE_URL)};
   const updated = [];
   api.tabs.query = async () => [{ id: 101, windowId: 1, url, active: true }];
@@ -281,6 +281,13 @@ const STUB = `(() => {
   const send = api.runtime.sendMessage.bind(api.runtime);
   qa.send = send;
   api.runtime.sendMessage = async (msg) => {
+    if (msg?.type === 'queryCore') {
+      qa.searchCalls++;
+      const sd = qa.searchDelay;
+      const res = await send(msg);
+      if (sd) await new Promise((r) => setTimeout(r, sd));
+      return res;
+    }
     if (msg?.type !== 'generatePassword') return send(msg);
     const e = { options: { ...msg.options }, at: performance.now(), value: null, done: false };
     qa.log.push(e);
@@ -1322,6 +1329,21 @@ function buildCases(b, server, extDir) {
     await p.evalJs(`(() => { document.getElementById('hrmp').value = ${JSON.stringify(DATA.acct1Pass)}; document.getElementById('hrf').requestSubmit(); })()`);
     await sleep(400);
     assert((await readClipboard(b, p)) === DATA.siteC.password, 'master password prompt copied the wrong login');
+  });
+  add('search open, sync refreshes search, Enter while search answer is held back', async (p) => {
+    await setups.search(p);
+    const a = await place(p);
+    assert(a.row && a.row !== 'other-01' && a.q === 'Service', `expected non-first search result highlighted: ${JSON.stringify(a)}`);
+    await addLogin(...added.search);
+    const before = await p.evalJs('window.__qa.searchCalls');
+    await p.evalJs('window.__qa.searchDelay = 1200');
+    await syncNow(p);
+    await until(p, `window.__qa.searchCalls > ${before}`, 'the search refresh request to be sent');
+    await p.click('#q');
+    await p.key('Enter');
+    await until(p, `Boolean(document.querySelector('.ttl h1'))`, 'Enter opens the highlighted login', 8000);
+    const n = await nameOf(p);
+    assert(n === nameFor(a.row), `Enter opened "${n}" instead of highlighted "${nameFor(a.row)}"`);
   });
   add('open item renamed by a sync: Back shows the new name', async (p) => {
     await p.click(`#site-accts [data-item-id="${DATA.siteA.id}"]`);

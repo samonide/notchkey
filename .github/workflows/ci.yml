@@ -265,7 +265,7 @@ jobs:
           done
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
-      - name: Oldest Firefox still supported by Mozilla
+      - name: Older Firefox (140 ESR)
         if: matrix.browser == 'firefox-140'
         run: |
           curl -sSfL --max-time 90 https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz | tar -xJ -C "$RUNNER_TEMP"

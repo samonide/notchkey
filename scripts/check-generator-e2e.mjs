@@ -1368,6 +1368,7 @@ function buildCases(b, server, extDir) {
     await p.evalJs(`(() => { const q = document.getElementById('q'); q.value = 'Service'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await until(p, `window.__qa.searchCalls > ${before}`, 'initial search request');
     await syncNow(p);
+    await p.click('#q');
     await p.key('Enter');
     await until(p, `Boolean(document.querySelector('.ttl h1'))`, 'Enter opens the first result after sync', 8000);
     const n = await nameOf(p);
@@ -1410,6 +1411,28 @@ function buildCases(b, server, extDir) {
     await sleep(400);
     const opened = await nameOf(p);
     assert(!opened, `Enter opened "${opened}" on an empty vault`);
+  });
+  add('search with 0 results, sync adds matching login: Enter while held back opens nothing, then Enter opens it', async (p) => {
+    await p.click('#q');
+    await p.evalJs(`(() => { const q = document.getElementById('q'); q.value = 'Zebra'; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await until(p, `document.querySelectorAll('#list .row').length === 0 && !document.querySelector('#site-accts')`, '0 search results');
+    await sleep(300);
+    await addLogin('other-zebra', 'Zebra Vault', 'https://zebra.example/login');
+    const before = await p.evalJs('window.__qa.searchCalls');
+    await p.evalJs('window.__qa.searchDelay = 1200');
+    await syncNow(p);
+    await until(p, `window.__qa.searchCalls > ${before}`, 'the search refresh request to be sent');
+    await p.click('#q');
+    await p.key('Enter');
+    await sleep(2000);
+    const early = await nameOf(p);
+    assert(!early, `Enter while search answer was held back opened "${early}" instead of nothing`);
+    await until(p, `document.querySelector('#list .row.cur')?.dataset.itemId === 'other-zebra'`, 'Zebra Vault highlighted after answer arrives');
+    await p.click('#q');
+    await p.key('Enter');
+    await until(p, `Boolean(document.querySelector('.ttl h1'))`, 'Enter after answer opens the highlighted result');
+    const n = await nameOf(p);
+    assert(n === 'Zebra Vault', `Enter opened "${n}", expected "Zebra Vault"`);
   });
   add('open item renamed by a sync: Back shows the new name', async (p) => {
     await p.click(`#site-accts [data-item-id="${DATA.siteA.id}"]`);

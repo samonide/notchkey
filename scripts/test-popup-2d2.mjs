@@ -94,8 +94,9 @@ export function makeTestExtCopy(srcDir, activeSiteUrl) {
   fs.cpSync(srcDir, copyDir, { recursive: true });
   const mPath = path.join(copyDir, 'manifest.json');
   const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
-  m.host_permissions = ['http://127.0.0.1/*'];
+  m.host_permissions = ['http://127.0.0.1/*', ...(activeSiteUrl ? [] : ['http://localhost/*'])];
   fs.writeFileSync(mPath, JSON.stringify(m, null, 2));
+  if (!activeSiteUrl) return copyDir; // Real tabs and real tab signals
 
   // Inject a tiny tab URL override for testing current-site matching without touching real tabs.
   const stubJs = `
@@ -388,6 +389,25 @@ export async function startMockServer() {
           uris: [{ uri: await enc(`https://svc${i}.example`) }],
         },
       });
+    }
+    return list;
+  });
+
+  await addV1Account('tabs@example.test', 'Copy2d2-Tabs-Password!', async (enc) => {
+    const list = [];
+    for (const [host, id] of [['127.0.0.1', 'one'], ['localhost', 'two']]) {
+      for (const n of [1, 2, 3]) {
+        list.push({
+          id: `${id}-${n}`,
+          type: 1,
+          name: await enc(`Site ${id} login ${n}`),
+          login: {
+            username: await enc(`${id}-user-${n}`),
+            password: await enc(`Pass-${id}-${n}!`),
+            uris: [{ uri: await enc(`http://${host}/login`) }],
+          },
+        });
+      }
     }
     return list;
   });
@@ -1421,15 +1441,110 @@ async function runBrowserSuite(bname, server) {
   }
 }
 
+/** Real tabs, real tabs.onActivated: after a switch the highlight, Copy and Enter must mean one login. */
+async function runRealTabSwitch(bname, server) {
+  console.log(`\n=== Real tab switch (${bname}) ===`);
+  const extDir = makeTestExtCopy(bname === 'chrome' ? DIST_CHROME : DIST_FIREFOX, null);
+  const profDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-2d2-tabs-${bname}-`));
+  const launch = bname === 'chrome' ? launchChrome : launchFirefox;
+  const browser = await launch(extDir, profDir, `${server.url}/paste-probe`);
+  try {
+    const popup = await browser.openPopup();
+    await connectInPopup(popup, server.url, 'tabs@example.test', 'Copy2d2-Tabs-Password!');
+    const port = new URL(server.url).port;
+    // The popup stays open in its own tab. Copy and item requests are noted, and copies go no further.
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser || globalThis.chrome;
+      const send = api.runtime.sendMessage.bind(api.runtime);
+      const t = (window.__tabs = { signals: 0, copied: [] });
+      api.runtime.sendMessage = async (msg) => {
+        if (msg?.type !== 'copyItemValue') return send(msg);
+        t.copied.push(msg.itemId);
+        return { ok: false, reason: 'value_missing', error: 'Test' };
+      };
+      api.tabs.onActivated.addListener(() => { t.signals++; });
+      t.go = (id) => api.tabs.update(id, { active: true }).then(() => true);
+      t.key = (key) => {
+        document.getElementById('q').focus();
+        document.getElementById('q').dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      };
+      for (const [name, host] of [['one', '127.0.0.1'], ['two', 'localhost']]) {
+        t[name] = (await api.tabs.create({ url: 'http://' + host + ':${port}/paste-probe', active: false })).id;
+        while ((await api.tabs.get(t[name])).status !== 'complete') await new Promise((r) => setTimeout(r, 50));
+      }
+    })()`);
+
+    const view = () =>
+      popup.evalJs(`({
+        signals: window.__tabs.signals,
+        cur: document.querySelector('#site-accts .acct.cur')?.dataset.itemId ?? null,
+        on: document.querySelector('#site-accts .acct.on')?.dataset.itemId ?? null,
+        copy: document.querySelector('[data-act="copyHome"][data-kind="password"]')?.dataset.x ?? null,
+      })`);
+    const onSite = (id) =>
+      waitFor(async () => {
+        const v = await view();
+        return v.on?.startsWith(`${id}-`) && v.copy === v.on;
+      }, `${bname}: logins of site ${id} after a real tab switch`);
+    const check = async (id, highlighted, label) => {
+      const v = await view();
+      assert(v.on.startsWith(`${id}-`) && v.copy === v.on, `${bname} ${label}: selected login and Copy differ: ${JSON.stringify(v)}`);
+      assert(v.cur === (highlighted ? v.on : null), `${bname} ${label}: highlight differs: ${JSON.stringify(v)}`);
+      await popup.evalJs('document.querySelector(\'[data-act="copyHome"][data-kind="password"]\').click()');
+      await waitFor(() => popup.evalJs('window.__tabs.copied.length > 0'), `${bname} ${label}: copy request`);
+      const copied = await popup.evalJs('window.__tabs.copied.splice(0)');
+      assert(copied.length === 1 && copied[0] === v.on, `${bname} ${label}: Copy asked for ${copied}, shown ${v.on}`);
+      await popup.evalJs('window.__tabs.key("Enter")');
+      const want = `Site ${id} login ${v.on.split('-')[1]}`;
+      await waitFor(
+        () => popup.evalJs(`document.querySelector('.ttl h1')?.textContent === ${JSON.stringify(want)}`),
+        `${bname} ${label}: Enter opens ${want}`,
+      );
+      await popup.evalJs('document.querySelector(\'[data-act="back"]\').click()');
+      await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} ${label}: back home`);
+    };
+
+    await popup.evalJs('window.__tabs.go(window.__tabs.one)');
+    await onSite('one');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    assert((await view()).on === 'one-2', `${bname}: arrow keys choose the second login`);
+    await check('one', true, 'highlighted, before the switch');
+
+    const before = (await view()).signals;
+    await popup.evalJs('window.__tabs.go(window.__tabs.two)');
+    await onSite('two');
+    assert((await view()).signals === before + 1, `${bname}: exactly one real tab signal`);
+    await check('two', false, 'after the switch');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    await popup.evalJs('window.__tabs.key("ArrowDown")');
+    await check('two', true, 'highlighted, after the switch');
+
+    await popup.evalJs('(async () => { for (const id of ["one", "two", "one", "two", "one"]) await window.__tabs.go(window.__tabs[id]); })()');
+    await onSite('one');
+    await sleep(400);
+    await check('one', false, 'after quick switches');
+    console.log(`  [ok] ${bname}: highlight, Copy and Enter agree after real tab switches`);
+  } finally {
+    await browser.close();
+    await sleep(150);
+    try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(profDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
 async function main() {
   await loadCryptoHelper();
   const server = await startMockServer();
   try {
     if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'chrome') {
       await runBrowserSuite('chrome', server);
+      await runRealTabSwitch('chrome', server);
     }
     if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
       await runBrowserSuite('firefox', server);
+      await runRealTabSwitch('firefox', server);
     }
   } finally {
     await server.close();

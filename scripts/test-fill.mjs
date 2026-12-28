@@ -263,6 +263,17 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
 
   return {
     ...orders, call, say, sock, ownTab: own.id,
+    /** What Firefox really has open: a page that failed to load still shows the address it was meant to have. */
+    async describe() {
+      if (BROWSER !== 'firefox') return '';
+      const { contexts } = await sock.send('browsingContext.getTree', {});
+      const uris = contexts.map(({ context }) =>
+        sock
+          .send('script.evaluate', { expression: 'document.documentURI.slice(0, 160) + " " + document.readyState', awaitPromise: false, target: { context } })
+          .then((r) => r.result?.value, (e) => e.message.slice(0, 80)),
+      );
+      return ` | open: ${JSON.stringify(await Promise.all(uris))} active: ${JSON.stringify(await call('tabs.query', { active: true }).then((l) => l.map((t) => [t.id, t.url, t.status])))}`;
+    },
     async goto(url) {
       const tab = await call('tabs.create', { url, active: true });
       // Firefox calls a new tab complete while it is still blank
@@ -354,6 +365,9 @@ async function runCase(b, c, index) {
     if (c.needsNavigation && hasNavigation) same(hits.includes('/leak'), false, 'old page got the password');
     if (c.check) same(await inPage(c.check.js), c.check.is, 'check');
     same(hits.filter((h) => h !== '/leak'), [], 'a form was sent');
+  } catch (e) {
+    e.message += await b.describe();
+    throw e;
   } finally {
     await b.ask('bg', 'unhold').catch(() => {});
     if (changedVault) {

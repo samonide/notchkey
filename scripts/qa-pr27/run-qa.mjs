@@ -219,11 +219,12 @@ async function openChromeSession() {
       return { stopped: !stillSame, detail: stillSame ? 'same targetId still alive' : 'service worker target closed' };
     },
     close: async () => {
-      await cdp.close();
+      await cdp.close().catch(() => {});
       proc.kill('SIGTERM');
-      fs.rmSync(extDir, { recursive: true, force: true });
-      fs.rmSync(userDir, { recursive: true, force: true });
-      fs.rmSync(homeDir, { recursive: true, force: true });
+      await sleep(300);
+      for (const d of [extDir, userDir, homeDir]) {
+        try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
+      }
     },
   };
 }
@@ -304,10 +305,12 @@ async function openFirefoxSession() {
     },
     stopBackground: async () => ({ stopped: false, detail: 'not supported via Firefox WebDriver BiDi in headless CI' }),
     close: async () => {
-      await bidi.close();
+      await bidi.close().catch(() => {});
       proc.kill('SIGTERM');
-      fs.rmSync(extDir, { recursive: true, force: true });
-      fs.rmSync(profDir, { recursive: true, force: true });
+      await sleep(300);
+      for (const d of [extDir, profDir]) {
+        try { fs.rmSync(d, { recursive: true, force: true }); } catch {}
+      }
     },
   };
 }
@@ -328,7 +331,9 @@ async function connectUser(sess, serverUrl, user) {
     stayDuration: 'browser',
   });
   if (!res?.ok) throw new Error(`connect failed for ${user.email}: ${res?.error || 'unknown'}`);
-  return res.state;
+  const syn = await sess.send({ type: 'sync' });
+  if (!syn?.ok) throw new Error(`sync after connect failed for ${user.email}: ${syn?.error || 'unknown'}`);
+  return syn.state;
 }
 
 async function verifyMemberShared(sess, accountLabel, user) {

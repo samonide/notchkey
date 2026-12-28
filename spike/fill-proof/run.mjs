@@ -156,7 +156,7 @@ await up('bg');
 
 // ---------- real mouse and keyboard ----------
 const x = (...a) => execFileSync('xdotool', a.map(String)).toString().trim();
-const shot = (name) => execFileSync('import', ['-window', 'root', path.join(OUT, `${LABEL}-${GROUP}-${name}.png`)]);
+const shot = (name) => execFileSync('import', ['-window', 'root', path.join(OUT, `${LABEL}-${GROUP}-${name.replace(/[^\w-]+/g, "-")}.png`)]);
 function findIcon() {
   const W = 1280, H = 200;
   const px = execFileSync('import', ['-window', 'root', '-crop', `${W}x${H}+0+0`, '-depth', '8', 'rgb:-'], { maxBuffer: 1e8 });
@@ -396,7 +396,7 @@ const groups = {
       if (key === 'pdf' || key.includes('store') || key.includes('mozilla.org')) shot(key.replace(/\W/g, '-'));
       return { tabUrl: tab.url, answer: short(res), errorName: res.error?.name };
     });
-    await scenario('q3-install-warnings', async () => {
+    await scenario('install-warnings', async () => {
       const permissions = ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'];
       if (BROWSER === 'firefox') return chromeScript(`(() => { const { ExtensionData } = ChromeUtils.importESModule('resource://gre/modules/Extension.sys.mjs');
         return JSON.stringify(ExtensionData.formatPermissionStrings({ permissions: { permissions: ${JSON.stringify(permissions)}, origins: [], data_collection: [] }, type: 'update' }).msgs); })()`);

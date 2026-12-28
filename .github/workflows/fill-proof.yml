@@ -48,6 +48,8 @@ jobs:
             chrome-cache-off) set -- --browser chrome --bfcache off ;;
             *) set -- --browser firefox ;;
           esac
+          # This old version has no remote access to its own window, so the about: pages and settings checks stay out
+          if [ "${{ matrix.browser }}" = firefox-140 ]; then set -- "$@" --only '^(q[1-5]-|extra)'; fi
           ./run.sh "$@" --label ${{ matrix.browser }} --group ${{ matrix.group }} --out out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

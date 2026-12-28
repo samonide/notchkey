@@ -308,7 +308,9 @@ export async function createVwCipher(baseUrl, acct, spec) {
     headers: { Authorization: `Bearer ${acct.accessToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  must(res.ok, `POST /api/ciphers HTTP ${res.status}: ${await res.text().catch(() => '')}`);
+  if (!res.ok) {
+    throw new Error(`VW helper failed: POST /api/ciphers HTTP ${res.status}: ${await res.text().catch(() => '')}`);
+  }
   return res.json();
 }
 
@@ -320,7 +322,9 @@ export async function updateVwCipher(baseUrl, acct, cipherId, spec) {
     headers: { Authorization: `Bearer ${acct.accessToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  must(res.ok, `PUT /api/ciphers/${cipherId} HTTP ${res.status}: ${await res.text().catch(() => '')}`);
+  if (!res.ok) {
+    throw new Error(`VW helper failed: PUT /api/ciphers/${cipherId} HTTP ${res.status}: ${await res.text().catch(() => '')}`);
+  }
   return res.json();
 }
 

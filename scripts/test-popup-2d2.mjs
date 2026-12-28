@@ -511,7 +511,7 @@ export function whereLogged(logs, value) {
   return ['page', 'outside'].filter((k) => forms.some((f) => logs[k].includes(f)));
 }
 
-/** Fails when either console log is not being read, so that a clean leak check means something. */
+/** Fails when either console log (or Chrome's background worker console) is not being read. */
 export async function proveConsoleIsRead(popup, bname) {
   const probe = `__nk-console-probe-${bname}__`;
   await popup.evalJs(`console.log(${JSON.stringify(probe)})`);
@@ -522,6 +522,9 @@ export async function proveConsoleIsRead(popup, bname) {
   }, `${bname}: console probe`).catch(() => {
     throw new Error(`${bname}: the console is not being read, probe seen in: ${seen.join(', ') || 'nothing'}`);
   });
+  if (popup.probeBackgroundConsole) {
+    await popup.probeBackgroundConsole(bname);
+  }
   return probe;
 }
 
@@ -559,7 +562,9 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
   const { id: extId } = await cdp.send('Extensions.loadUnpacked', { path: extDir });
   const bgOutside = [];
   const bgSessions = new Set();
+  const bgSessionTargets = new Map();
   const attachedTargets = new Set();
+  const attachErrors = [];
 
   async function attachWorker(targetInfo) {
     if (!targetInfo || targetInfo.type !== 'service_worker') return;
@@ -572,10 +577,29 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
         flatten: true,
       });
       bgSessions.add(swSid);
+      bgSessionTargets.set(swSid, targetInfo.targetId);
       await cdp.send('Runtime.enable', {}, swSid);
-    } catch {
+    } catch (err) {
       attachedTargets.delete(targetInfo.targetId);
+      attachErrors.push(String(err?.message || err));
     }
+  }
+
+  async function probeBackgroundConsole(bname = 'chrome') {
+    if (bgSessions.size === 0) {
+      const extra = attachErrors.length ? ` (attach errors: ${attachErrors.join('; ')})` : '';
+      throw new Error(`${bname}: no Chrome background service_worker attached${extra}`);
+    }
+    const bgProbe = `__nk-bg-console-probe-${bname}-${Date.now()}__`;
+    const swSid = [...bgSessions][0];
+    await cdp.send('Runtime.evaluate', { expression: `console.log(${JSON.stringify(bgProbe)})` }, swSid);
+    await waitFor(
+      () => bgOutside.some((line) => line.includes(bgProbe)),
+      `${bname}: background console probe`,
+    ).catch(() => {
+      throw new Error(`${bname}: Chrome background console is not being read (probe ${bgProbe} missing)`);
+    });
+    return bgProbe;
   }
 
   cdp.ws.addEventListener('message', (ev) => {
@@ -584,7 +608,13 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
       if (m.method === 'Target.targetCreated' || m.method === 'Target.targetInfoChanged') {
         void attachWorker(m.params?.targetInfo);
       } else if (m.method === 'Target.detachedFromTarget' && m.params?.sessionId) {
-        bgSessions.delete(m.params.sessionId);
+        const sid = m.params.sessionId;
+        bgSessions.delete(sid);
+        const tid = bgSessionTargets.get(sid);
+        if (tid) {
+          bgSessionTargets.delete(sid);
+          attachedTargets.delete(tid);
+        }
       } else if (
         bgSessions.has(m.sessionId) &&
         (m.method === 'Runtime.consoleAPICalled' || m.method === 'Runtime.exceptionThrown')
@@ -647,6 +677,7 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
     };
     return {
       readConsole: () => readConsole(evalJs, [...outside, ...bgOutside]),
+      probeBackgroundConsole,
       evalJs,
       async bringToFront() {
         await cdp.send('Page.bringToFront', {}, sessionId);

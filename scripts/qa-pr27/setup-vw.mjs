@@ -233,12 +233,11 @@ class Bw {
 
 async function mailLink(to) {
   for (let i = 0; i < 40; i++) {
-    const { messages = [] } = await (await fetch(`${MAIL}/api/v1/messages`)).json();
-    const m = messages.find((x) => (x.To || []).some((t) => t.Address === to));
-    if (m) {
+    const l = await (await fetch(`${MAIL}/api/v1/search?query=${encodeURIComponent(`to:${to}`)}`)).json();
+    for (const m of l.messages || []) {
       const full = await (await fetch(`${MAIL}/api/v1/message/${m.ID}`)).json();
-      const hit = `${full.Text || ''}\n${full.HTML || ''}`.replaceAll('&amp;', '&').match(/https:\/\/localhost:8443\/[^\s"'<>]+accept-organization[^\s"'<>]*/i);
-      if (hit) return hit[0];
+      const hit = /https:\/\/localhost:8443\/[^\s"'<>]*accept-organization[^\s"'<>]*/.exec(full.HTML || full.Text);
+      if (hit) return hit[0].replace(/&amp;/g, '&').replace(/&#x3D;/gi, '=');
     }
     await wait(500);
   }
@@ -248,16 +247,16 @@ async function mailLink(to) {
 async function rowMenu(page, email, item) {
   const row = page.locator('tr', { hasText: email }).first();
   await row.waitFor();
-  await row.locator('button').last().click();
-  await wait(400);
-  await page.locator('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container button').filter({ hasText: item }).first().click();
-  await wait(600);
+  await row.getByRole('button').last().click();
+  await wait(500);
+  await page.getByRole('menuitem', { name: item }).first().click();
+  await wait(1000);
 }
 
 async function actOnMember(browser, owner, orgId, email, itemRe, pathRe, revokedTab = false) {
   const s = await login(browser, owner, NEW);
   const { page } = s;
-  await goto(page, NEW, `/organizations/${orgId}/manage/people`);
+  await goto(page, NEW, `/organizations/${orgId}/members`);
   await wait(1200);
   if (revokedTab) {
     await page.locator('bit-toggle', { hasText: /revoked/i }).first().click();
@@ -383,19 +382,17 @@ try {
 
     // Invite both members in web vault
     const sInv = await login(browser, users['owner-new'], NEW);
-    await goto(sInv.page, NEW, `/organizations/${org.id}/manage/people`);
+    await goto(sInv.page, NEW, `/organizations/${org.id}/members`);
     for (const k of ['member-old', 'member-new']) {
-      await sInv.page.getByRole('button', { name: /invite user/i }).first().click();
-      await wait(700);
-      const dlg = sInv.page.locator('.cdk-overlay-container');
-      await dlg.locator('input[formcontrolname="emails"], input[type="email"], input[placeholder*="email" i]').first().fill(users[k].email);
-      const done = sInv.page.waitForResponse((r) => r.url().includes('/invite') && r.request().method() === 'POST');
+      await sInv.page.getByRole('button', { name: /invite member/i }).first().click();
+      await sInv.page.locator('#emails').fill(users[k].email);
+      const done = sInv.page.waitForResponse((r) => r.url().endsWith('/users/invite'));
       done.catch(() => {});
-      await dlg.getByRole('button', { name: /^save$/i }).first().click();
+      await sInv.page.getByRole('button', { name: /^(invite|save)$/i }).last().click();
       const resp = await done;
       if (!resp.ok()) throw new Error(`invite ${k} failed: ${resp.status()}`);
       log(`invited ${k} (${resp.status()})`);
-      await wait(1000);
+      await wait(1200);
     }
     await sInv.ctx.close();
 
@@ -403,18 +400,15 @@ try {
     for (const k of ['member-old', 'member-new']) {
       const link = await mailLink(users[k].email);
       const sa = await login(browser, users[k], NEW, link);
-      const btn = sa.page.getByRole('button', { name: /accept invitation|join organization/i }).first();
-      if (await visible(btn)) {
-        await btn.click();
-        await wait(2000);
-      }
+      await wait(3500);
+      await dismiss(sa.page);
       log(`accepted invite for ${k}`);
       await sa.ctx.close();
     }
 
     // Confirm member-old in web vault
     const sConf = await login(browser, users['owner-new'], NEW);
-    await goto(sConf.page, NEW, `/organizations/${org.id}/manage/people`);
+    await goto(sConf.page, NEW, `/organizations/${org.id}/members`);
     const doneConf = sConf.page.waitForResponse((r) => /\/users\/[^/]+\/confirm$/.test(new URL(r.url()).pathname));
     doneConf.catch(() => {});
     await rowMenu(sConf.page, users['member-old'].email, /^confirm$/i);
@@ -426,6 +420,7 @@ try {
     await sConf.ctx.close();
 
     // Confirm member-new with CLI
+    await bwOwner.run('sync');
     const listRes = await bwOwner.json('list', 'org-members', '--organizationid', org.id);
     const byEmail = Object.fromEntries(listRes.map((m) => [m.email, m]));
     await bwOwner.run('confirm', 'org-member', byEmail[users['member-new'].email].id, '--organizationid', org.id);

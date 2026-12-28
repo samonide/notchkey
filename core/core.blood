@@ -1277,6 +1277,270 @@ pub fn nk_wipe(mut buf: [u8]) -> u32 {
     buf.len.to_u32()
 }
 
+// ---------------------------------------------------------------------------
+// Password and word-phrase generator (unbiased rejection sampling, zero host imports)
+// ---------------------------------------------------------------------------
+
+// Error codes (high bit 0x8000_0000 set; non-error return values are output byte lengths)
+// 0x8000_0001 = invalid options
+// 0x8000_0002 = output buffer too small
+// 0x8000_0003 = need more random bytes
+// 0x8000_0004 = max attempts reached without satisfying all required classes
+// 0x8000_0005 = invalid wordlist binary
+
+priv fn wipe_slice(mut buf: [u8], len: u64) {
+    let limit: u64 = if len < buf.len { len } else { buf.len }
+    let i: u64 = 0u64
+    while i < limit {
+        buf[i] = 0u8
+        i += 1u64
+    }
+}
+
+/// Validates a compiled NKWL binary word list. Returns 0 if valid, non-zero error code otherwise.
+@export("nk_wordlist_validate")
+pub fn nk_wordlist_validate(wl: [u8]) -> u32 {
+    if wl.len < 12u64 || wl.len > 16777216u64 { return 1u32 }
+    if read_u32_le(wl, 0u64) != 0x4E4B_574Cu32 { return 2u32 } // "NKWL"
+    let count: u32 = read_u32_le(wl, 4u64)
+    let total: u32 = read_u32_le(wl, 8u64)
+    if count == 0u32 || count > 65536u32 { return 3u32 }
+    if total.to_u64() != wl.len { return 4u32 }
+    let table_end: u64 = 12u64 + (count.to_u64() + 1u64) * 4u64
+    if table_end > wl.len { return 5u32 }
+
+    let first_off: u64 = read_u32_le(wl, 12u64).to_u64()
+    let last_off: u64 = read_u32_le(wl, 12u64 + count.to_u64() * 4u64).to_u64()
+    if first_off != table_end || last_off != wl.len { return 6u32 }
+
+    let prev: u64 = first_off
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let next: u64 = read_u32_le(wl, 12u64 + (i + 1u64) * 4u64).to_u64()
+        if next <= prev || next > wl.len { return 7u32 }
+        if next - prev > 64u64 { return 7u32 }
+        let first_ch: u8 = wl[prev]
+        if first_ch < 97u8 || first_ch > 122u8 { return 8u32 }
+        let p: u64 = prev + 1u64
+        while p < next {
+            let ch: u8 = wl[p]
+            let is_lc: bool = ch >= 97u8 && ch <= 122u8
+            let is_dash: bool = ch == 45u8
+            if !is_lc && !is_dash { return 8u32 }
+            p += 1u64
+        }
+        prev = next
+        i += 1u64
+    }
+    0u32
+}
+
+/// Generates a uniform random password with no look-alikes (0, O, 1, l, I, |).
+/// Uses full-candidate rejection sampling so every allowed password is equally likely.
+/// Never reuses or stretches random bytes.
+@export("nk_gen_random")
+pub fn nk_gen_random(length: u32, flags: u32, rand_bytes: [u8], mut out: [u8]) -> u32 {
+    if length < 8u32 || length > 64u32 { return 0x8000_0001u32 }
+    if (flags & 0xFFFF_FFF0u32) != 0u32 { return 0x8000_0001u32 }
+    if (flags & 1u32) == 0u32 { return 0x8000_0001u32 } // lowercase always on
+    if out.len < length.to_u64() { return 0x8000_0002u32 }
+    if rand_bytes.len == 0u64 { return 0x8000_0003u32 }
+
+    let alpha: [u8; 69] = [0u8; 69]
+    let n: u64 = 0u64
+
+    // Lowercase without 'l' (108): 25 chars
+    let c: u8 = 97u8
+    while c <= 122u8 {
+        if c != 108u8 {
+            alpha[n] = c
+            n += 1u64
+        }
+        c += 1u8
+    }
+    let lower_end: u32 = n.to_u32()
+
+    // Uppercase without 'I' (73) and 'O' (79): 24 chars
+    if (flags & 2u32) != 0u32 {
+        let u: u8 = 65u8
+        while u <= 90u8 {
+            if u != 73u8 && u != 79u8 {
+                alpha[n] = u
+                n += 1u64
+            }
+            u += 1u8
+        }
+    }
+    let upper_end: u32 = n.to_u32()
+
+    // Digits '2'..'9' (50..57): 8 chars (no '0', '1')
+    if (flags & 4u32) != 0u32 {
+        let d: u8 = 50u8
+        while d <= 57u8 {
+            alpha[n] = d
+            n += 1u64
+            d += 1u8
+        }
+    }
+    let digits_end: u32 = n.to_u32()
+
+    // Symbols "!#$%&*+-=?@_" (no '|'): 12 chars
+    if (flags & 8u32) != 0u32 {
+        alpha[n] = 33u8; n += 1u64 // !
+        alpha[n] = 35u8; n += 1u64 // #
+        alpha[n] = 36u8; n += 1u64 // $
+        alpha[n] = 37u8; n += 1u64 // %
+        alpha[n] = 38u8; n += 1u64 // &
+        alpha[n] = 42u8; n += 1u64 // *
+        alpha[n] = 43u8; n += 1u64 // +
+        alpha[n] = 45u8; n += 1u64 // -
+        alpha[n] = 61u8; n += 1u64 // =
+        alpha[n] = 63u8; n += 1u64 // ?
+        alpha[n] = 64u8; n += 1u64 // @
+        alpha[n] = 95u8; n += 1u64 // _
+    }
+
+    let alpha_len: u32 = n.to_u32()
+    let limit: u32 = (256u32 / alpha_len) * alpha_len
+
+    let rpos: u64 = 0u64
+    let attempt: u32 = 0u32
+    while attempt < 128u32 {
+        let pos: u64 = 0u64
+        let seen: u32 = 0u32
+        while pos < length.to_u64() {
+            if rpos >= rand_bytes.len {
+                wipe_slice(mut out, length.to_u64())
+                return 0x8000_0003u32
+            }
+            let b: u32 = rand_bytes[rpos].to_u32()
+            rpos += 1u64
+            if b >= limit {
+                continue
+            }
+            let idx: u32 = b - (b / alpha_len) * alpha_len
+            out[pos] = alpha[idx.to_u64()]
+            if idx < lower_end {
+                seen |= 1u32
+            } else if idx < upper_end {
+                seen |= 2u32
+            } else if idx < digits_end {
+                seen |= 4u32
+            } else {
+                seen |= 8u32
+            }
+            pos += 1u64
+        }
+        if seen == flags {
+            return length
+        }
+        wipe_slice(mut out, length.to_u64())
+        attempt += 1u32
+    }
+
+    wipe_slice(mut out, length.to_u64())
+    0x8000_0004u32
+}
+
+/// Generates a uniform word phrase from a validated NKWL binary word list.
+/// word_count: 3..8, flags: bit 0 = capitalize first letter, bit 1 = append "-NN" (10..99).
+/// Never reuses or stretches random bytes.
+@export("nk_gen_words")
+pub fn nk_gen_words(
+    wl: [u8],
+    word_count: u32,
+    flags: u32,
+    rand_bytes: [u8],
+    mut out: [u8],
+) -> u32 {
+    if nk_wordlist_validate(wl) != 0u32 { return 0x8000_0005u32 }
+    if word_count < 3u32 || word_count > 8u32 { return 0x8000_0001u32 }
+    if (flags & 0xFFFF_FFFCu32) != 0u32 { return 0x8000_0001u32 }
+
+    let n_words: u32 = read_u32_le(wl, 4u64)
+    let word_limit: u32 = (65536u32 / n_words) * n_words
+
+    let rpos: u64 = 0u64
+    let opos: u64 = 0u64
+    let w: u32 = 0u32
+
+    while w < word_count {
+        let got_word: bool = false
+        let word_idx: u32 = 0u32
+        while !got_word {
+            if rpos + 2u64 > rand_bytes.len {
+                wipe_slice(mut out, opos)
+                return 0x8000_0003u32
+            }
+            let v: u32 = rand_bytes[rpos].to_u32() | (rand_bytes[rpos + 1u64].to_u32() << 8u32)
+            rpos += 2u64
+            if v < word_limit {
+                word_idx = v - (v / n_words) * n_words
+                got_word = true
+            }
+        }
+
+        if w > 0u32 {
+            if opos + 1u64 > out.len {
+                wipe_slice(mut out, opos)
+                return 0x8000_0002u32
+            }
+            out[opos] = 45u8 // '-'
+            opos += 1u64
+        }
+
+        let start: u64 = read_u32_le(wl, 12u64 + word_idx.to_u64() * 4u64).to_u64()
+        let end: u64 = read_u32_le(wl, 12u64 + (word_idx.to_u64() + 1u64) * 4u64).to_u64()
+        let wlen: u64 = end - start
+        if opos + wlen > out.len {
+            wipe_slice(mut out, opos)
+            return 0x8000_0002u32
+        }
+
+        let k: u64 = 0u64
+        while k < wlen {
+            let ch: u8 = wl[start + k]
+            if k == 0u64 && (flags & 1u32) != 0u32 && ch >= 97u8 && ch <= 122u8 {
+                out[opos + k] = ch - 32u8
+            } else {
+                out[opos + k] = ch
+            }
+            k += 1u64
+        }
+        opos += wlen
+        w += 1u32
+    }
+
+    if (flags & 2u32) != 0u32 {
+        let got_num: bool = false
+        let num: u32 = 10u32
+        while !got_num {
+            if rpos >= rand_bytes.len {
+                wipe_slice(mut out, opos)
+                return 0x8000_0003u32
+            }
+            let b: u32 = rand_bytes[rpos].to_u32()
+            rpos += 1u64
+            if b < 180u32 {
+                num = 10u32 + (b - (b / 90u32) * 90u32)
+                got_num = true
+            }
+        }
+        if opos + 3u64 > out.len {
+            wipe_slice(mut out, opos)
+            return 0x8000_0002u32
+        }
+        let tens: u32 = num / 10u32
+        let ones: u32 = num - tens * 10u32
+        out[opos] = 45u8 // '-'
+        out[opos + 1u64] = (48u32 + tens).to_u8()
+        out[opos + 2u64] = (48u32 + ones).to_u8()
+        opos += 3u64
+    }
+
+    opos.to_u32()
+}
+
 @export("nk_version")
 pub fn nk_version() -> u32 {
     1u32
@@ -1294,6 +1558,9 @@ pub fn root(flag: u32) -> u32 {
         let _ = nk_index_build(b, b, mut out)
         let _ = nk_query(b, b, b, b, 0u32, mut out)
         let _ = nk_wipe(mut out)
+        let _ = nk_wordlist_validate(b)
+        let _ = nk_gen_random(8u32, 1u32, b, mut out)
+        let _ = nk_gen_words(b, 3u32, 0u32, b, mut out)
     }
     0x4E4B_4331u32
 }

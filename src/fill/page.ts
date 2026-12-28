@@ -104,7 +104,7 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
       if (!top) return false;
       if (top === el) return true;
       if ([...(el.labels ?? [])].some((label) => label.contains(top))) return true;
-      const parent = el.parentElement;
+      const parent = read<Element | null>(Node.prototype, 'parentElement', el);
       return Boolean(
         parent &&
           parent !== top &&
@@ -183,7 +183,7 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
       try {
         inside = frame.contentDocument;
       } catch {}
-      if (!inside || inside.querySelector('input[type=password]')) return true;
+      if (!inside || Document.prototype.querySelector.call(inside, 'input[type=password]')) return true;
     }
     const holdsLogin = (root: Document | ShadowRoot): boolean =>
       [...root.querySelectorAll('*')].some((el) => {

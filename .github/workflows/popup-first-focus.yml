@@ -1,0 +1,86 @@
+name: popup first focus (throwaway)
+
+on:
+  push:
+    branches: [spike/popup-first-focus]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+      - run: npm run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+          retention-days: 7
+
+  focus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox, firefox-140]
+        screen: [home, locked]
+        start: [warm, fresh]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Virtual screen, window manager, real mouse and keyboard
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick >/dev/null
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+      - name: Older Firefox
+        if: matrix.browser == 'firefox-140'
+        run: |
+          curl -sSfL https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz | tar -xJ -C "$RUNNER_TEMP"
+          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Open the popup 20 times and type
+        run: |
+          b=${{ matrix.browser }}
+          scripts/test-popup-focus.sh --browser "${b%-140}" --label "$b" --screen ${{ matrix.screen }} --start ${{ matrix.start }} --opens 20 --out out/focus
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: focus-${{ matrix.browser }}-${{ matrix.screen }}-${{ matrix.start }}
+          path: out/focus/
+          retention-days: 30

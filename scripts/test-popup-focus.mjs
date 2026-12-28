@@ -1,0 +1,262 @@
+// Is the cursor in the search box (or the password field) when the REAL toolbar popup opens?
+// Clicks the toolbar icon with a real mouse in a headed browser on a virtual screen, then types on a real keyboard.
+// No debugger is attached to the popup. Needs Xvfb, openbox, xdotool and ImageMagick: use test-popup-focus.sh.
+// --browser chrome|firefox --screen home|locked --start warm|fresh --opens 20 --out dir [--label name]
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { BiDi, CDP, CHROME_BIN, FIREFOX_BIN, sleep, unwrapBiDiValue } from './test-browsers.mjs';
+import { connectInPopup, DIST_CHROME, DIST_FIREFOX, loadCryptoHelper, makeTestExtCopy, startMockServer, waitFor } from './test-popup-2d2.mjs';
+
+const opt = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i < 0 ? d : process.argv[i + 1]; };
+const BROWSER = opt('browser', 'chrome');
+const LABEL = opt('label', BROWSER);
+const SCREEN = opt('screen', 'home');
+const START = opt('start', 'warm');
+const OPENS = Number(opt('opens', '20'));
+const OUT = path.resolve(opt('out', 'out/popup-focus'));
+const FIELD = SCREEN === 'home' ? 'q' : 'mp';
+const STREAM = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'; // each key once, so a lost one has a name
+const WORD = 'atlas7';
+const EXT_ID = 'notchkey@notchkey.example';
+const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
+fs.mkdirSync(OUT, { recursive: true });
+const NAME = `${LABEL}-${SCREEN}-${START}`;
+
+// ---------- notes from the popup and the page ----------
+const events = [];
+const notes = http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  if (req.method === 'POST') {
+    let body = '';
+    for await (const c of req) body += c;
+    events.push(...JSON.parse(body));
+    return res.end();
+  }
+  res.setHeader('Content-Type', 'text/html');
+  // Green, so the popup is easy to see on it. Its field has the cursor, like a login page.
+  res.end(`<!doctype html><title>page</title><style>body{margin:0}textarea{width:100vw;height:100vh;border:0;outline:0;background:#00c000;color:#00c000;caret-color:#00c000}</style>
+<textarea id=t autofocus spellcheck=false></textarea><script>t.oninput=(e)=>fetch('/',{method:'POST',body:JSON.stringify([{from:'page',type:'key',at:Date.now(),key:e.data}])})</script>`);
+});
+await new Promise((r) => notes.listen(0, '127.0.0.1', r));
+const NOTES = `http://127.0.0.1:${notes.address().port}/`;
+
+const PROBE = `(() => { // Only watches
+  const from = Math.random().toString(36).slice(2), out = [];
+  const say = (type, x) => out.push({ from, type, at: Date.now(), ...x });
+  const active = () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; };
+  say('start');
+  setInterval(() => { if (out.length) fetch(${JSON.stringify(NOTES)}, { method: 'POST', body: JSON.stringify(out.splice(0)) }).catch(() => {}); }, 50);
+  let last = '';
+  setInterval(() => {
+    const now = { active: active(), hasFocus: document.hasFocus(), field: Boolean(document.getElementById('${FIELD}')) };
+    if (JSON.stringify(now) !== last) { last = JSON.stringify(now); say('state', now); }
+  }, 10);
+  addEventListener('keydown', (e) => { if (e.key.length === 1) say('key', { key: e.key, active: active() }); }, true);
+  addEventListener('input', (e) => say('input', { id: e.target.id, value: e.target.value }), true);
+})();`;
+
+// ---------- extension copy with an icon that can be found by its colour ----------
+function solidPng(size, rgb) {
+  const raw = Buffer.alloc((size * 3 + 1) * size);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) raw.set(rgb, y * (size * 3 + 1) + 1 + x * 3);
+  const chunk = (t, d) => {
+    const td = Buffer.concat([Buffer.from(t), d]);
+    const o = Buffer.alloc(td.length + 8);
+    o.writeUInt32BE(d.length);
+    td.copy(o, 4);
+    o.writeUInt32BE(zlib.crc32(td), td.length + 4);
+    return o;
+  };
+  const h = Buffer.alloc(13);
+  h.writeUInt32BE(size, 0);
+  h.writeUInt32BE(size, 4);
+  h[8] = 8;
+  h[9] = 2;
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', h), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+const EXT = makeTestExtCopy(BROWSER === 'chrome' ? DIST_CHROME : DIST_FIREFOX);
+for (const s of [16, 32, 48, 128]) fs.writeFileSync(path.join(EXT, `icons/icon-${s}.png`), solidPng(s, [255, 0, 255]));
+fs.writeFileSync(path.join(EXT, 'probe.js'), PROBE);
+const html = path.join(EXT, 'popup.html');
+fs.writeFileSync(html, fs.readFileSync(html, 'utf8').replace('<script type="module"', '<script src="probe.js"></script>\n  <script type="module"'));
+if (BROWSER === 'firefox') {
+  const f = path.join(EXT, 'manifest.json');
+  const m = JSON.parse(fs.readFileSync(f, 'utf8'));
+  m.action.default_area = 'navbar';
+  fs.writeFileSync(f, JSON.stringify(m));
+}
+
+// ---------- browser ----------
+async function start(server) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-focus-prof-'));
+  let args;
+  if (BROWSER === 'chrome') {
+    args = ['--no-sandbox', '--no-first-run', '--no-default-browser-check', '--disable-gpu', '--disable-dev-shm-usage', '--password-store=basic', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging', `--user-data-dir=${profile}`, '--window-size=1100,800', '--window-position=0,0', 'about:blank'];
+  } else {
+    fs.writeFileSync(path.join(profile, 'user.js'), Object.entries({
+      'remote.prefs.recommended': false, // these would switch on focusmanager.testmode and fake the focus answers
+      'extensions.webextensions.uuids': JSON.stringify({ [EXT_ID]: EXT_UUID }),
+      'xpinstall.signatures.required': false, 'browser.aboutwelcome.enabled': false, 'browser.shell.checkDefaultBrowser': false,
+      'termsofuse.bypassNotification': true, 'datareporting.policy.dataSubmissionEnabled': false,
+      'browser.startup.homepage_override.mstone': 'ignore', 'trailhead.firstrun.didSeeAboutWelcome': true,
+    }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n'));
+    args = ['--no-remote', '--profile', profile, '--width', '1100', '--height', '800', '--remote-debugging-port=0', 'about:blank'];
+  }
+  const proc = spawn(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, args, { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } });
+  const stop = async () => {
+    proc.kill('SIGKILL');
+    await sleep(500);
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  };
+  try {
+    let err = '', ws = '';
+    proc.stderr.on('data', (d) => { err += d; ws ||= err.match(/listening on (ws:\/\/\S+)/)?.[1] ?? ''; });
+    await waitFor(() => ws, 'browser start', 45000);
+    const secret = `(async () => { const api = globalThis.browser ?? chrome; return (await api.runtime.sendMessage({ type: 'lock' })).ok; })()`;
+    const signIn = async (evalJs) => {
+      await connectInPopup({ evalJs }, server.url, 'v1@example.test', 'Copy2d2-V1-Password!');
+      if (SCREEN === 'locked' && !(await evalJs(secret))) throw new Error('lock failed');
+    };
+    if (BROWSER === 'chrome') {
+      const cdp = new CDP(ws);
+      await cdp.open();
+      const { id } = await cdp.send('Extensions.loadUnpacked', { path: EXT });
+      const inTab = async (url, fn) => {
+        const { targetId } = await cdp.send('Target.createTarget', { url });
+        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+        await sleep(800);
+        await fn(async (expression) => {
+          const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+          if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+          return r.result.value;
+        });
+        await cdp.send('Target.closeTarget', { targetId });
+      };
+      await cdp.send('Target.createTarget', { url: NOTES });
+      await inTab(`chrome://extensions/?id=${id}`, (js) => js(`chrome.developerPrivate.updateExtensionConfiguration({ extensionId: ${JSON.stringify(id)}, pinnedToToolbar: true })`));
+      await inTab(`chrome-extension://${id}/popup.html`, signIn);
+    } else {
+      const bidi = new BiDi(`${ws}/session`);
+      await bidi.open();
+      await bidi.send('session.new', { capabilities: {} });
+      await bidi.send('webExtension.install', { extensionData: { type: 'path', path: EXT } });
+      const page = (await bidi.send('browsingContext.getTree', {})).contexts[0].context;
+      await bidi.send('browsingContext.navigate', { context: page, url: NOTES, wait: 'complete' });
+      const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
+      await bidi.send('browsingContext.navigate', { context, url: `moz-extension://${EXT_UUID}/popup.html`, wait: 'complete' });
+      await signIn(async (expression) => {
+        const r = await bidi.send('script.evaluate', { expression, awaitPromise: true, target: { context } });
+        if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
+        return unwrapBiDiValue(r.result);
+      });
+      await bidi.send('browsingContext.close', { context });
+      await bidi.send('browsingContext.activate', { context: page });
+    }
+    await sleep(1000);
+    return stop;
+  } catch (e) {
+    shot('failed-start');
+    await stop();
+    throw e;
+  }
+}
+
+// ---------- real mouse, keyboard and screen ----------
+const x = (...a) => execFileSync('xdotool', a.map(String));
+const shot = (name) => { try { execFileSync('import', ['-window', 'root', path.join(OUT, `${NAME}-${name}.png`)]); } catch {} };
+function pixels(w, h, left, top) {
+  return execFileSync('import', ['-window', 'root', '-crop', `${w}x${h}+${left}+${top}`, '-depth', '8', 'rgb:-'], { maxBuffer: 1e8 });
+}
+function findIcon() {
+  const W = 1280, px = pixels(W, 200, 0, 0);
+  let n = 0, sx = 0, sy = 0;
+  for (let i = 0; i < px.length; i += 3) if (px[i] > 240 && px[i + 1] < 15 && px[i + 2] > 240) { const k = i / 3; n++; sx += k % W; sy += Math.floor(k / W); }
+  return n > 40 ? [Math.round(sx / n), Math.round(sy / n)] : null;
+}
+function popupOnScreen() { // The page there is pure green until the popup covers it
+  const px = pixels(120, 60, 820, 170);
+  let green = 0;
+  for (let i = 0; i < px.length; i += 3) if (px[i] < 12 && px[i + 1] > 180 && px[i + 2] < 12) green++;
+  return green < (px.length / 3) * 0.5;
+}
+
+async function openAndType(mode) {
+  for (let clicks = 1; clicks <= 3; clicks++) {
+    x('mousemove', 300, 500, 'click', 1); // closes an open popup and puts the cursor in the page, like a person
+    await sleep(500);
+    let icon;
+    await waitFor(async () => { icon = findIcon(); await sleep(120); return icon && String(icon) === String(findIcon()); }, 'icon standing still');
+    if (popupOnScreen()) throw new Error('page is not clear before the click');
+    x('mousemove', ...icon);
+    await sleep(100);
+    const t0 = Date.now();
+    let typing = Promise.resolve(), shown = null;
+    if (mode === 'stream') typing = new Promise((r) => spawn('xdotool', ['click', '1', 'type', '--delay', '40', STREAM]).on('close', r));
+    else x('click', 1);
+    while (shown === null && Date.now() - t0 < 6000) if (popupOnScreen()) shown = Date.now() - t0;
+    if (mode === 'shown' && shown !== null) x('type', '--delay', '25', WORD);
+    await typing;
+    await sleep(900);
+    const mine = events.filter((e) => e.at >= t0);
+    const from = mine.findLast((e) => e.type === 'start')?.from;
+    const stillOpen = popupOnScreen();
+    if (!from || shown === null || !stillOpen) { dropped.push({ mode, clicks, started: Boolean(from), shown, stillOpen }); shot(`dropped-${dropped.length}`); continue; }
+    const popup = mine.filter((e) => e.from === from);
+    const when = (e) => (e ? e.at - t0 : null);
+    const inputs = popup.filter((e) => e.type === 'input' && e.id === FIELD);
+    const value = inputs.at(-1)?.value ?? '';
+    const missed = popup.filter((e) => e.type === 'key' && e.active !== FIELD);
+    const sent = mode === 'stream' ? STREAM : WORD;
+    return {
+      mode, clicks,
+      // Stream: whatever was typed before the popup existed went to the page; from the first key on, none may be lost
+      ok: value.length > 0 && !missed.length && (mode === 'stream' ? sent.endsWith(value) : value === sent),
+      popupStart: when(popup[0]), fieldDrawn: when(popup.find((e) => e.field)), shown,
+      cursorReady: when(popup.find((e) => e.type === 'state' && e.active === FIELD && e.hasFocus)),
+      firstLetter: when(inputs[0]), value,
+      keysInPopupButNotInField: missed.map((e) => `${e.key}>${e.active}@${when(e)}`),
+      keysInPage: mine.filter((e) => e.from === 'page').map((e) => e.key).join(''),
+      states: popup.filter((e) => e.type === 'state').map((e) => `${when(e)}:${e.active}${e.hasFocus ? '' : ' (window not focused)'}${e.field ? '' : ' (no field yet)'}`),
+    };
+  }
+  throw new Error('popup did not stay open in 3 clicks');
+}
+
+const dropped = [], opens = [];
+let failure = null, stop = null;
+await loadCryptoHelper();
+const server = await startMockServer();
+try {
+  const modes = START === 'fresh' ? ['shown'] : ['stream', 'shown'];
+  for (const mode of modes) for (let i = 1; i <= OPENS; i++) {
+    if (START === 'fresh' || !stop) { await stop?.(); stop = null; stop = await start(server); }
+    const r = await openAndType(mode);
+    opens.push(r);
+    console.log(`${NAME} ${mode} ${i}: ${JSON.stringify(r)}`);
+    if (i === 1 || !r.ok) shot(`${mode}-${i}${r.ok ? '' : '-FAILED'}`);
+  }
+} catch (e) {
+  failure = e.stack;
+  shot('failed-run');
+} finally {
+  await stop?.();
+  notes.closeAllConnections();
+  notes.close();
+  await server.close();
+  fs.rmSync(EXT, { recursive: true, force: true });
+}
+const spread = (list) => { const s = list.filter((n) => n !== null).sort((a, b) => a - b); return s.length ? { min: s[0], median: s[Math.floor(s.length / 2)], max: s.at(-1) } : null; };
+const summary = Object.fromEntries([...new Set(opens.map((o) => o.mode))].map((mode) => {
+  const list = opens.filter((o) => o.mode === mode);
+  return [mode, { landed: `${list.filter((o) => o.ok).length}/${list.length}`, ...Object.fromEntries(['popupStart', 'fieldDrawn', 'shown', 'cursorReady', 'firstLetter'].map((k) => [k, spread(list.map((o) => o[k]))])),
+    cursorAfterShown: spread(list.map((o) => o.cursorReady === null ? null : o.cursorReady - o.shown)) }];
+}));
+const version = execFileSync(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, version, summary, dropped, failure, opens }, null, 2));
+console.log(`SUMMARY ${NAME} (${version}) ${JSON.stringify({ summary, dropped: dropped.length })}`);
+if (failure) console.error(failure);
+process.exit(failure || opens.some((o) => !o.ok) ? 1 : 0);

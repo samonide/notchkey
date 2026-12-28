@@ -219,7 +219,7 @@ async function openChromeSession() {
       return { stopped: !stillSame, detail: stillSame ? 'same targetId still alive' : 'service worker target closed' };
     },
     close: async () => {
-      await cdp.close().catch(() => {});
+      try { cdp.close(); } catch {}
       proc.kill('SIGTERM');
       await sleep(300);
       for (const d of [extDir, userDir, homeDir]) {
@@ -305,7 +305,7 @@ async function openFirefoxSession() {
     },
     stopBackground: async () => ({ stopped: false, detail: 'not supported via Firefox WebDriver BiDi in headless CI' }),
     close: async () => {
-      await bidi.close().catch(() => {});
+      try { bidi.close(); } catch {}
       proc.kill('SIGTERM');
       await sleep(300);
       for (const d of [extDir, profDir]) {

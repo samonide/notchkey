@@ -1840,7 +1840,7 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `/Nothing matches/.test(document.querySelector('.empty h2')?.textContent || '')`, 'Nothing matches empty state');
     await shot(popup, 'search-nothing-found');
 
-    // P2-3: Really stop the background mid-search (or label plainly as dropped message only if unavailable).
+    // Really stop the background mid-search (or label plainly as dropped message only if unavailable).
     const [, bgStopped] = await Promise.all([
       popup.evalJs(`(() => {
         const q = document.getElementById('q');
@@ -1851,7 +1851,7 @@ async function runPopup2cSuite(browserName, servers) {
     ]);
     await waitFor(popup.evalJs, `(document.getElementById('list')?.textContent || '').includes('One Site')`, 'search recovered after background stop', 15000);
     if (bgStopped) {
-      console.log(`  [ok] ${browserName}: P2-3 real background stop mid-search recovered`);
+      console.log(`  [ok] ${browserName}: real background stop mid-search recovered`);
     } else {
       await popup.evalJs(`globalThis.__nk2c.setCoreOverride({ mode: 'dropOnce' })`);
       await popup.evalJs(`(() => {
@@ -1867,7 +1867,7 @@ async function runPopup2cSuite(browserName, servers) {
         q.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
       await waitFor(popup.evalJs, `(document.getElementById('list')?.textContent || '').includes('One Site')`, 'search restored to one site');
-      console.log(`  [ok] ${browserName}: P2-3 dropped message only (real background stop unavailable in ${browserName})`);
+      console.log(`  [ok] ${browserName}: dropped message only (real background stop unavailable in ${browserName})`);
     }
 
     // Sync finishing while user types keeps search text and focus (re-capture #q after returning from item page)
@@ -1971,7 +1971,7 @@ async function runPopup2cSuite(browserName, servers) {
     assert(!(await popup.evalJs(`document.body.innerText.includes('One Site')`)));
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
 
-    // P1-1: Refused lock keeps error visible, restores site plate, and rows still open.
+    // Refused lock keeps error visible, restores site plate, and rows still open.
     await popup.evalJs(`(async () => {
       const api = globalThis.browser ?? globalThis.chrome;
       await api.runtime.sendMessage({ type: 'unlock', masterPassword: 'Popup-2c-Password!', stayDuration: '12h' });
@@ -1989,9 +1989,9 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `(document.querySelector('.ttl h1')?.textContent || '').includes('Digital Portal')`, 'list row opens after refused lock');
     await popup.key('Escape', 'Escape');
     await waitForSelector(popup.evalJs, '#q');
-    console.log(`  [ok] ${browserName}: P1-1 refused lock keeps error, restores site plate, and rows open`);
+    console.log(`  [ok] ${browserName}: refused lock keeps error, restores site plate, and rows open`);
 
-    // P2-2: Tab resets to Logins after lock + unlock in the same popup instance.
+    // Tab resets to Logins after lock + unlock in the same popup instance.
     await popup.evalJs(`document.getElementById('tab-fav').click()`);
     await waitFor(popup.evalJs, `document.getElementById('tab-fav')?.getAttribute('aria-selected') === 'true'`, 'Favourites tab selected before lock');
     await popup.evalJs(`document.querySelector('[data-act="lock"]').click()`);
@@ -2004,9 +2004,9 @@ async function runPopup2cSuite(browserName, servers) {
     await waitForSelector(popup.evalJs, '#tab-logins');
     assert(
       (await popup.evalJs(`document.getElementById('tab-logins')?.getAttribute('aria-selected')`)) === 'true',
-      `${browserName}: P2-2 expected Logins tab after in-place lock+unlock`,
+      `${browserName}: expected Logins tab after in-place lock+unlock`,
     );
-    console.log(`  [ok] ${browserName}: P2-2 ui.tab resets to Logins on lock`);
+    console.log(`  [ok] ${browserName}: ui.tab resets to Logins on lock`);
 
     // 1b: Two open copies of the popup: manual lock in copy 1 locks copy 2 automatically via stateChanged.
     const popup2 = await inst.openSecondPopupAsTab();

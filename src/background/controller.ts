@@ -13,7 +13,7 @@ import {
   TwoFactorRequiredError,
 } from '../api/client.js';
 import { normalizeServerUrl, serverDisplayHost } from '../api/url.js';
-import { base64ToBytes, bytesToBase64 } from '../crypto/bytes.js';
+import { base64ToBytes, bytesToBase64, constantTimeEqual } from '../crypto/bytes.js';
 import {
   assertKdfNotWeakened,
   deriveMasterKey,
@@ -27,13 +27,18 @@ import {
   encryptRefreshToken,
   type TokenBinding,
 } from '../crypto/token.js';
+import { computeTotp } from '../crypto/totp.js';
 import {
+  checkCipherProtection,
+  decryptLoginDetailMeta,
+  decryptLoginSecret,
+  decryptLoginTotpKey,
   decryptVaultItems,
   unwrapUserKey,
   type RawCipher,
   type UnwrappedUserKey,
 } from '../crypto/vault.js';
-import { computeLockAt, resolveSessionStatus } from '../lock/state.js';
+import { computeLockAt, isSessionExpired, resolveSessionStatus } from '../lock/state.js';
 import {
   LOCAL_ACCOUNT,
   LOCAL_EPOCH,
@@ -56,8 +61,14 @@ import type { WebExtApi } from '../platform/ext.js';
 import type {
   BgCoreRequest,
   BgCoreResponse,
+  BgItemDetailResponse,
+  BgItemRequest,
+  BgItemResponse,
   BgRequest,
   BgResponse,
+  BgRevealSecretResponse,
+  BgTotpResponse,
+  BgVerifyRepromptResponse,
   PopupStateSnapshot,
   ServerNote,
 } from '../types/messages.js';
@@ -131,9 +142,18 @@ function noteFor(err: unknown): ServerNote {
 export function createBackgroundController(
   ext: WebExtApi,
   networkFetch: typeof fetch = fetch,
-  opts?: { fastCheckMs?: number; coreAssetLoader?: CoreAssetLoader },
+  opts?: {
+    fastCheckMs?: number;
+    coreAssetLoader?: CoreAssetLoader;
+    now?: () => number;
+    repromptTtlMs?: number;
+    repromptBackoffMs?: number[];
+  },
 ) {
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
+  const nowFn = opts?.now ?? (() => Date.now());
+  const repromptTtlMs = opts?.repromptTtlMs ?? 60_000;
+  const repromptBackoffMs = opts?.repromptBackoffMs ?? [1000, 2000, 4000, 8000, 15_000];
   const healer = createStorageHealer(ext);
   const coreIndex = new BackgroundCoreIndex(
     opts?.coreAssetLoader ?? createExtensionAssetLoader(ext),
@@ -238,6 +258,41 @@ export function createBackgroundController(
   let highestEpoch = 0;
   let disabledLockSeq = 0;
   let sessionGen = 0;
+
+  // In-memory-only master password reprompt allowance (never stored on disk or in session storage).
+  let repromptAllowance: {
+    itemId: string;
+    expiresAt: number;
+    sessionGen: number;
+    lockWipeGen: number;
+  } | null = null;
+  let repromptFailCount = 0;
+  let repromptNextTryAt = 0;
+  let repromptInFlight = false;
+
+  function clearRepromptState(): void {
+    repromptAllowance = null;
+    repromptFailCount = 0;
+    repromptNextTryAt = 0;
+  }
+
+  function hasValidRepromptAllowance(
+    itemId: string,
+    curSessionGen: number,
+    curLockWipeGen: number,
+  ): boolean {
+    if (!repromptAllowance) return false;
+    const now = nowFn();
+    if (now >= repromptAllowance.expiresAt) {
+      repromptAllowance = null;
+      return false;
+    }
+    return (
+      repromptAllowance.itemId === itemId &&
+      repromptAllowance.sessionGen === curSessionGen &&
+      repromptAllowance.lockWipeGen === curLockWipeGen
+    );
+  }
 
   async function readUnsaved(): Promise<Unsaved | null> {
     unsaved ??=
@@ -390,6 +445,7 @@ export function createBackgroundController(
   // Always returns whether the session key was cleared; falls back once to remove and null-overwrite.
   async function clearSessionRaw(): Promise<boolean> {
     // Refuse queries synchronously before wiping and hold the refusal until key removal completes.
+    clearRepromptState();
     coreIndex.beginSessionClear();
     let cleared = false;
     try {
@@ -417,6 +473,7 @@ export function createBackgroundController(
       }
       return cleared;
     } finally {
+      clearRepromptState();
       coreIndex.endSessionClear(cleared);
     }
   }
@@ -2060,11 +2117,403 @@ export function createBackgroundController(
     });
   }
 
+  interface UnlockedItemSnapshot {
+    sessionGen: number;
+    lockWipeGen: number;
+    lockAt: number | null;
+    userKey: UnwrappedUserKey;
+    account: StoredAccount;
+    cipher: RawCipher;
+    protection: { reprompt: boolean; viewPassword: boolean; isShared: boolean };
+  }
+
+  type ItemLookupResult =
+    | { status: 'ok'; snap: UnlockedItemSnapshot }
+    | { status: 'locked' }
+    | { status: 'not_found' }
+    | { status: 'not_login' }
+    | { status: 'invalid_protection'; error: string }
+    | { status: 'failed' };
+
+  async function loadUnlockedItemInQueue(itemId: string): Promise<ItemLookupResult> {
+    if (typeof itemId !== 'string' || !itemId) {
+      return { status: 'not_found' };
+    }
+    try {
+      return await enqueueWrite(async (): Promise<ItemLookupResult> => {
+        if (coreIndex.isClearBlocked()) return { status: 'locked' };
+        const startLockWipeGen = coreIndex.getLockWipeGen();
+        const session = await readSessionRaw();
+        const loc = await readLocalOrLockExpired(session);
+        const resolved = resolveSessionStatus({
+          hasAccount: Boolean(loc.account),
+          hasSessionKey: Boolean(session.userKey),
+          lockAt: session.lockAt,
+          stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+          storedLockReason: loc.lockReason,
+          now: nowFn(),
+        });
+        if (resolved.expiredNow && resolved.lockReason) {
+          await lockWithReasonInQueue(resolved.lockReason);
+          return { status: 'locked' };
+        }
+        if (
+          resolved.state !== 'unlocked' ||
+          !session.userKey ||
+          !loc.account ||
+          coreIndex.getLockWipeGen() !== startLockWipeGen ||
+          coreIndex.isClearBlocked()
+        ) {
+          return { status: 'locked' };
+        }
+        const ciphers = Array.isArray(loc.syncCache?.ciphers)
+          ? (loc.syncCache.ciphers as RawCipher[])
+          : [];
+        const cipher = ciphers.find(
+          (c) => c && typeof c === 'object' && c.id === itemId && !c.deletedDate,
+        );
+        if (!cipher) return { status: 'not_found' };
+        if (cipher.type !== 1) return { status: 'not_login' };
+        const prot = checkCipherProtection(cipher);
+        if (!prot.ok) return { status: 'invalid_protection', error: prot.error };
+        return {
+          status: 'ok',
+          snap: {
+            sessionGen,
+            lockWipeGen: startLockWipeGen,
+            lockAt: session.lockAt,
+            userKey: session.userKey,
+            account: loc.account,
+            cipher,
+            protection: {
+              reprompt: prot.reprompt,
+              viewPassword: prot.viewPassword,
+              isShared: prot.isShared,
+            },
+          },
+        };
+      });
+    } catch (err) {
+      if (err instanceof ReadExpiredLocked) return { status: 'locked' };
+      return { status: 'failed' };
+    }
+  }
+
+  function isItemSnapshotValid(snap: UnlockedItemSnapshot): boolean {
+    if (coreIndex.isClearBlocked()) return false;
+    if (sessionGen !== snap.sessionGen) return false;
+    if (coreIndex.getLockWipeGen() !== snap.lockWipeGen) return false;
+    if (isSessionExpired(snap.lockAt, nowFn())) return false;
+    return true;
+  }
+
+  function itemLookupError(res: Exclude<ItemLookupResult, { status: 'ok' }>): {
+    ok: false;
+    reason: 'locked' | 'not_found' | 'not_login' | 'invalid_protection' | 'failed';
+    error: string;
+  } {
+    switch (res.status) {
+      case 'locked':
+        return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+      case 'not_found':
+        return { ok: false, reason: 'not_found', error: 'This item is no longer in your vault.' };
+      case 'not_login':
+        return { ok: false, reason: 'not_login', error: 'This item is not a login.' };
+      case 'invalid_protection':
+        return { ok: false, reason: 'invalid_protection', error: res.error };
+      case 'failed':
+        return { ok: false, reason: 'failed', error: 'Couldn’t read this item. Try again.' };
+    }
+  }
+
+  async function handleItemMessage(req: BgItemRequest): Promise<BgItemResponse> {
+    switch (req.type) {
+      case 'clearReprompt': {
+        if (!req.itemId || repromptAllowance?.itemId === req.itemId) {
+          repromptAllowance = null;
+        }
+        return { ok: true };
+      }
+
+      case 'getItemDetail': {
+        const lookup = await loadUnlockedItemInQueue(req.itemId);
+        if (lookup.status !== 'ok') return itemLookupError(lookup);
+        const { snap } = lookup;
+        let detail;
+        try {
+          detail = await decryptLoginDetailMeta(snap.cipher, snap.userKey, snap.protection);
+        } catch {
+          if (!isItemSnapshotValid(snap)) {
+            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+          }
+          if (snap.protection.isShared) {
+            return {
+              ok: false,
+              reason: 'shared_unsupported',
+              error: 'Shared items can’t be read here yet.',
+            };
+          }
+          return {
+            ok: false,
+            reason: 'unreadable',
+            error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+          };
+        }
+        if (!isItemSnapshotValid(snap)) {
+          return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+        }
+        const repromptGranted =
+          !snap.protection.reprompt ||
+          hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen);
+        return { ok: true, detail, repromptGranted } satisfies BgItemDetailResponse;
+      }
+
+      case 'revealItemSecret': {
+        if (
+          !req.target ||
+          typeof req.target !== 'object' ||
+          (req.target.kind !== 'password' &&
+            (req.target.kind !== 'field' ||
+              typeof req.target.index !== 'number' ||
+              !Number.isInteger(req.target.index) ||
+              req.target.index < 0))
+        ) {
+          return { ok: false, reason: 'failed', error: 'Invalid secret request.' };
+        }
+        const lookup = await loadUnlockedItemInQueue(req.itemId);
+        if (lookup.status !== 'ok') return itemLookupError(lookup);
+        const { snap } = lookup;
+        if (!snap.protection.viewPassword) {
+          return {
+            ok: false,
+            reason: 'view_password_denied',
+            error: 'The owner of this shared item doesn’t let you see the password.',
+          };
+        }
+        if (
+          snap.protection.reprompt &&
+          !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
+        ) {
+          return {
+            ok: false,
+            reason: 'reprompt_required',
+            error: 'Enter your master password to view this.',
+          };
+        }
+        let value: string | null;
+        try {
+          value = await decryptLoginSecret(snap.cipher, snap.userKey, req.target);
+        } catch {
+          if (!isItemSnapshotValid(snap)) {
+            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+          }
+          if (snap.protection.isShared) {
+            return {
+              ok: false,
+              reason: 'shared_unsupported',
+              error: 'Shared items can’t be read here yet.',
+            };
+          }
+          return {
+            ok: false,
+            reason: 'unreadable',
+            error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+          };
+        }
+        if (!isItemSnapshotValid(snap)) {
+          return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+        }
+        if (
+          snap.protection.reprompt &&
+          !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
+        ) {
+          return {
+            ok: false,
+            reason: 'reprompt_required',
+            error: 'Enter your master password to view this.',
+          };
+        }
+        if (value === null) {
+          return { ok: false, reason: 'not_found', error: 'This value isn’t available.' };
+        }
+        return { ok: true, value } satisfies BgRevealSecretResponse;
+      }
+
+      case 'getItemTotp': {
+        const lookup = await loadUnlockedItemInQueue(req.itemId);
+        if (lookup.status !== 'ok') return itemLookupError(lookup);
+        const { snap } = lookup;
+        if (
+          snap.protection.reprompt &&
+          !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
+        ) {
+          return {
+            ok: false,
+            reason: 'reprompt_required',
+            error: 'Enter your master password to view the 2FA code.',
+          };
+        }
+        let rawTotp: string | null;
+        try {
+          rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
+        } catch {
+          if (!isItemSnapshotValid(snap)) {
+            return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+          }
+          if (snap.protection.isShared) {
+            return {
+              ok: false,
+              reason: 'shared_unsupported',
+              error: 'Shared items can’t be read here yet.',
+            };
+          }
+          return {
+            ok: false,
+            reason: 'unreadable',
+            error: 'Can’t read this item. It may be damaged. Nothing was changed.',
+          };
+        }
+        if (!isItemSnapshotValid(snap)) {
+          return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+        }
+        if (!rawTotp) {
+          return { ok: false, reason: 'totp_missing', error: 'This login has no 2FA key.' };
+        }
+        const totpRes = await computeTotp(rawTotp, nowFn());
+        if (!isItemSnapshotValid(snap)) {
+          return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+        }
+        if (
+          snap.protection.reprompt &&
+          !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
+        ) {
+          return {
+            ok: false,
+            reason: 'reprompt_required',
+            error: 'Enter your master password to view the 2FA code.',
+          };
+        }
+        if (!totpRes.ok) {
+          return {
+            ok: false,
+            reason: 'totp_unsupported',
+            error: 'This 2FA key can’t be used here.',
+            detail: totpRes.reason,
+          };
+        }
+        return {
+          ok: true,
+          code: totpRes.code,
+          digits: totpRes.digits,
+          period: totpRes.period,
+          validUntil: totpRes.validUntil,
+        } satisfies BgTotpResponse;
+      }
+
+      case 'verifyReprompt': {
+        if (typeof req.masterPassword !== 'string' || req.masterPassword.length === 0) {
+          return {
+            ok: false,
+            reason: 'wrong_password',
+            error: 'Enter your master password.',
+          };
+        }
+        if (repromptInFlight) {
+          return {
+            ok: false,
+            reason: 'rate_limited',
+            retryAfterMs: 250,
+            error: 'Already checking. Wait a moment and try again.',
+          };
+        }
+        const nowBefore = nowFn();
+        if (nowBefore < repromptNextTryAt) {
+          return {
+            ok: false,
+            reason: 'rate_limited',
+            retryAfterMs: repromptNextTryAt - nowBefore,
+            error: 'Too many wrong tries. Wait a moment and try again.',
+          };
+        }
+        repromptInFlight = true;
+        try {
+          const lookup = await loadUnlockedItemInQueue(req.itemId);
+          if (lookup.status !== 'ok') return itemLookupError(lookup);
+          const { snap } = lookup;
+
+          // KDF and local key-unwrap ALWAYS run outside enqueueWrite so lock/signOut never block.
+          let matched = false;
+          try {
+            const mk = await deriveMasterKey(req.masterPassword, snap.account.email, snap.account.kdf);
+            const stretched = await stretchMasterKey(mk);
+            const unwrapped = await unwrapUserKey(snap.account.wrappedUserKey, stretched);
+            matched =
+              unwrapped.version === snap.userKey.version &&
+              constantTimeEqual(unwrapped.rawKey, snap.userKey.rawKey);
+          } catch {
+            matched = false;
+          }
+
+          return await enqueueWrite(async (): Promise<BgVerifyRepromptResponse> => {
+            if (!isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            const session = await readSessionRaw();
+            const loc = await readLocalOrLockExpired(session, { skipSyncCache: true }).catch(() => null);
+            if (!loc || !loc.account || !session.userKey) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            const resolved = resolveSessionStatus({
+              hasAccount: true,
+              hasSessionKey: true,
+              lockAt: session.lockAt,
+              stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+              storedLockReason: loc.lockReason,
+              now: nowFn(),
+            });
+            if (resolved.expiredNow && resolved.lockReason) {
+              await lockWithReasonInQueue(resolved.lockReason);
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            if (resolved.state !== 'unlocked' || !isItemSnapshotValid(snap)) {
+              return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+            }
+            if (!matched) {
+              repromptFailCount++;
+              const delay =
+                repromptBackoffMs[Math.min(repromptFailCount - 1, repromptBackoffMs.length - 1)]!;
+              repromptNextTryAt = nowFn() + delay;
+              return {
+                ok: false,
+                reason: 'wrong_password',
+                error: 'That master password didn’t match.',
+                retryAfterMs: delay,
+              };
+            }
+            repromptFailCount = 0;
+            repromptNextTryAt = 0;
+            const expiresAt = nowFn() + repromptTtlMs;
+            repromptAllowance = {
+              itemId: req.itemId,
+              expiresAt,
+              sessionGen: snap.sessionGen,
+              lockWipeGen: snap.lockWipeGen,
+            };
+            return { ok: true, expiresAt };
+          });
+        } finally {
+          repromptInFlight = false;
+        }
+      }
+    }
+  }
+
   return {
     ensureTrustedSessionAccess,
     clearReloadMark,
     handleMessage,
     handleCoreQuery,
+    handleItemMessage,
     handleAlarm,
     coreIndex,
   };

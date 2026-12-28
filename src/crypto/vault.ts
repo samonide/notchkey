@@ -32,19 +32,102 @@ export interface VaultCoreItem {
   failed: boolean;
 }
 
+export interface RawCipherField {
+  name?: string | null;
+  value?: string | null;
+  type?: number | null;
+  linkedId?: number | null;
+}
+
 export interface RawCipher {
   id: string;
   type: number;
+  organizationId?: string | null;
   favorite?: boolean | null;
+  reprompt?: number | null;
+  viewPassword?: boolean | null;
   key?: string | null;
   data?: string | null;
   name?: string | null;
+  notes?: string | null;
+  fields?: RawCipherField[] | null;
+  passwordRevisionDate?: string | null;
   login?: {
     username?: string | null;
     password?: string | null;
+    totp?: string | null;
+    passwordRevisionDate?: string | null;
+    fido2Credentials?: unknown[] | null;
     uris?: Array<{ uri?: string | null; match?: number | null; uriChecksum?: string | null }> | null;
   } | null;
   deletedDate?: string | null;
+}
+
+export interface LoginDetailUri {
+  uri: string;
+  missingHttps: boolean;
+}
+
+export type LoginCustomFieldMeta =
+  | { index: number; name: string; type: 'text' | 'boolean' | 'linked'; value: string; hasValue: boolean }
+  | { index: number; name: string; type: 'hidden' | 'unknown'; hasValue: boolean };
+
+export interface LoginItemDetail {
+  id: string;
+  name: string;
+  username: string;
+  host: string;
+  uris: LoginDetailUri[];
+  omittedUriCount: number;
+  notes: string;
+  fields: LoginCustomFieldMeta[];
+  hasPassword: boolean;
+  hasTotp: boolean;
+  hasPasskey: boolean;
+  passwordRevisionDate: string | null;
+  reprompt: boolean;
+  viewPassword: boolean;
+  favorite: boolean;
+}
+
+export type CipherProtectionCheck =
+  | { ok: true; reprompt: boolean; viewPassword: boolean; isShared: boolean }
+  | { ok: false; error: string };
+
+/**
+ * Validates cipher protection flags fail-closed.
+ * Unknown or odd values for reprompt or viewPassword are rejected.
+ */
+export function checkCipherProtection(cipher: RawCipher): CipherProtectionCheck {
+  const rep = cipher.reprompt;
+  let reprompt = false;
+  if (rep === undefined || rep === null || rep === 0) {
+    reprompt = false;
+  } else if (rep === 1) {
+    reprompt = true;
+  } else {
+    return {
+      ok: false,
+      error: 'This item has an unrecognized protection setting and can’t be shown here.',
+    };
+  }
+
+  const vp = cipher.viewPassword;
+  let viewPassword = true;
+  if (vp === undefined || vp === null || vp === true) {
+    viewPassword = true;
+  } else if (vp === false) {
+    viewPassword = false;
+  } else {
+    return {
+      ok: false,
+      error: 'This item has an unrecognized visibility setting and can’t be shown here.',
+    };
+  }
+
+  const isShared =
+    typeof cipher.organizationId === 'string' && cipher.organizationId.trim().length > 0;
+  return { ok: true, reprompt, viewPassword, isShared };
 }
 
 export async function unwrapUserKey(
@@ -279,4 +362,335 @@ export async function decryptVaultItems(
   });
   results.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
   return results;
+}
+
+function validIsoDate(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  const year = new Date(ms).getUTCFullYear();
+  if (year < 1970 || year > 2100) return null;
+  return trimmed;
+}
+
+function isMissingHttps(uri: string): boolean {
+  const trimmed = uri.trim();
+  if (!trimmed) return false;
+  if (/^http:\/\//i.test(trimmed)) return true;
+  // An address saved without http:// or https:// says nothing about the connection, so it gets no warning.
+  return false;
+}
+
+function linkedFieldLabel(linkedId: unknown): string {
+  if (linkedId === 100) return 'Linked to Username';
+  if (linkedId === 101) return 'Linked to Password';
+  return 'Linked field';
+}
+
+async function openV2Content(
+  cipher: RawCipher,
+  itemKey: Uint8Array,
+): Promise<Map<CborValue, CborValue> | null> {
+  if (typeof cipher.data !== 'string' || !cipher.data.trim().startsWith('{')) {
+    return null;
+  }
+  const envelopeObj = JSON.parse(cipher.data) as {
+    format_version?: number;
+    wrapped_cek?: string;
+    envelope?: string;
+  };
+  if (
+    envelopeObj.format_version === 1 &&
+    typeof envelopeObj.wrapped_cek === 'string' &&
+    typeof envelopeObj.envelope === 'string'
+  ) {
+    const cek = await decryptV1(envelopeObj.wrapped_cek, itemKey);
+    return openV2Item(base64ToBytes(envelopeObj.envelope), cek);
+  }
+  return null;
+}
+
+/**
+ * Decrypts a single login cipher for the detail view.
+ * NEVER includes the password, hidden field values, or 2FA key in the returned object.
+ */
+export async function decryptLoginDetailMeta(
+  cipher: RawCipher,
+  userKey: UnwrappedUserKey,
+  protection: { reprompt: boolean; viewPassword: boolean },
+): Promise<LoginItemDetail> {
+  const itemKey = cipher.key ? await unwrapCipherKey(cipher.key, userKey) : userKey.rawKey;
+  const v2 = await openV2Content(cipher, itemKey);
+
+  if (v2) {
+    const name = getMapString(v2, 'name') || '(Unnamed)';
+    const notes = getMapString(v2, 'notes');
+    const typeData = v2.get('typeData');
+    let username = '';
+    const uris: LoginDetailUri[] = [];
+    let hasPassword = false;
+    let hasTotp = false;
+    let hasPasskey = false;
+    let passwordRevisionDate: string | null = null;
+
+    if (typeData instanceof Map) {
+      username = getMapString(typeData, 'username');
+      hasPassword = getMapString(typeData, 'password').length > 0;
+      hasTotp = getMapString(typeData, 'totp').trim().length > 0;
+      const rawUris = typeData.get('uris');
+      if (Array.isArray(rawUris)) {
+        for (const u of rawUris) {
+          if (u instanceof Map) {
+            const uri = getMapString(u, 'uri').trim();
+            if (uri) uris.push({ uri, missingHttps: isMissingHttps(uri) });
+          }
+        }
+      }
+      const fido2 = typeData.get('fido2Credentials');
+      hasPasskey = Array.isArray(fido2) && fido2.length > 0;
+      passwordRevisionDate = validIsoDate(typeData.get('passwordRevisionDate'));
+    }
+    if (!passwordRevisionDate) {
+      passwordRevisionDate =
+        validIsoDate(cipher.login?.passwordRevisionDate) ??
+        validIsoDate(cipher.passwordRevisionDate);
+    }
+    if (!hasPasskey && Array.isArray(cipher.login?.fido2Credentials)) {
+      hasPasskey = cipher.login.fido2Credentials.length > 0;
+    }
+
+    const fields: LoginCustomFieldMeta[] = [];
+    const rawFields = v2.get('fields');
+    if (Array.isArray(rawFields)) {
+      for (let i = 0; i < rawFields.length; i++) {
+        const entry = rawFields[i];
+        if (!(entry instanceof Map)) continue;
+        const fname = getMapString(entry, 'name');
+        const ftype = entry.get('type');
+        const fval = getMapString(entry, 'value');
+        if (ftype === 0) {
+          fields.push({ index: i, name: fname, type: 'text', value: fval, hasValue: fval.length > 0 });
+        } else if (ftype === 1) {
+          fields.push({ index: i, name: fname, type: 'hidden', hasValue: fval.length > 0 });
+        } else if (ftype === 2) {
+          fields.push({
+            index: i,
+            name: fname,
+            type: 'boolean',
+            value: fval === 'true' ? 'Yes' : 'No',
+            hasValue: true,
+          });
+        } else if (ftype === 3) {
+          fields.push({
+            index: i,
+            name: fname,
+            type: 'linked',
+            value: linkedFieldLabel(entry.get('linkedId')),
+            hasValue: true,
+          });
+        } else {
+          fields.push({ index: i, name: fname, type: 'unknown', hasValue: false });
+        }
+      }
+    }
+
+    let host = '';
+    for (const u of uris) {
+      const h = extractHost(u.uri);
+      if (h) {
+        host = h;
+        break;
+      }
+    }
+
+    return {
+      id: cipher.id,
+      name,
+      username,
+      host,
+      uris,
+      omittedUriCount: 0,
+      notes,
+      fields,
+      hasPassword,
+      hasTotp,
+      hasPasskey,
+      passwordRevisionDate,
+      reprompt: protection.reprompt,
+      viewPassword: protection.viewPassword,
+      favorite: Boolean(cipher.favorite),
+    };
+  }
+
+  // V1 item
+  const name = (await decryptEncText(cipher.name, itemKey)) || '(Unnamed)';
+  const notes = await decryptEncText(cipher.notes, itemKey);
+  let username = '';
+  const uris: LoginDetailUri[] = [];
+  let omittedUriCount = 0;
+  let hasPassword = false;
+  let hasTotp = false;
+  let hasPasskey = false;
+
+  if (cipher.login) {
+    username = await decryptEncText(cipher.login.username, itemKey);
+    if (cipher.login.password) {
+      const pw = await decryptEncText(cipher.login.password, itemKey);
+      hasPassword = pw.length > 0;
+    }
+    if (cipher.login.totp) {
+      const totp = await decryptEncText(cipher.login.totp, itemKey);
+      hasTotp = totp.trim().length > 0;
+    }
+    if (Array.isArray(cipher.login.uris)) {
+      for (const u of cipher.login.uris) {
+        const uri = (await decryptEncText(u.uri, itemKey)).trim();
+        if (!uri) continue;
+        const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey);
+        if (!checksumOk) {
+          omittedUriCount++;
+          continue;
+        }
+        uris.push({ uri, missingHttps: isMissingHttps(uri) });
+      }
+    }
+    hasPasskey =
+      Array.isArray(cipher.login.fido2Credentials) && cipher.login.fido2Credentials.length > 0;
+  }
+
+  const passwordRevisionDate =
+    validIsoDate(cipher.login?.passwordRevisionDate) ?? validIsoDate(cipher.passwordRevisionDate);
+
+  const fields: LoginCustomFieldMeta[] = [];
+  if (Array.isArray(cipher.fields)) {
+    for (let i = 0; i < cipher.fields.length; i++) {
+      const f = cipher.fields[i];
+      if (!f || typeof f !== 'object') continue;
+      const fname = await decryptEncText(f.name, itemKey);
+      if (f.type === 0) {
+        const fval = await decryptEncText(f.value, itemKey);
+        fields.push({ index: i, name: fname, type: 'text', value: fval, hasValue: fval.length > 0 });
+      } else if (f.type === 1) {
+        const fval = f.value ? await decryptEncText(f.value, itemKey) : '';
+        fields.push({ index: i, name: fname, type: 'hidden', hasValue: fval.length > 0 });
+      } else if (f.type === 2) {
+        const fval = await decryptEncText(f.value, itemKey);
+        fields.push({
+          index: i,
+          name: fname,
+          type: 'boolean',
+          value: fval === 'true' ? 'Yes' : 'No',
+          hasValue: true,
+        });
+      } else if (f.type === 3) {
+        fields.push({
+          index: i,
+          name: fname,
+          type: 'linked',
+          value: linkedFieldLabel(f.linkedId),
+          hasValue: true,
+        });
+      } else {
+        fields.push({ index: i, name: fname, type: 'unknown', hasValue: false });
+      }
+    }
+  }
+
+  let host = '';
+  for (const u of uris) {
+    const h = extractHost(u.uri);
+    if (h) {
+      host = h;
+      break;
+    }
+  }
+
+  return {
+    id: cipher.id,
+    name,
+    username,
+    host,
+    uris,
+    omittedUriCount,
+    notes,
+    fields,
+    hasPassword,
+    hasTotp,
+    hasPasskey,
+    passwordRevisionDate,
+    reprompt: protection.reprompt,
+    viewPassword: protection.viewPassword,
+    favorite: Boolean(cipher.favorite),
+  };
+}
+
+export type SecretRevealTarget = { kind: 'password' } | { kind: 'field'; index: number };
+
+/**
+ * Decrypts ONLY the single requested secret (password OR one hidden custom field).
+ * Never returns other fields or the TOTP key.
+ */
+export async function decryptLoginSecret(
+  cipher: RawCipher,
+  userKey: UnwrappedUserKey,
+  target: SecretRevealTarget,
+): Promise<string | null> {
+  const itemKey = cipher.key ? await unwrapCipherKey(cipher.key, userKey) : userKey.rawKey;
+  const v2 = await openV2Content(cipher, itemKey);
+
+  if (v2) {
+    if (target.kind === 'password') {
+      const typeData = v2.get('typeData');
+      if (!(typeData instanceof Map)) return null;
+      const pw = getMapString(typeData, 'password');
+      return pw.length > 0 ? pw : null;
+    }
+    const rawFields = v2.get('fields');
+    if (!Array.isArray(rawFields) || target.index < 0 || target.index >= rawFields.length) {
+      return null;
+    }
+    const entry = rawFields[target.index];
+    if (!(entry instanceof Map) || entry.get('type') !== 1) return null;
+    const val = getMapString(entry, 'value');
+    return val.length > 0 ? val : null;
+  }
+
+  if (target.kind === 'password') {
+    if (!cipher.login?.password) return null;
+    const pw = await decryptEncText(cipher.login.password, itemKey);
+    return pw.length > 0 ? pw : null;
+  }
+
+  if (!Array.isArray(cipher.fields) || target.index < 0 || target.index >= cipher.fields.length) {
+    return null;
+  }
+  const f = cipher.fields[target.index];
+  if (!f || f.type !== 1 || !f.value) return null;
+  const val = await decryptEncText(f.value, itemKey);
+  return val.length > 0 ? val : null;
+}
+
+/**
+ * Decrypts ONLY the 2FA TOTP secret strictly inside the background.
+ * Never send the return value across extension messages.
+ */
+export async function decryptLoginTotpKey(
+  cipher: RawCipher,
+  userKey: UnwrappedUserKey,
+): Promise<string | null> {
+  const itemKey = cipher.key ? await unwrapCipherKey(cipher.key, userKey) : userKey.rawKey;
+  const v2 = await openV2Content(cipher, itemKey);
+
+  if (v2) {
+    const typeData = v2.get('typeData');
+    if (!(typeData instanceof Map)) return null;
+    const totp = getMapString(typeData, 'totp').trim();
+    return totp.length > 0 ? totp : null;
+  }
+
+  if (!cipher.login?.totp) return null;
+  const totp = (await decryptEncText(cipher.login.totp, itemKey)).trim();
+  return totp.length > 0 ? totp : null;
 }

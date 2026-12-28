@@ -6,14 +6,27 @@ import {
   STAY_LABELS,
 } from '../lock/state.js';
 import { ext } from '../platform/ext.js';
+import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
   BgCoreRequest,
   BgCoreResponse,
+  BgItemDetailResponse,
+  BgItemRequest,
+  BgItemResponse,
   BgRequest,
   BgResponse,
+  BgRevealSecretResponse,
+  BgTotpResponse,
+  BgVerifyRepromptResponse,
   CoreMatchResultItem,
   PopupStateSnapshot,
 } from '../types/messages.js';
+import {
+  computeTotpRemaining,
+  formatRevisionDate,
+  formatTotpCode,
+  renderPasswordHtml,
+} from './detail-helpers.js';
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import {
   activeLetterAt,
@@ -166,7 +179,131 @@ function finishBusy(token: number): void {
 // The sign-in this page started last. Another notchkey tab has its own.
 let signInId = '';
 
+const PASSWORD_AUTOHIDE_MS = 30_000;
+
+const detailState = {
+  visitSeq: 0,
+  detailReloadSeq: 0,
+  secretSeq: 0,
+  totpSeq: 0,
+  itemId: null as string | null,
+  status: 'idle' as 'idle' | 'loading' | 'ready' | 'error',
+  errorKind: '' as
+    | ''
+    | 'unreadable'
+    | 'shared_unsupported'
+    | 'invalid_protection'
+    | 'not_found'
+    | 'failed',
+  errorMsg: '',
+  detail: null as LoginItemDetail | null,
+  repromptGranted: false,
+  shownPassword: null as string | null,
+  passwordLoading: false,
+  passwordError: '',
+  shownFields: new Map<number, string>(),
+  loadingFieldIndex: null as number | null,
+  fieldErrors: new Map<number, string>(),
+  totpStatus: 'idle' as 'idle' | 'loading' | 'ok' | 'unsupported' | 'error' | 'locked_reprompt',
+  totpCode: null as string | null,
+  totpDigits: 6,
+  totpPeriod: 30,
+  totpValidUntil: 0,
+  totpError: '',
+  totpReason: '',
+  repromptOpen: false,
+  repromptReveal: false,
+  repromptBusy: false,
+  repromptError: '',
+  repromptPending: null as
+    | null
+    | { kind: 'password' }
+    | { kind: 'field'; index: number }
+    | { kind: 'totp' },
+  repromptReturnFocus: '[data-act=back]',
+};
+
+let passwordHideTimer: ReturnType<typeof setTimeout> | null = null;
+const fieldHideTimers = new Map<number, ReturnType<typeof setTimeout>>();
+let totpTurnTimer: ReturnType<typeof setTimeout> | null = null;
+let totpTickTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopPasswordHideTimer(): void {
+  if (passwordHideTimer !== null) {
+    clearTimeout(passwordHideTimer);
+    passwordHideTimer = null;
+  }
+}
+
+function stopFieldHideTimer(index: number): void {
+  const t = fieldHideTimers.get(index);
+  if (t !== undefined) {
+    clearTimeout(t);
+    fieldHideTimers.delete(index);
+  }
+}
+
+function stopAllFieldHideTimers(): void {
+  for (const t of fieldHideTimers.values()) clearTimeout(t);
+  fieldHideTimers.clear();
+}
+
+function stopTotpTimers(): void {
+  detailState.totpSeq++;
+  if (totpTurnTimer !== null) {
+    clearTimeout(totpTurnTimer);
+    totpTurnTimer = null;
+  }
+  if (totpTickTimer !== null) {
+    clearInterval(totpTickTimer);
+    totpTickTimer = null;
+  }
+}
+
+function hideRevealedSecretsOnly(): void {
+  detailState.secretSeq++;
+  stopPasswordHideTimer();
+  stopAllFieldHideTimers();
+  detailState.shownPassword = null;
+  detailState.passwordLoading = false;
+  detailState.passwordError = '';
+  detailState.shownFields.clear();
+  detailState.loadingFieldIndex = null;
+  detailState.fieldErrors.clear();
+}
+
+function clearDetailMemory(opts?: { notifyBackground?: boolean }): void {
+  const prevItemId = detailState.itemId;
+  detailState.visitSeq++;
+  detailState.detailReloadSeq++;
+  hideRevealedSecretsOnly();
+  stopTotpTimers();
+  detailState.itemId = null;
+  detailState.status = 'idle';
+  detailState.errorKind = '';
+  detailState.errorMsg = '';
+  detailState.detail = null;
+  detailState.repromptGranted = false;
+  detailState.totpStatus = 'idle';
+  detailState.totpCode = null;
+  detailState.totpDigits = 6;
+  detailState.totpPeriod = 30;
+  detailState.totpValidUntil = 0;
+  detailState.totpError = '';
+  detailState.totpReason = '';
+  detailState.repromptOpen = false;
+  detailState.repromptReveal = false;
+  detailState.repromptBusy = false;
+  detailState.repromptError = '';
+  detailState.repromptPending = null;
+  detailState.repromptReturnFocus = '[data-act=back]';
+  if (opts?.notifyBackground && prevItemId) {
+    void ext.runtime.sendMessage({ type: 'clearReprompt', itemId: prevItemId }).catch(() => {});
+  }
+}
+
 function clearHomeMemory(): void {
+  clearDetailMemory({ notifyBackground: false });
   tabTracker.invalidate();
   siteTracker.invalidate();
   searchTracker.invalidate();
@@ -1124,6 +1261,168 @@ function updateHomeView(opts?: { resetScroll?: boolean; restoreScroll?: number }
   updateActiveDescendant();
 }
 
+function renderRepromptForm(): string {
+  const bad = Boolean(detailState.repromptError);
+  return `<form class="detail-reprompt" id="rf">
+        <div>
+          <label class="lab" for="rmp">Master password</label>
+          <div class="box ${bad ? 'bad' : ''}">
+            <input id="rmp" type="${detailState.repromptReveal ? 'text' : 'password'}" autocomplete="off" ${bad ? 'aria-invalid="true" aria-describedby="rmpe"' : ''} ${detailState.repromptBusy ? 'disabled' : ''}>
+            <button type="button" class="ib" data-act="toggleRepromptReveal" aria-label="${detailState.repromptReveal ? 'Hide' : 'Show'}" title="${detailState.repromptReveal ? 'Hide' : 'Show'}">${icon(detailState.repromptReveal ? 'eye-off' : 'eye')}</button>
+          </div>
+          ${bad ? `<p class="hint bad" id="rmpe" role="alert">${icon('alert-triangle', 15)}${esc(detailState.repromptError)}</p>` : '<p class="hint">This login asks for it before showing anything secret.</p>'}
+        </div>
+        <div class="btns">
+          <button type="submit" class="btn solid" ${detailState.repromptBusy ? 'disabled' : ''}>${detailState.repromptBusy ? 'Checking…' : 'Continue'}</button>
+          <button type="button" class="btn bare" data-act="cancelReprompt" ${detailState.repromptBusy ? 'disabled' : ''}>Cancel</button>
+        </div>
+      </form>`;
+}
+
+function promptAfter(kind: 'password' | 'totp' | 'field', index = -1): string {
+  const p = detailState.repromptPending;
+  if (!detailState.repromptOpen || !p || p.kind !== kind) return '';
+  return p.kind === 'field' && p.index !== index ? '' : renderRepromptForm();
+}
+
+function renderLoginDetailBody(detail: LoginItemDetail): string {
+  const parts: string[] = [];
+
+  if (detail.username) {
+    parts.push(
+      `<div class="f"><div class="b"><div class="k">Username</div><div class="val" dir="auto">${esc(detail.username)}</div></div></div>`,
+    );
+  }
+
+  if (detail.hasPassword) {
+    if (!detail.viewPassword) {
+      parts.push(
+        `<div class="f"><div class="b"><div class="k">Password</div><div class="detail-totp-err">The owner of this shared item doesn’t let you see the password.</div></div></div>`,
+      );
+    } else {
+      const shown = detailState.shownPassword !== null;
+      const pwHtml = shown ? renderPasswordHtml(detailState.shownPassword!) : '••••••••••••';
+      const label = shown ? 'Hide password' : 'Show password';
+      const btn = `<button type="button" class="ib" data-act="togglePassword" aria-label="${label}" title="${label}" aria-pressed="${shown}" ${detailState.passwordLoading ? 'disabled' : ''}>${icon(shown ? 'eye-off' : 'eye')}</button>`;
+      parts.push(
+        `<div class="f"><div class="b"><div class="k">Password</div><div class="val pw mono ${shown ? '' : 'dots'}" id="detail-pw-val">${pwHtml}</div>${shown && /^\s|\s$/.test(detailState.shownPassword!) ? '<p class="hint">Each box is a space.</p>' : ''}${detailState.passwordError ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(detailState.passwordError)}</p>` : ''}</div>${btn}</div>`,
+        promptAfter('password'),
+      );
+    }
+  }
+
+  if (detail.hasTotp) {
+    if (detailState.totpStatus === 'locked_reprompt') {
+      parts.push(
+        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="val mono dots">••••••</div></div><button type="button" class="ib" data-act="unlockTotp" aria-label="Show 2FA code" title="Show 2FA code">${icon('eye')}</button></div>`,
+        promptAfter('totp'),
+      );
+    } else if (detailState.totpStatus === 'loading' || detailState.totpStatus === 'idle') {
+      parts.push(
+        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="code detail-wait" role="status"><span>Getting the code…</span></div><div class="drain"></div></div></div>`,
+      );
+    } else if (detailState.totpStatus === 'ok' && detailState.totpCode !== null) {
+      const { secondsLeft, ratio } = computeTotpRemaining(
+        detailState.totpValidUntil,
+        detailState.totpPeriod,
+      );
+      parts.push(
+        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="code" id="detail-totp-code">${esc(formatTotpCode(detailState.totpCode))}</div><div class="drain"><i id="detail-totp-drain" style="transform:scaleX(${ratio.toFixed(4)})"></i></div></div><span class="left num" style="padding-left:14px"><span id="detail-totp-left">${secondsLeft}</span> s</span></div>`,
+      );
+    } else if (detailState.totpStatus === 'unsupported') {
+      parts.push(
+        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="detail-totp-err"><b>This 2FA key can’t be used here</b>${esc(detailState.totpReason)}</div></div></div>`,
+      );
+    } else if (detailState.totpStatus === 'error') {
+      parts.push(
+        `<div class="f"><div class="b"><div class="k">2FA code</div><div class="detail-totp-err">${esc(detailState.totpError || 'Couldn’t load the 2FA code.')}</div></div><button type="button" class="btn quiet" data-act="retryTotp" style="height:32px;padding:0 10px!important;font-size:var(--t-sm)">Try again</button></div>`,
+      );
+    }
+  }
+
+  if (detail.hasPasskey) {
+    parts.push(
+      `<div class="f"><div class="b"><div class="k">Passkey</div><div class="detail-totp-err">Saved here, but notchkey can’t use passkeys yet.</div></div></div>`,
+    );
+  }
+
+  const secondaryParts: string[] = [];
+
+  if (detail.uris.length > 0 || detail.omittedUriCount > 0) {
+    const rows = detail.uris
+      .map(
+        (u) =>
+          `<div class="detail-uri-row"><span class="detail-uri-text" dir="auto">${esc(u.uri)}</span>${u.missingHttps ? '<span class="detail-http-tag">Not secure</span>' : ''}</div>`,
+      )
+      .join('');
+    const omittedNote =
+      detail.omittedUriCount > 0
+        ? `<p class="detail-totp-err" style="margin-top:${detail.uris.length > 0 ? '4px' : '0'}">${
+            detail.omittedUriCount === 1
+              ? 'An address was left out because it may have been changed.'
+              : `${detail.omittedUriCount} addresses were left out because they may have been changed.`
+          }</p>`
+        : '';
+    const heading = detail.uris.length > 1 || detail.omittedUriCount > 1 ? 'Websites' : 'Website';
+    secondaryParts.push(
+      `<div class="f"><div class="b"><div class="k">${heading}</div><div class="detail-uris">${rows}${omittedNote}</div></div></div>`,
+    );
+  }
+
+  if (detail.notes) {
+    secondaryParts.push(
+      `<div class="f"><div class="b"><div class="k">Notes</div><div class="val detail-notes" dir="auto">${esc(detail.notes)}</div></div></div>`,
+    );
+  }
+
+  for (const field of detail.fields) {
+    const label = field.name || 'Field';
+    if (field.type === 'hidden') {
+      if (!field.hasValue) continue;
+      if (!detail.viewPassword) {
+        secondaryParts.push(
+          `<div class="f"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="detail-totp-err">The owner of this shared item doesn’t let you see this value.</div></div></div>`,
+        );
+        continue;
+      }
+      const shownVal = detailState.shownFields.get(field.index);
+      const shown = shownVal !== undefined;
+      const errMsg = detailState.fieldErrors.get(field.index) ?? '';
+      const toggleLabel = shown ? `Hide ${label}` : `Show ${label}`;
+      const valHtml = shown ? renderPasswordHtml(shownVal) : '••••••••••••';
+      secondaryParts.push(
+        `<div class="f"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="val pw mono ${shown ? '' : 'dots'}">${valHtml}</div>${errMsg ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(errMsg)}</p>` : ''}</div><button type="button" class="ib" data-act="toggleField" data-x="${field.index}" aria-label="${esc(toggleLabel)}" title="${esc(toggleLabel)}" aria-pressed="${shown}" ${detailState.loadingFieldIndex === field.index ? 'disabled' : ''}>${icon(shown ? 'eye-off' : 'eye')}</button></div>`,
+        promptAfter('field', field.index),
+      );
+    } else if (field.type === 'unknown') {
+      secondaryParts.push(
+        `<div class="f"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="detail-totp-err">This field type can’t be shown here.</div></div></div>`,
+      );
+    } else if ((field.type === 'text' || field.type === 'boolean' || field.type === 'linked') && field.hasValue) {
+      secondaryParts.push(
+        `<div class="f"><div class="b"><div class="k" dir="auto">${esc(label)}</div><div class="val" dir="auto">${esc(field.value)}</div></div></div>`,
+      );
+    }
+  }
+
+  const revDate = formatRevisionDate(detail.passwordRevisionDate);
+  if (revDate) {
+    secondaryParts.push(
+      `<div class="f"><div class="b"><div class="k">Password changed</div><div class="val" style="font-size:14px">${esc(revDate)}</div></div></div>`,
+    );
+  }
+
+  if (secondaryParts.length > 0 && parts.length > 0) {
+    parts.push('<div class="rule"></div>');
+  }
+  parts.push(...secondaryParts);
+  if (parts.length === 0) {
+    parts.push('<p class="item-note">Nothing else is saved in this login.</p>');
+  }
+
+  return parts.join('');
+}
+
 function renderItemPage(): string {
   const item = ui.selectedItemId ? ui.itemsById.get(ui.selectedItemId) : undefined;
   const st = ui.state;
@@ -1136,40 +1435,51 @@ function renderItemPage(): string {
     ${st ? renderFooter(st) : ''}`;
   }
 
-  const hueKey = item.error ? '' : item.host || item.name;
+  const detail = detailState.itemId === item.id ? detailState.detail : null;
+  const displayName = detail ? detail.name : item.name;
+  const displayHost = detail ? detail.host : item.host;
+  const hueKey = item.error ? '' : displayHost || displayName;
   const plateClass = item.error ? 'plate hue blank' : 'plate hue';
   const styleAttr = item.error ? '' : `style="${hueStyle(hueKey)}"`;
-  const subHost = item.host
-    ? `<div class="subhost soft" title="${esc(item.host)}">${hostEnd(item.host)}</div>`
+  const subHost = displayHost
+    ? `<div class="subhost soft" title="${esc(displayHost)}">${hostEnd(displayHost)}</div>`
     : `<div class="subhost soft">${esc(itemTypeLabel(item.type))}</div>`;
 
-  const fields: string[] = [];
+  let bodyHtml = '';
   if (item.error) {
-    fields.push(
-      `<div class="note tall" role="alert" style="margin-top:8px">${icon('alert-triangle')}<p><b>It may be damaged</b>Nothing was changed. Try opening it in your server’s web vault.</p></div>`,
-    );
-  } else {
+    bodyHtml = `<div class="note tall" role="alert" style="margin-top:8px">${icon('alert-triangle')}<p><b>It may be damaged</b>Nothing was changed. Try opening it in your server’s web vault.</p></div>`;
+  } else if (item.type !== 1) {
+    // Cards, notes, identities, and SSH keys keep the basic page and its note in 2d1.
+    const fields: string[] = [];
     if (item.username) {
       fields.push(
-        `<div class="f"><div class="b"><div class="k">Username</div><div class="val">${esc(item.username)}</div></div></div>`,
+        `<div class="f"><div class="b"><div class="k">Username</div><div class="val" dir="auto">${esc(item.username)}</div></div></div>`,
       );
     }
     if (item.host.length > 40) {
       fields.push(
-        `<div class="f"><div class="b"><div class="k">Website</div><div class="val">${esc(item.host)}</div></div></div>`,
+        `<div class="f"><div class="b"><div class="k">Website</div><div class="val" dir="auto">${esc(item.host)}</div></div></div>`,
       );
     }
     fields.push(
-      `<p class="item-note">${item.type === 1 ? 'The password can’t be shown or copied here yet.' : 'The details can’t be shown here yet.'} For now, open this item in your server’s web vault.</p>`,
+      '<p class="item-note">The details can’t be shown here yet. For now, open this item in your server’s web vault.</p>',
     );
+    bodyHtml = fields.join('');
+  } else if (detailState.status === 'loading' || detailState.status === 'idle') {
+    bodyHtml = '<p class="detail-loading" role="status">Loading login…</p>';
+  } else if (detailState.status === 'error') {
+    const canRetry = detailState.errorKind === 'failed';
+    bodyHtml = `<div class="note tall" role="alert" style="margin-top:8px">${icon('alert-triangle')}<p><b>${detailState.errorKind === 'not_found' ? 'Item not available' : 'Can’t show this item'}</b>${esc(detailState.errorMsg || 'Something went wrong. Try again.')}</p>${canRetry ? '<button type="button" class="btn" data-act="retryDetail">Try again</button>' : ''}</div>`;
+  } else if (detail) {
+    bodyHtml = renderLoginDetailBody(detail);
   }
 
   return `<section class="${plateClass}" ${styleAttr}>
     <div class="dh">${ib('back', 'arrow-left', 'Back (Esc)')}</div>
-    <div class="ttl"><div style="min-width:0"><h1>${esc(item.name)}</h1>${subHost}</div></div>
+    <div class="ttl"><div style="min-width:0"><h1 dir="auto">${esc(displayName)}</h1>${subHost}</div></div>
     ${plateEdge(hueKey, 400, { blank: Boolean(item.error) })}
   </section>
-  <div class="scroll under">${fields.join('')}</div>
+  <div class="scroll under" id="detail-scroll">${bodyHtml}</div>
   ${renderFooter(st)}`;
 }
 
@@ -1294,6 +1604,26 @@ function render(focusSelector?: string | null): void {
   target.focus({ preventScroll: true });
 }
 
+function updateFooterInPlace(): void {
+  const st = ui.state;
+  if (!st) return;
+  const oldFoot = app.querySelector('footer.foot');
+  if (!oldFoot) return;
+  const active = document.activeElement as HTMLElement | null;
+  const inFooter = Boolean(active && oldFoot.contains(active));
+  const activeAct = inFooter ? (active?.dataset?.act ?? '') : '';
+  const tpl = document.createElement('template');
+  tpl.innerHTML = renderFooter(st).trim();
+  const nextFoot = tpl.content.firstElementChild;
+  if (!nextFoot) return;
+  oldFoot.replaceWith(nextFoot);
+  if (inFooter && activeAct) {
+    nextFoot
+      .querySelector<HTMLElement>(`[data-act="${CSS.escape(activeAct)}"]:not(:disabled)`)
+      ?.focus({ preventScroll: true });
+  }
+}
+
 function flashStatus(msg: string, refocusSelector?: string): void {
   ui.statusMsg = msg;
   if (statusTimer) clearTimeout(statusTimer);
@@ -1304,6 +1634,8 @@ function flashStatus(msg: string, refocusSelector?: string): void {
         preventScroll: true,
       });
     }
+  } else if (ui.view === 'item') {
+    updateFooterInPlace();
   } else {
     render(refocusSelector ?? null);
   }
@@ -1312,6 +1644,8 @@ function flashStatus(msg: string, refocusSelector?: string): void {
     ui.statusMsg = '';
     if (ui.view === 'unlocked' && ui.homeMounted) {
       updateHomeFooter();
+    } else if (ui.view === 'item') {
+      updateFooterInPlace();
     } else {
       render(activeAct ? `[data-act=${CSS.escape(activeAct)}]` : (refocusSelector ?? null));
     }
@@ -1593,9 +1927,609 @@ function clearSearch(): void {
   qEl?.focus({ preventScroll: true });
 }
 
+function renderItemPreservingScroll(focusSelector?: string | null): void {
+  if (ui.view !== 'item') return;
+  const sc = document.getElementById('detail-scroll')?.scrollTop ?? 0;
+  const rmpBefore = document.getElementById('rmp') as HTMLInputElement | null;
+  const rmpVal = rmpBefore ? rmpBefore.value : null;
+  const rmpSelStart = rmpBefore ? rmpBefore.selectionStart : null;
+  const rmpSelEnd = rmpBefore ? rmpBefore.selectionEnd : null;
+
+  const active = document.activeElement as HTMLElement | null;
+  const activeInApp = Boolean(active && app.contains(active));
+  const activeId = activeInApp ? (active?.id ?? '') : '';
+  const activeAct = activeInApp ? (active?.dataset?.act ?? '') : '';
+  const activeX = activeInApp ? (active?.dataset?.x ?? '') : '';
+
+  render(null);
+
+  const nextSc = document.getElementById('detail-scroll');
+  if (nextSc) nextSc.scrollTop = sc;
+
+  const rmpAfter = document.getElementById('rmp') as HTMLInputElement | null;
+  if (rmpAfter && rmpVal !== null) {
+    rmpAfter.value = rmpVal;
+  }
+
+  let target: HTMLElement | null = null;
+  if (typeof focusSelector === 'string' && focusSelector) {
+    target = app.querySelector<HTMLElement>(`${focusSelector}:not(:disabled)`);
+  } else if (activeId === 'rmp' && rmpAfter && !rmpAfter.disabled) {
+    target = rmpAfter;
+  } else if (activeAct) {
+    const sel =
+      activeX !== ''
+        ? `[data-act="${CSS.escape(activeAct)}"][data-x="${CSS.escape(activeX)}"]:not(:disabled)`
+        : `[data-act="${CSS.escape(activeAct)}"]:not(:disabled)`;
+    target = app.querySelector<HTMLElement>(sel);
+  } else if (activeId) {
+    target = app.querySelector<HTMLElement>(`#${CSS.escape(activeId)}:not(:disabled)`);
+  }
+  if (!target) {
+    target = app.querySelector<HTMLElement>('[data-act=back]:not(:disabled)') || app;
+  }
+  target.focus({ preventScroll: true });
+  if (target === rmpAfter && rmpSelStart !== null && rmpSelEnd !== null) {
+    try {
+      rmpAfter.setSelectionRange(rmpSelStart, rmpSelEnd);
+    } catch {}
+  }
+}
+
+async function sendItemRequest<T extends BgItemResponse>(req: BgItemRequest): Promise<T | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = (await ext.runtime.sendMessage(req)) as T | undefined;
+      if (res && typeof res === 'object' && 'ok' in res) return res;
+    } catch {
+      // Background worker may have been interrupted; retry once.
+    }
+  }
+  return null;
+}
+
+async function handleLockedFromItem(): Promise<void> {
+  clearDetailMemory({ notifyBackground: false });
+  const res = await fetchStateWithRetry(() => trySend({ type: 'getState' }));
+  if (res?.ok) {
+    applySnapshot(res.state);
+    render();
+  } else {
+    clearHomeMemory();
+    if (ui.state) {
+      ui.state = { ...ui.state, screen: 'locked', items: [] };
+      ui.view = 'locked';
+      render();
+    }
+  }
+}
+
+function updateTotpDomInPlace(): void {
+  if (ui.view !== 'item' || detailState.totpStatus !== 'ok' || detailState.totpCode === null) {
+    stopTotpTimers();
+    return;
+  }
+  const { secondsLeft, ratio } = computeTotpRemaining(
+    detailState.totpValidUntil,
+    detailState.totpPeriod,
+  );
+  const leftEl = document.getElementById('detail-totp-left');
+  if (leftEl) {
+    const nextText = String(secondsLeft);
+    if (leftEl.textContent !== nextText) leftEl.textContent = nextText;
+  }
+  const drainEl = document.getElementById('detail-totp-drain');
+  if (drainEl) {
+    drainEl.style.transform = `scaleX(${ratio.toFixed(4)})`;
+  }
+}
+
+function scheduleTotpTimers(itemId: string, visitSeq: number, totpSeq: number): void {
+  if (totpTurnTimer !== null) {
+    clearTimeout(totpTurnTimer);
+    totpTurnTimer = null;
+  }
+  if (totpTickTimer !== null) {
+    clearInterval(totpTickTimer);
+    totpTickTimer = null;
+  }
+  const delayMs = Math.max(50, detailState.totpValidUntil - Date.now() + 20);
+  totpTurnTimer = setTimeout(() => {
+    totpTurnTimer = null;
+    if (
+      visitSeq !== detailState.visitSeq ||
+      totpSeq !== detailState.totpSeq ||
+      ui.view !== 'item' ||
+      ui.selectedItemId !== itemId ||
+      detailState.itemId !== itemId
+    ) {
+      return;
+    }
+    void loadTotp(itemId, visitSeq, true);
+  }, delayMs);
+
+  totpTickTimer = setInterval(() => {
+    if (visitSeq !== detailState.visitSeq || totpSeq !== detailState.totpSeq || ui.view !== 'item') {
+      if (totpTickTimer !== null) {
+        clearInterval(totpTickTimer);
+        totpTickTimer = null;
+      }
+      return;
+    }
+    updateTotpDomInPlace();
+  }, 250);
+}
+
+async function loadTotp(
+  itemId: string,
+  visitSeq: number,
+  silentTurn = false,
+  promptIfExpired = false,
+): Promise<void> {
+  const totpSeq = ++detailState.totpSeq;
+  if (!silentTurn) {
+    detailState.totpStatus = 'loading';
+    detailState.totpError = '';
+    detailState.totpReason = '';
+    if (ui.view === 'item' && detailState.visitSeq === visitSeq) {
+      renderItemPreservingScroll(null);
+    }
+  }
+  const res = await sendItemRequest<BgTotpResponse>({ type: 'getItemTotp', itemId });
+  if (
+    visitSeq !== detailState.visitSeq ||
+    totpSeq !== detailState.totpSeq ||
+    ui.view !== 'item' ||
+    ui.selectedItemId !== itemId ||
+    detailState.itemId !== itemId
+  ) {
+    return;
+  }
+  if (!res) {
+    stopTotpTimers();
+    detailState.totpCode = null;
+    detailState.totpStatus = 'error';
+    detailState.totpError = 'notchkey didn’t answer. Try again.';
+    renderItemPreservingScroll(null);
+    return;
+  }
+  if (!res.ok) {
+    stopTotpTimers();
+    detailState.totpCode = null;
+    if (res.reason === 'locked') {
+      void handleLockedFromItem();
+      return;
+    }
+    if (res.reason === 'reprompt_required') {
+      detailState.repromptGranted = false;
+      detailState.totpStatus = 'locked_reprompt';
+      if (promptIfExpired) {
+        openRepromptPrompt({ kind: 'totp' }, '[data-act=unlockTotp]');
+      } else {
+        renderItemPreservingScroll(null);
+      }
+      return;
+    }
+    if (res.reason === 'totp_unsupported') {
+      detailState.totpStatus = 'unsupported';
+      detailState.totpReason = res.detail || res.error;
+      renderItemPreservingScroll(null);
+      return;
+    }
+    detailState.totpStatus = 'error';
+    detailState.totpError = res.error;
+    renderItemPreservingScroll(null);
+    return;
+  }
+
+  const prevStatus = detailState.totpStatus;
+  detailState.totpStatus = 'ok';
+  detailState.totpCode = res.code;
+  detailState.totpDigits = res.digits;
+  detailState.totpPeriod = res.period;
+  detailState.totpValidUntil = res.validUntil;
+  detailState.totpError = '';
+  detailState.totpReason = '';
+
+  // Avoid full re-render on period turnover so there is zero flicker and focus is untouched.
+  const codeEl = document.getElementById('detail-totp-code');
+  if (silentTurn && prevStatus === 'ok' && codeEl) {
+    codeEl.textContent = formatTotpCode(res.code);
+    updateTotpDomInPlace();
+  } else {
+    renderItemPreservingScroll(null);
+  }
+  scheduleTotpTimers(itemId, visitSeq, totpSeq);
+}
+
+async function loadLoginDetail(
+  itemId: string,
+  opts?: { preserveScroll?: boolean; focusSelector?: string | null; silent?: boolean },
+): Promise<void> {
+  const prevDetail =
+    opts?.silent && detailState.itemId === itemId ? detailState.detail : null;
+  const isSilent = Boolean(opts?.silent && prevDetail);
+  const visitSeq = isSilent ? detailState.visitSeq : ++detailState.visitSeq;
+  const reloadSeq = ++detailState.detailReloadSeq;
+  const hadShownSecrets =
+    detailState.shownPassword !== null || detailState.shownFields.size > 0;
+
+  hideRevealedSecretsOnly();
+  detailState.itemId = itemId;
+
+  if (isSilent) {
+    // Keep the current page, scroll, focus, and any open reprompt prompt until the fresh answer arrives.
+    if (hadShownSecrets) {
+      renderItemPreservingScroll(null);
+    }
+  } else {
+    stopTotpTimers();
+    detailState.status = 'loading';
+    detailState.errorKind = '';
+    detailState.errorMsg = '';
+    detailState.detail = null;
+    detailState.totpStatus = 'idle';
+    detailState.totpCode = null;
+    detailState.totpError = '';
+    detailState.totpReason = '';
+    detailState.repromptOpen = false;
+    detailState.repromptBusy = false;
+    detailState.repromptPending = null;
+    detailState.repromptError = '';
+    if (opts?.preserveScroll) {
+      renderItemPreservingScroll(opts.focusSelector ?? null);
+    } else {
+      render(opts?.focusSelector ?? '[data-act=back]');
+    }
+  }
+
+  const res = await sendItemRequest<BgItemDetailResponse>({ type: 'getItemDetail', itemId });
+  if (
+    visitSeq !== detailState.visitSeq ||
+    reloadSeq !== detailState.detailReloadSeq ||
+    ui.view !== 'item' ||
+    ui.selectedItemId !== itemId
+  ) {
+    return;
+  }
+  if (!res) {
+    stopTotpTimers();
+    hideRevealedSecretsOnly();
+    detailState.detail = null;
+    detailState.repromptGranted = false;
+    detailState.repromptOpen = false;
+    detailState.repromptBusy = false;
+    detailState.repromptPending = null;
+    detailState.repromptError = '';
+    detailState.status = 'error';
+    detailState.errorKind = 'failed';
+    detailState.errorMsg = 'notchkey didn’t answer. Try again.';
+    renderItemPreservingScroll(null);
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleLockedFromItem();
+      return;
+    }
+    stopTotpTimers();
+    hideRevealedSecretsOnly();
+    detailState.detail = null;
+    detailState.repromptGranted = false;
+    detailState.repromptOpen = false;
+    detailState.repromptBusy = false;
+    detailState.repromptPending = null;
+    detailState.repromptError = '';
+    detailState.status = 'error';
+    detailState.errorKind =
+      res.reason === 'not_found' ||
+      res.reason === 'unreadable' ||
+      res.reason === 'shared_unsupported' ||
+      res.reason === 'invalid_protection'
+        ? res.reason
+        : 'failed';
+    detailState.errorMsg = res.error;
+    renderItemPreservingScroll(null);
+    return;
+  }
+
+  const unchanged =
+    prevDetail !== null && JSON.stringify(prevDetail) === JSON.stringify(res.detail);
+  detailState.status = 'ready';
+  detailState.detail = res.detail;
+  detailState.repromptGranted = res.repromptGranted;
+  if (!unchanged) {
+    detailState.repromptOpen = false;
+    detailState.repromptBusy = false;
+    detailState.repromptPending = null;
+    detailState.repromptError = '';
+  }
+  if (res.detail.hasTotp) {
+    if (res.detail.reprompt && !res.repromptGranted) {
+      stopTotpTimers();
+      detailState.totpCode = null;
+      detailState.totpStatus = 'locked_reprompt';
+    } else if (!isSilent || detailState.totpStatus !== 'ok') {
+      detailState.totpStatus = 'loading';
+    }
+  } else {
+    stopTotpTimers();
+    detailState.totpCode = null;
+    detailState.totpStatus = 'idle';
+  }
+  renderItemPreservingScroll(null);
+  if (res.detail.hasTotp && (!res.detail.reprompt || res.repromptGranted)) {
+    // Always refresh TOTP after reload (quietly on silent sync) so timers stay live and a changed 2FA key updates immediately.
+    void loadTotp(itemId, visitSeq, Boolean(isSilent && detailState.totpCode !== null));
+  }
+}
+
+function openRepromptPrompt(
+  pending: { kind: 'password' } | { kind: 'field'; index: number } | { kind: 'totp' },
+  returnFocus: string,
+): void {
+  detailState.repromptOpen = true;
+  detailState.repromptReveal = false;
+  detailState.repromptBusy = false;
+  detailState.repromptError = '';
+  detailState.repromptPending = pending;
+  detailState.repromptReturnFocus = returnFocus;
+  renderItemPreservingScroll('#rmp');
+  document.getElementById('rf')?.scrollIntoView({ block: 'nearest' });
+}
+
+function closeRepromptPrompt(): void {
+  const focusBack = detailState.repromptReturnFocus || '[data-act=back]';
+  const input = document.getElementById('rmp') as HTMLInputElement | null;
+  if (input) input.value = '';
+  detailState.repromptOpen = false;
+  detailState.repromptReveal = false;
+  detailState.repromptBusy = false;
+  detailState.repromptError = '';
+  detailState.repromptPending = null;
+  renderItemPreservingScroll(focusBack);
+}
+
+async function togglePasswordReveal(): Promise<void> {
+  const itemId = detailState.itemId;
+  const detail = detailState.detail;
+  if (!itemId || !detail || !detail.hasPassword || !detail.viewPassword) return;
+
+  if (detailState.shownPassword !== null) {
+    stopPasswordHideTimer();
+    detailState.shownPassword = null;
+    detailState.passwordError = '';
+    renderItemPreservingScroll('[data-act=togglePassword]');
+    return;
+  }
+
+  if (detail.reprompt && !detailState.repromptGranted) {
+    openRepromptPrompt({ kind: 'password' }, '[data-act=togglePassword]');
+    return;
+  }
+
+  const visitSeq = detailState.visitSeq;
+  const secretSeq = detailState.secretSeq;
+  detailState.passwordLoading = true;
+  detailState.passwordError = '';
+  renderItemPreservingScroll('[data-act=togglePassword]');
+
+  const res = await sendItemRequest<BgRevealSecretResponse>({
+    type: 'revealItemSecret',
+    itemId,
+    target: { kind: 'password' },
+  });
+  if (
+    visitSeq !== detailState.visitSeq ||
+    secretSeq !== detailState.secretSeq ||
+    ui.view !== 'item' ||
+    detailState.itemId !== itemId
+  ) {
+    return;
+  }
+  detailState.passwordLoading = false;
+  if (!res) {
+    detailState.passwordError = 'notchkey didn’t answer. Try again.';
+    renderItemPreservingScroll('[data-act=togglePassword]');
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleLockedFromItem();
+      return;
+    }
+    if (res.reason === 'reprompt_required') {
+      detailState.repromptGranted = false;
+      openRepromptPrompt({ kind: 'password' }, '[data-act=togglePassword]');
+      return;
+    }
+    detailState.passwordError = res.error;
+    renderItemPreservingScroll('[data-act=togglePassword]');
+    return;
+  }
+
+  detailState.shownPassword = res.value;
+  detailState.passwordError = '';
+  stopPasswordHideTimer();
+  passwordHideTimer = setTimeout(() => {
+    passwordHideTimer = null;
+    if (visitSeq !== detailState.visitSeq || detailState.shownPassword === null) return;
+    const hadFocus = document.activeElement?.getAttribute('data-act') === 'togglePassword';
+    detailState.shownPassword = null;
+    if (ui.view === 'item' && detailState.itemId === itemId) {
+      renderItemPreservingScroll(hadFocus ? '[data-act=togglePassword]' : null);
+    }
+  }, PASSWORD_AUTOHIDE_MS);
+  renderItemPreservingScroll('[data-act=togglePassword]');
+}
+
+async function toggleFieldReveal(index: number): Promise<void> {
+  const itemId = detailState.itemId;
+  const detail = detailState.detail;
+  if (!itemId || !detail || !detail.viewPassword) return;
+  const focusSel = `[data-act=toggleField][data-x="${index}"]`;
+
+  if (detailState.shownFields.has(index)) {
+    stopFieldHideTimer(index);
+    detailState.shownFields.delete(index);
+    detailState.fieldErrors.delete(index);
+    renderItemPreservingScroll(focusSel);
+    return;
+  }
+
+  if (detail.reprompt && !detailState.repromptGranted) {
+    openRepromptPrompt({ kind: 'field', index }, focusSel);
+    return;
+  }
+
+  const visitSeq = detailState.visitSeq;
+  const secretSeq = detailState.secretSeq;
+  detailState.loadingFieldIndex = index;
+  detailState.fieldErrors.delete(index);
+  renderItemPreservingScroll(focusSel);
+
+  const res = await sendItemRequest<BgRevealSecretResponse>({
+    type: 'revealItemSecret',
+    itemId,
+    target: { kind: 'field', index },
+  });
+  if (
+    visitSeq !== detailState.visitSeq ||
+    secretSeq !== detailState.secretSeq ||
+    ui.view !== 'item' ||
+    detailState.itemId !== itemId
+  ) {
+    return;
+  }
+  detailState.loadingFieldIndex = null;
+  if (!res) {
+    detailState.fieldErrors.set(index, 'notchkey didn’t answer. Try again.');
+    renderItemPreservingScroll(focusSel);
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleLockedFromItem();
+      return;
+    }
+    if (res.reason === 'reprompt_required') {
+      detailState.repromptGranted = false;
+      openRepromptPrompt({ kind: 'field', index }, focusSel);
+      return;
+    }
+    detailState.fieldErrors.set(index, res.error);
+    renderItemPreservingScroll(focusSel);
+    return;
+  }
+
+  detailState.shownFields.set(index, res.value);
+  stopFieldHideTimer(index);
+  fieldHideTimers.set(
+    index,
+    setTimeout(() => {
+      fieldHideTimers.delete(index);
+      if (visitSeq !== detailState.visitSeq || !detailState.shownFields.has(index)) return;
+      detailState.shownFields.delete(index);
+      if (ui.view === 'item' && detailState.itemId === itemId) {
+        renderItemPreservingScroll(null);
+      }
+    }, PASSWORD_AUTOHIDE_MS),
+  );
+  renderItemPreservingScroll(focusSel);
+}
+
+async function handleRepromptSubmit(): Promise<void> {
+  const itemId = detailState.itemId;
+  if (!itemId || !detailState.repromptOpen || detailState.repromptBusy) return;
+  const input = document.getElementById('rmp') as HTMLInputElement | null;
+  const masterPassword = input?.value ?? '';
+  if (!masterPassword) {
+    detailState.repromptError = 'Enter your master password.';
+    renderItemPreservingScroll('#rmp');
+    return;
+  }
+
+  const visitSeq = detailState.visitSeq;
+  const pending = detailState.repromptPending;
+  detailState.repromptBusy = true;
+  detailState.repromptError = '';
+  renderItemPreservingScroll(null);
+
+  const res = await sendItemRequest<BgVerifyRepromptResponse>({
+    type: 'verifyReprompt',
+    itemId,
+    masterPassword,
+  });
+  if (
+    visitSeq !== detailState.visitSeq ||
+    ui.view !== 'item' ||
+    detailState.itemId !== itemId ||
+    !detailState.repromptOpen
+  ) {
+    detailState.repromptBusy = false;
+    return;
+  }
+  detailState.repromptBusy = false;
+
+  if (!res) {
+    detailState.repromptError = 'notchkey didn’t answer. Try again.';
+    renderItemPreservingScroll('#rmp');
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleLockedFromItem();
+      return;
+    }
+    detailState.repromptError = res.error;
+    if (res.reason === 'wrong_password') {
+      const rmpEl = document.getElementById('rmp') as HTMLInputElement | null;
+      if (rmpEl) rmpEl.value = '';
+    }
+    renderItemPreservingScroll('#rmp');
+    return;
+  }
+
+  detailState.repromptGranted = true;
+  detailState.repromptOpen = false;
+  detailState.repromptReveal = false;
+  detailState.repromptError = '';
+  detailState.repromptPending = null;
+  if (pending?.kind === 'password') {
+    void togglePasswordReveal();
+    if (detailState.detail?.hasTotp) void loadTotp(itemId, visitSeq, false);
+  } else if (pending?.kind === 'field') {
+    void toggleFieldReveal(pending.index);
+    if (detailState.detail?.hasTotp) void loadTotp(itemId, visitSeq, false);
+  } else if (pending?.kind === 'totp') {
+    renderItemPreservingScroll('[data-act=back]');
+    void loadTotp(itemId, visitSeq, false);
+  } else {
+    renderItemPreservingScroll(detailState.repromptReturnFocus);
+  }
+}
+
+function refreshOpenItemAfterSync(): void {
+  if (ui.view !== 'item' || !ui.selectedItemId) return;
+  const item = ui.itemsById.get(ui.selectedItemId);
+  if (!item) {
+    clearDetailMemory({ notifyBackground: true });
+    render('[data-act=back]');
+    return;
+  }
+  if (item.type === 1 && !item.error) {
+    void loadLoginDetail(item.id, { preserveScroll: true, focusSelector: null, silent: true });
+  } else {
+    clearDetailMemory({ notifyBackground: true });
+    renderItemPreservingScroll(null);
+  }
+}
+
 function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
-  if (!ui.itemsById.has(itemId)) return;
+  const item = ui.itemsById.get(itemId);
+  if (!item) return;
   pendingSearchEnter.clear();
+  clearDetailMemory({ notifyBackground: true });
   if (ui.view === 'unlocked' && !isSearching()) {
     const listEl = document.getElementById('list');
     if (listEl) ui.homeScrollTop = listEl.scrollTop;
@@ -1604,10 +2538,15 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   ui.returnFocusItemId = itemId;
   ui.selectedItemId = itemId;
   ui.view = 'item';
-  render('[data-act=back]');
+  if (item.type === 1 && !item.error) {
+    void loadLoginDetail(itemId, { focusSelector: '[data-act=back]' });
+  } else {
+    render('[data-act=back]');
+  }
 }
 
 function returnToHome(): void {
+  clearDetailMemory({ notifyBackground: true });
   ui.view = ui.state?.screen === 'unlocked' ? 'unlocked' : (ui.state?.screen ?? 'locked');
   if (ui.view !== 'unlocked') {
     render();
@@ -1943,6 +2882,7 @@ app.addEventListener('submit', (e) => {
   if (form.id === 'sf') void handleSetupSubmit();
   else if (form.id === 'uf') void handleUnlockSubmit();
   else if (form.id === 'tf') void handleTwoFactorSubmit();
+  else if (form.id === 'rf') void handleRepromptSubmit();
 });
 
 app.addEventListener('click', (e) => {
@@ -1982,6 +2922,57 @@ app.addEventListener('click', (e) => {
     if (!itemId) return;
     const source = btn.closest('#site-accts') ? 'site' : 'row';
     openItem(itemId, source);
+    return;
+  }
+
+  if (act === 'togglePassword') {
+    void togglePasswordReveal();
+    return;
+  }
+
+  if (act === 'toggleField') {
+    const idx = Number(btn.dataset.x);
+    if (Number.isInteger(idx) && idx >= 0) {
+      void toggleFieldReveal(idx);
+    }
+    return;
+  }
+
+  if (act === 'unlockTotp') {
+    if (detailState.repromptGranted && detailState.itemId) {
+      void loadTotp(detailState.itemId, detailState.visitSeq, false, true);
+      return;
+    }
+    openRepromptPrompt({ kind: 'totp' }, '[data-act=unlockTotp]');
+    return;
+  }
+
+  if (act === 'retryTotp') {
+    if (detailState.itemId) {
+      void loadTotp(detailState.itemId, detailState.visitSeq, false);
+    }
+    return;
+  }
+
+  if (act === 'retryDetail') {
+    if (ui.selectedItemId) {
+      void loadLoginDetail(ui.selectedItemId, { focusSelector: '[data-act=back]' });
+    }
+    return;
+  }
+
+  if (act === 'toggleRepromptReveal') {
+    const rmp = document.getElementById('rmp') as HTMLInputElement | null;
+    const val = rmp?.value ?? '';
+    detailState.repromptReveal = !detailState.repromptReveal;
+    renderItemPreservingScroll('[data-act=toggleRepromptReveal]');
+    const nextRmp = document.getElementById('rmp') as HTMLInputElement | null;
+    if (nextRmp) nextRmp.value = val;
+    return;
+  }
+
+  if (act === 'cancelReprompt') {
+    closeRepromptPrompt();
     return;
   }
 
@@ -2055,6 +3046,8 @@ app.addEventListener('click', (e) => {
       ui.state = { ...ui.state, syncing: true };
       if (ui.view === 'unlocked' && ui.homeMounted) {
         updateHomeFooter();
+      } else if (ui.view === 'item') {
+        updateFooterInPlace();
       } else {
         render('[data-act=sync]');
       }
@@ -2079,8 +3072,9 @@ app.addEventListener('click', (e) => {
           }
           if (!res.state.serverNote) flashStatus('Up to date');
         } else if (ui.view === 'item' && res.state.screen === 'unlocked') {
-          if (!res.state.serverNote) flashStatus('Up to date', '[data-act=sync]');
-          else render('[data-act=sync]');
+          refreshOpenItemAfterSync();
+          if (!res.state.serverNote) flashStatus('Up to date');
+          else updateFooterInPlace();
         } else if (!res.state.serverNote) {
           flashStatus('Up to date', '[data-act=sync]');
         } else {
@@ -2096,6 +3090,7 @@ app.addEventListener('click', (e) => {
 
   if (act === 'settings') {
     pendingSearchEnter.clear();
+    clearDetailMemory({ notifyBackground: true });
     ui.saveError = '';
     if (ui.view === 'unlocked' && !isSearching()) {
       const listEl = document.getElementById('list');
@@ -2295,7 +3290,16 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       goBackFromWeak();
       return;
     }
-    if (ui.view === 'item' || ui.view === 'settings') {
+    if (ui.view === 'item') {
+      e.preventDefault();
+      if (detailState.repromptOpen) {
+        closeRepromptPrompt();
+      } else {
+        returnToHome();
+      }
+      return;
+    }
+    if (ui.view === 'settings') {
       e.preventDefault();
       returnToHome();
       return;
@@ -2579,7 +3583,7 @@ async function handleStateChanged(): Promise<void> {
       }
     } else if (ui.view === 'item') {
       applySnapshot(res.state, true);
-      render(null);
+      refreshOpenItemAfterSync();
     }
   } finally {
     stateRefreshInFlight = false;
@@ -2601,5 +3605,12 @@ async function init(): Promise<void> {
   });
   await loadInitialState();
 }
+
+function wipeOnClose(): void {
+  clearDetailMemory({ notifyBackground: true });
+  app.textContent = '';
+}
+window.addEventListener('pagehide', wipeOnClose);
+window.addEventListener('unload', wipeOnClose);
 
 void init();

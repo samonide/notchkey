@@ -295,6 +295,13 @@ const STUB = `(() => {
     e.done = true;
     return res;
   };
+  qa.console = [];
+  for (const k of ['log', 'info', 'warn', 'error', 'debug']) {
+    const orig = console[k].bind(console);
+    console[k] = (...a) => { qa.console.push(a.map((x) => (x instanceof Error ? x.stack + x.message : typeof x === 'string' ? x : JSON.stringify(x))).join(' ')); orig(...a); };
+  }
+  addEventListener('error', (e) => qa.console.push(String(e.message)));
+  addEventListener('unhandledrejection', (e) => qa.console.push(String(e.reason?.stack || e.reason)));
   addEventListener('input', () => { qa.lastInput = performance.now(); }, true);
   addEventListener('pointerdown', () => { qa.lastInput = performance.now(); }, true);
   addEventListener('keydown', (e) => { if (e.repeat) qa.repeats++; }, true);
@@ -526,12 +533,14 @@ async function launchFirefox(extDir, prof, pasteUrl) {
   const UUID = '44445555-6666-7777-8888-9999aaaabbbb';
   fs.writeFileSync(
     path.join(prof, 'user.js'),
-    `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ 'notchkey@notchkey.example': UUID }))});\nuser_pref("xpinstall.signatures.required", false);\n`,
+    `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ 'notchkey@notchkey.example': UUID }))});\nuser_pref("xpinstall.signatures.required", false);\nuser_pref("devtools.console.stdout.content", true);\nuser_pref("devtools.console.stdout.chrome", true);\nuser_pref("browser.dom.window.dump.enabled", true);\n`,
   );
   const { proc, url } = await startProc(FIREFOX_BIN, ['--headless', '--no-remote', '--profile', prof, '--remote-debugging-port=0', 'about:blank'], { MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1', MOZ_HEADLESS_WIDTH: '460', MOZ_HEADLESS_HEIGHT: '760' }, /WebDriver BiDi listening on (ws:\/\/\S+)/, 40000);
   const bidi = new BiDi(`${url}/session`);
   await bidi.open();
   const logs = [];
+  proc.stdout.on('data', (d) => logs.push(String(d)));
+  proc.stderr.on('data', (d) => logs.push(String(d)));
   bidi.ws.addEventListener('message', (ev) => {
     const m = JSON.parse(ev.data);
     if (m.method === 'log.entryAdded') logs.push(JSON.stringify(m.params));
@@ -545,13 +554,22 @@ async function launchFirefox(extDir, prof, pasteUrl) {
     const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
     await bidi.send('browsingContext.setViewport', { context, viewport: { width: 400, height: 600 } }).catch(() => {}); // Firefox refuses this on extension pages
     await bidi.send('browsingContext.navigate', { context, url: u, wait: 'complete' });
-    const front = () => bidi.send('browsingContext.activate', { context }).catch(() => {});
-    await front();
     const evalJs = async (expression) => {
       const r = await bidi.send('script.evaluate', { expression, target: { context }, awaitPromise: true, resultOwnership: 'none', serializationOptions: { maxObjectDepth: 12 } });
       if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'eval error');
       return unwrapBiDiValue(r.result);
     };
+    // Firefox refuses to activate extension pages from outside, so the page brings itself to the front.
+    const front = async () => {
+      if (!u.startsWith('moz-extension:')) return void (await bidi.send('browsingContext.activate', { context }));
+      await evalJs('browser.tabs.getCurrent().then((t) => browser.tabs.update(t.id, { active: true })).then(() => true)');
+      for (let i = 0; i < 60; i++) {
+        if (await evalJs(`document.visibilityState === 'visible' && document.hasFocus()`)) return;
+        await sleep(30);
+      }
+      throw new Error('the popup page did not come to the front');
+    };
+    await front();
     const keys = (actions) => bidi.send('input.performActions', { context, actions: [{ type: 'key', id: 'kbd', actions }] });
     const pointer = (actions) => bidi.send('input.performActions', { context, actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions }] });
     const move = (p, duration = 0) => ({ type: 'pointerMove', x: Math.round(p.x), y: Math.round(p.y), origin: 'viewport', duration });
@@ -633,6 +651,7 @@ function checkWords(v, n, on) {
 const results = [];
 const made = new Set();
 const pasted = new Set();
+const pageConsole = [];
 const SEL = { copy: '[data-act="copyGen"]', again: '[data-act="again"]', back: '[data-act="back"]', dice: '.foot [data-act="gen"]' };
 const FAILED = 'notchkey couldn’t make a new one. Try again.';
 
@@ -708,6 +727,8 @@ async function ensureHome(b, server) {
 async function takeResults(p) {
   const vals = await p.evalJs(`window.__qa.log.map((e) => e.value).filter(Boolean)`).catch(() => []);
   for (const v of vals) made.add(v);
+  const said = await p.evalJs('window.__qa.console').catch(() => []);
+  pageConsole.push(...said);
   return vals;
 }
 async function noTrace(p, values, label) {
@@ -728,7 +749,9 @@ function buildCases(b, server, extDir) {
     await p.evalJs(`(async () => { const a = globalThis.browser || globalThis.chrome; await a.storage.local.remove('qaCanary'); await a.storage.session.remove('qaCanary'); localStorage.clear(); sessionStorage.clear(); history.replaceState(null, '', location.pathname); return true; })()`);
     for (const w of ['page', 'title', 'address', 'storage.local', 'storage.session', 'localStorage', 'sessionStorage']) assert(r.hits.includes(w), `not found in ${w}: ${JSON.stringify(r)}`);
     await sleep(300);
-    assert(b.logs.some((l) => l.includes(c)), 'the console is not being read');
+    const own = (await p.evalJs('window.__qa.console')).some((l) => l.includes(c));
+    const outside = b.logs.some((l) => l.includes(c));
+    assert(own && outside, `the console is not being read: in the page ${own}, from outside ${outside}`);
     return `looked in: ${r.looked.join(', ')}, console`;
   });
 
@@ -1493,7 +1516,7 @@ async function main() {
       const all = [...made];
       const looked = await noTrace(p, all, 'at the end');
       const bg = b.backgroundLogs ? await b.backgroundLogs() : 'not read';
-      const inLogs = all.filter((v) => b.logs.some((l) => l.includes(v) || l.includes(JSON.stringify(v).slice(1, -1))));
+      const inLogs = all.filter((v) => [...b.logs, ...pageConsole].some((l) => l.includes(v) || l.includes(JSON.stringify(v).slice(1, -1))));
       assert(inLogs.length === 0, `${inLogs.length} results in the console`);
       return `${all.length} results; ${looked.join(', ')}; ${b.logs.length} console lines (${b.logs.filter((l) => !l.includes('QaCanary')).slice(0, 2).map((l) => l.slice(0, 160)).join(' | ')}); background console ${bg}`;
     },

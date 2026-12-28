@@ -209,14 +209,44 @@ try {
     }
     await shot('logged-in-vault');
 
-    // Navigate to create organization
-    const newOrgPath = `${VW_HTTPS}/#/organizations/create`;
-    await page.goto(newOrgPath, { waitUntil: 'networkidle', timeout: 30000 });
-    await page.waitForTimeout(2000);
+    // Dismiss 'Welcome to Bitwarden' tour modal if present
+    const tourSkip = page.getByRole('button', { name: /^skip$/i }).first();
+    if ((await tourSkip.count()) > 0 && (await tourSkip.isVisible())) {
+      await tourSkip.click();
+      await page.waitForTimeout(1000);
+    }
+    await shot('vault-after-tour');
+
+    // Open Create Organization via official web vault routes
+    let foundOrgForm = false;
+    for (const route of ['/#/settings/create-organization', '/#/organizations/create']) {
+      await page.goto(`${VW_HTTPS}${route}`, { waitUntil: 'networkidle', timeout: 20000 });
+      await page.waitForTimeout(1500);
+      const t = page.getByRole('button', { name: /^skip$/i }).first();
+      if ((await t.count()) > 0 && (await t.isVisible())) { await t.click(); await page.waitForTimeout(800); }
+      const inp = page.locator('input[formcontrolname="name"], input[name="name"]').first();
+      if ((await inp.count()) > 0 && (await inp.isVisible())) { foundOrgForm = true; break; }
+    }
     await shot('create-org-page');
 
-    const orgNameInput = page.locator('input[formcontrolname="name"], input[name="name"], input[type="text"]').first();
-    if ((await orgNameInput.count()) > 0 && (await orgNameInput.isVisible())) {
+    if (!foundOrgForm) {
+      // Fallback: open Vault menu or Settings menu -> Create organization link
+      await page.goto(`${VW_HTTPS}/#/vault`, { waitUntil: 'networkidle', timeout: 20000 });
+      await page.waitForTimeout(1000);
+      const newOrgBtn = page.getByRole('link', { name: /new organization|create organization/i }).first();
+      if ((await newOrgBtn.count()) > 0 && (await newOrgBtn.isVisible())) {
+        await newOrgBtn.click();
+        await page.waitForTimeout(1500);
+        foundOrgForm = true;
+      } else {
+        // Click '+ Add' or app switcher
+        const links = await page.evaluate(() => [...document.querySelectorAll('a, button')].map(el => ({ t: el.textContent?.trim(), h: el.getAttribute('href') })).filter(x => x.t || x.h).slice(0, 60));
+        report.visibleControls = links;
+      }
+    }
+
+    const orgNameInput = page.locator('input[formcontrolname="name"], input[name="name"], input[id*="name" i]').first();
+    if (foundOrgForm && (await orgNameInput.count()) > 0 && (await orgNameInput.isVisible())) {
       await orgNameInput.fill('Official Real Org');
       const billingInput = page.locator('input[type="email"], input[formcontrolname="billingEmail"]').first();
       if ((await billingInput.count()) > 0 && (await billingInput.isVisible())) {

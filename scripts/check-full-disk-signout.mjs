@@ -98,6 +98,12 @@ async function startMockServer() {
             error_description: 'This account is disabled.',
           });
         }
+        if (state.revokeSession && params.get('grant_type') === 'refresh_token') {
+          return json(400, {
+            error: 'invalid_grant',
+            error_description: 'Session ended.',
+          });
+        }
         if (params.get('grant_type') === 'password') {
           if (params.get('password') !== authHash) {
             return json(400, { error: 'invalid_grant', error_description: 'Invalid username or password.' });

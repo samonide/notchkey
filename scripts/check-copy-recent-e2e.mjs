@@ -98,9 +98,8 @@ const DATA = {
 };
 
 async function expectedTotp(secret, nowMs = Date.now()) {
-  const parsed = cryptoHelper.parseTotpSecret(secret);
-  assert(parsed.ok, 'valid TOTP secret');
-  const gen = await cryptoHelper.generateTotp(parsed.params, nowMs);
+  const gen = await cryptoHelper.computeTotp(secret, nowMs);
+  assert(gen.ok, 'valid TOTP secret');
   return gen.code;
 }
 

@@ -1,0 +1,231 @@
+name: qa-pr27-r2
+
+on:
+  push:
+    branches: [spike/qa-pr27-r2]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+      - name: Build core WASM, PSL, wordlist, and extensions
+        run: |
+          node scripts/build-core.mjs
+          node scripts/build-psl.mjs
+          node scripts/build-wordlist.mjs
+          npm run build
+      - name: Upload built extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr27-r2-dist
+          path: dist/
+          retention-days: 3
+
+  qa-main:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    services:
+      mailpit:
+        image: axllent/mailpit:v1.35.1
+        ports: ["8025:8025"]
+        options: --health-interval 3s
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports: ["8080:80"]
+        options: --health-interval 3s
+        env:
+          DOMAIN: https://localhost:8443
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          SUPPRESS_ONBOARDING_INTERSTITIALS: "true"
+          ORG_CREATION_USERS: all
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+          SMTP_HOST: mailpit
+          SMTP_PORT: "1025"
+          SMTP_SECURITY: "off"
+          SMTP_FROM: vault@example.test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-pr27-r2-dist
+          path: dist/
+      - name: Install Playwright, Bitwarden CLI, NSS tools, and web vault 2026.10.1
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: |
+          npm install --no-save playwright >/dev/null & a=$!
+          npm install -g @bitwarden/cli@2026.11.2 >/dev/null & b=$!
+          (sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools) >/dev/null & c=$!
+          (curl -sSfL -o "$RUNNER_TEMP/old.tgz" https://github.com/dani-garcia/bw_web_builds/releases/download/v2026.10.1/bw_web_v2026.10.1.tar.gz
+           echo "354de9056c871e48db84975985e7d57c111ac6537bd4e4720488019e8638060f  $RUNNER_TEMP/old.tgz" | sha256sum -c - >/dev/null && echo "old web vault checksum ok"
+           mkdir "$RUNNER_TEMP/old" && tar -xzf "$RUNNER_TEMP/old.tgz" -C "$RUNNER_TEMP/old") & d=$!
+          for p in $a $b $c $d; do wait "$p"; done
+      - name: Start throwaway TLS fronts (8443 new, 8444 old, 8445 broken-org proxy)
+        run: |
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Throwaway CA" -keyout ca.key -out ca.pem 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr 2>/dev/null
+          openssl x509 -req -days 1 -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -extfile ext.cnf -out server.pem 2>/dev/null
+          cd "$GITHUB_WORKSPACE"
+          export TLS_KEY="$RUNNER_TEMP/server.key" TLS_CERT="$RUNNER_TEMP/server.pem"
+          LISTEN_PORT=8443 node scripts/qa-pr27/proxy.mjs &
+          LISTEN_PORT=8444 STATIC_DIR="$RUNNER_TEMP/old/web-vault" node scripts/qa-pr27/proxy.mjs &
+          LISTEN_PORT=8445 INJECT_BROKEN_ORG=1 node scripts/qa-pr27/proxy.mjs &
+          sleep 2
+          for p in 8443 8444 8445; do
+            curl -sSf --cacert "$RUNNER_TEMP/ca.pem" -o /dev/null -w "$p %{http_code}\n" "https://localhost:$p/"
+          done
+      - name: Create org, accounts, collections, and logins using official apps
+        env:
+          CA_CERT: ${{ runner.temp }}/ca.pem
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/ca.pem
+          OUT_DIR: ${{ runner.temp }}/qa-out
+          MODE: setup
+        run: node scripts/qa-pr27/setup-vw.mjs
+      - name: Run full PR 27 QA checks + Recent-on-disk + Firefox sleep/wake (${{ matrix.browser }})
+        env:
+          CA_CERT: ${{ runner.temp }}/ca.pem
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/ca.pem
+          OUT_DIR: ${{ runner.temp }}/qa-out
+        run: node scripts/qa-pr27/run-qa.mjs --browser ${{ matrix.browser }}
+      - name: Upload sanitized QA report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr27-r2-main-${{ matrix.browser }}
+          path: ${{ runner.temp }}/qa-out/qa-report.json
+          retention-days: 7
+
+  qa-delta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    services:
+      mailpit:
+        image: axllent/mailpit:v1.35.1
+        ports: ["8025:8025"]
+        options: --health-interval 3s
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports: ["8080:80"]
+        options: --health-interval 3s
+        env:
+          DOMAIN: https://localhost:8443
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          SUPPRESS_ONBOARDING_INTERSTITIALS: "true"
+          ORG_CREATION_USERS: all
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+          SMTP_HOST: mailpit
+          SMTP_PORT: "1025"
+          SMTP_SECURITY: "off"
+          SMTP_FROM: vault@example.test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-pr27-r2-dist
+          path: dist/
+      - name: Install Playwright, Bitwarden CLI, NSS tools, and web vault 2026.10.1
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: |
+          npm install --no-save playwright >/dev/null & a=$!
+          npm install -g @bitwarden/cli@2026.11.2 >/dev/null & b=$!
+          (sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools) >/dev/null & c=$!
+          (curl -sSfL -o "$RUNNER_TEMP/old.tgz" https://github.com/dani-garcia/bw_web_builds/releases/download/v2026.10.1/bw_web_v2026.10.1.tar.gz
+           echo "354de9056c871e48db84975985e7d57c111ac6537bd4e4720488019e8638060f  $RUNNER_TEMP/old.tgz" | sha256sum -c - >/dev/null && echo "old web vault checksum ok"
+           mkdir "$RUNNER_TEMP/old" && tar -xzf "$RUNNER_TEMP/old.tgz" -C "$RUNNER_TEMP/old") & d=$!
+          for p in $a $b $c $d; do wait "$p"; done
+      - name: Start throwaway TLS fronts (8443 new, 8444 old, 8446 delta proxy)
+        run: |
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=Throwaway CA" -keyout ca.key -out ca.pem 2>/dev/null
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr 2>/dev/null
+          openssl x509 -req -days 1 -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -extfile ext.cnf -out server.pem 2>/dev/null
+          cd "$GITHUB_WORKSPACE"
+          export TLS_KEY="$RUNNER_TEMP/server.key" TLS_CERT="$RUNNER_TEMP/server.pem"
+          LISTEN_PORT=8443 node scripts/qa-pr27/proxy.mjs &
+          LISTEN_PORT=8444 STATIC_DIR="$RUNNER_TEMP/old/web-vault" node scripts/qa-pr27/proxy.mjs &
+          LISTEN_PORT=8446 CONTROL_PORT=8447 node scripts/qa-pr27/delta-proxy.mjs &
+          sleep 2
+          for p in 8443 8444 8446; do
+            curl -sSf --cacert "$RUNNER_TEMP/ca.pem" -o /dev/null -w "$p %{http_code}\n" "https://localhost:$p/"
+          done
+      - name: Create org, accounts, collections, and logins using official apps
+        env:
+          CA_CERT: ${{ runner.temp }}/ca.pem
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/ca.pem
+          OUT_DIR: ${{ runner.temp }}/qa-out
+          MODE: setup
+        run: node scripts/qa-pr27/setup-vw.mjs
+      - name: Run delta QA checks (sync-during-read & incomplete sync) (${{ matrix.browser }})
+        env:
+          CA_CERT: ${{ runner.temp }}/ca.pem
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/ca.pem
+          OUT_DIR: ${{ runner.temp }}/qa-out
+        run: node scripts/qa-pr27/run-delta.mjs --browser ${{ matrix.browser }}
+      - name: Upload sanitized delta QA report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr27-r2-delta-${{ matrix.browser }}
+          path: ${{ runner.temp }}/qa-out/qa-delta-${{ matrix.browser }}.json
+          retention-days: 7

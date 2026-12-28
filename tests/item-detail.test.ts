@@ -661,7 +661,6 @@ describe('V1 and V2 login detail, secret isolation, reprompt, and viewPassword',
         {
           id: 'shared-hidden',
           type: 1,
-          organizationId: 'org-1',
           viewPassword: false,
           name: await enc('Shared App'),
           fields: [{ name: await enc('Secret PIN'), value: await enc('Hidden-Shared-Pin'), type: 1 }],

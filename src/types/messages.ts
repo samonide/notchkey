@@ -90,7 +90,7 @@ export type BgRequest =
   /** The user left the screen while a sign-in was still running. */
   | { type: 'cancelSignIn'; mode: 'connect' | 'unlock'; signInId: string }
   | { type: 'lock' }
-  | { type: 'sync' }
+  | { type: 'sync'; syncOriginId?: string }
   | { type: 'setStayDuration'; stayDuration: StayDuration }
   | { type: 'setTheme'; theme: ThemeMode }
   | { type: 'signOut' }
@@ -128,6 +128,7 @@ export type BgItemRequest =
     }
   | { type: 'getItemTotp'; itemId: string }
   | { type: 'copyItemValue'; itemId: string; target: CopyTarget }
+  | { type: 'recordRecent'; itemId: string }
   | { type: 'verifyReprompt'; itemId: string; masterPassword: string }
   | { type: 'clearReprompt'; itemId?: string };
 
@@ -152,6 +153,7 @@ export type BgVerifyRepromptResponse =
   | { ok: false; reason: BgItemErrorReason; error: string; retryAfterMs?: number };
 
 export type BgClearRepromptResponse = { ok: true };
+export type BgRecordRecentResponse = { ok: true };
 
 export type BgItemResponse =
   | BgItemDetailResponse
@@ -159,7 +161,8 @@ export type BgItemResponse =
   | BgTotpResponse
   | BgCopyValueResponse
   | BgVerifyRepromptResponse
-  | BgClearRepromptResponse;
+  | BgClearRepromptResponse
+  | BgRecordRecentResponse;
 
 export type BgResponse =
   | { ok: true; state: PopupStateSnapshot }

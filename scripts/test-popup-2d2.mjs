@@ -240,7 +240,6 @@ async function startMockServer() {
       {
         id: 'shared-denied',
         type: 1,
-        organizationId: 'org-readable',
         viewPassword: false,
         name: await enc('Team Console'),
         login: {

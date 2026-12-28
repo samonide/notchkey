@@ -214,7 +214,6 @@ async function startMockServer() {
       {
         id: 'shared-noview-1',
         type: 1,
-        organizationId: 'org-shared-1',
         viewPassword: false,
         name: await enc('Team Billing'),
         login: {

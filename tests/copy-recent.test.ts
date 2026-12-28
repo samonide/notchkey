@@ -39,7 +39,7 @@ function base32Encode(bytes: Uint8Array): string {
 
 const RFC_BASE32_KEY = base32Encode(utf8ToBytes('12345678901234567890'));
 
-function createMockExt(hooks?: { onLocalSet?: (items: Record<string, unknown>) => void }) {
+function createMockExt(hooks?: { onLocalSet?: (items: Record<string, unknown>) => void | Promise<void> }) {
   const localData = new Map<string, unknown>();
   const sessionData = new Map<string, unknown>();
   const broadcastMessages: unknown[] = [];
@@ -64,7 +64,7 @@ function createMockExt(hooks?: { onLocalSet?: (items: Record<string, unknown>) =
           return out;
         },
         set: async (items: Record<string, unknown>) => {
-          hooks?.onLocalSet?.(items);
+          await hooks?.onLocalSet?.(items);
           for (const [k, v] of Object.entries(items)) localData.set(k, v);
         },
         remove: async (keys: string | string[]) => {
@@ -240,7 +240,6 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
         {
           id: 'login-viewpw-false',
           type: 1,
-          organizationId: 'org-1',
           viewPassword: false,
           name: await enc('Shared Readable'),
           login: {
@@ -375,6 +374,14 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
     const vpTotp = await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'login-viewpw-false', target: { kind: 'totp' } });
     assert.equal(vpTotp.ok, true);
 
+    // Record Recent after confirmed copies (mirroring popup calling recordRecent only after writeText resolves)
+    now += 1000;
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'login-normal' });
+    now += 1000;
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'login-reprompt' });
+    now += 1000;
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'login-viewpw-false' });
+
     // Recent order: newest first (login-viewpw-false -> login-reprompt -> login-normal)
     const stRecent = await ctrl.handleMessage({ type: 'getState' });
     assert.deepEqual(stRecent.state?.recentIds, ['login-viewpw-false', 'login-reprompt', 'login-normal']);
@@ -416,5 +423,280 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
     // Sign out deletes LOCAL_RECENT
     await ctrl.handleMessage({ type: 'signOut' });
     assert.equal(mock.localData.has(LOCAL_RECENT), false);
+  });
+
+  it('copyItemValue and revealItemSecret never block on a stuck Recent save, and copy only records Recent via recordRecent', async () => {
+    const acct = await makeV1Account('nonblock@example.test', async (enc) => [
+      {
+        id: 'nb-1',
+        type: 1,
+        name: await enc('Fast Copy'),
+        login: {
+          username: await enc('u@fast.example'),
+          password: await enc('Fast-Secret-123!'),
+          uris: [{ uri: await enc('https://fast.example') }],
+        },
+      },
+      {
+        id: 'nb-2',
+        type: 1,
+        name: await enc('Reveal Item'),
+        login: {
+          username: await enc('u2@fast.example'),
+          password: await enc('Reveal-Secret-456!'),
+          uris: [{ uri: await enc('https://reveal.example') }],
+        },
+      },
+    ]);
+
+    let releaseRecentWrite: (() => void) | null = null;
+    const releaseHeld = () => {
+      const fn = releaseRecentWrite;
+      releaseRecentWrite = null;
+      fn?.();
+    };
+    let holdNextRecentWrite = false;
+    const mock = createMockExt({
+      onLocalSet: (items) => {
+        if (holdNextRecentWrite && LOCAL_RECENT in items) {
+          holdNextRecentWrite = false;
+          return new Promise<void>((resolve) => {
+            releaseRecentWrite = resolve;
+          });
+        }
+      },
+    });
+    const ctrl = createBackgroundController(mock.api, acct.fetchFn);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+
+    // 1. copyItemValue must NOT record Recent on its own (popup records via recordRecent only after writeText succeeds)
+    const cp = (await ctrl.handleItemMessage({
+      type: 'copyItemValue',
+      itemId: 'nb-1',
+      target: { kind: 'password' },
+    })) as BgCopyValueResponse;
+    assert.equal(cp.ok, true);
+    const stBeforeRecord = await ctrl.handleMessage({ type: 'getState' });
+    assert.deepEqual(
+      stBeforeRecord.state?.recentIds,
+      [],
+      'copyItemValue alone must not record Recent before popup confirms writeText worked',
+    );
+
+    try {
+      // 2. recordRecent writes LOCAL_RECENT; while that write is stuck, another revealItemSecret must NOT block on it
+      const waitForHeldWrite = async (label: string) => {
+        const deadline = Date.now() + 2000;
+        while (releaseRecentWrite === null && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.ok(releaseRecentWrite !== null, `expected ${label} to reach storage.local.set within 2s`);
+      };
+
+      holdNextRecentWrite = true;
+      const recPromise = ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'nb-1' });
+      await waitForHeldWrite('recordRecent');
+
+      // Release the stuck write and check revealItemSecret does NOT wait for its own Recent save
+      releaseHeld();
+      await recPromise;
+
+      holdNextRecentWrite = true;
+      const revealRace = await Promise.race([
+        ctrl.handleItemMessage({
+          type: 'revealItemSecret',
+          itemId: 'nb-2',
+          target: { kind: 'password' },
+        }),
+        new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 300)),
+      ]);
+      assert.notEqual(revealRace, 'timeout', 'revealItemSecret must not wait for Recent save before returning');
+      assert.equal(typeof revealRace === 'object' && revealRace.ok, true);
+
+      await waitForHeldWrite('revealItemSecret Recent save');
+      releaseHeld();
+      const deadline = Date.now() + 2000;
+      let stAfter = await ctrl.handleMessage({ type: 'getState' });
+      while (stAfter.state?.recentIds?.[0] !== 'nb-2' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+        stAfter = await ctrl.handleMessage({ type: 'getState' });
+      }
+      assert.deepEqual(stAfter.state?.recentIds, ['nb-2', 'nb-1']);
+    } finally {
+      releaseHeld();
+    }
+  });
+
+  it('URI copy uses the same trimmed and checksum-filtered list as detail view', async () => {
+    const acct = await makeV1Account('uri-drift@example.test', async (enc) => [
+      {
+        id: 'uri-1',
+        type: 1,
+        name: await enc('URI Drift'),
+        login: {
+          username: await enc('u@drift.example'),
+          uris: [
+            { uri: await enc('   ') },
+            { uri: await enc('https://bad-checksum.example'), uriChecksum: await enc('wrong-checksum') },
+            { uri: await enc('  https://real.example/path  ') },
+          ],
+        },
+      },
+    ]);
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, acct.fetchFn);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+
+    const det = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 'uri-1' });
+    assert.equal(det.ok, true);
+    if (det.ok && 'detail' in det) {
+      assert.equal(det.detail.uris.length, 1);
+      assert.equal(det.detail.uris[0]?.uri, 'https://real.example/path');
+    }
+
+    const copied = (await ctrl.handleItemMessage({
+      type: 'copyItemValue',
+      itemId: 'uri-1',
+      target: { kind: 'uri', index: 0 },
+    })) as BgCopyValueResponse;
+    assert.equal(copied.ok, true);
+    if (copied.ok) {
+      assert.equal(copied.value, 'https://real.example/path', 'copy uri index 0 must match displayed uri index 0');
+    }
+  });
+
+  it('sync ending session broadcasts plain stateChanged; unlocked sync echoes syncOriginId', async () => {
+    let failAuth = false;
+    const acct = await makeV1Account('sync-ev@example.test', async (enc) => [
+      {
+        id: 'se-1',
+        type: 1,
+        name: await enc('Sync Ev'),
+        login: { username: await enc('u@se.example') },
+      },
+    ]);
+    const fetchFn: typeof fetch = async (input, init) => {
+      if (failAuth && String(input).endsWith('/api/sync')) {
+        return new Response(JSON.stringify({ message: 'unauthorized' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (failAuth && String(input).endsWith('/identity/connect/token')) {
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return acct.fetchFn(input, init);
+    };
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, fetchFn);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    mock.broadcastMessages.length = 0;
+
+    // Unlocked sync with originId echoes originId and source: 'sync'
+    await ctrl.handleMessage({ type: 'sync', syncOriginId: 'popup-A' } as never);
+    const syncMsg = mock.broadcastMessages.find((m) => (m as { type?: string })?.type === 'stateChanged') as
+      | { type?: string; source?: string; originId?: string }
+      | undefined;
+    assert.equal(syncMsg?.source, 'sync');
+    assert.equal(syncMsg?.originId, 'popup-A');
+
+    // Sync that ends session must broadcast plain stateChanged (no source: 'sync')
+    mock.broadcastMessages.length = 0;
+    failAuth = true;
+    const ended = await ctrl.handleMessage({ type: 'sync', syncOriginId: 'popup-A' } as never);
+    assert.equal(ended.ok, false);
+    const endMsg = mock.broadcastMessages.find((m) => (m as { type?: string })?.type === 'stateChanged') as
+      | { type?: string; source?: string }
+      | undefined;
+    assert.ok(endMsg, 'session_ended sync must broadcast stateChanged');
+    assert.equal(endMsg?.source, undefined, 'session_ended broadcast must be plain stateChanged without source: sync');
+  });
+
+  it('failed Recent write does not mark storage damaged; connecting a new account clears leftover Recent data; shared organization items are detected before decrypt', async () => {
+    const acct = await makeV1Account('org-shared@example.test', async (enc) => [
+      {
+        id: 'org-encrypted-with-user-key',
+        type: 1,
+        organizationId: 'org-99',
+        name: await enc('Should Not Decrypt As Personal'),
+        login: { username: await enc('u@org.example') },
+      },
+      {
+        id: 'personal-1',
+        type: 1,
+        name: await enc('Personal'),
+        login: { username: await enc('me@p.example') },
+      },
+    ]);
+    let failRecentSet = false;
+    const mock = createMockExt({
+      onLocalSet: (items) => {
+        if (failRecentSet && LOCAL_RECENT in items) throw new Error('ENOSPC');
+      },
+    });
+    const ctrl = createBackgroundController(mock.api, acct.fetchFn);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    const synced = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(synced.ok, true);
+
+    // Organization items are marked shared before decrypt even if encrypted with userKey
+    const orgItem = synced.state?.items.find((i) => i.id === 'org-encrypted-with-user-key');
+    assert.equal(orgItem?.shared, true, 'item with organizationId must be marked shared before decrypt');
+    assert.equal(orgItem?.name, 'Shared item');
+
+    // Failed Recent save must not throw or poison subsequent writes
+    failRecentSet = true;
+    const recRes = await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'personal-1' });
+    assert.equal(recRes.ok, true);
+    failRecentSet = false;
+
+    // Record successfully, then remove account (simulating leftover Recent) and connect a second account
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'personal-1' });
+    assert.equal(mock.localData.has(LOCAL_RECENT), true);
+
+    mock.localData.delete('account');
+    const acct2 = await makeV1Account('second-acct@example.test', async (enc) => [
+      { id: 'p2', type: 1, name: await enc('Two'), login: { username: await enc('u2@p.example') } },
+    ]);
+    const ctrl2 = createBackgroundController(mock.api, acct2.fetchFn);
+    const conn2 = await ctrl2.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct2.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    assert.equal(conn2.ok, true);
+    assert.equal(conn2.state?.email, acct2.email);
+    assert.equal(mock.localData.has(LOCAL_RECENT), false, 'connecting a new account must remove leftover LOCAL_RECENT');
   });
 });

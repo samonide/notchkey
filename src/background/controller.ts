@@ -171,10 +171,13 @@ export function createBackgroundController(
   let storageGen = 0;
   let syncStampSeq = 0;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
-  const notifyStateChanged = (source?: 'sync') => {
-    void ext.runtime
-      .sendMessage?.(source ? { type: 'stateChanged', source } : { type: 'stateChanged' })
-      .catch?.(() => {});
+  const notifyStateChanged = (source?: 'sync', originId?: string) => {
+    const payload: { type: 'stateChanged'; source?: 'sync'; originId?: string } = {
+      type: 'stateChanged',
+    };
+    if (source) payload.source = source;
+    if (originId) payload.originId = originId;
+    void ext.runtime.sendMessage?.(payload).catch?.(() => {});
   };
   // Browsers stop an idle background part, and waiting for the network counts as idle.
   // Any extension call restarts that clock. Only new requests and arriving data do this, so a
@@ -1331,7 +1334,13 @@ export function createBackgroundController(
         keyRotationWarning = false;
         lastSyncOffline = false;
         await ext.storage.local
-          .remove([LOCAL_SYNC_CACHE, LOCAL_SYNC_STAMP, LOCAL_LOCK_REASON, LOCAL_SIGNING_OUT])
+          .remove([
+            LOCAL_SYNC_CACHE,
+            LOCAL_SYNC_STAMP,
+            LOCAL_LOCK_REASON,
+            LOCAL_SIGNING_OUT,
+            LOCAL_RECENT,
+          ])
           .catch(async () => {
             if (healer.enabled) await healer.markDamaged();
             throw new SaveError();
@@ -1837,7 +1846,7 @@ export function createBackgroundController(
     }
   }
 
-  async function handleSync(): Promise<BgResponse> {
+  async function handleSync(syncOriginId?: string): Promise<BgResponse> {
     const prep = await enqueueWrite(async () => {
       const session = await readSessionRaw();
       let loc;
@@ -1876,7 +1885,13 @@ export function createBackgroundController(
 
     const status = await performSync(prep.account, prep.userKey, prep.accessToken, prep.epoch);
     const state = await enqueueWrite(() => buildSnapshotInQueue());
-    notifyStateChanged('sync');
+    // Plain stateChanged when no longer unlocked (e.g. session_ended) so all open popups lock;
+    // 'sync' source when still unlocked so a second tab filling a setup form is never disrupted.
+    if (state.screen === 'unlocked') {
+      notifyStateChanged('sync', syncOriginId);
+    } else {
+      notifyStateChanged();
+    }
     if (status === 'session_ended') {
       return {
         ok: false,
@@ -2055,7 +2070,7 @@ export function createBackgroundController(
       }
 
       case 'sync':
-        return handleSync();
+        return handleSync(req.syncOriginId);
 
       case 'setStayDuration':
         return enqueueWrite(async () => {
@@ -2296,7 +2311,10 @@ export function createBackgroundController(
         const current = await decryptRecentList(currentRaw, session.userKey, binding);
         const next = recordRecentEntry(current, itemId, nowFn());
         const encrypted = await encryptRecentList(next, session.userKey, binding);
-        await saveLocal({ [LOCAL_RECENT]: encrypted });
+        // Best-effort device-local write: skip when storage is already damaged, and never mark
+        // storage damaged on a full disk so vault writes and healer state stay untouched.
+        if (healer.enabled && healer.isDamaged()) return;
+        await ext.storage.local.set({ [LOCAL_RECENT]: encrypted });
       });
     } catch {
       // A failed save (for example, full disk) must never block or fail a copy or reveal.
@@ -2426,9 +2444,16 @@ export function createBackgroundController(
           return { ok: false, reason: 'not_found', error: 'This value isn’t available.' };
         }
         if (req.target.kind === 'password') {
-          await recordRecentSafe(req.itemId);
+          void recordRecentSafe(req.itemId);
         }
         return { ok: true, value } satisfies BgRevealSecretResponse;
+      }
+
+      case 'recordRecent': {
+        if (typeof req.itemId === 'string' && req.itemId.length > 0) {
+          await recordRecentSafe(req.itemId);
+        }
+        return { ok: true };
       }
 
       case 'copyItemValue': {
@@ -2512,7 +2537,6 @@ export function createBackgroundController(
               detail: totpRes.reason,
             };
           }
-          await recordRecentSafe(req.itemId);
           return {
             ok: true,
             value: totpRes.code,
@@ -2559,7 +2583,6 @@ export function createBackgroundController(
         if (value === null) {
           return { ok: false, reason: 'not_found', error: 'This value isn’t available.' };
         }
-        await recordRecentSafe(req.itemId);
         return { ok: true, value } satisfies BgCopyValueResponse;
       }
 

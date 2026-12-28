@@ -127,6 +127,8 @@ export class SharedLogins {
     for (const entry of raw.organizations as Array<Record<string, unknown> | null | undefined>) {
       const id = entry?.id;
       if (!entry || typeof id !== 'string' || !id) continue;
+      // A repeated id never replaces one that already opened.
+      if (shared.#organisations.get(id)?.key) continue;
       const name = typeof entry.name === 'string' ? entry.name : '';
       let key: UnwrappedUserKey | null = null;
       let problem: SharedProblem = 'organisation-key';
@@ -158,7 +160,8 @@ export class SharedLogins {
       if (!cipher?.id || cipher.deletedDate || !isSharedCipher(cipher)) continue;
       const key = this.#organisations.get(cipher.organizationId!)?.key;
       if (key) {
-        rows.push(...(await decryptVaultForCore([withoutOrganisation(cipher)], key)));
+        const opened = await decryptVaultForCore([withoutOrganisation(cipher)], key);
+        rows.push(...opened.map((row) => ({ ...row, shared: true })));
       } else {
         rows.push({
           id: cipher.id,

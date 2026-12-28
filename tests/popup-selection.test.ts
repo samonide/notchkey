@@ -88,6 +88,19 @@ describe('Chosen login after a sync behind another screen', () => {
     assert.equal(selection.target, null);
   });
 
+  it('resets the chosen site login after visiting a site with no logins', () => {
+    const { rows, selection } = home('site');
+    selection.choose({ section: 'site', itemId: 's2' });
+    assert.equal(selection.siteLogin(), 's2');
+    rows.site = [];
+    selection.reconcile();
+    assert.equal(selection.siteLogin(), null);
+    rows.site = ['s1', 's2', 's3'];
+    selection.reconcile();
+    assert.equal(selection.siteLogin(), 's1');
+    assert.deepEqual(selection.enterTarget(), { section: 'site', itemId: 's1' });
+  });
+
   it('arrow keys stop at both ends, and step off the rows only outside a search', () => {
     const plain = home('site').selection;
     for (let i = 0; i < 9; i++) plain.move(1);

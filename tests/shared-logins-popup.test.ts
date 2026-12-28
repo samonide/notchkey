@@ -180,6 +180,13 @@ describe('shared logins popup helpers', () => {
       esc(getClosedOrganisations(orgs)[0]!),
       'Förderverein &lt;Musikschule&gt;',
     );
+
+    const namelessPlusOrphan: SharedOrganisationSummary[] = [
+      { id: 'org-empty', name: '', state: 'closed', message: 'closed' },
+      { id: '__shared_closed__', name: '', state: 'closed', message: 'closed' },
+    ];
+    assert.deepEqual(getClosedOrganisations(namelessPlusOrphan), ['your organisation']);
+    assert.equal(formatOrgList(getClosedOrganisations(namelessPlusOrphan)), 'your organisation');
   });
 
   it('formats hidden password and field messages matching the design', () => {

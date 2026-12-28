@@ -3,7 +3,8 @@
 // No debugger is attached to the popup. Needs Xvfb, openbox, xdotool and ImageMagick: use test-popup-focus.sh.
 // --browser chrome|firefox --screen home|locked --start warm|fresh --type shown|stream --opens 20 --out dir
 //   warm: one browser, opened again and again. fresh: a new browser and profile for every opening.
-//   --chosen: something else takes the cursor just as the popup opens; it must keep it.
+//   --chosen (Firefox): drops the first focus every time, then something else takes the cursor as the popup opens.
+//     It must keep it. In Chrome the popup has the keyboard before anything is drawn, so this cannot happen there.
 //   shown: types a word once the popup is on screen. stream: types without a pause from the click on.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -54,7 +55,9 @@ const PROBE = `(() => { // Only watches
   const say = (type, x) => out.push({ from, type, at: Date.now(), ...x });
   const active = () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; };
   say('start');
-  if (${CHOSEN}) addEventListener('focus', () => { document.querySelector('#app button:not([hidden]):not(:disabled)')?.focus(); say('chose', { active: active() }); }, { once: true });
+  const realFocus = HTMLElement.prototype.focus;
+  if (${CHOSEN}) HTMLElement.prototype.focus = () => {};
+  if (${CHOSEN}) addEventListener('focus', () => { HTMLElement.prototype.focus = realFocus; document.querySelector('#app button:not([hidden]):not(:disabled)')?.focus(); say('chose', { active: active() }); }, { once: true });
   (async function send() {
     const batch = out.splice(0);
     if (batch.length) await fetch(${JSON.stringify(NOTES)}, { method: 'POST', body: JSON.stringify(batch) }).catch(() => out.unshift(...batch));
@@ -93,10 +96,6 @@ for (const s of [16, 32, 48, 128]) fs.writeFileSync(path.join(EXT, `icons/icon-$
 fs.writeFileSync(path.join(EXT, 'probe.js'), PROBE);
 const html = path.join(EXT, 'popup.html');
 fs.writeFileSync(html, fs.readFileSync(html, 'utf8').replace('<script type="module"', '<script src="probe.js"></script>\n  <script type="module"'));
-if (process.argv.includes('--full-height')) { // Without the small-window rule, which squashes the real popup
-  const f = path.join(EXT, 'css/popup.css');
-  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('html,body,#app{height:100vh}', ''));
-}
 if (BROWSER === 'firefox') {
   const f = path.join(EXT, 'manifest.json');
   const m = JSON.parse(fs.readFileSync(f, 'utf8'));

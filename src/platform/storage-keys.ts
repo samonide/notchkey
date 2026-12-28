@@ -7,3 +7,4 @@ export const LOCAL_EPOCH = 'stateEpoch';
 export const LOCAL_SIGNING_OUT = 'signingOut';
 export const LOCAL_STORAGE_GEN = 'storageGen';
 export const LOCAL_RELOAD_ATTEMPT = 'reloadAttempted';
+export const LOCAL_RECENT = 'recentUsed';

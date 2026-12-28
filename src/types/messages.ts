@@ -34,6 +34,8 @@ export interface PopupStateSnapshot {
   keyRotationWarning?: boolean;
   theme: ThemeMode | null;
   items: VaultItemSummary[];
+  /** Newest-first IDs of recently used logins on this device (max 20); empty when locked. */
+  recentIds?: string[];
 }
 
 export interface CoreMatchResultItem {
@@ -109,6 +111,14 @@ export type BgItemErrorReason =
   | 'totp_unsupported'
   | 'failed';
 
+export type CopyTarget =
+  | { kind: 'username' }
+  | { kind: 'password' }
+  | { kind: 'totp' }
+  | { kind: 'field'; index: number }
+  | { kind: 'uri'; index: number }
+  | { kind: 'notes' };
+
 export type BgItemRequest =
   | { type: 'getItemDetail'; itemId: string }
   | {
@@ -117,6 +127,7 @@ export type BgItemRequest =
       target: { kind: 'password' } | { kind: 'field'; index: number };
     }
   | { type: 'getItemTotp'; itemId: string }
+  | { type: 'copyItemValue'; itemId: string; target: CopyTarget }
   | { type: 'verifyReprompt'; itemId: string; masterPassword: string }
   | { type: 'clearReprompt'; itemId?: string };
 
@@ -132,6 +143,10 @@ export type BgTotpResponse =
   | { ok: true; code: string; digits: number; period: number; validUntil: number }
   | { ok: false; reason: BgItemErrorReason; error: string; detail?: string };
 
+export type BgCopyValueResponse =
+  | { ok: true; value: string; digits?: number; period?: number; validUntil?: number }
+  | { ok: false; reason: BgItemErrorReason; error: string; detail?: string };
+
 export type BgVerifyRepromptResponse =
   | { ok: true; expiresAt: number }
   | { ok: false; reason: BgItemErrorReason; error: string; retryAfterMs?: number };
@@ -142,6 +157,7 @@ export type BgItemResponse =
   | BgItemDetailResponse
   | BgRevealSecretResponse
   | BgTotpResponse
+  | BgCopyValueResponse
   | BgVerifyRepromptResponse
   | BgClearRepromptResponse;
 

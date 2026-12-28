@@ -29,6 +29,8 @@ export interface VaultCoreItem {
   username: string;
   uris: DecryptedUriEntry[];
   favorite: boolean;
+  hasTotp?: boolean;
+  shared?: boolean;
   failed: boolean;
 }
 
@@ -242,9 +244,11 @@ async function decryptSingleCipherForCore(
       const name = getMapString(content, 'name') || '(Unnamed)';
       const typeData = content.get('typeData');
       let username = '';
+      let hasTotp = false;
       const uris: DecryptedUriEntry[] = [];
       if (typeData instanceof Map) {
         username = getMapString(typeData, 'username');
+        hasTotp = cipher.type === 1 && getMapString(typeData, 'totp').trim().length > 0;
         const rawUris = typeData.get('uris');
         if (Array.isArray(rawUris)) {
           for (const u of rawUris) {
@@ -263,6 +267,7 @@ async function decryptSingleCipherForCore(
         username,
         uris,
         favorite: Boolean(cipher.favorite),
+        hasTotp,
         failed: false,
       };
     }
@@ -271,9 +276,11 @@ async function decryptSingleCipherForCore(
   // V1 item: individual encrypted fields (never decrypts password, notes, or totp)
   const name = (await decryptEncText(cipher.name, itemKey)) || '(Unnamed)';
   let username = '';
+  let hasTotp = false;
   const uris: DecryptedUriEntry[] = [];
   if (cipher.login) {
     username = await decryptEncText(cipher.login.username, itemKey);
+    hasTotp = cipher.type === 1 && Boolean(cipher.login.totp && cipher.login.totp.trim());
     if (Array.isArray(cipher.login.uris)) {
       for (const u of cipher.login.uris) {
         const uri = await decryptEncText(u.uri, itemKey);
@@ -292,6 +299,7 @@ async function decryptSingleCipherForCore(
     username,
     uris,
     favorite: Boolean(cipher.favorite),
+    hasTotp,
     failed: false,
   };
 }
@@ -312,15 +320,30 @@ export async function decryptVaultForCore(
     try {
       results.push(await decryptSingleCipherForCore(cipher, userKey));
     } catch {
-      results.push({
-        id: cipher.id,
-        type: cipher.type ?? 1,
-        name: 'Can’t read this item',
-        username: 'It may be damaged. Nothing was changed.',
-        uris: [],
-        favorite: Boolean(cipher.favorite),
-        failed: true,
-      });
+      const isShared =
+        typeof cipher.organizationId === 'string' && cipher.organizationId.trim().length > 0;
+      if (isShared) {
+        results.push({
+          id: cipher.id,
+          type: cipher.type ?? 1,
+          name: 'Shared item',
+          username: '',
+          uris: [],
+          favorite: Boolean(cipher.favorite),
+          shared: true,
+          failed: true,
+        });
+      } else {
+        results.push({
+          id: cipher.id,
+          type: cipher.type ?? 1,
+          name: 'Can’t read this item',
+          username: 'It may be damaged. Nothing was changed.',
+          uris: [],
+          favorite: Boolean(cipher.favorite),
+          failed: true,
+        });
+      }
     }
   }
   return results;
@@ -332,6 +355,17 @@ export async function decryptVaultItems(
 ): Promise<VaultItemSummary[]> {
   const coreItems = await decryptVaultForCore(ciphers, userKey);
   const results: VaultItemSummary[] = coreItems.map((it) => {
+    if (it.shared) {
+      return {
+        id: it.id,
+        type: it.type,
+        name: 'Shared item',
+        username: '',
+        host: '',
+        favorite: it.favorite,
+        shared: true,
+      };
+    }
     if (it.failed) {
       return {
         id: it.id,
@@ -358,6 +392,7 @@ export async function decryptVaultItems(
       username: it.username,
       host,
       favorite: it.favorite,
+      ...(it.hasTotp && { hasTotp: true }),
     };
   });
   results.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
@@ -670,6 +705,73 @@ export async function decryptLoginSecret(
   if (!f || f.type !== 1 || !f.value) return null;
   const val = await decryptEncText(f.value, itemKey);
   return val.length > 0 ? val : null;
+}
+
+export type CopyValueTarget =
+  | { kind: 'username' }
+  | { kind: 'password' }
+  | { kind: 'field'; index: number }
+  | { kind: 'uri'; index: number }
+  | { kind: 'notes' };
+
+/**
+ * Decrypts ONLY the single requested login value for copying, preserving exact whitespace and scripts.
+ * Never returns the TOTP key.
+ */
+export async function decryptLoginCopyValue(
+  cipher: RawCipher,
+  userKey: UnwrappedUserKey,
+  target: CopyValueTarget,
+): Promise<string | null> {
+  if (target.kind === 'password' || target.kind === 'field') {
+    return decryptLoginSecret(cipher, userKey, target);
+  }
+  const itemKey = cipher.key ? await unwrapCipherKey(cipher.key, userKey) : userKey.rawKey;
+  const v2 = await openV2Content(cipher, itemKey);
+
+  if (v2) {
+    if (target.kind === 'notes') {
+      const notes = getMapString(v2, 'notes');
+      return notes.length > 0 ? notes : null;
+    }
+    const typeData = v2.get('typeData');
+    if (!(typeData instanceof Map)) return null;
+    if (target.kind === 'username') {
+      const user = getMapString(typeData, 'username');
+      return user.length > 0 ? user : null;
+    }
+    const rawUris = typeData.get('uris');
+    if (!Array.isArray(rawUris)) return null;
+    const validUris: string[] = [];
+    for (const u of rawUris) {
+      if (u instanceof Map) {
+        const uri = getMapString(u, 'uri');
+        if (uri) validUris.push(uri);
+      }
+    }
+    return target.index >= 0 && target.index < validUris.length ? validUris[target.index]! : null;
+  }
+
+  if (target.kind === 'notes') {
+    if (!cipher.notes) return null;
+    const notes = await decryptEncText(cipher.notes, itemKey);
+    return notes.length > 0 ? notes : null;
+  }
+  if (target.kind === 'username') {
+    if (!cipher.login?.username) return null;
+    const user = await decryptEncText(cipher.login.username, itemKey);
+    return user.length > 0 ? user : null;
+  }
+  if (!Array.isArray(cipher.login?.uris)) return null;
+  const validUris: string[] = [];
+  for (const u of cipher.login.uris) {
+    const uri = await decryptEncText(u.uri, itemKey);
+    if (!uri) continue;
+    const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey);
+    if (!checksumOk) continue;
+    validUris.push(uri);
+  }
+  return target.index >= 0 && target.index < validUris.length ? validUris[target.index]! : null;
 }
 
 /**

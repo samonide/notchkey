@@ -99,7 +99,7 @@ async function runBrowserSuite(bname, server) {
     await popup.realKey('Escape');
     await until('Boolean(document.getElementById("q"))', 'Esc goes back');
     assert(JSON.stringify(await js(place)) === JSON.stringify(before), `${bname}: search, highlight and focus kept (${JSON.stringify(before)} -> ${JSON.stringify(await js(place))})`);
-    assert(!(await js('document.body.innerHTML.includes(window.__gen.made.at(-1))')), `${bname}: result gone after Back`);
+    assert(!(await js('document.body.textContent.includes(window.__gen.made.at(-1))')), `${bname}: result gone after Back`);
     ok('opens from the footer; Esc returns to the same search and highlight');
 
     // Random, 20
@@ -213,7 +213,7 @@ async function runBrowserSuite(bname, server) {
     await until('Boolean(document.getElementById("q"))', 'Back during a request');
     await sleep(700);
     assert(
-      await js('Boolean(document.getElementById("q")) && !window.__gen.made.some((v) => document.documentElement.outerHTML.includes(v))'),
+      await js('Boolean(document.getElementById("q")) && !window.__gen.made.some((v) => (document.documentElement.outerHTML + document.documentElement.textContent).includes(v))'),
       `${bname}: a late answer must not come back after Back`,
     );
     await js('window.__gen.delay = () => 0');
@@ -262,7 +262,7 @@ async function runBrowserSuite(bname, server) {
     await until('Boolean(document.getElementById("uf"))', 'Locked screen');
     await sleep(800);
     assert(
-      await js('Boolean(document.getElementById("uf")) && !window.__gen.made.some((v) => document.documentElement.outerHTML.includes(v))'),
+      await js('Boolean(document.getElementById("uf")) && !window.__gen.made.some((v) => (document.documentElement.outerHTML + document.documentElement.textContent).includes(v))'),
       `${bname}: result gone after lock`,
     );
     ok('lock during a request shows the Locked screen without the result');

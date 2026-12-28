@@ -55,10 +55,11 @@ async function openPrivateKey(wrapped: unknown, userKey: UnwrappedUserKey): Prom
     parsed.type === 7 && parsed.raw
       ? await decryptV2(parsed.raw, userKey.rawKey)
       : await decryptV1(wrapped, userKey.rawKey);
+  const copy = toArrayBuffer(pkcs8);
   try {
     const key = await crypto.subtle.importKey(
       'pkcs8',
-      toArrayBuffer(pkcs8),
+      copy,
       { name: 'RSA-OAEP', hash: 'SHA-1' },
       false,
       ['decrypt'],
@@ -69,6 +70,7 @@ async function openPrivateKey(wrapped: unknown, userKey: UnwrappedUserKey): Prom
     return key;
   } finally {
     pkcs8.fill(0);
+    new Uint8Array(copy).fill(0);
   }
 }
 

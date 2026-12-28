@@ -1,6 +1,7 @@
 // Drives ONLY official apps (web vault + CLI). This script never makes a key, account or item itself:
 // it clicks, runs `bw`, and stores the /api/sync answers that the official web vault receives.
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { chromium } from 'playwright';
 
 const NEW = 'https://localhost:8443';
 const OLD = 'https://localhost:8444';
+const FLOW = process.env.FLOW; // 'old-account' or 'members', each with its own server
 const MAIL = 'http://127.0.0.1:8025';
 const OUT = path.resolve(process.env.OUT_DIR);
 const CA = process.env.CA_CERT;
@@ -31,7 +33,7 @@ const nss = path.join(home, '.pki', 'nssdb');
 fs.mkdirSync(nss, { recursive: true });
 execFileSync('certutil', ['-N', '--empty-password', '-d', `sql:${nss}`]);
 execFileSync('certutil', ['-A', '-n', 'ThrowawayCA', '-t', 'C,,', '-i', CA, '-d', `sql:${nss}`]);
-const browser = await chromium.launch({ env: { ...process.env, HOME: home } });
+const browser = await chromium.launch({ channel: 'chrome', env: { ...process.env, HOME: home } });
 
 let shots = 0;
 const shot = async (page, name) => { await page.screenshot({ path: path.join(OUT, `${String(++shots).padStart(2, '0')}-${name}.png`) }).catch(() => {}); };
@@ -164,23 +166,29 @@ async function webLogin(s, base, name, org = null, collection = null) {
 }
 
 class Bw {
-  constructor(k) { this.k = k; this.dir = path.join(process.env.RUNNER_TEMP || '/tmp', `bw-${k}`); fs.rmSync(this.dir, { recursive: true, force: true }); fs.mkdirSync(this.dir); this.env = {}; this.run('config', 'server', NEW); this.env.BW_SESSION = this.run('login', users[k].email, users[k].password, '--raw').trim(); secrets.push(this.env.BW_SESSION); this.run('sync'); }
-  run(...a) {
-    try { return execFileSync('bw', a, { encoding: 'utf8', timeout: 90000, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, NODE_EXTRA_CA_CERTS: CA, BW_NOINTERACTION: 'true', BITWARDENCLI_APPDATA_DIR: this.dir, ...this.env } }); }
+  static async start(k) {
+    const b = new Bw(); b.dir = path.join(process.env.RUNNER_TEMP || '/tmp', `bw-${k}`); b.env = {};
+    fs.rmSync(b.dir, { recursive: true, force: true }); fs.mkdirSync(b.dir);
+    await b.run('config', 'server', NEW);
+    b.env.BW_SESSION = (await b.run('login', users[k].email, users[k].password, '--raw')).trim(); secrets.push(b.env.BW_SESSION);
+    await b.run('sync'); return b;
+  }
+  async run(...a) {
+    try { return (await promisify(execFile)('bw', a, { encoding: 'utf8', timeout: 90000, env: { ...process.env, NODE_EXTRA_CA_CERTS: CA, BW_NOINTERACTION: 'true', BITWARDENCLI_APPDATA_DIR: this.dir, ...this.env } })).stdout; }
     catch (e) { throw new Error(`bw ${a[0]} ${a[1] || ''}: ${clean(String(e.stderr || e.message)).slice(0, 300)}`); }
   }
-  json(...a) { return JSON.parse(this.run(...a)); }
+  async json(...a) { return JSON.parse(await this.run(...a)); }
   make(kind, obj, ...a) { return this.json('create', kind, Buffer.from(JSON.stringify(obj)).toString('base64'), ...a); }
 }
-function cliLogin(bw, name, org = null, cols = null) {
+async function cliLogin(bw, name, org = null, cols = null) {
   const v = { username: `user-${name}`, password: secret(9), uri: 'https://login.example.test/', totp: 'JBSWY3DPEHPK3PXP', hidden: secret(6), madeWith: 'CLI', shared: Boolean(org) };
-  bw.make('item', { organizationId: org, collectionIds: cols, type: 1, name, notes: 'made-up note', favorite: false, reprompt: 0, fields: [{ name: 'pin', value: v.hidden, type: 1 }], login: { username: v.username, password: v.password, totp: v.totp, uris: [{ match: null, uri: v.uri }] } });
+  await bw.make('item', { organizationId: org, collectionIds: cols, type: 1, name, notes: 'made-up note', favorite: false, reprompt: 0, fields: [{ name: 'pin', value: v.hidden, type: 1 }], login: { username: v.username, password: v.password, totp: v.totp, uris: [{ match: null, uri: v.uri }] } });
   expected[name] = v; log(`CLI login made: ${name}`);
 }
 async function phase(name, fn) {
-  try { console.log(`--- ${name}`); await fn(); report.checks[`phase ${name}`] = 'ok'; }
+  try { const t0 = Date.now(); await Promise.race([fn(), new Promise((_, no) => setTimeout(() => no(new Error('part took longer than 150 s')), 150000).unref())]); console.log(`--- ${name}: ok ${Math.round((Date.now() - t0) / 1000)}s`); report.checks[`phase ${name}`] = 'ok'; }
   catch (e) { const m = clean(e.message).split('\n').slice(0, 6).join(' | ').slice(0, 600); report.errors.push({ phase: name, m }); console.log(`FAILED ${name}: ${m}`);
-    for (const c of browser.contexts()) for (const p of c.pages()) await shot(p, `error-${name.replace(/\W+/g, '-')}`); }
+    for (const c of browser.contexts()) for (const p of c.pages()) { const n = `error-${name.replace(/\W+/g, '-')}`; await shot(p, n); const text = await p.locator('body').innerText({ timeout: 3000 }).catch(() => 'no text'); fs.writeFileSync(path.join(OUT, `${String(shots).padStart(2, '0')}-${n}.txt`), `${p.url()}\n${text}\n`); } }
   persist();
 }
 
@@ -190,27 +198,25 @@ await phase('versions', async () => {
   report.versions = { cli: execFileSync('bw', ['--version'], { encoding: 'utf8' }).trim(), currentWeb: await (await fetch(`${NEW}/version.json`)).json().catch(() => null), oldWeb: await (await fetch(`${OLD}/version.json`)).json().catch(() => null), currentWebVw: await (await fetch(`${NEW}/vw-version.json`)).json().catch(() => null), oldWebVw: await (await fetch(`${OLD}/vw-version.json`)).json().catch(() => null), server: await (await fetch(`${NEW}/api/version`)).json(), featureStates: cfg.featureStates };
   log(JSON.stringify(report.versions));
 });
-await phase('register owner-new', () => register('owner-new', NEW));
-await phase('register owner-old', () => register('owner-old', OLD));
-await phase('register member-old', () => register('member-old', OLD));
+await Promise.all([['owner-new', NEW], ['owner-old', OLD], ['member-old', OLD]].filter(([k]) => (k === 'owner-old') === (FLOW === 'old-account')).map(([k, b]) => phase(`register ${k}`, () => register(k, b))));
 
-for (const [k, O] of [['owner-old', 'Old Org'], ['owner-new', 'New Org']]) {
+const ownerFlow = async (k, O) => {
   const t = k.split('-')[1];
   if (k === 'owner-old') await phase('old web vault login in old account', async () => { const s = await login(k, OLD); await webLogin(s, OLD, 'oldweb-personal-old'); await s.ctx.close(); });
   let bw;
   await phase(`${k} organisation`, async () => {
     const s = await login(k); await createOrg(s, NEW, O, users[k].email); await s.ctx.close();
-    bw = new Bw(k); if (k === 'owner-new') bwNew = bw; else bwOld = bw;
-    const id = bw.json('list', 'organizations')[0].id;
+    bw = await Bw.start(k); if (k === 'owner-new') bwNew = bw; else bwOld = bw;
+    const id = (await bw.json('list', 'organizations'))[0].id;
     org[k] = { id, name: O, cols: {} };
-    for (const c of ['View', 'NoPass', 'EditNoPass']) org[k].cols[c] = bw.make('org-collection', { organizationId: id, name: `Col ${c}`, externalId: null, groups: [], users: [] }, '--organizationid', id).id;
+    for (const c of ['View', 'NoPass', 'EditNoPass']) org[k].cols[c] = (await bw.make('org-collection', { organizationId: id, name: `Col ${c}`, externalId: null, groups: [], users: [] }, '--organizationid', id)).id;
     log(`${k} collections made with CLI: ${Object.keys(org[k].cols).length}`);
   });
   await phase(`${k} CLI logins`, async () => {
-    const c = org[k].cols; bw.run('sync');
-    cliLogin(bw, `cli-personal-${t}`);
-    cliLogin(bw, `cli-shared-${t}`, org[k].id, [c.View]);
-    if (t === 'new') { cliLogin(bw, 'in-nopass', org[k].id, [c.NoPass]); cliLogin(bw, 'in-view-and-nopass', org[k].id, [c.View, c.NoPass]); cliLogin(bw, 'in-view-and-editnopass', org[k].id, [c.View, c.EditNoPass]); }
+    const c = org[k].cols; await bw.run('sync');
+    await cliLogin(bw, `cli-personal-${t}`);
+    await cliLogin(bw, `cli-shared-${t}`, org[k].id, [c.View]);
+    if (t === 'new') { await cliLogin(bw, 'in-nopass', org[k].id, [c.NoPass]); await cliLogin(bw, 'in-view-and-nopass', org[k].id, [c.View, c.NoPass]); await cliLogin(bw, 'in-view-and-editnopass', org[k].id, [c.View, c.EditNoPass]); }
   });
   await phase(`${k} web logins`, async () => {
     const s = await login(k);
@@ -218,7 +224,12 @@ for (const [k, O] of [['owner-old', 'Old Org'], ['owner-new', 'New Org']]) {
     await s.ctx.close();
   });
   await phase(`${k} snapshot`, async () => { const s = await snap(k, '1-owner'); await s.ctx.close(); });
+};
+if (FLOW === 'old-account') {
+  await ownerFlow('owner-old', 'Old Org');
+  persist(); await browser.close(); console.log(`phases failed: ${report.errors.length}`); process.exit(0);
 }
+await ownerFlow('owner-new', 'New Org');
 
 const membersPage = async () => { const s = await login('owner-new'); await goto(s.page, NEW, `/organizations/${org['owner-new'].id}/members`); return s; };
 async function rowMenu(page, email, item) {
@@ -239,7 +250,7 @@ async function inviteLink(email) {
   throw new Error('no invite mail');
 }
 const members = {};
-const listMembers = () => { bwNew.run('sync'); for (const m of bwNew.json('list', 'org-members', '--organizationid', org['owner-new'].id)) members[m.email] = m; return members; };
+const listMembers = async () => { await bwNew.run('sync'); for (const m of await bwNew.json('list', 'org-members', '--organizationid', org['owner-new'].id)) members[m.email] = m; return members; };
 await phase('invite in web vault', async () => {
   const s = await membersPage(); const { page } = s; await shot(page, 'members-before');
   for (const k of ['member-old', 'member-new']) {
@@ -250,7 +261,7 @@ await phase('invite in web vault', async () => {
     log(`invited ${k}: ${(await done).status()}`); await wait(1500);
   }
   await shot(page, 'members-invited'); await s.ctx.close();
-  log('status after invite: ' + Object.values(listMembers()).map((m) => m.status).join(','));
+  log('status after invite: ' + Object.values(await listMembers()).map((m) => m.status).join(','));
 });
 await phase('member-old accepts', async () => {
   const s0 = await snap('member-old', '1-invited'); await s0.ctx.close();
@@ -266,8 +277,8 @@ await phase('member-new signs up from the invite', async () => {
   report.checks['accept member-new'] = s.wire.filter((w) => /accept|register/.test(w)); log('accept: ' + report.checks['accept member-new'].join()); await s.ctx.close();
 });
 await phase('accepted, not confirmed', async () => {
-  log('status: ' + Object.values(listMembers()).map((m) => m.status).join(','));
-  for (const k of ['member-old', 'member-new']) { const s = await snap(k, '2-accepted'); await s.ctx.close(); }
+  log('status: ' + Object.values(await listMembers()).map((m) => m.status).join(','));
+  await Promise.all(['member-old', 'member-new'].map(async (k) => { const s = await snap(k, '2-accepted'); await s.ctx.close(); }));
 });
 await phase('confirm member-old in web vault', async () => {
   const s = await membersPage(); const { page } = s;
@@ -278,34 +289,34 @@ await phase('confirm member-old in web vault', async () => {
   log(`confirmed in web vault: ${(await done).status()}`); await wait(1500); await shot(page, 'members-confirmed'); await s.ctx.close();
 });
 await phase('confirm member-new with CLI', async () => {
-  const m = listMembers()[users['member-new'].email]; bwNew.run('confirm', 'org-member', m.id, '--organizationid', org['owner-new'].id);
-  log('status: ' + Object.values(listMembers()).map((x) => x.status).join(','));
+  const m = (await listMembers())[users['member-new'].email]; await bwNew.run('confirm', 'org-member', m.id, '--organizationid', org['owner-new'].id);
+  log('status: ' + Object.values(await listMembers()).map((x) => x.status).join(','));
 });
-await phase('confirmed, no collections', async () => { for (const k of ['member-old', 'member-new']) { const s = await snap(k, '3-confirmed-no-collections'); await s.ctx.close(); } });
+await phase('confirmed, no collections', async () => { await Promise.all(['member-old', 'member-new'].map(async (k) => { const s = await snap(k, '3-confirmed-no-collections'); await s.ctx.close(); })); });
 await phase('rights with CLI', async () => {
   const o = org['owner-new']; const ids = ['member-old', 'member-new'].map((k) => members[users[k].email].id);
   for (const [c, r, h] of [['View', true, false], ['NoPass', true, true], ['EditNoPass', false, true]]) {
     const body = { organizationId: o.id, name: `Col ${c}`, externalId: null, groups: [], users: ids.map((id) => ({ id, readOnly: r, hidePasswords: h, manage: false })) };
-    bwNew.run('edit', 'org-collection', o.cols[c], Buffer.from(JSON.stringify(body)).toString('base64'), '--organizationid', o.id);
+    await bwNew.run('edit', 'org-collection', o.cols[c], Buffer.from(JSON.stringify(body)).toString('base64'), '--organizationid', o.id);
   }
   log('rights set');
 });
 await phase('member with rights', async () => {
-  for (const k of ['member-old', 'member-new']) {
+  await Promise.all(['member-old', 'member-new'].map(async (k) => {
     const s = await snap(k, '4-with-rights');
     await goto(s.page, NEW, '/vault'); await shot(s.page, `${k}-shared-list`);
     const row = s.page.getByText(/^\s*in-nopass\s*$/).first();
     if (await visible(row)) { await row.click(); await wait(2500); await shot(s.page, `${k}-web-opens-nopass`); }
     await s.ctx.close();
-    const items = new Bw(k).json('list', 'items');
+    const items = await (await Bw.start(k)).json('list', 'items');
     report.checks[`official CLI opens as ${k}`] = items.map((i) => ({ name: i.name, viewPassword: i.viewPassword, edit: i.edit, usernameRight: i.login?.username === expected[i.name]?.username, passwordRight: i.login?.password === expected[i.name]?.password, passwordShown: Boolean(i.login?.password) }));
     log(JSON.stringify(report.checks[`official CLI opens as ${k}`]));
-  }
+  }));
 });
 await phase('member-new only no-password collection', async () => {
   const o = org['owner-new'];
   const body = { organizationId: o.id, name: 'Col View', externalId: null, groups: [], users: [{ id: members[users['member-old'].email].id, readOnly: true, hidePasswords: false, manage: false }] };
-  bwNew.run('edit', 'org-collection', o.cols.View, Buffer.from(JSON.stringify(body)).toString('base64'), '--organizationid', o.id);
+  await bwNew.run('edit', 'org-collection', o.cols.View, Buffer.from(JSON.stringify(body)).toString('base64'), '--organizationid', o.id);
   const s = await snap('member-new', '5-out-of-view-collection'); await s.ctx.close();
 });
 await phase('revoke and remove in web vault', async () => {

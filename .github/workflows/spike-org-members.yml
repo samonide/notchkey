@@ -4,13 +4,14 @@ on:
     branches: [spike/org-members]
 permissions:
   contents: read
-concurrency:
-  group: spike-org-members
-  cancel-in-progress: true
 jobs:
   capture:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        flow: [old-account, members]
     services:
       mailpit:
         image: axllent/mailpit:v1.35.1
@@ -38,17 +39,18 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      - name: Install the official CLI and a browser
+      - name: Install the official CLI, page driver and web vault 2026.10.1 (shipped with Vaultwarden 1.37.5)
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools >/dev/null
-          npm install -g @bitwarden/cli@2026.11.2 >/dev/null && bw --version
-          npm install --no-save playwright >/dev/null && npx playwright install --with-deps chromium >/dev/null
-      - name: Get web vault 2026.10.1 (shipped with Vaultwarden 1.37.5)
-        run: |
-          curl -sSfL -o "$RUNNER_TEMP/old.tgz" https://github.com/dani-garcia/bw_web_builds/releases/download/v2026.10.1/bw_web_v2026.10.1.tar.gz
-          echo "354de9056c871e48db84975985e7d57c111ac6537bd4e4720488019e8638060f  $RUNNER_TEMP/old.tgz" | sha256sum -c - >/dev/null && echo "checksum ok"
-          mkdir "$RUNNER_TEMP/old" && tar -xzf "$RUNNER_TEMP/old.tgz" -C "$RUNNER_TEMP/old"
+          (npm ci && npm install --no-save playwright) >/dev/null & a=$!
+          npm install -g @bitwarden/cli@2026.11.2 >/dev/null & b=$!
+          (sudo apt-get update -qq && sudo apt-get install -y -qq libnss3-tools) >/dev/null & c=$!
+          (curl -sSfL -o "$RUNNER_TEMP/old.tgz" https://github.com/dani-garcia/bw_web_builds/releases/download/v2026.10.1/bw_web_v2026.10.1.tar.gz
+           echo "354de9056c871e48db84975985e7d57c111ac6537bd4e4720488019e8638060f  $RUNNER_TEMP/old.tgz" | sha256sum -c - >/dev/null && echo "checksum ok"
+           mkdir "$RUNNER_TEMP/old" && tar -xzf "$RUNNER_TEMP/old.tgz" -C "$RUNNER_TEMP/old") & d=$!
+          for p in $a $b $c $d; do wait "$p"; done
+          bw --version; google-chrome --version
       - name: Throwaway TLS and two fronts for the same server
         run: |
           cd "$RUNNER_TEMP"
@@ -67,6 +69,7 @@ jobs:
           CA_CERT: ${{ runner.temp }}/ca.pem
           NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/ca.pem
           OUT_DIR: ${{ runner.temp }}/out
+          FLOW: ${{ matrix.flow }}
         run: node spike/org-members/capture.mjs
       - name: Open everything with the product's own crypto code
         if: always()
@@ -81,6 +84,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: capture-encrypted
+          name: capture-${{ matrix.flow }}
           path: ${{ runner.temp }}/capture.cms
           retention-days: 7

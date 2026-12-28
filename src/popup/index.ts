@@ -129,6 +129,13 @@ const ui = {
   homeRepromptReveal: false,
   homeRepromptBusy: false,
   homeRepromptError: '',
+  homeRepromptDraft: null as {
+    value: string;
+    start: number | null;
+    end: number | null;
+    dir: 'forward' | 'backward' | 'none' | null;
+    focused: boolean;
+  } | null,
   query: '',
   isComposing: false,
   cur: -1,
@@ -336,6 +343,7 @@ function clearHomeReprompt(): void {
   ui.homeRepromptReveal = false;
   ui.homeRepromptBusy = false;
   ui.homeRepromptError = '';
+  ui.homeRepromptDraft = null;
 }
 
 function clearHomeMemory(): void {
@@ -1051,8 +1059,12 @@ function updateHomePlate(): void {
         start: prevHrmp.selectionStart,
         end: prevHrmp.selectionEnd,
         dir: prevHrmp.selectionDirection,
+        focused: document.activeElement === prevHrmp,
       }
-    : null;
+    : ui.homeRepromptDraft;
+  if (ui.homeRepromptOpen && prevHrmpState) {
+    ui.homeRepromptDraft = prevHrmpState;
+  }
   const prevSiteFocus = (() => {
     const active = document.activeElement as HTMLElement | null;
     if (!siteSlot.contains(active) || !active) return null;
@@ -1094,6 +1106,15 @@ function updateHomePlate(): void {
       siteSlot
         .querySelector<HTMLElement>(`#site-accts [data-item-id="${CSS.escape(prevSiteFocus.val)}"]`)
         ?.focus({ preventScroll: true });
+    }
+  } else if (nextHrmp && prevHrmpState?.focused) {
+    nextHrmp.focus({ preventScroll: true });
+    if (prevHrmpState.start !== null && prevHrmpState.end !== null) {
+      try {
+        nextHrmp.setSelectionRange(prevHrmpState.start, prevHrmpState.end, prevHrmpState.dir ?? undefined);
+      } catch {
+        // Ignore if input type does not support selection ranges.
+      }
     }
   }
 }
@@ -2004,7 +2025,9 @@ async function querySiteMatches(): Promise<void> {
   }
 
   ui.siteCoreStatus = 'loading';
-  if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) updateHomePlate();
+  if (ui.view === 'unlocked' && ui.homeMounted && !isSearching() && !ui.homeRepromptOpen) {
+    updateHomePlate();
+  }
 
   const pageUrl = ui.currentPageUrl;
   const result = await queryCoreWithRetry(
@@ -2816,6 +2839,7 @@ function openHomeReprompt(
   ui.homeRepromptReveal = false;
   ui.homeRepromptBusy = false;
   ui.homeRepromptError = '';
+  ui.homeRepromptDraft = null;
   updateHomePlate();
   updateHomeFooter();
   document.querySelector('#site-accts .acct.on')?.scrollIntoView({ block: 'nearest' });
@@ -2839,6 +2863,7 @@ async function handleHomeRepromptSubmit(): Promise<void> {
   if (!itemId || !target || !ui.homeRepromptOpen || ui.homeRepromptBusy) return;
   const input = document.getElementById('hrmp') as HTMLInputElement | null;
   const masterPassword = input?.value ?? '';
+  ui.homeRepromptDraft = null;
   if (!masterPassword) {
     ui.homeRepromptError = 'Enter your master password.';
     updateHomePlate();
@@ -4211,6 +4236,7 @@ async function init(): Promise<void> {
 }
 
 function wipeOnClose(): void {
+  clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });
   app.textContent = '';
 }

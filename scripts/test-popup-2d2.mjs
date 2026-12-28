@@ -536,7 +536,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }, sessionId);
       },
       async setTheme(theme) {
-        await evalJs(`new Promise((resolve) => {
+        await evalJs(`(() => {
           if (!document.getElementById('__nk-notrans')) {
             const st = document.createElement('style');
             st.id = '__nk-notrans';
@@ -544,9 +544,9 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
             document.head.appendChild(st);
           }
           document.documentElement.dataset.theme = ${JSON.stringify(theme)};
-          requestAnimationFrame(() => requestAnimationFrame(resolve));
-        })`);
-        await sleep(40);
+          void document.documentElement.offsetHeight;
+        })()`);
+        await sleep(50);
       },
       async screenshot(outPath) {
         const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
@@ -717,7 +717,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
         })()`);
       },
       async setTheme(theme) {
-        await evalJs(`new Promise((resolve) => {
+        await evalJs(`(() => {
           if (!document.getElementById('__nk-notrans')) {
             const st = document.createElement('style');
             st.id = '__nk-notrans';
@@ -725,9 +725,9 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
             document.head.appendChild(st);
           }
           document.documentElement.dataset.theme = ${JSON.stringify(theme)};
-          requestAnimationFrame(() => requestAnimationFrame(resolve));
-        })`);
-        await sleep(40);
+          void document.documentElement.offsetHeight;
+        })()`);
+        await sleep(50);
       },
       async screenshot(outPath) {
         const { data } = await bidi.send('browsingContext.captureScreenshot', {

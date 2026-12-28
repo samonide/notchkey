@@ -1516,7 +1516,7 @@ async function runPopup2cSuite(browserName, servers) {
       hasDeadFill: /\\bFill\\b/.test(document.body.innerText),
       hasDeadAdd: Boolean(document.querySelector('[aria-label="Add a login"]')),
       hasDeadCopy: Boolean(document.querySelector('[aria-label*="Copy"]')),
-      hasDeadGen: Boolean(document.querySelector('[aria-label*="generator"]')),
+      hasGen: Boolean(document.querySelector('.foot [data-act="gen"][aria-label="Password generator"]')),
       hasOtherTab: Boolean(document.getElementById('tab-other')),
     })`);
     assert(initCheck.focusId === 'q', `${browserName}: expected focus on #q, got ${initCheck.focusId}`);
@@ -1524,7 +1524,7 @@ async function runPopup2cSuite(browserName, servers) {
     assert(!initCheck.hasDeadFill, `${browserName}: dead Fill button found`);
     assert(!initCheck.hasDeadAdd, `${browserName}: dead Add button found`);
     assert(!initCheck.hasDeadCopy, `${browserName}: dead Copy button found`);
-    assert(!initCheck.hasDeadGen, `${browserName}: dead generator button found`);
+    assert(initCheck.hasGen, `${browserName}: password generator button missing`);
     assert(initCheck.hasOtherTab, `${browserName}: expected Other tab for identity/SSH key`);
     console.log(`  [ok] ${browserName}: #q focused on open, clean ARIA roles, no dead buttons, Other tab visible`);
 

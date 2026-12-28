@@ -105,12 +105,22 @@ export class SharedLogins {
 
   private constructor() {}
 
-  /** Never throws for bad server data: what can't be opened is listed with its problem. */
-  static async open(profile: unknown, userKey: UnwrappedUserKey): Promise<SharedLogins> {
+  /**
+   * Never throws for bad server data: what can't be opened is listed with its problem.
+   * Aborting `lock` closes and wipes at any time. While opening, the answer is then `closed`.
+   */
+  static async open(
+    profile: unknown,
+    userKey: UnwrappedUserKey,
+    lock: AbortSignal,
+  ): Promise<SharedLogins> {
+    if (lock.aborted) throw new SharedLoginError('closed');
     const shared = new SharedLogins();
+    lock.addEventListener('abort', () => shared.close(), { once: true });
     const raw = profile as { privateKey?: unknown; organizations?: unknown } | null | undefined;
     if (!Array.isArray(raw?.organizations)) return shared;
     const privateKey = await openPrivateKey(raw.privateKey, userKey).catch(() => null);
+    if (shared.#closed) throw new SharedLoginError('closed');
 
     for (const entry of raw.organizations as Array<Record<string, unknown> | null | undefined>) {
       const id = entry?.id;
@@ -124,6 +134,10 @@ export class SharedLogins {
         problem = 'account-key';
       } else {
         key = await openOrganisationKey(entry.key, privateKey).catch(() => null);
+        if (shared.#closed) {
+          key?.rawKey.fill(0);
+          throw new SharedLoginError('closed');
+        }
       }
       shared.#organisations.set(id, key ? { name, key, problem: null } : { name, key, problem });
     }

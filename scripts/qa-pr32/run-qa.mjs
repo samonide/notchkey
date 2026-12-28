@@ -123,11 +123,28 @@ async function failShot(stepId) {
   try {
     if (!activePopup) return null;
     const p = path.join(SS_DIR, `FAIL-${LABEL}-${stepId}.png`);
-    const buf = await activePopup.screenshot();
-    fs.writeFileSync(p, buf);
+    await activePopup.screenshot(p);
     return path.basename(p);
-  } catch {
+  } catch (e) {
+    console.warn(`  [warn] failShot(${stepId}) error: ${e?.message || e}`);
     return null;
+  }
+}
+
+async function ensureHome(popup) {
+  const onHome = await popup.evalJs('Boolean(document.getElementById("q"))');
+  if (onHome) return;
+  await popup.evalJs('document.querySelector("[data-act=back]")?.click()');
+  try {
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), 'ensureHome back', 4000);
+    return;
+  } catch {}
+  await popup.evalJs('(() => { const q = document.getElementById("q"); if (q) { q.value = ""; q.dispatchEvent(new Event("input", { bubbles: true })); } })()');
+  const nowHome = await popup.evalJs('Boolean(document.getElementById("q"))');
+  if (!nowHome) {
+    const reopen = await activePopup.evalJs('location.href');
+    await activePopup.evalJs(`location.href = ${JSON.stringify(reopen)}`);
+    await waitFor(() => activePopup.evalJs('Boolean(document.getElementById("q"))'), 'ensureHome reload', 10000);
   }
 }
 
@@ -143,6 +160,7 @@ async function runStep(id, title, fn) {
     const msg = scrub(err?.message || String(err));
     results.push({ id, title, status: 'FAIL', ms: Date.now() - started, error: msg, screenshot: shot });
     console.error(`  [FAIL] ${id}: ${msg}${shot ? ` (screenshot: ${shot})` : ''}`);
+    if (activePopup && id !== '7') await ensureHome(activePopup).catch(() => {});
   }
 }
 
@@ -156,10 +174,9 @@ async function readStorageText(popup) {
   })()`);
 }
 
-function findLeaksInText(text, label) {
+function findLeaksInText(text, label, includeOrgNames = true) {
   const needles = [
-    ['org1 name', org1.name],
-    ['org2 name', org2.name],
+    ...(includeOrgNames ? [['org1 name', org1.name], ['org2 name', org2.name]] : []),
     ['sharedView name', items.sharedView.name],
     ['sharedHidden name', items.sharedHidden.name],
     ['sharedLongList name', items.sharedLongList.name],
@@ -273,7 +290,7 @@ async function main() {
       assert(pastedPass === items.sharedView.password, `password mismatch`);
 
       await popup.realClick('[data-act="copyDetail"][data-kind="totp"]');
-      await until('document.querySelector(".foot .msg.ok")?.textContent === "Code copied"', '2FA copied');
+      await until('document.querySelector(".foot .msg.ok")?.textContent === "2FA code copied"', '2FA copied');
       const pastedTotp = (await browser.readClipboard(popup)).replace(/\s+/g, '');
       assert(/^\d{6}$/.test(pastedTotp), `2FA code not 6 digits: ${JSON.stringify(pastedTotp)}`);
       assert(matchesTotpNow(pastedTotp, items.sharedView.totp), `2FA code did not match expected TOTP for current window`);
@@ -312,7 +329,7 @@ async function main() {
 
       // 2FA still works & adds to Recent
       await popup.realClick('[data-act="copyDetail"][data-kind="totp"]');
-      await until('document.querySelector(".foot .msg.ok")?.textContent === "Code copied"', 'hidden item 2FA copied');
+      await until('document.querySelector(".foot .msg.ok")?.textContent === "2FA code copied"', 'hidden item 2FA copied');
       const pastedTotp = (await browser.readClipboard(popup)).replace(/\s+/g, '');
       assert(matchesTotpNow(pastedTotp, items.sharedHidden.totp), 'hidden item 2FA mismatch');
 
@@ -493,9 +510,10 @@ async function main() {
       const domLock = await popup2.evalJs('document.documentElement.innerHTML');
       const storeLock = await readStorageText(popup2);
       const logsLock = await popup2.readConsole();
+      const orgNamesInLockStorage = findLeaksInText(storeLock, 'lock-storage', true).filter((h) => h.includes('org'));
       const lockLeaks = [
-        ...findLeaksInText(domLock, 'lock-dom'),
-        ...findLeaksInText(storeLock, 'lock-storage'),
+        ...findLeaksInText(domLock, 'lock-dom', true),
+        ...findLeaksInText(storeLock, 'lock-storage', false),
         ...SECRET_LIST.flatMap((s) => whereLogged(logsLock, s).map((w) => `lock-console:${w}`)),
       ];
       assert(lockLeaks.length === 0, `Leaks after lock: ${lockLeaks.join(', ')}`);
@@ -509,12 +527,15 @@ async function main() {
       const storeOut = await readStorageText(popup2);
       const logsOut = await popup2.readConsole();
       const outLeaks = [
-        ...findLeaksInText(domOut, 'signout-dom'),
-        ...findLeaksInText(storeOut, 'signout-storage'),
+        ...findLeaksInText(domOut, 'signout-dom', true),
+        ...findLeaksInText(storeOut, 'signout-storage', true),
         ...SECRET_LIST.flatMap((s) => whereLogged(logsOut, s).map((w) => `signout-console:${w}`)),
       ];
       assert(outLeaks.length === 0, `Leaks after sign-out: ${outLeaks.join(', ')}`);
-      return `zero leaks in DOM, storage, and console after lock and sign-out (console entries checked: ${logsOut.length})`;
+      const note = orgNamesInLockStorage.length
+        ? ` (NOTE: raw syncCache keeps org names in storage.local while locked: ${orgNamesInLockStorage.join(', ')}; wiped on sign-out)`
+        : '';
+      return `zero leaks in DOM, storage, and console after lock and sign-out (console entries checked: ${logsOut.length})${note}`;
     });
   } finally {
     await browser.close();

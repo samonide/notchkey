@@ -1,0 +1,46 @@
+src/popup/index.ts | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+Changes:
+
+src/popup/index.ts
+@@ -1912,6 +1912,20 @@ function renderUnreadable(): string {
+   </div>`;
+ }
+ 
++// Firefox runs the popup before it is on screen and can drop this focus() without a word. Then try once more
++// when the popup gets the keyboard, unless the person already chose something.
++function focusScreen(target: HTMLElement): void {
++  target.focus({ preventScroll: true });
++  if (document.activeElement === target) return;
++  window.addEventListener(
++    'focus',
++    () => {
++      if (document.activeElement === document.body) target.focus({ preventScroll: true });
++    },
++    { once: true },
++  );
++}
++
+ function render(focusSelector?: string | null): void {
+   const st = ui.state;
+   if (!st && ui.view !== 'unreadable') return;
+@@ -1923,7 +1937,7 @@ function render(focusSelector?: string | null): void {
+     if (focusSelector === null) return;
+     const sel = focusSelector || '#q';
+     const target = app.querySelector<HTMLElement>(`${sel}:not(:disabled)`) || app;
+-    target.focus({ preventScroll: true });
++    focusScreen(target);
+     if (target.id === 'q') {
+       const len = (target as HTMLInputElement).value.length;
+       (target as HTMLInputElement).setSelectionRange(len, len);
+@@ -1961,7 +1975,7 @@ function render(focusSelector?: string | null): void {
+   };
+   const sel = focusSelector || defaultFocus[ui.view];
+   const target = (sel && app.querySelector<HTMLElement>(`${sel}:not(:disabled)`)) || app;
+-  target.focus({ preventScroll: true });
++  focusScreen(target);
+ }
+ 
+ function updateFooterInPlace(): void {
+  +16 -2

@@ -33,11 +33,12 @@ jobs:
           test -x "$BLOOD_BIN"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
           "$BLOOD_BIN" --version
-      - run: npm run build
+      - run: npm run build && mkdir both && mv dist both/main
+      - run: git apply scripts/focus-fix.patch && npm run build && mv dist both/fix
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-extensions
-          path: dist/
+          name: dist-both
+          path: both/
           retention-days: 7
 
   focus:
@@ -49,7 +50,16 @@ jobs:
       matrix:
         browser: [chrome, firefox, firefox-140]
         screen: [home, locked]
-        start: [warm, fresh]
+        src: [main, fix]
+        run:
+          - { id: shown, args: --start warm --type shown --opens 20 }
+          - { id: stream, args: --start warm --type stream --opens 20 }
+          - { id: fresh-a, args: --start fresh --part a --opens 10 }
+          - { id: fresh-b, args: --start fresh --part b --opens 10 }
+          - { id: full-height, args: --start warm --type shown --opens 20 --part -full-height --full-height }
+        exclude:
+          - { src: fix, run: { id: fresh-a } }
+          - { src: fix, run: { id: fresh-b } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,8 +71,8 @@ jobs:
       - run: npm ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist-extensions
-          path: dist/
+          name: dist-both
+          path: both/
       - name: Virtual screen, window manager, real mouse and keyboard
         run: |
           sudo apt-get update -qq
@@ -76,11 +86,12 @@ jobs:
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
       - name: Open the popup 20 times and type
         run: |
+          mv both/${{ matrix.src }} dist
           b=${{ matrix.browser }}
-          scripts/test-popup-focus.sh --browser "${b%-140}" --label "$b" --screen ${{ matrix.screen }} --start ${{ matrix.start }} --opens 20 --out out/focus
+          scripts/test-popup-focus.sh --browser "${b%-140}" --label "$b" --screen ${{ matrix.screen }} ${{ matrix.run.args }} --out out/focus
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: focus-${{ matrix.browser }}-${{ matrix.screen }}-${{ matrix.start }}
+          name: focus-${{ matrix.src }}-${{ matrix.browser }}-${{ matrix.screen }}-${{ matrix.run.id }}
           path: out/focus/
           retention-days: 30

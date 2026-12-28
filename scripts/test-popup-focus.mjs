@@ -1,7 +1,9 @@
 // Is the cursor in the search box (or the password field) when the REAL toolbar popup opens?
 // Clicks the toolbar icon with a real mouse in a headed browser on a virtual screen, then types on a real keyboard.
 // No debugger is attached to the popup. Needs Xvfb, openbox, xdotool and ImageMagick: use test-popup-focus.sh.
-// --browser chrome|firefox --screen home|locked --start warm|fresh --opens 20 --out dir [--label name]
+// --browser chrome|firefox --screen home|locked --start warm|fresh --type shown|stream --opens 20 --out dir
+//   warm: one browser, opened again and again. fresh: a new browser and profile for every opening.
+//   shown: types a word once the popup is on screen. stream: types without a pause from the click on.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -16,6 +18,7 @@ const BROWSER = opt('browser', 'chrome');
 const LABEL = opt('label', BROWSER);
 const SCREEN = opt('screen', 'home');
 const START = opt('start', 'warm');
+const TYPE = opt('type', 'shown');
 const OPENS = Number(opt('opens', '20'));
 const OUT = path.resolve(opt('out', 'out/popup-focus'));
 const FIELD = SCREEN === 'home' ? 'q' : 'mp';
@@ -24,7 +27,7 @@ const WORD = 'atlas7';
 const EXT_ID = 'notchkey@notchkey.example';
 const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 fs.mkdirSync(OUT, { recursive: true });
-const NAME = `${LABEL}-${SCREEN}-${START}`;
+const NAME = `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
 
 // ---------- notes from the popup and the page ----------
 const events = [];
@@ -49,7 +52,11 @@ const PROBE = `(() => { // Only watches
   const say = (type, x) => out.push({ from, type, at: Date.now(), ...x });
   const active = () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; };
   say('start');
-  setInterval(() => { if (out.length) fetch(${JSON.stringify(NOTES)}, { method: 'POST', body: JSON.stringify(out.splice(0)) }).catch(() => {}); }, 50);
+  (async function send() {
+    const batch = out.splice(0);
+    if (batch.length) await fetch(${JSON.stringify(NOTES)}, { method: 'POST', body: JSON.stringify(batch) }).catch(() => out.unshift(...batch));
+    setTimeout(send, 50);
+  })();
   let last = '';
   setInterval(() => {
     const now = { active: active(), hasFocus: document.hasFocus(), field: Boolean(document.getElementById('${FIELD}')) };
@@ -83,6 +90,10 @@ for (const s of [16, 32, 48, 128]) fs.writeFileSync(path.join(EXT, `icons/icon-$
 fs.writeFileSync(path.join(EXT, 'probe.js'), PROBE);
 const html = path.join(EXT, 'popup.html');
 fs.writeFileSync(html, fs.readFileSync(html, 'utf8').replace('<script type="module"', '<script src="probe.js"></script>\n  <script type="module"'));
+if (process.argv.includes('--full-height')) { // Without the small-window rule, which squashes the real popup
+  const f = path.join(EXT, 'css/popup.css');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('html,body,#app{height:100vh}', ''));
+}
 if (BROWSER === 'firefox') {
   const f = path.join(EXT, 'manifest.json');
   const m = JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -177,11 +188,19 @@ function findIcon() {
   for (let i = 0; i < px.length; i += 3) if (px[i] > 240 && px[i + 1] < 15 && px[i + 2] > 240) { const k = i / 3; n++; sx += k % W; sy += Math.floor(k / W); }
   return n > 40 ? [Math.round(sx / n), Math.round(sy / n)] : null;
 }
-function popupOnScreen() { // The page there is pure green until the popup covers it
-  const px = pixels(120, 60, 820, 170);
-  let green = 0;
-  for (let i = 0; i < px.length; i += 3) if (px[i] < 12 && px[i + 1] > 180 && px[i + 2] < 12) green++;
-  return green < (px.length / 3) * 0.5;
+// The page is pure green until the popup covers it. Reads one strip of the page, just left of the icon's middle.
+let strip; // { left, top }
+const isGreen = (px, i) => px[i] < 12 && px[i + 1] > 180 && px[i + 2] < 12;
+function findPageTop([ix, iy]) {
+  const px = pixels(1, 400, ix - 10, iy);
+  for (let y = 0; y < 400; y++) if (isGreen(px, y * 3)) return { left: ix - 10, top: iy + y };
+  throw new Error('page not found below the icon');
+}
+function popupHeight() { // 0 while the popup is not on screen
+  const px = pixels(1, 620, strip.left, strip.top);
+  let h = 0;
+  while (h < 620 && !isGreen(px, h * 3)) h++;
+  return h;
 }
 
 async function openAndType(mode) {
@@ -190,32 +209,34 @@ async function openAndType(mode) {
     await sleep(500);
     let icon;
     await waitFor(async () => { icon = findIcon(); await sleep(120); return icon && String(icon) === String(findIcon()); }, 'icon standing still');
-    if (popupOnScreen()) throw new Error('page is not clear before the click');
+    strip = findPageTop(icon);
     x('mousemove', ...icon);
     await sleep(100);
     const t0 = Date.now();
     let typing = Promise.resolve(), shown = null;
     if (mode === 'stream') typing = new Promise((r) => spawn('xdotool', ['click', '1', 'type', '--delay', '40', STREAM]).on('close', r));
     else x('click', 1);
-    while (shown === null && Date.now() - t0 < 6000) if (popupOnScreen()) shown = Date.now() - t0;
+    while (shown === null && Date.now() - t0 < 6000) if (popupHeight()) shown = Date.now() - t0;
     if (mode === 'shown' && shown !== null) x('type', '--delay', '25', WORD);
     await typing;
-    await sleep(900);
+    const sent = mode === 'stream' ? STREAM : WORD;
+    // Until every key is accounted for, so a late note is not taken for a lost letter
+    await waitFor(() => events.filter((e) => e.at >= t0 && e.type === 'key').length >= sent.length, 'all keys', 3000).catch(() => {});
+    await sleep(200);
     const mine = events.filter((e) => e.at >= t0);
     const from = mine.findLast((e) => e.type === 'start')?.from;
-    const stillOpen = popupOnScreen();
+    const height = popupHeight(), stillOpen = height > 0;
     if (!from || shown === null || !stillOpen) { dropped.push({ mode, clicks, started: Boolean(from), shown, stillOpen }); shot(`dropped-${dropped.length}`); continue; }
     const popup = mine.filter((e) => e.from === from);
     const when = (e) => (e ? e.at - t0 : null);
     const inputs = popup.filter((e) => e.type === 'input' && e.id === FIELD);
     const value = inputs.at(-1)?.value ?? '';
     const missed = popup.filter((e) => e.type === 'key' && e.active !== FIELD);
-    const sent = mode === 'stream' ? STREAM : WORD;
     return {
       mode, clicks,
       // Stream: whatever was typed before the popup existed went to the page; from the first key on, none may be lost
       ok: value.length > 0 && !missed.length && (mode === 'stream' ? sent.endsWith(value) : value === sent),
-      popupStart: when(popup[0]), fieldDrawn: when(popup.find((e) => e.field)), shown,
+      popupStart: when(popup[0]), fieldDrawn: when(popup.find((e) => e.field)), shown, height,
       cursorReady: when(popup.find((e) => e.type === 'state' && e.active === FIELD && e.hasFocus)),
       firstLetter: when(inputs[0]), value,
       keysInPopupButNotInField: missed.map((e) => `${e.key}>${e.active}@${when(e)}`),
@@ -231,13 +252,12 @@ let failure = null, stop = null;
 await loadCryptoHelper();
 const server = await startMockServer();
 try {
-  const modes = START === 'fresh' ? ['shown'] : ['stream', 'shown'];
-  for (const mode of modes) for (let i = 1; i <= OPENS; i++) {
+  for (let i = 1; i <= OPENS; i++) {
     if (START === 'fresh' || !stop) { await stop?.(); stop = null; stop = await start(server); }
-    const r = await openAndType(mode);
+    const r = await openAndType(TYPE);
     opens.push(r);
-    console.log(`${NAME} ${mode} ${i}: ${JSON.stringify(r)}`);
-    if (i === 1 || !r.ok) shot(`${mode}-${i}${r.ok ? '' : '-FAILED'}`);
+    console.log(`${NAME} ${i}: ${JSON.stringify(r)}`);
+    if (i === 1 || !r.ok) shot(`${i}${r.ok ? '' : '-FAILED'}`);
   }
 } catch (e) {
   failure = e.stack;
@@ -250,11 +270,11 @@ try {
   fs.rmSync(EXT, { recursive: true, force: true });
 }
 const spread = (list) => { const s = list.filter((n) => n !== null).sort((a, b) => a - b); return s.length ? { min: s[0], median: s[Math.floor(s.length / 2)], max: s.at(-1) } : null; };
-const summary = Object.fromEntries([...new Set(opens.map((o) => o.mode))].map((mode) => {
-  const list = opens.filter((o) => o.mode === mode);
-  return [mode, { landed: `${list.filter((o) => o.ok).length}/${list.length}`, ...Object.fromEntries(['popupStart', 'fieldDrawn', 'shown', 'cursorReady', 'firstLetter'].map((k) => [k, spread(list.map((o) => o[k]))])),
-    cursorAfterShown: spread(list.map((o) => o.cursorReady === null ? null : o.cursorReady - o.shown)) }];
-}));
+const summary = {
+  landed: `${opens.filter((o) => o.ok).length}/${opens.length}`,
+  ...Object.fromEntries(['popupStart', 'fieldDrawn', 'shown', 'cursorReady', 'firstLetter', 'height'].map((k) => [k, spread(opens.map((o) => o[k]))])),
+  cursorAfterShown: spread(opens.map((o) => (o.cursorReady === null ? null : o.cursorReady - o.shown))),
+};
 const version = execFileSync(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
 fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, version, summary, dropped, failure, opens }, null, 2));
 console.log(`SUMMARY ${NAME} (${version}) ${JSON.stringify({ summary, dropped: dropped.length })}`);

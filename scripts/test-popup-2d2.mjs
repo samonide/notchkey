@@ -109,6 +109,19 @@ function makeTestExtCopy(srcDir, activeSiteUrl) {
         }
         return origQuery(q);
       };
+      const updatedListeners = [];
+      if (api.tabs.onUpdated?.addListener) {
+        const origAdd = api.tabs.onUpdated.addListener.bind(api.tabs.onUpdated);
+        api.tabs.onUpdated.addListener = (fn) => {
+          updatedListeners.push(fn);
+          return origAdd(fn);
+        };
+      }
+      window.__nkSetTabUrl = (url) => {
+        window.__nkTestTabUrl = url;
+        const tab = { id: 101, windowId: 1, url, active: true };
+        for (const fn of updatedListeners) fn(101, { url }, tab);
+      };
     })();
   `;
   fs.writeFileSync(path.join(copyDir, 'test-tab-stub.js'), stubJs);
@@ -278,6 +291,56 @@ async function startMockServer() {
         type: 1,
         name: '2.corrupted|data|mac',
         login: {},
+      },
+      {
+        id: 'multi-1',
+        type: 1,
+        name: await enc('Multi Alpha'),
+        login: {
+          username: await enc('alice@multi.example'),
+          password: await enc('Multi-Pass-1!'),
+          uris: [{ uri: await enc('https://multi.example/login') }],
+        },
+      },
+      {
+        id: 'multi-2',
+        type: 1,
+        reprompt: 1,
+        name: await enc('Multi Protected'),
+        login: {
+          username: await enc('bob@multi.example'),
+          password: await enc('Multi-Pass-2!'),
+          uris: [{ uri: await enc('https://multi.example/admin') }],
+        },
+      },
+      {
+        id: 'multi-3',
+        type: 1,
+        name: await enc('Multi No User'),
+        login: {
+          password: await enc('Multi-Pass-3!'),
+          uris: [{ uri: await enc('https://multi.example/pin') }],
+        },
+      },
+      {
+        id: 'multi-4',
+        type: 1,
+        name: await enc('Multi Delta'),
+        login: {
+          username: await enc('carol@multi.example'),
+          password: await enc('Multi-Pass-4!'),
+          uris: [{ uri: await enc('https://multi.example/app') }],
+        },
+      },
+      {
+        id: 'multi-5',
+        type: 1,
+        name: await enc('Multi Echo'),
+        login: {
+          username: await enc('dave@multi.example'),
+          password: await enc('Multi-Pass-5!'),
+          uris: [{ uri: await enc('https://multi.example/app2') }],
+        },
       },
     ];
     // Add 22 non-site logins to test Recent cap of 20 + ordering
@@ -473,8 +536,17 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }, sessionId);
       },
       async setTheme(theme) {
-        await evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
-        await sleep(220);
+        await evalJs(`new Promise((resolve) => {
+          if (!document.getElementById('__nk-notrans')) {
+            const st = document.createElement('style');
+            st.id = '__nk-notrans';
+            st.textContent = '*,*::before,*::after{transition:none!important}';
+            document.head.appendChild(st);
+          }
+          document.documentElement.dataset.theme = ${JSON.stringify(theme)};
+          requestAnimationFrame(() => requestAnimationFrame(resolve));
+        })`);
+        await sleep(40);
       },
       async screenshot(outPath) {
         const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
@@ -645,8 +717,17 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
         })()`);
       },
       async setTheme(theme) {
-        await evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
-        await sleep(220);
+        await evalJs(`new Promise((resolve) => {
+          if (!document.getElementById('__nk-notrans')) {
+            const st = document.createElement('style');
+            st.id = '__nk-notrans';
+            st.textContent = '*,*::before,*::after{transition:none!important}';
+            document.head.appendChild(st);
+          }
+          document.documentElement.dataset.theme = ${JSON.stringify(theme)};
+          requestAnimationFrame(() => requestAnimationFrame(resolve));
+        })`);
+        await sleep(40);
       },
       async screenshot(outPath) {
         const { data } = await bidi.send('browsingContext.captureScreenshot', {
@@ -775,10 +856,28 @@ async function runBrowserSuite(bname, server) {
       `${bname}: Logins must be default tab when Recent is empty`,
     );
 
+    // Screenshot empty Recent state (nothing used anywhere yet)
+    await popup.evalJs('document.getElementById("tab-recent").click()');
+    await waitFor(
+      () => popup.evalJs('document.body.textContent.includes("No recent logins yet") && document.body.textContent.includes("Copy something from a login or show its password, and it appears here.")'),
+      `${bname}: empty Recent state (none used)`,
+    );
+    await shotBothThemes(popup, `${bname}-recent-empty-all`);
+    await popup.evalJs('document.getElementById("tab-logins").click()');
+
     // 1. Home copy buttons by mouse (Username, Password, 2FA code)
     await popup.realClick('[data-act="copyHome"][data-kind="username"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Username copied")'), `${bname}: home username copied`);
     assert((await browser.readClipboard(popup)) === SECRETS.userExact, `${bname}: home username exact clipboard`);
+
+    // Screenshot second empty Recent state (only current-site login used)
+    await popup.evalJs('document.getElementById("tab-recent").click()');
+    await waitFor(
+      () => popup.evalJs('document.body.textContent.includes("Nothing from other sites yet") && document.body.textContent.includes("The logins for this site are above. Others show up here once you use them.")'),
+      `${bname}: empty Recent state (only current site used)`,
+    );
+    await shotBothThemes(popup, `${bname}-recent-empty-other`);
+    await popup.evalJs('document.getElementById("tab-logins").click()');
 
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: home password copied`);
@@ -797,39 +896,95 @@ async function runBrowserSuite(bname, server) {
     assert(/^\d{6}$/.test(totpClip), `${bname}: home totp must be 6 digits without space, got "${totpClip}"`);
     await assertNoSecretLeak(popup, SECRETS.totpKey, `${bname} home totp key`);
 
-    // 2. Arrow keys choose second site login -> buttons target highlighted login (reprompted), not first!
-    // Also verify home reprompt keeps typed text & focus when the "Username copied" footer message clears.
+    // 2. Choice change while a copy is running must drop the late answer for the first login
+    await popup.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      window.__origSendChoiceTest = api.runtime.sendMessage.bind(api.runtime);
+      api.runtime.sendMessage = async (msg) => {
+        if (msg?.type === 'copyItemValue') {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        return window.__origSendChoiceTest(msg);
+      };
+    })()`);
     await popup.realClick('[data-act="copyHome"][data-kind="username"]');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Username copied")'), `${bname}: username copied before arrow nav`);
+    await sleep(40);
     await popup.realKey('ArrowDown', '#q');
     await popup.realKey('ArrowDown');
     await waitFor(
       () => popup.evalJs('document.getElementById("site-opt-1")?.classList.contains("on") && document.querySelector(\'[data-act="copyHome"][data-kind="password"]\')?.dataset.x === "atlas-2"'),
       `${bname}: ArrowDown twice selects site-opt-1 and updates copy buttons to atlas-2`,
     );
+    await sleep(320);
+    assert(
+      !(await popup.evalJs('document.body.textContent.includes("Username copied")')),
+      `${bname}: late copy answer from first login must not show copied after switching to second login`,
+    );
+    await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origSendChoiceTest; })()');
+
+    // Opening reprompt clears old footer status banner, and typed text & focus survive a sync redraw
+    await popup.realClick('[data-act="copyHome"][data-kind="username"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Username copied")'), `${bname}: atlas-2 username copied before reprompt`);
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmp"))'), `${bname}: home reprompt opened for atlas-2 (did not copy atlas-1)`);
+    assert(
+      !(await popup.evalJs('document.body.textContent.includes("Username copied")')),
+      `${bname}: opening home reprompt must clear previous status banner`,
+    );
     await shotBothThemes(popup, `${bname}-home-reprompt`);
 
-    // Type into #hrmp while "Username copied" is still showing, wait for status to clear, check text & focus kept
+    // Type into #hrmp, trigger a sync redraw, verify typed text & focus are preserved
     await popup.evalJs(`(() => {
       const inp = document.getElementById('hrmp');
       inp.focus();
       inp.value = 'partial-secret';
       inp.setSelectionRange(7, 7);
     })()`);
-    await waitFor(
-      () => popup.evalJs('!document.body.textContent.includes("Username copied")'),
-      `${bname}: username copied status cleared`,
-      5000,
-    );
+    await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync redraw while home reprompt open`);
     const preserved = await popup.evalJs(`(() => {
       const inp = document.getElementById('hrmp');
       return { val: inp?.value, focused: document.activeElement === inp, pos: inp?.selectionStart };
     })()`);
-    assert(preserved.val === 'partial-secret', `${bname}: home reprompt lost typed text on redraw (${preserved.val})`);
-    assert(preserved.focused === true, `${bname}: home reprompt lost focus on redraw`);
+    assert(preserved.val === 'partial-secret', `${bname}: home reprompt lost typed text on sync redraw (${preserved.val})`);
+    assert(preserved.focused === true, `${bname}: home reprompt lost focus on sync redraw`);
 
+    // Switching to a site with no logins clears open home reprompt
+    await popup.evalJs('window.__nkSetTabUrl("https://empty.example/")');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("No login for this site yet.")'), `${bname}: switched to site with no logins`);
+    await popup.evalJs('window.__nkSetTabUrl("https://atlas.example/login")');
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: switched back to atlas.example`);
+    assert(!(await popup.evalJs('Boolean(document.getElementById("hrmp"))')), `${bname}: home reprompt must be cleared after leaving site`);
+
+    // 4+ logins on HTTP page with warning + reprompt open, and login with no username (disabled button)
+    await popup.evalJs('window.__nkSetTabUrl("http://multi.example/login")');
+    await waitFor(
+      () => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 5 && document.body.textContent.includes("This page isn’t secure.")'),
+      `${bname}: 5 logins + HTTP warning on http://multi.example/login`,
+    );
+    await shotBothThemes(popup, `${bname}-home-http-warn`);
+
+    await popup.evalJs('document.querySelector(\'#site-accts [data-item-id="multi-2"]\').click()');
+    await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts [data-item-id="multi-2"]\')?.classList.contains("on")'), `${bname}: selected multi-2`);
+    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmp"))'), `${bname}: reprompt open with 5 logins + HTTP warning`);
+    await shotBothThemes(popup, `${bname}-home-4logins-reprompt`);
+
+    await popup.evalJs('document.querySelector(\'#site-accts [data-item-id="multi-3"]\').click()');
+    await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts [data-item-id="multi-3"]\')?.classList.contains("on")'), `${bname}: selected multi-3 (no username)`);
+    assert(
+      (await popup.evalJs('document.querySelector(\'[data-act="copyHome"][data-kind="username"]\')?.disabled === true')),
+      `${bname}: Username button must be disabled when login has no username`,
+    );
+    await shotBothThemes(popup, `${bname}-home-no-username`);
+
+    // Return to atlas.example and complete reprompt copy on atlas-2
+    await popup.evalJs('window.__nkSetTabUrl("https://atlas.example/login")');
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: back on atlas.example`);
+    await popup.realClick('#site-opt-1');
+    await waitFor(() => popup.evalJs('document.getElementById("site-opt-1")?.classList.contains("on")'), `${bname}: re-selected site-opt-1`);
+    await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmp"))'), `${bname}: home reprompt opened for submit`);
     await popup.evalJs(`document.getElementById("hrmp").value = "Copy2d2-V1-Password!"`);
     await popup.realClick('#hrf button[type="submit"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: home reprompt password copied`);

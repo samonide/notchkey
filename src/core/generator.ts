@@ -26,7 +26,8 @@ export const GEN_ERR_MAX_ATTEMPTS = 0x80000004;
 export const GEN_ERR_INVALID_WORDLIST = 0x80000005;
 
 const MAX_RANDOM_REFILL_ROUNDS = 4;
-const MAX_WORDS_OUTPUT_BYTES = 512;
+// Longest phrase the word list check allows: 64 bytes a word, a hyphen between words, and "-99".
+const MAX_WORDS_OUTPUT_BYTES = GEN_MAX_WORDS * 64 + (GEN_MAX_WORDS - 1) + 3;
 
 export type GeneratorErrorCode =
   | 'invalid_options'
@@ -215,8 +216,16 @@ export class GeneratorEngine {
 
   private constructor(exports: GeneratorCoreExports, wordlistBytes: Uint8Array) {
     this.exports = exports;
-    const ptr = this.allocAndCopy(wordlistBytes);
-    const rc = exports.nk_wordlist_validate(ptr, wordlistBytes.length) >>> 0;
+    let ptr: number;
+    let rc: number;
+    try {
+      ptr = this.allocAndCopy(wordlistBytes);
+      rc = exports.nk_wordlist_validate(ptr, wordlistBytes.length) >>> 0;
+    } catch (err) {
+      this.handleTrap();
+      if (err instanceof GeneratorError) throw err;
+      throw new GeneratorError('core_failed', 'Generator core trapped');
+    }
     if (rc !== 0) {
       this.wipe();
       throw new GeneratorError('invalid_wordlist', `Invalid word list binary (code ${rc})`);
@@ -290,6 +299,7 @@ export class GeneratorEngine {
   /**
    * Generates a random password using the exact caller-provided random bytes
    * (no automatic refilling; used directly for known-answer and boundary tests).
+   * Wipes only its own copy of the bytes: the caller must zero `randomBytes`, as `generate` does.
    */
   generateRandomWithBytes(opts: RandomPasswordOptions, randomBytes: Uint8Array): string {
     const { length, flags } = normalizeRandomOptions(opts);
@@ -349,6 +359,7 @@ export class GeneratorEngine {
   /**
    * Generates a word phrase using the exact caller-provided random bytes
    * (no automatic refilling; used directly for known-answer and boundary tests).
+   * Wipes only its own copy of the bytes: the caller must zero `randomBytes`, as `generate` does.
    */
   generateWordsWithBytes(opts: WordPhraseOptions, randomBytes: Uint8Array): string {
     const { words, flags } = normalizeWordsOptions(opts);

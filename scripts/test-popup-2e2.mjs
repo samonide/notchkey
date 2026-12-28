@@ -153,6 +153,10 @@ async function runBrowserSuite(bname, server) {
     const h64 = await notCutOff('random 64');
     await shotBothThemes(popup, `${bname}-random-64`);
     assert((await copyMatches('Password copied', 'random 64')).length === 64, `${bname}: 64 characters`);
+    await setLen(44);
+    await ready('random 44');
+    assert((await notCutOff('random 44')) === h64, `${bname}: the page must not jump between lengths`);
+    await shotBothThemes(popup, `${bname}-random-44`);
     await setLen(8);
     await ready('random 8');
     assert((await notCutOff('random 8')) === h64, `${bname}: the page must not jump between lengths`);
@@ -294,11 +298,131 @@ async function runBrowserSuite(bname, server) {
   }
 }
 
+/** A sync behind another screen must not change which login is chosen, and the plate must keep its height. */
+async function runScreensOnTop(bname, server) {
+  console.log(`\n=== Screens on top of home (${bname}) ===`);
+  const extDir = makeTestExtCopy(bname === 'chrome' ? DIST_CHROME : DIST_FIREFOX, 'https://syncsite.example/a');
+  const profDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-2e2-top-${bname}-`));
+  const launch = bname === 'chrome' ? launchChrome : launchFirefox;
+  const browser = await launch(extDir, profDir, `${server.url}/paste-probe`);
+  const acct = server.accounts.get(EMAIL);
+  const original = acct.ciphers;
+  const problems = [];
+
+  try {
+    const popup = await browser.openPopup();
+    const js = (expr) => popup.evalJs(expr);
+    const until = (expr, label, ms) => waitFor(() => js(expr), `${bname}: ${label}`, ms);
+    const step = async (label, run) => {
+      try {
+        await run();
+        console.log(`  [ok] ${bname}: ${label}`);
+      } catch (err) {
+        problems.push(`${label}: ${err.message}`);
+        console.log(`  [FAIL] ${bname}: ${label}: ${err.message}`);
+      }
+    };
+    const siteRows = (ids) =>
+      `JSON.stringify([...document.querySelectorAll('#site-accts .acct')].map((r) => r.dataset.itemId)) === ${JSON.stringify(JSON.stringify(ids))}`;
+    const goHome = async () => {
+      if (!(await js('Boolean(document.getElementById("q"))'))) await popup.realClick('[data-act="back"]');
+      await until('Boolean(document.getElementById("q"))', 'home');
+    };
+
+    await connectInPopup(popup, server.url, EMAIL, PASSWORD);
+    await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'three logins for this site');
+
+    const footerSync = () => popup.realClick('.foot [data-act="sync"]');
+    const otherPopupSync = () =>
+      js('(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: "sync", syncOriginId: "another-popup" }).then(() => true)');
+    const screens = [
+      ['item', () => popup.realKey('Enter', '#q'), '.ttl h1', footerSync],
+      ['settings', () => popup.realClick('.foot [data-act="settings"]'), '#stay', otherPopupSync],
+      ['generator', () => popup.realClick('.foot [data-act="gen"]'), '#gout', footerSync],
+    ];
+    for (const [screen, open, marker, sync] of screens) {
+      await step(`${screen}: a login above the chosen one is removed`, async () => {
+        for (const id of ['sync-a', 'sync-b']) {
+          await js(`document.querySelector('#site-accts [data-act="selectSiteAcct"][data-item-id="${id}"]')?.click()`);
+        }
+        await until('document.querySelector("#site-accts .acct.cur.on")?.dataset.itemId === "sync-b"', 'second login chosen');
+        await open();
+        await until(`Boolean(document.querySelector(${JSON.stringify(marker)}))`, `${screen} is open`);
+        acct.ciphers = original.filter((c) => c.id !== 'sync-a');
+        const count = acct.syncCount;
+        await sync();
+        await waitFor(() => acct.syncCount > count, `${bname}: sync behind ${screen}`);
+        await until('!document.querySelector(\'.foot [data-act="sync"]\').disabled', 'sync finished');
+        await popup.realClick('[data-act="back"]');
+        const want = JSON.stringify({ rows: ['sync-b', 'sync-c'], cur: 'sync-b', on: 'sync-b', copy: 'sync-b' });
+        const seen = `JSON.stringify({
+          rows: [...document.querySelectorAll('#site-accts .acct')].map((r) => r.dataset.itemId),
+          cur: document.querySelector('#site-accts .acct.cur')?.dataset.itemId,
+          on: document.querySelector('#site-accts .acct.on')?.dataset.itemId,
+          copy: document.querySelector('[data-act="copyHome"][data-kind="password"]')?.dataset.x,
+        })`;
+        await until(`${seen} === ${JSON.stringify(want)}`, 'same login', 5000).catch(async () => {
+          throw new Error(`another login after Back: ${await js(seen)}`);
+        });
+        await popup.realClick('[data-act="copyHome"][data-kind="password"]');
+        await until('document.body.textContent.includes("Password copied")', 'copied');
+        assert((await browser.readClipboard(popup)) === 'Pass-Sync-B!', `${bname}: Copy took another login`);
+        await popup.realKey('Enter', '#q');
+        await until('document.querySelector(".ttl h1")?.textContent.includes("Sync Beta")', 'Enter opens the same login', 5000);
+      });
+      acct.ciphers = original;
+      await goHome();
+      await footerSync();
+      await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'logins are back');
+    }
+
+    const diceMark = 'document.querySelector(\'.foot [data-act="gen"]\').getAttribute("aria-current")';
+    assert((await js(diceMark)) === null, `${bname}: dice button is not marked on home`);
+    await popup.realClick('.foot [data-act="gen"]');
+    await until('document.querySelector(\'[data-act="copyGen"]\')?.disabled === false', 'generator');
+    await step('the dice button is marked as the current page', async () => {
+      assert((await js(diceMark)) === 'page', 'not marked');
+    });
+    await step('the plate keeps its height at every length', async () => {
+      const heights = await js(`(async () => {
+        const len = document.getElementById('len'), copy = document.querySelector('[data-act="copyGen"]');
+        const out = {};
+        for (const n of [26, 40, 44]) {
+          len.value = n;
+          len.dispatchEvent(new Event('input', { bubbles: true }));
+          const seen = {};
+          for (let i = 0; i < 80; i++) {
+            while (copy.disabled) await new Promise((r) => setTimeout(r, 2));
+            const h = document.querySelector('.gen').offsetHeight;
+            seen[h] = (seen[h] ?? 0) + 1;
+            document.querySelector('[data-act="again"]').click();
+          }
+          while (copy.disabled) await new Promise((r) => setTimeout(r, 2));
+          out[n] = seen;
+        }
+        return JSON.stringify(out);
+      })()`);
+      assert(heights === '{"26":{"178":80},"40":{"178":80},"44":{"178":80}}', `heights ${heights}`);
+    });
+    await popup.close();
+  } finally {
+    acct.ciphers = original;
+    await browser.close();
+    await sleep(150);
+    try { fs.rmSync(extDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(profDir, { recursive: true, force: true }); } catch {}
+  }
+  assert(problems.length === 0, `${bname}:\n${problems.join('\n')}`);
+}
+
 await loadCryptoHelper();
 const server = await startMockServer();
 try {
   for (const bname of ['chrome', 'firefox']) {
-    if (TARGET_BROWSER === 'all' || TARGET_BROWSER === bname) await runBrowserSuite(bname, server);
+    if (TARGET_BROWSER === 'all' || TARGET_BROWSER === bname) {
+      await runScreensOnTop(bname, server);
+      await runBrowserSuite(bname, server);
+    }
   }
 } finally {
   await server.close();

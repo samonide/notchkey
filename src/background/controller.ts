@@ -2267,7 +2267,7 @@ export function createBackgroundController(
       case 'locked':
         return { ok: false, reason: 'locked', error: 'Vault is locked.' };
       case 'not_found':
-        return { ok: false, reason: 'not_found', error: 'This item is no longer in your vault.' };
+        return { ok: false, reason: 'not_found', error: 'This login is no longer in your vault.' };
       case 'not_login':
         return { ok: false, reason: 'not_login', error: 'This item is not a login.' };
       case 'invalid_protection':
@@ -2278,12 +2278,13 @@ export function createBackgroundController(
   }
 
   async function recordRecentSafe(itemId: string): Promise<void> {
+    if (typeof itemId !== 'string' || itemId.length === 0 || itemId.length > 128) return;
     try {
       await enqueueWrite(async () => {
         if (coreIndex.isClearBlocked()) return;
         const startLockWipeGen = coreIndex.getLockWipeGen();
         const session = await readSessionRaw();
-        const loc = await readLocalOrLockExpired(session, { skipSyncCache: true });
+        const loc = await readLocalOrLockExpired(session);
         const resolved = resolveSessionStatus({
           hasAccount: Boolean(loc.account),
           hasSessionKey: Boolean(session.userKey),
@@ -2301,6 +2302,13 @@ export function createBackgroundController(
         ) {
           return;
         }
+        const ciphers = Array.isArray(loc.syncCache?.ciphers)
+          ? (loc.syncCache.ciphers as RawCipher[])
+          : [];
+        const isCurrentLogin = ciphers.some(
+          (c) => c && typeof c === 'object' && c.id === itemId && !c.deletedDate && c.type === 1,
+        );
+        if (!isCurrentLogin) return;
         const binding = bindingFor(loc.account);
         let currentRaw: unknown;
         try {
@@ -2441,7 +2449,7 @@ export function createBackgroundController(
           };
         }
         if (value === null) {
-          return { ok: false, reason: 'not_found', error: 'This value isn’t available.' };
+          return { ok: false, reason: 'value_missing', error: 'This value isn’t available.' };
         }
         if (req.target.kind === 'password') {
           void recordRecentSafe(req.itemId);
@@ -2450,7 +2458,7 @@ export function createBackgroundController(
       }
 
       case 'recordRecent': {
-        if (typeof req.itemId === 'string' && req.itemId.length > 0) {
+        if (typeof req.itemId === 'string' && req.itemId.length > 0 && req.itemId.length <= 128) {
           await recordRecentSafe(req.itemId);
         }
         return { ok: true };
@@ -2581,7 +2589,7 @@ export function createBackgroundController(
           };
         }
         if (value === null) {
-          return { ok: false, reason: 'not_found', error: 'This value isn’t available.' };
+          return { ok: false, reason: 'value_missing', error: 'This value isn’t available.' };
         }
         return { ok: true, value } satisfies BgCopyValueResponse;
       }

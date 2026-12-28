@@ -699,4 +699,91 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
     assert.equal(conn2.state?.email, acct2.email);
     assert.equal(mock.localData.has(LOCAL_RECENT), false, 'connecting a new account must remove leftover LOCAL_RECENT');
   });
+
+  it('recordRecent ignores ids over 128 chars, unknown ids, and non-login items without evicting real logins', async () => {
+    const acct = await makeV1Account('recent-guard@example.test', async (enc) => {
+      const list: unknown[] = [];
+      for (let i = 1; i <= 20; i++) {
+        list.push({
+          id: `real-${i}`,
+          type: 1,
+          name: await enc(`Real ${i}`),
+          login: { username: await enc(`u${i}@real.example`), password: await enc(`pw-${i}`) },
+        });
+      }
+      list.push({
+        id: 'note-1',
+        type: 2,
+        name: await enc('Secure Note'),
+        notes: await enc('not a login'),
+      });
+      return list;
+    });
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, acct.fetchFn);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+
+    for (let i = 1; i <= 20; i++) {
+      await ctrl.handleItemMessage({ type: 'recordRecent', itemId: `real-${i}` });
+    }
+    const before = (await ctrl.handleMessage({ type: 'getState' })).state?.recentIds ?? [];
+    assert.equal(before.length, 20);
+    assert.equal(before[0], 'real-20');
+    assert.equal(before[19], 'real-1');
+
+    // Attempt to inject unknown id, >128-char id, and non-login id
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'unknown-ghost-id' });
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'x'.repeat(129) });
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'note-1' });
+
+    const after = (await ctrl.handleMessage({ type: 'getState' })).state?.recentIds ?? [];
+    assert.deepEqual(after, before, 'unknown, overlong, and non-login ids must not enter Recent or evict real logins');
+  });
+
+  it('deleted login returns a distinct reason and message from an empty value', async () => {
+    const acct = await makeV1Account('deleted-vs-empty@example.test', async (enc) => [
+      {
+        id: 'empty-pw-login',
+        type: 1,
+        name: await enc('No Password Login'),
+        login: { username: await enc('u@empty.example') },
+      },
+    ]);
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, acct.fetchFn);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+
+    const emptyRes = (await ctrl.handleItemMessage({
+      type: 'copyItemValue',
+      itemId: 'empty-pw-login',
+      target: { kind: 'password' },
+    })) as BgCopyValueResponse;
+    assert.equal(emptyRes.ok, false);
+
+    const deletedRes = (await ctrl.handleItemMessage({
+      type: 'copyItemValue',
+      itemId: 'deleted-login-id',
+      target: { kind: 'password' },
+    })) as BgCopyValueResponse;
+    assert.equal(deletedRes.ok, false);
+
+    if (!emptyRes.ok && !deletedRes.ok) {
+      assert.notEqual(deletedRes.reason, emptyRes.reason, 'deleted login must have a distinct reason from empty value');
+      assert.equal(deletedRes.error, 'This login is no longer in your vault.');
+    }
+  });
 });

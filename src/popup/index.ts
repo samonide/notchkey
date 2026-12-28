@@ -2944,21 +2944,23 @@ async function performCopy(opts: {
       return;
     }
     const msg =
-      res.reason === 'unreadable'
-        ? 'Not copied. This login may be damaged.'
-        : res.reason === 'view_password_denied'
-          ? 'Not allowed by the owner of this item.'
-          : res.reason === 'not_found' || res.reason === 'totp_missing'
-            ? target.kind === 'password'
-              ? 'No password saved in this login.'
-              : target.kind === 'username'
-                ? 'No username saved in this login.'
-                : target.kind === 'totp'
-                  ? 'No 2FA code saved in this login.'
-                  : target.kind === 'notes'
-                    ? 'No notes saved in this login.'
-                    : 'Not saved in this login.'
-            : res.error;
+      res.reason === 'not_found'
+        ? 'This login is no longer in your vault.'
+        : res.reason === 'unreadable'
+          ? 'Not copied. This login may be damaged.'
+          : res.reason === 'view_password_denied'
+            ? 'Not allowed by the owner of this item.'
+            : res.reason === 'value_missing' || res.reason === 'totp_missing'
+              ? target.kind === 'password'
+                ? 'No password saved in this login.'
+                : target.kind === 'username'
+                  ? 'No username saved in this login.'
+                  : target.kind === 'totp'
+                    ? 'No 2FA code saved in this login.'
+                    : target.kind === 'notes'
+                      ? 'No notes saved in this login.'
+                      : 'Not saved in this login.'
+              : res.error;
     flashStatus(msg, focusSelector, null);
     return;
   }

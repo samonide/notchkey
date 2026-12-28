@@ -100,6 +100,7 @@ export type BgRequest =
 export type BgItemErrorReason =
   | 'locked'
   | 'not_found'
+  | 'value_missing'
   | 'not_login'
   | 'unreadable'
   | 'shared_unsupported'

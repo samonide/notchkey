@@ -129,7 +129,20 @@ async function login(
       username: await enc('sam', itemKey),
       password: await enc(PASSWORD, itemKey),
       totp: await enc(TOTP, itemKey),
-      uris: [{ uri: await enc('https://login.example.test/', itemKey), match: null }],
+      uris: [
+        {
+          uri: await enc('https://login.example.test/', itemKey),
+          uriChecksum: await enc(
+            bytesToBase64(
+              new Uint8Array(
+                await crypto.subtle.digest('SHA-256', toArrayBuffer(utf8ToBytes('https://login.example.test/'))),
+              ),
+            ),
+            itemKey,
+          ),
+          match: null,
+        },
+      ],
     },
     ...extra,
   } as RawCipher;
@@ -272,7 +285,7 @@ describe('shared logins: opening', () => {
           await refused(shared.value(item, { kind: 'field', index: 0 }), 'not-allowed');
         }
         await assert.rejects(
-          decryptLoginDetailMeta(item, userKey, { reprompt: false, viewPassword: true }),
+          decryptLoginDetailMeta(item, userKey, { reprompt: false, viewPassword: true }, userKey.version),
           'the personal key does not open it',
         );
       }

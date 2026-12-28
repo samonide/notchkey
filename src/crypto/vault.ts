@@ -96,11 +96,17 @@ export interface LoginItemDetail {
   reprompt: boolean;
   viewPassword: boolean;
   favorite: boolean;
+  organisation?: string;
 }
 
 export type CipherProtectionCheck =
   | { ok: true; reprompt: boolean; viewPassword: boolean; isShared: boolean }
   | { ok: false; error: string };
+
+/** Any organisation id, even an empty or odd one, means the personal key must not be tried. */
+export function isSharedCipher(cipher: RawCipher): boolean {
+  return cipher.organizationId !== null && cipher.organizationId !== undefined;
+}
 
 /**
  * Validates cipher protection flags fail-closed.
@@ -133,8 +139,7 @@ export function checkCipherProtection(cipher: RawCipher): CipherProtectionCheck 
     };
   }
 
-  const isShared =
-    typeof cipher.organizationId === 'string' && cipher.organizationId.trim().length > 0;
+  const isShared = isSharedCipher(cipher);
   return { ok: true, reprompt, viewPassword, isShared };
 }
 
@@ -297,10 +302,12 @@ async function decryptSingleCipherForCore(
     if (Array.isArray(cipher.login.uris)) {
       const checksumRequired = requiresUriChecksum(cipher, accountVersion);
       for (const u of cipher.login.uris) {
-        const uri = await decryptEncText(u.uri, itemKey);
-        if (!uri) continue;
-        const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey, checksumRequired);
+        const rawUri = await decryptEncText(u.uri, itemKey);
+        if (!rawUri) continue;
+        const checksumOk = await verifyV1UriChecksum(rawUri, u.uriChecksum, itemKey, checksumRequired);
         if (!checksumOk) continue;
+        const uri = rawUri.trim();
+        if (!uri) continue;
         const match = parseRawMatch(u.match);
         uris.push({ uri, match });
       }
@@ -332,9 +339,7 @@ export async function decryptVaultForCore(
   for (const cipher of ciphers) {
     if (!cipher || typeof cipher !== 'object' || !cipher.id) continue;
     if (cipher.deletedDate) continue;
-    const isShared =
-      typeof cipher.organizationId === 'string' && cipher.organizationId.trim().length > 0;
-    if (isShared) {
+    if (isSharedCipher(cipher)) {
       results.push({
         id: cipher.id,
         type: cipher.type ?? 1,
@@ -491,13 +496,15 @@ async function extractValidUris(
   if (Array.isArray(cipher.login?.uris)) {
     const checksumRequired = requiresUriChecksum(cipher, accountVersion);
     for (const u of cipher.login.uris) {
-      const uri = (await decryptEncText(u.uri, itemKey)).trim();
-      if (!uri) continue;
-      const checksumOk = await verifyV1UriChecksum(uri, u.uriChecksum, itemKey, checksumRequired);
+      const rawUri = await decryptEncText(u.uri, itemKey);
+      if (!rawUri) continue;
+      const checksumOk = await verifyV1UriChecksum(rawUri, u.uriChecksum, itemKey, checksumRequired);
       if (!checksumOk) {
         omittedUriCount++;
         continue;
       }
+      const uri = rawUri.trim();
+      if (!uri) continue;
       uris.push({ uri, missingHttps: isMissingHttps(uri) });
     }
   }

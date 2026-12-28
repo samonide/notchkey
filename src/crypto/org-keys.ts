@@ -7,12 +7,16 @@ import {
   decryptLoginDetailMeta,
   decryptLoginTotpKey,
   decryptVaultForCore,
+  isSharedCipher,
+  type AccountVersion,
   type CopyValueTarget,
   type LoginItemDetail,
   type RawCipher,
   type UnwrappedUserKey,
   type VaultCoreItem,
 } from './vault.js';
+
+export { isSharedCipher };
 
 export type SharedProblem =
   | 'account-key'
@@ -38,9 +42,12 @@ type Organisation = { name: string } & (
   | { key: null; problem: SharedProblem }
 );
 
-/** Any organisation id, even an odd one, means the personal key must not be tried. */
-export function isSharedCipher(cipher: RawCipher): boolean {
-  return cipher.organizationId !== null && cipher.organizationId !== undefined;
+/** Plain message for an organisation whose shared logins cannot be opened. */
+export function closedOrganisationMessage(name: string): string {
+  const trimmed = name.trim();
+  return trimmed
+    ? `Can't open shared logins from ${trimmed}. Try syncing.`
+    : "Can't open shared logins. Try syncing.";
 }
 
 /** vault.ts leaves out items with an organisation. Here the right key is already chosen. */
@@ -120,9 +127,13 @@ async function openOrganisationKey(
  */
 export class SharedLogins {
   #organisations = new Map<string, Organisation>();
+  #accountVersion: AccountVersion;
   #closed = false;
+  #detachAbort: (() => void) | null = null;
 
-  private constructor() {}
+  private constructor(accountVersion: AccountVersion) {
+    this.#accountVersion = accountVersion;
+  }
 
   /**
    * Never throws for bad server data: what can't be opened is listed with its problem.
@@ -134,8 +145,10 @@ export class SharedLogins {
     lock: AbortSignal,
   ): Promise<SharedLogins> {
     if (lock.aborted) throw new SharedLoginError('closed');
-    const shared = new SharedLogins();
-    lock.addEventListener('abort', () => shared.close(), { once: true });
+    const shared = new SharedLogins(userKey.version);
+    const onAbort = () => shared.close();
+    lock.addEventListener('abort', onAbort, { once: true });
+    shared.#detachAbort = () => lock.removeEventListener('abort', onAbort);
     const raw = profile as { privateKey?: unknown; organizations?: unknown } | null | undefined;
     if (!Array.isArray(raw?.organizations)) return shared;
     const privateKey = await openPrivateKey(raw.privateKey, userKey).catch(() => null);
@@ -169,15 +182,30 @@ export class SharedLogins {
     return [...this.#organisations].map(([id, { name, problem }]) => ({ id, name, problem }));
   }
 
+  /** Organisation name and state for a cipher, without exposing any key. */
+  organisationFor(cipher: RawCipher): { name: string; problem: SharedProblem | null } | null {
+    if (typeof cipher.organizationId !== 'string') return null;
+    const org = this.#organisations.get(cipher.organizationId);
+    return org ? { name: org.name, problem: org.problem } : null;
+  }
+
   /** Shared items for the list, search and site matching. Personal items are left out. */
   async listForCore(ciphers: RawCipher[]): Promise<VaultCoreItem[]> {
     const rows: VaultCoreItem[] = [];
     for (const cipher of ciphers) {
       if (this.#closed) break;
       if (!cipher?.id || cipher.deletedDate || !isSharedCipher(cipher)) continue;
-      const key = this.#organisations.get(cipher.organizationId!)?.key;
+      const org =
+        typeof cipher.organizationId === 'string'
+          ? this.#organisations.get(cipher.organizationId)
+          : undefined;
+      const key = org?.key;
       if (key) {
-        const opened = await decryptVaultForCore([withoutOrganisation(cipher)], key);
+        const opened = await decryptVaultForCore(
+          [withoutOrganisation(cipher)],
+          key,
+          this.#accountVersion,
+        );
         rows.push(...opened.map((row) => ({ ...row, shared: true })));
       } else {
         rows.push({
@@ -199,7 +227,7 @@ export class SharedLogins {
   /** Never includes the password, hidden values or 2FA key. */
   detail(cipher: RawCipher): Promise<LoginItemDetail & { organisation: string }> {
     return this.#use(cipher, async (item, org, protection) => ({
-      ...(await decryptLoginDetailMeta(item, org.key, protection)),
+      ...(await decryptLoginDetailMeta(item, org.key, protection, this.#accountVersion)),
       organisation: org.name,
     }));
   }
@@ -210,7 +238,7 @@ export class SharedLogins {
       if (!protection.viewPassword && (target.kind === 'password' || target.kind === 'field')) {
         throw new SharedLoginError('not-allowed');
       }
-      return decryptLoginCopyValue(item, org.key, target);
+      return decryptLoginCopyValue(item, org.key, target, this.#accountVersion);
     });
   }
 
@@ -222,6 +250,9 @@ export class SharedLogins {
   /** On lock, sign-out, reset or account change. Work still running gives no answer. */
   close(): void {
     this.#closed = true;
+    const detach = this.#detachAbort;
+    this.#detachAbort = null;
+    detach?.();
     for (const { key } of this.#organisations.values()) key?.rawKey.fill(0);
     this.#organisations.clear();
   }
@@ -235,7 +266,10 @@ export class SharedLogins {
     ) => Promise<T>,
   ): Promise<T> {
     if (this.#closed) throw new SharedLoginError('closed');
-    const org = this.#organisations.get(cipher.organizationId!);
+    const org =
+      typeof cipher.organizationId === 'string'
+        ? this.#organisations.get(cipher.organizationId)
+        : undefined;
     if (!org) throw new SharedLoginError('unknown-organisation');
     if (!org.key) throw new SharedLoginError(org.problem);
     if (cipher.type !== 1) throw new SharedLoginError('not-a-login');

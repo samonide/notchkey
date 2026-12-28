@@ -142,6 +142,7 @@ async function startMockServer() {
       kdf,
       wrappedUserKey,
       ciphers,
+      enc,
       syncCount: 0,
     });
   }
@@ -221,9 +222,25 @@ async function startMockServer() {
           username: await enc(SECRETS.userExact),
           password: await enc(SECRETS.passExact),
           totp: await enc(SECRETS.totpKey),
-          uris: [{ uri: await enc(SECRETS.uriExact) }],
+          uris: [
+            { uri: await enc(SECRETS.uriExact) },
+            { uri: await enc('https://portal.atlas.example/account/settings') },
+          ],
         },
         fields: [{ type: 1, name: await enc('PIN'), value: await enc(SECRETS.hiddenExact) }],
+      },
+      {
+        id: 'long-user-item',
+        type: 1,
+        name: await enc('Long Username Portal'),
+        login: {
+          username: await enc('alexander.bartholomew.henderson-verylongaddress@subdomain.example.test'),
+          password: await enc('LongUser-Pass-88!'),
+          uris: [
+            { uri: await enc('https://accounts.longuser.example/signin/primary') },
+            { uri: await enc('https://backup.longuser.example/oauth/callback') },
+          ],
+        },
       },
       {
         id: 'atlas-2',
@@ -449,14 +466,15 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
           await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
         }
         const code = key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : key;
-        const vk = key === 'Enter' ? 13 : key === 'Escape' ? 27 : 0;
+        const vkMap = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, Tab: 9 };
+        const vk = vkMap[key] || 0;
         const extra = key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {};
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...extra }, sessionId);
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk }, sessionId);
       },
       async setTheme(theme) {
         await evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
-        await sleep(80);
+        await sleep(220);
       },
       async screenshot(outPath) {
         const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
@@ -620,7 +638,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
         await chromeEval(`(() => {
           const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);
           if (!tip.beginInputTransactionForTests(window)) throw new Error('no input transaction');
-          const map = { Enter: 13, Escape: 27, Tab: 9 };
+          const map = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38 };
           const ev = new KeyboardEvent('', { key: ${JSON.stringify(key)}, code: ${JSON.stringify(key)}, keyCode: map[${JSON.stringify(key)}] || 0 });
           tip.keydown(ev);
           tip.keyup(ev);
@@ -628,7 +646,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
       },
       async setTheme(theme) {
         await evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
-        await sleep(80);
+        await sleep(220);
       },
       async screenshot(outPath) {
         const { data } = await bidi.send('browsingContext.captureScreenshot', {
@@ -779,20 +797,61 @@ async function runBrowserSuite(bname, server) {
     assert(/^\d{6}$/.test(totpClip), `${bname}: home totp must be 6 digits without space, got "${totpClip}"`);
     await assertNoSecretLeak(popup, SECRETS.totpKey, `${bname} home totp key`);
 
-    // 2. Choose second site login (reprompted) -> Copy Password triggers inline reprompt -> Continue copies!
-    await popup.realClick('#site-opt-1');
-    await waitFor(() => popup.evalJs('document.getElementById("site-opt-1")?.classList.contains("on")'), `${bname}: selected site-opt-1`);
+    // 2. Arrow keys choose second site login -> buttons target highlighted login (reprompted), not first!
+    // Also verify home reprompt keeps typed text & focus when the "Username copied" footer message clears.
+    await popup.realClick('[data-act="copyHome"][data-kind="username"]');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("Username copied")'), `${bname}: username copied before arrow nav`);
+    await popup.realKey('ArrowDown', '#q');
+    await popup.realKey('ArrowDown');
+    await waitFor(
+      () => popup.evalJs('document.getElementById("site-opt-1")?.classList.contains("on") && document.querySelector(\'[data-act="copyHome"][data-kind="password"]\')?.dataset.x === "atlas-2"'),
+      `${bname}: ArrowDown twice selects site-opt-1 and updates copy buttons to atlas-2`,
+    );
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
-    await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmp"))'), `${bname}: home reprompt opened`);
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmp"))'), `${bname}: home reprompt opened for atlas-2 (did not copy atlas-1)`);
+    await shotBothThemes(popup, `${bname}-home-reprompt`);
+
+    // Type into #hrmp while "Username copied" is still showing, wait for status to clear, check text & focus kept
+    await popup.evalJs(`(() => {
+      const inp = document.getElementById('hrmp');
+      inp.focus();
+      inp.value = 'partial-secret';
+      inp.setSelectionRange(7, 7);
+    })()`);
+    await waitFor(
+      () => popup.evalJs('!document.body.textContent.includes("Username copied")'),
+      `${bname}: username copied status cleared`,
+      5000,
+    );
+    const preserved = await popup.evalJs(`(() => {
+      const inp = document.getElementById('hrmp');
+      return { val: inp?.value, focused: document.activeElement === inp, pos: inp?.selectionStart };
+    })()`);
+    assert(preserved.val === 'partial-secret', `${bname}: home reprompt lost typed text on redraw (${preserved.val})`);
+    assert(preserved.focused === true, `${bname}: home reprompt lost focus on redraw`);
+
     await popup.evalJs(`document.getElementById("hrmp").value = "Copy2d2-V1-Password!"`);
     await popup.realClick('#hrf button[type="submit"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: home reprompt password copied`);
     assert((await browser.readClipboard(popup)) === SECRETS.repromptPass, `${bname}: home reprompt password exact clipboard`);
     await assertNoSecretLeak(popup, SECRETS.repromptPass, `${bname} home reprompt copy`);
 
+    // 2b. Chrome: background stopped before copy -> retry wakes worker and copies cleanly
+    if (browser.stopServiceWorker) {
+      await popup.realClick('#site-opt-0');
+      await waitFor(() => popup.evalJs('document.getElementById("site-opt-0")?.classList.contains("on")'), `${bname}: select atlas-1 before SW stop`);
+      const stopped = await browser.stopServiceWorker();
+      assert(stopped, `${bname}: service worker stopped`);
+      await popup.realClick('[data-act="copyHome"][data-kind="username"]');
+      await waitFor(() => popup.evalJs('document.body.textContent.includes("Username copied")'), `${bname}: copy succeeds after background stopped`);
+      assert((await browser.readClipboard(popup)) === SECRETS.userExact, `${bname}: exact username after SW wake`);
+    }
+
     // 3. Open Atlas Portal detail page -> test all item copy buttons
-    await popup.realClick('#site-opt-0');
-    await waitFor(() => popup.evalJs('document.getElementById("site-opt-0")?.classList.contains("on")'), `${bname}: re-selected site-opt-0`);
+    if (!(await popup.evalJs('document.getElementById("site-opt-0")?.classList.contains("on")'))) {
+      await popup.realClick('#site-opt-0');
+      await waitFor(() => popup.evalJs('document.getElementById("site-opt-0")?.classList.contains("on")'), `${bname}: re-selected site-opt-0`);
+    }
     await popup.realClick('#site-opt-0');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: detail page loaded`);
     await shotBothThemes(popup, `${bname}-detail-copy`);
@@ -816,29 +875,78 @@ async function runBrowserSuite(bname, server) {
     assert(/^\d{6}$/.test(detTotpClip), `${bname}: detail totp 6 digits no space`);
     await shotBothThemes(popup, `${bname}-detail-copied`);
 
-    // 4. Write refused by browser -> says "Press copy again" and NEVER claims copied
+    // 4. Write refused by browser -> says "Not copied. Press copy again." with error styling & role="alert", clears on page change
     await popup.evalJs(`(() => {
       window.__origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
       navigator.clipboard.writeText = () => Promise.reject(new DOMException('blocked', 'NotAllowedError'));
     })()`);
     await popup.realClick('[data-act="copyDetail"][data-kind="password"]');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Press copy again")'), `${bname}: write refused message`);
+    await waitFor(
+      () => popup.evalJs('Boolean(document.querySelector(".foot .msg.bad[role=alert]")) && document.body.textContent.includes("Not copied. Press copy again.")'),
+      `${bname}: write refused error footer`,
+    );
     assert(
       !(await popup.evalJs('document.body.textContent.includes("Password copied")')),
       `${bname}: must not claim copied when writeText rejects`,
     );
+    await shotBothThemes(popup, `${bname}-footer-error`);
     await popup.evalJs('navigator.clipboard.writeText = window.__origWriteText');
 
-    // 5. Real shared organisation item vs damaged item
+    // 4b. Slow copy answer dropped when user leaves item page before answer returns
+    await popup.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      window.__origSendMsg = api.runtime.sendMessage.bind(api.runtime);
+      api.runtime.sendMessage = async (msg) => {
+        if (msg?.type === 'copyItemValue') {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        return window.__origSendMsg(msg);
+      };
+    })()`);
+    await popup.realClick('[data-act="copyDetail"][data-kind="notes"]');
+    await sleep(60);
     await popup.realKey('Escape');
-    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back to home`);
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back to home (clears footer error)`);
+    assert(
+      !(await popup.evalJs('Boolean(document.querySelector(".foot .msg.bad"))')),
+      `${bname}: footer error must clear when leaving page`,
+    );
+    await sleep(450);
+    assert(
+      !(await popup.evalJs('document.body.textContent.includes("Notes copied")')),
+      `${bname}: slow late copy answer must be dropped after navigating away`,
+    );
+    await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origSendMsg; })()');
+
+    // 5. Real shared organisation item, damaged item, and long-username + two-addresses screenshot
     await popup.evalJs('document.getElementById("tab-logins").click()');
+    await popup.evalJs('(() => { const q = document.getElementById("q"); q.value = "Long Username"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="long-user-item"]\'))'), `${bname}: long-user-item search`);
+    await popup.evalJs('document.querySelector(\'[data-x="long-user-item"]\').click()');
+    await waitFor(() => popup.evalJs('document.body.textContent.includes("alexander.bartholomew")'), `${bname}: long-user-item detail`);
+    await shotBothThemes(popup, `${bname}-detail-long-user`);
+    await popup.realKey('Escape');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from long-user-item`);
+    await popup.evalJs('(() => { const q = document.getElementById("q"); q.value = ""; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
+    await popup.evalJs('document.getElementById("tab-logins").click()');
+
+    // Damaged item page
+    await popup.evalJs('(() => { const l = document.getElementById("list"); if (l) { l.scrollTop = 0; l.dispatchEvent(new Event("scroll")); } })()');
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="damaged-1"]\'))'), `${bname}: damaged-1 in list`);
+    await popup.evalJs('document.querySelector(\'[data-x="damaged-1"]\').click()');
+    await waitFor(
+      () => popup.evalJs('document.body.textContent.includes("It may be damaged") && document.body.textContent.includes("Nothing was changed. Try opening it in your server’s web vault.")'),
+      `${bname}: damaged item page text`,
+    );
+    await popup.realKey('Escape');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from damaged item`);
+
     // Scroll virtualized list to bottom so "Shared item" (alphabetically under S) is in the rendered slice.
     await popup.evalJs('(() => { const l = document.getElementById("list"); if (l) { l.scrollTop = l.scrollHeight; l.dispatchEvent(new Event("scroll")); } })()');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Shared item")'), `${bname}: shared item in list`);
     await popup.evalJs('document.querySelector(\'[data-x="org-unreadable"]\').click()');
     await waitFor(
-      () => popup.evalJs('document.body.textContent.includes("Shared items can’t be opened here yet. Use your server’s web vault.")'),
+      () => popup.evalJs('document.body.textContent.includes("Can’t be opened here yet") && document.body.textContent.includes("Use your server’s web vault for shared items.")'),
       `${bname}: shared item page text`,
     );
     assert(
@@ -881,19 +989,87 @@ async function runBrowserSuite(bname, server) {
     })()`);
     assert(typeof recentRaw === 'string' && recentRaw.startsWith('v1.') && !recentRaw.includes('extra-1'), `${bname}: LOCAL_RECENT encrypted`);
 
-    // Cross-popup sync check
+    // Cross-popup sync check: mutate extra-1 on server, sync from popup1, verify popup2 DOM updates & no loop
     const v1Acct = server.accounts.get('v1@example.test');
     const syncsBefore = v1Acct.syncCount;
     await popup2.evalJs('document.querySelector(\'[data-x="extra-1"]\').click()');
     await waitFor(() => popup2.evalJs('document.body.textContent.includes("Service 01")'), `${bname}: popup2 on extra-1`);
+    const extra1Cipher = v1Acct.ciphers.find((c) => c.id === 'extra-1');
+    extra1Cipher.name = await v1Acct.enc('Service 01 Updated');
     // Sync from popup1
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-act="sync"]\'))'), `${bname}: popup1 sync btn`);
     await popup.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: popup1 sync finished`);
+    await waitFor(
+      () => popup2.evalJs('document.body.textContent.includes("Service 01 Updated")'),
+      `${bname}: popup2 must refresh open item from cross-popup sync broadcast`,
+    );
     await sleep(300);
     assert(v1Acct.syncCount === syncsBefore + 1, `${bname}: cross-popup sync must not loop (got ${v1Acct.syncCount - syncsBefore} syncs)`);
     await popup2.close();
+
+    // 7b. Recent 20-item cap, deleted item pruning, and lock/unlock persistence
+    await popup.evalJs(`(async () => {
+      const api = globalThis.browser || globalThis.chrome;
+      for (let i = 1; i <= 22; i++) {
+        await api.runtime.sendMessage({ type: 'recordRecent', itemId: 'extra-' + i });
+      }
+    })()`);
+    const popupRec = await browser.openPopup();
+    await waitFor(
+      () => popupRec.evalJs('document.getElementById("tab-recent")?.getAttribute("aria-selected") === "true"'),
+      `${bname}: popupRec defaults to Recent`,
+    );
+    const recState = await popupRec.evalJs(`(async () => {
+      const api = globalThis.browser || globalThis.chrome;
+      const res = await api.runtime.sendMessage({ type: 'getState' });
+      return res.state?.recentIds || [];
+    })()`);
+    assert(recState.length === 20, `${bname}: Recent must cap at 20 (got ${recState.length})`);
+    assert(recState[0] === 'extra-22' && !recState.includes('extra-1') && !recState.includes('extra-2'), `${bname}: Recent keeps newest 20`);
+
+    // Delete extra-22 on server -> sync prunes it from Recent
+    v1Acct.ciphers = v1Acct.ciphers.filter((c) => c.id !== 'extra-22');
+    await popupRec.evalJs('document.querySelector(\'[data-act="sync"]\').click()');
+    await waitFor(() => popupRec.evalJs('document.body.textContent.includes("Up to date")'), `${bname}: sync after delete`);
+    const recAfterDel = await popupRec.evalJs(`(async () => {
+      const api = globalThis.browser || globalThis.chrome;
+      const res = await api.runtime.sendMessage({ type: 'getState' });
+      return res.state?.recentIds || [];
+    })()`);
+    assert(!recAfterDel.includes('extra-22') && recAfterDel[0] === 'extra-21', `${bname}: deleted item pruned from Recent`);
+
+    // Lock while copying: lock background during copyItemValue -> transitions to locked, clipboard unchanged
+    const clipBeforeLock = await browser.readClipboard(popupRec);
+    await popupRec.evalJs(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      window.__origSendLockTest = api.runtime.sendMessage.bind(api.runtime);
+      api.runtime.sendMessage = async (msg) => {
+        if (msg?.type === 'copyItemValue') {
+          await window.__origSendLockTest({ type: 'lock' });
+        }
+        return window.__origSendLockTest(msg);
+      };
+    })()`);
+    await popupRec.realClick('[data-act="copyHome"][data-kind="password"]');
+    await waitFor(() => popupRec.evalJs('Boolean(document.getElementById("uf"))'), `${bname}: lock while copying transitions to locked screen`);
+    assert((await browser.readClipboard(popupRec)) === clipBeforeLock, `${bname}: lock while copying must not copy secret`);
+    await popupRec.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origSendLockTest; })()');
+
+    // Unlock again -> Recent persisted across lock/unlock
+    await popupRec.evalJs(`(() => {
+      document.getElementById('mp').value = 'Copy2d2-V1-Password!';
+      document.getElementById('uf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await waitFor(() => popupRec.evalJs('Boolean(document.getElementById("q"))'), `${bname}: unlocked again`);
+    const recAfterUnlock = await popupRec.evalJs(`(async () => {
+      const api = globalThis.browser || globalThis.chrome;
+      const res = await api.runtime.sendMessage({ type: 'getState' });
+      return res.state?.recentIds || [];
+    })()`);
+    assert(recAfterUnlock[0] === 'extra-21', `${bname}: Recent persisted across lock/unlock`);
+    await popupRec.close();
 
     // 8. Close popup and verify clipboard STILL holds value after 35 s!
     await popup.close();

@@ -24,6 +24,9 @@ import type {
 const MIN_READ_MS = 600;
 /** A page that is stuck must not get the password long after the press. */
 const WRITE_WITHIN_MS = 3000;
+/** Browsers may never answer for a page that is gone or stuck. Longer than the write may wait. */
+const ANSWER_WITHIN_MS = 4000;
+const KEPT_WITHIN_MS = 1000;
 
 export interface FillLogin {
   username: string;
@@ -142,18 +145,25 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
     return insecure ? { kind: 'stop', stop: 'tohttp', to: insecure } : warn;
   }
 
-  /** Null for every kind of refusal: the browsers' own errors can't tell them apart. */
+  /** Null for every kind of refusal and for no answer: the browsers' own errors can't tell them apart. */
   async function run(tabId: number, args: PageArgs): Promise<PageAnswer | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tooLate = new Promise<null>((resolve) => {
+      timer = setTimeout(resolve, args.mode === 'kept' ? KEPT_WITHIN_MS : ANSWER_WITHIN_MS, null);
+    });
     try {
-      const results = await ext.scripting!.executeScript({
+      const answer = ext.scripting!.executeScript({
         target: { tabId },
         func: fillPage,
         args: [args],
         injectImmediately: true,
       });
+      const results = await Promise.race([answer, tooLate]);
       return (results?.[0]?.result as PageAnswer | null | undefined) ?? null;
     } catch {
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

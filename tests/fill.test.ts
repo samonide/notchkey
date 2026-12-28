@@ -422,6 +422,15 @@ describe('Fill: page and popup changes (A, H)', () => {
     assert.deepEqual(await again.press('a'), stop('changed'));
   });
 
+  it('answers even when the browser never does', async () => {
+    const t = await setup([await login('a')]);
+    const never = () => new Promise(() => {});
+    t.page.before.kept = never; // the page signed in by itself and is gone
+    assert.deepEqual(await t.popup.press('a'), { kind: 'done', done: 'filled' });
+    t.page.before.fill = never;
+    assert.deepEqual(await t.popup.press('a'), stop('changed'));
+  });
+
   it('leaves a page alone when no login belongs to it', async () => {
     const t = await setup([await login('a')], 'https://nobody.test/');
     assert.deepEqual(await t.openPopup().open(), { kind: 'nologin' });

@@ -141,6 +141,29 @@ export function scanBuffer(buf, filePath = '<input>') {
   return scanText(buf.toString('utf8'), filePath);
 }
 
+/**
+ * Checks that every resolved package URL in package-lock.json uses the official npm registry.
+ */
+export function scanLockfileHosts(text, filePath = 'package-lock.json') {
+  const findings = [];
+  const lines = text.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx++) {
+    const m = lines[idx].match(/"resolved"\s*:\s*"([^"]+)"/);
+    if (!m) continue;
+    let host = '';
+    try {
+      host = new URL(m[1]).origin;
+    } catch {
+      findings.push({ file: filePath, line: idx + 1, rule: 'lockfile-registry-host' });
+      continue;
+    }
+    if (host !== 'https://registry.npmjs.org') {
+      findings.push({ file: filePath, line: idx + 1, rule: 'lockfile-registry-host' });
+    }
+  }
+  return findings;
+}
+
 function runRepoScan() {
   const root = path.resolve(import.meta.dirname, '..');
   const rawList = execFileSync('git', ['ls-files', '-z'], { cwd: root });
@@ -150,6 +173,10 @@ function runRepoScan() {
     .filter(Boolean);
 
   const allFindings = [];
+  const lockPath = path.join(root, 'package-lock.json');
+  if (fs.existsSync(lockPath)) {
+    allFindings.push(...scanLockfileHosts(fs.readFileSync(lockPath, 'utf8'), 'package-lock.json'));
+  }
   for (const relPath of files) {
     if (shouldSkipFile(relPath)) continue;
     const absPath = path.join(root, relPath);

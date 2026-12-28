@@ -196,18 +196,12 @@ try {
     saveJson('bw-orgs-before.json', bwOrgs);
 
     // Fetch raw /api/sync directly with a real password-grant token so we inspect exact official-client output
-    // Log in via web vault too to capture /api/sync & create an org!
-    await page.goto(`${VW_HTTPS}/#/login`, { waitUntil: 'networkidle', timeout: 30000 });
-    await page.waitForTimeout(1000);
-    await page.locator('input[type="email"], #login_input_email').first().fill(ownerEmail);
-    const contBtn = page.getByRole('button', { name: /continue/i }).first();
-    if ((await contBtn.count()) > 0 && (await contBtn.isVisible())) {
-      await contBtn.click();
-      await page.waitForTimeout(1000);
+    // Dismiss onboarding interstitial ('Add it later') — already logged in after registration!
+    const addLater = page.getByText(/add it later/i).first();
+    if ((await addLater.count()) > 0 && (await addLater.isVisible())) {
+      await addLater.click();
+      await page.waitForTimeout(3000);
     }
-    await page.locator('input[type="password"]').first().fill(password);
-    await page.getByRole('button', { name: /log in|sign in/i }).first().click();
-    await page.waitForTimeout(4000);
     await shot('logged-in-vault');
 
     // Navigate to create organization

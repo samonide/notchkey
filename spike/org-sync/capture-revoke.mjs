@@ -77,11 +77,11 @@ async function login(u) {
   });
   const res = await fetch(`${VW_URL}/identity/connect/token`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Bitwarden-Client-Name': 'browser', 'Bitwarden-Client-Version': '2026.11.2' },
     body: form.toString(),
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(`login failed: ${res.status}`);
+  if (!res.ok) throw new Error(`login failed: ${res.status} ${JSON.stringify(data)}`);
   return data.access_token;
 }
 

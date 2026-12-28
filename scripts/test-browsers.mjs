@@ -2558,6 +2558,10 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     if (again) await check(name, fn, tries - 1);
   };
 
+  const signoutRepeats = Math.max(1, Number(process.env.FULL_DISK_SIGNOUT_REPEATS || '1') || 1);
+  const onlySignout = process.env.ONLY_FULL_DISK_SIGNOUT === '1';
+
+  if (!onlySignout) {
   await check('full disk: Lock', async (t) => {
     await t.open();
     await t.click('lock');
@@ -2581,15 +2585,51 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       assert(!(await t.memory()).key, 'the vault opened again');
     });
   }
+  }
 
-  await check('full disk: sign-out removes the data, or says that it is still here', async (t) => {
+  for (let rep = 1; rep <= signoutRepeats; rep++) {
+  const repLabel = signoutRepeats > 1 ? ` (${rep}/${signoutRepeats})` : '';
+  await check(`full disk: sign-out removes the data, or says that it is still here${repLabel}`, async (t) => {
     await t.open();
     await t.click('settings');
     await t.see('#theme');
     await t.click('signOut');
     await sleep(1500);
-    const left = await t.disk();
+    let left = '';
+    let readFailed = false;
+    try {
+      left = await t.disk();
+    } catch (err) {
+      readFailed = true;
+      say(`sign-out on a full disk: disk read failed (${err?.message ?? err})`);
+    }
     assert(!(await t.memory()).key, 'the key is still in memory');
+    if (readFailed) {
+      // Storage read threw while disk was full: popup must not claim sign-out succeeded.
+      assert(
+        !(await t.js(`Boolean(document.getElementById('sf'))`)),
+        'popup claimed sign-out succeeded while disk was unreadable',
+      );
+      free();
+      await t.restart();
+      // Old account must never come back unlocked or usable after freeing disk and restarting.
+      assert(
+        !(await t.js(`Boolean(document.getElementById('q'))`)),
+        'OLD ACCOUNT CAME BACK UNLOCKED after full-disk sign-out and restart',
+      );
+      for (let i = 1; i <= 3 && (await t.disk()); i++) {
+        if (await t.js(`Boolean(document.querySelector('[data-act=switchAccount]'))`)) {
+          await t.click('switchAccount');
+          await sleep(1000);
+          say(`sign out again with room after unreadable disk, try ${i}: ${(await t.disk()) || 'nothing left'}`);
+        } else {
+          break;
+        }
+      }
+      await t.see('#sf');
+      assert((await t.disk()) === '', 'data is still on the disk after freeing space and restarting');
+      return;
+    }
     say(`sign-out on a full disk leaves: ${left || 'nothing'}`);
     if (left) {
       await t.see('[data-act=switchAccount]');
@@ -2608,6 +2648,12 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     await t.see('#sf');
     assert((await t.disk()) === '', 'data came back after a restart');
   });
+  }
+
+  if (onlySignout) {
+    assert(failures.length === 0, `${browserName} full-disk sign-out failed: ${failures.join(', ')}`);
+    return;
+  }
 
   // Chrome manages to wipe everything on a full disk, so here it is told that it could not
   await check('sign-out that could not finish: the Locked screen says so', async (t) => {
@@ -3188,27 +3234,35 @@ try {
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'chrome') {
     assert(CHROME_BIN, 'Chromium/Chrome binary not found');
     const run = ['chrome', launchChrome, chromeExtCopy, mock];
-    await runSuites(
-      () => runBrowserSuite(...run),
-      () => runInterruptionSuite(...run),
-      () => runLargeVaultSuite(...run),
-      () => runFullDiskSuite(...run),
-      () => runRecoveryScreenSuite('chrome', launchChrome, chromeExtCopy),
-      () => runSessionClearFailureSuite(...run),
-      () => runCorePerfSuite(...run),
-    );
+    if (process.env.ONLY_FULL_DISK_SIGNOUT === '1') {
+      await runSuites(() => runFullDiskSuite(...run));
+    } else {
+      await runSuites(
+        () => runBrowserSuite(...run),
+        () => runInterruptionSuite(...run),
+        () => runLargeVaultSuite(...run),
+        () => runFullDiskSuite(...run),
+        () => runRecoveryScreenSuite('chrome', launchChrome, chromeExtCopy),
+        () => runSessionClearFailureSuite(...run),
+        () => runCorePerfSuite(...run),
+      );
+    }
   }
   if (TARGET_BROWSER === 'all' || TARGET_BROWSER === 'firefox') {
     assert(FIREFOX_BIN, 'Firefox binary not found');
     const run = ['firefox', launchFirefox, firefoxExtCopy, mock];
-    await runSuites(
-      () => runBrowserSuite(...run),
-      () => runInterruptionSuite(...run),
-      () => runLargeVaultSuite(...run),
-      () => runFullDiskSuite(...run),
-      () => runSessionClearFailureSuite(...run),
-      () => runCorePerfSuite(...run),
-    );
+    if (process.env.ONLY_FULL_DISK_SIGNOUT === '1') {
+      await runSuites(() => runFullDiskSuite(...run));
+    } else {
+      await runSuites(
+        () => runBrowserSuite(...run),
+        () => runInterruptionSuite(...run),
+        () => runLargeVaultSuite(...run),
+        () => runFullDiskSuite(...run),
+        () => runSessionClearFailureSuite(...run),
+        () => runCorePerfSuite(...run),
+      );
+    }
   }
   console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);
 } finally {

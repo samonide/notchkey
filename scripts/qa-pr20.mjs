@@ -1369,8 +1369,13 @@ async function main() {
         async () => {
           const ext = createFaultableExt(distDir, sig.port);
           try {
-            ext.configure({});
-            return await withSession(ext.extDir, async ({ session, popup }) => {
+            ext.configure({ bg: {} });
+            return await withSession(ext.extDir, async ({ session, popup, profileDir }) => {
+              const clearSwCache = () => {
+                try {
+                  fs.rmSync(path.join(profileDir, 'Default', 'Service Worker', 'ScriptCache'), { recursive: true, force: true });
+                } catch {}
+              };
               let p = popup;
               // 1. Sign in as Account A and seed backup + unfinished sign-out state + higher-epoch mark on disk
               await connectViaUi(p, proxy.url, a7);
@@ -1391,7 +1396,10 @@ async function main() {
               // 2. Cold start Chrome with first nk-signing-out read failing and nk-backup.json undeletable
               p = await restartBrowser(session, {
                 kill: false,
-                beforeLaunch: () => ext.configure({ bg: { blockBackupDel: true, failMarkReadCount: 1 } }),
+                beforeLaunch: () => {
+                  clearSwCache();
+                  ext.configure({ bg: { blockBackupDel: true, failMarkReadCount: 1 } });
+                },
               });
               await p.waitForSelector('#sf', 15000);
               const st1 = (await getState(p))?.state;
@@ -1423,7 +1431,10 @@ async function main() {
               // 3. Allow backup deletion (zero fault hooks) and cold start Chrome: sign-out must finish cleanly
               p = await restartBrowser(session, {
                 kill: false,
-                beforeLaunch: () => ext.configure({}),
+                beforeLaunch: () => {
+                  clearSwCache();
+                  ext.configure({});
+                },
               });
               await p.waitForSelector('#sf', 15000);
               const st2 = (await getState(p))?.state;

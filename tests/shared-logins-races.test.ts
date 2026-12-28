@@ -1038,4 +1038,62 @@ describe('Shared logins background sync races and strict protection checks', () 
       (SharedLogins as unknown as { open: typeof SharedLogins.open }).open = origOpen;
     }
   });
+
+  it('marks organisations closed when shared.listForCore throws', async () => {
+    const acct = await makeV1AccountData();
+    const rsa = await rsaPair();
+    const orgKey = randomBytes(64);
+    const wrappedPrivateKey = await encryptV1(rsa.pkcs8, acct.userKey.rawKey);
+    const wrappedOrgKey = await wrapOrgKey(rsa.publicKey, orgKey);
+
+    const openCipher = await makeSharedLoginCipher({
+      id: 's-list-throw',
+      orgId: 'org-open',
+      orgKey,
+      name: 'Open Shared',
+      username: 'open@team.test',
+      password: SHARED_PW,
+      viewPassword: true,
+    });
+
+    const syncState = {
+      profile: {
+        privateKey: wrappedPrivateKey,
+        organizations: [
+          { id: 'org-open', name: 'Open Org', status: 2, enabled: true, key: wrappedOrgKey },
+        ],
+      },
+      ciphers: [openCipher],
+    };
+
+    const { ext } = makeMockExt();
+    const ctrl = createBackgroundController(
+      ext,
+      makeFakeFetch({ wrappedUserKey: acct.wrappedUserKey, getSync: () => syncState }),
+    );
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: SERVER,
+      email: EMAIL,
+      masterPassword: PASSWORD,
+      stayDuration: '4h',
+    } as BgRequest);
+
+    const origListForCore = SharedLogins.prototype.listForCore;
+    SharedLogins.prototype.listForCore = async () => {
+      throw new Error('simulated listForCore failure');
+    };
+    try {
+      const res: BgResponse = await ctrl.handleMessage({ type: 'sync' });
+      assert.equal(res.ok, true);
+      if (!res.ok) return;
+      assert.equal(
+        (res.state.organizations ?? []).some((o) => o.id === 'org-open' && o.state === 'closed'),
+        true,
+        'organisation must be marked closed when listForCore throws',
+      );
+    } finally {
+      SharedLogins.prototype.listForCore = origListForCore;
+    }
+  });
 });

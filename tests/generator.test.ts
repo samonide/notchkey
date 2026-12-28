@@ -549,46 +549,75 @@ describe('Statistical uniformity (no character, position, or word bias)', () => 
         }
       }
 
-      // Check positional uniformity for digits (df = 11; chi2 critical at p=1e-6 is ~48.3)
-      const totalDigits = posDigit.reduce((a, b) => a + b, 0);
-      const expDigitPos = totalDigits / LEN;
-      let chi2DigitPos = 0;
-      for (let p = 0; p < LEN; p++) {
-        const d = posDigit[p]! - expDigitPos;
-        chi2DigitPos += (d * d) / expDigitPos;
-      }
-      assert.ok(
-        chi2DigitPos < 60,
-        `positional bias detected for digits: chi2=${chi2DigitPos.toFixed(2)}`,
-      );
+      // Check positional uniformity for uppercase, digits, and symbols (df = 11; chi2 critical at p=1e-6 is ~48.3)
+      const checkPositionUniform = (counts: number[], label: string, maxChi2: number) => {
+        const total = counts.reduce((a, b) => a + b, 0);
+        const exp = total / LEN;
+        let chi2 = 0;
+        for (let p = 0; p < LEN; p++) {
+          const d = counts[p]! - exp;
+          chi2 += (d * d) / exp;
+        }
+        assert.ok(
+          chi2 < maxChi2,
+          `positional bias detected for ${label}: chi2=${chi2.toFixed(2)} >= ${maxChi2}`,
+        );
+      };
+      checkPositionUniform(posUpper, 'uppercase', 60);
+      checkPositionUniform(posDigit, 'digits', 60);
+      checkPositionUniform(posSym, 'symbols', 60);
 
       // Check within-class character uniformity for each of the 4 classes
-      const checkUniform = (offset: number, count: number, label: string, maxChi2: number) => {
+      const checkUniform = (
+        counts: number[],
+        offset: number,
+        count: number,
+        label: string,
+        maxChi2: number,
+      ) => {
         let total = 0;
-        for (let i = 0; i < count; i++) total += charCounts[offset + i]!;
+        for (let i = 0; i < count; i++) total += counts[offset + i]!;
         const exp = total / count;
         let chi2 = 0;
         for (let i = 0; i < count; i++) {
-          const d = charCounts[offset + i]! - exp;
+          const d = counts[offset + i]! - exp;
           chi2 += (d * d) / exp;
         }
         assert.ok(chi2 < maxChi2, `${label} uniformity chi2=${chi2.toFixed(2)} >= ${maxChi2}`);
       };
       // Very conservative thresholds (p < 1e-7) so real bias fails while random noise almost never flakes
-      checkUniform(0, GEN_CHARSET_LOWER.length, 'lowercase', 80);
-      checkUniform(GEN_CHARSET_LOWER.length, GEN_CHARSET_UPPER.length, 'uppercase', 80);
+      checkUniform(charCounts, 0, GEN_CHARSET_LOWER.length, 'lowercase', 80);
+      checkUniform(charCounts, GEN_CHARSET_LOWER.length, GEN_CHARSET_UPPER.length, 'uppercase', 80);
       checkUniform(
+        charCounts,
         GEN_CHARSET_LOWER.length + GEN_CHARSET_UPPER.length,
         GEN_CHARSET_DIGITS.length,
         'digits',
         45,
       );
       checkUniform(
+        charCounts,
         GEN_CHARSET_LOWER.length + GEN_CHARSET_UPPER.length + GEN_CHARSET_DIGITS.length,
         GEN_CHARSET_SYMBOLS.length,
         'symbols',
         55,
       );
+
+      // Cross-class uniformity across all 69 characters at length 64 (4,000 passwords = 256,000 draws).
+      // At length 64 the "at least one of each kind" constraint shifts expected shares by <0.04%,
+      // whereas modulo bias (e.g. b % 69 without rejection) scores in the thousands (df = 68).
+      const LONG_SAMPLES = 4_000;
+      const LONG_LEN = 64;
+      const longCharCounts = new Array<number>(allChars.length).fill(0);
+      for (let s = 0; s < LONG_SAMPLES; s++) {
+        const pw = engine.generate({ kind: 'random', length: LONG_LEN });
+        for (let p = 0; p < LONG_LEN; p++) {
+          const ci = charIdx.get(pw[p]!);
+          assert.ok(ci !== undefined, `unexpected char ${pw[p]}`);
+          longCharCounts[ci]!++;
+        }
+      }
+      checkUniform(longCharCounts, 0, allChars.length, 'all 69 chars (len 64)', 140);
     } finally {
       engine.wipe();
     }

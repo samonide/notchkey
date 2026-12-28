@@ -10,7 +10,7 @@ import {
   toArrayBuffer,
   utf8ToBytes,
 } from '../src/crypto/bytes.js';
-import { cborEncode, wrapV1KeyWithV2, type CborValue } from '../src/crypto/cose.js';
+import { cborEncode, xaesDerive, type CborValue } from '../src/crypto/cose.js';
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { deriveMasterKey, stretchMasterKey } from '../src/crypto/kdf.js';
 import {
@@ -29,6 +29,11 @@ import {
 const PASSWORD = 'made-up-password';
 const HIDDEN = 'made-up-hidden';
 const TOTP = 'JBSWY3DPEHPK3PXP';
+const open = (
+  profile: unknown,
+  userKey: UnwrappedUserKey,
+  signal: AbortSignal = new AbortController().signal,
+) => SharedLogins.open(profile, userKey, signal);
 const enc = (text: string, key: Uint8Array) => encryptV1(utf8ToBytes(text), key);
 
 async function rsaPair(modulusLength = 2048) {
@@ -54,24 +59,42 @@ async function wrapFor(publicKey: CryptoKey, orgKey: Uint8Array): Promise<string
   return `4.${bytesToBase64(new Uint8Array(ct))}`;
 }
 
+const V2_KID = randomBytes(16);
+const V2_KEY = randomBytes(32);
+
 function v2UserKey(): UnwrappedUserKey {
   const body = cborEncode(
     new Map<CborValue, CborValue>([
       [1, 4],
-      [2, randomBytes(16)],
+      [2, V2_KID],
       [3, -70010],
       [4, [3, 4]],
-      [-1, randomBytes(32)],
+      [-1, V2_KEY],
     ]),
   );
   const pad = Math.max(65 - body.length, 1);
   return { version: 2, rawKey: concatBytes(body, new Uint8Array(pad).fill(pad)) };
 }
 
+/** 284 is `application/pkcs8`, the content type in the official fixture. */
+async function wrapPrivateV2(pkcs8: Uint8Array, contentType: CborValue = 284): Promise<string> {
+  const header = cborEncode(
+    new Map<CborValue, CborValue>([[1, -70010], [3, contentType], [4, V2_KID]]),
+  );
+  const nonce = randomBytes(24);
+  const [key, iv] = await xaesDerive(V2_KEY, nonce, 'encrypt');
+  const additionalData = toArrayBuffer(cborEncode(['Encrypt0', header, new Uint8Array()]));
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: toArrayBuffer(iv), additionalData },
+    key,
+    toArrayBuffer(pkcs8),
+  );
+  const nonceHeader = new Map<CborValue, CborValue>([[5, nonce]]);
+  return `7.${bytesToBase64(cborEncode([header, nonceHeader, new Uint8Array(ct)]))}`;
+}
+
 async function wrapPrivate(pkcs8: Uint8Array, userKey: UnwrappedUserKey): Promise<string> {
-  return userKey.version === 1
-    ? encryptV1(pkcs8, userKey.rawKey)
-    : `7.${bytesToBase64(await wrapV1KeyWithV2(pkcs8, userKey.rawKey))}`;
+  return userKey.version === 1 ? encryptV1(pkcs8, userKey.rawKey) : wrapPrivateV2(pkcs8);
 }
 
 async function org(id: string, orgKey: Uint8Array, publicKey = rsa.publicKey) {
@@ -138,6 +161,47 @@ function refused(run: Promise<unknown>, problem: SharedProblem, label?: string) 
 const problems = (shared: SharedLogins) =>
   Object.fromEntries(shared.organisations().map((o) => [o.id, o.problem]));
 
+type Subtle = typeof crypto.subtle;
+
+/** Records every buffer that held an opened key, and can act right after a decrypt or import. */
+function watchKeys(after: (step: string) => void = () => {}) {
+  const realDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+  const realImport = crypto.subtle.importKey.bind(crypto.subtle) as (
+    ...args: unknown[]
+  ) => Promise<CryptoKey>;
+  const opened: Array<{ step: string; bytes: Uint8Array }> = [];
+  const decrypt = mock.method(
+    crypto.subtle,
+    'decrypt',
+    async (...args: Parameters<Subtle['decrypt']>) => {
+      const plain = await realDecrypt(...args);
+      const step = (args[0] as { name: string }).name;
+      opened.push({ step, bytes: new Uint8Array(plain) });
+      after(step);
+      return plain;
+    },
+  );
+  const importKey = mock.method(crypto.subtle, 'importKey', async (...args: unknown[]) => {
+    if (args[0] === 'pkcs8') {
+      opened.push({ step: 'pkcs8', bytes: new Uint8Array(args[1] as ArrayBuffer) });
+    }
+    try {
+      return await realImport(...args);
+    } finally {
+      if (args[0] === 'pkcs8') after('pkcs8');
+    }
+  });
+  return {
+    of: (step: string) => opened.filter((o) => o.step === step).map((o) => o.bytes),
+    restore: () => {
+      decrypt.mock.restore();
+      importKey.mock.restore();
+    },
+  };
+}
+
+const wiped = (bytes: Uint8Array) => bytes.every((b) => b === 0);
+
 const flipByte = (encString: string) => {
   const at = encString.lastIndexOf('|') - 8;
   return encString.slice(0, at) + (encString[at] === 'A' ? 'B' : 'A') + encString.slice(at + 1);
@@ -147,7 +211,7 @@ describe('shared logins: opening', () => {
   for (const version of [1, 2] as const) {
     it(`opens every part of a login for a V${version} account`, async () => {
       const t = await twoOrgs(version === 2 ? v2UserKey() : undefined);
-      const shared = await SharedLogins.open(t.profile, t.userKey);
+      const shared = await open(t.profile, t.userKey);
       assert.deepEqual(problems(shared), { A: null, B: null });
 
       const detail = await shared.detail(t.a);
@@ -168,7 +232,7 @@ describe('shared logins: opening', () => {
   it('uses the organisation key directly when an item has no key of its own', async () => {
     const t = await twoOrgs();
     const item = { ...t.a, key: null, name: await enc('No item key', t.keyA), notes: null, fields: null, login: null };
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     assert.equal((await shared.detail(item)).name, 'No item key');
   });
 
@@ -180,7 +244,7 @@ describe('shared logins: opening', () => {
       });
       const userKey = await unwrapUserKey(acct.profile.key, await stretchMasterKey(master));
       assert.equal(userKey.version, acct.account === 'member-new' ? 2 : 1);
-      const shared = await SharedLogins.open(acct.profile, userKey);
+      const shared = await open(acct.profile, userKey);
       const ciphers = acct.ciphers as RawCipher[];
       const items = ciphers.filter(isSharedCipher);
       assert.ok(items.length >= 2);
@@ -219,7 +283,7 @@ describe('shared logins: opening', () => {
 describe('shared logins: wrong keys stay closed', () => {
   it('never tries the personal key on a shared item', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     const item = await login('A', t.userKey.rawKey);
     await refused(shared.detail(item), 'unreadable');
     await refused(shared.value(item, { kind: 'password' }), 'unreadable');
@@ -230,7 +294,7 @@ describe('shared logins: wrong keys stay closed', () => {
 
   it('never tries an organisation key on a personal item', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     const personal = await login(null, t.keyA);
     assert.equal(isSharedCipher(personal), false);
     assert.equal(isSharedCipher(t.a), true);
@@ -240,7 +304,7 @@ describe('shared logins: wrong keys stay closed', () => {
 
   it('treats an odd organisation id as shared and closed', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     for (const id of ['', ' ', ' A', 5, true, {}, ['A']]) {
       const item = { ...t.a, organizationId: id } as unknown as RawCipher;
       assert.equal(isSharedCipher(item), true, inspect(id));
@@ -250,7 +314,7 @@ describe('shared logins: wrong keys stay closed', () => {
 
   it('refuses items whose organisation ids were swapped', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     await refused(shared.detail({ ...t.a, organizationId: 'B' }), 'unreadable');
     await refused(shared.value({ ...t.b, organizationId: 'A' }, { kind: 'password' }), 'unreadable');
   });
@@ -258,7 +322,7 @@ describe('shared logins: wrong keys stay closed', () => {
   it('refuses items when the ids of two organisation keys were swapped', async () => {
     const t = await twoOrgs();
     const [a, b] = t.profile.organizations as Array<Record<string, unknown>>;
-    const shared = await SharedLogins.open(
+    const shared = await open(
       { ...t.profile, organizations: [{ ...a, key: b!.key }, { ...b, key: a!.key }] },
       t.userKey,
     );
@@ -268,7 +332,7 @@ describe('shared logins: wrong keys stay closed', () => {
 
   it('refuses unknown or wrong-length item keys', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     const keys = [
       await encryptV1(randomBytes(63), t.keyA),
       await encryptV1(randomBytes(32), t.keyA),
@@ -319,7 +383,7 @@ describe('shared logins: one bad organisation never affects another', () => {
     ];
     for (const [label, bad, problem] of cases) {
       for (const organizations of [[bad, good], [good, bad]]) {
-        const shared = await SharedLogins.open({ ...t.profile, organizations }, t.userKey);
+        const shared = await open({ ...t.profile, organizations }, t.userKey);
         assert.deepEqual(problems(shared), { A: problem, B: null }, label);
         await refused(shared.detail(t.a), problem, label);
         assert.equal(await shared.value(t.b, { kind: 'password' }), PASSWORD, label);
@@ -333,18 +397,18 @@ describe('shared logins: one bad organisation never affects another', () => {
     const t = await twoOrgs();
     const good = t.profile.organizations[1];
     for (const bad of [null, undefined, 7, 'A', [], {}, { id: 5 }, { id: '' }]) {
-      const shared = await SharedLogins.open({ ...t.profile, organizations: [bad, good] }, t.userKey);
+      const shared = await open({ ...t.profile, organizations: [bad, good] }, t.userKey);
       assert.deepEqual(problems(shared), { B: null });
       assert.equal((await shared.detail(t.b)).name, 'Login of B');
     }
     for (const profile of [null, undefined, 'x', {}, { organizations: null }, { organizations: {} }]) {
-      assert.deepEqual((await SharedLogins.open(profile, t.userKey)).organisations(), []);
+      assert.deepEqual((await open(profile, t.userKey)).organisations(), []);
     }
   });
 
   it('keeps one unreadable item from hiding the others, and leaves out the bin', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     const rows = await shared.listForCore([
       { ...t.a, id: 'broken', name: flipByte(t.a.name!) },
       t.a,
@@ -354,6 +418,70 @@ describe('shared logins: one bad organisation never affects another', () => {
     ]);
     assert.deepEqual(rows.map((r) => [r.id, r.failed]), [['broken', true], ['item-A', false]]);
     assert.equal(rows[1]!.uris[0]!.uri, 'https://login.example.test/');
+  });
+});
+
+describe('shared logins: repeated organisation', () => {
+  it('keeps the entry that opened, whatever the repeat says', async () => {
+    const t = await twoOrgs();
+    const [a, b] = t.profile.organizations as Array<Record<string, unknown>>;
+    const off = { ...a, name: 'Repeat', status: 0 };
+    const noKey = { ...a, name: 'Repeat', key: null };
+    const otherKey = { ...a, name: 'Repeat', key: b!.key };
+    for (const organizations of [[a, off], [off, a], [a, noKey], [noKey, a], [a, otherKey]]) {
+      const shared = await open({ ...t.profile, organizations }, t.userKey);
+      assert.deepEqual(shared.organisations(), [{ id: 'A', name: 'Org A', problem: null }]);
+      assert.equal((await shared.detail(t.a)).name, 'Login of A');
+    }
+  });
+});
+
+describe('shared logins: list rows', () => {
+  it('marks every row as shared: opened, unreadable and closed ones', async () => {
+    const t = await twoOrgs();
+    const shared = await open(t.profile, t.userKey);
+    const rows = await shared.listForCore([
+      t.a,
+      { ...t.a, id: 'unreadable', name: flipByte(t.a.name!) },
+      { ...t.a, id: 'unknown', organizationId: 'C' },
+    ]);
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.failed, r.shared]),
+      [['item-A', false, true], ['unreadable', true, true], ['unknown', true, true]],
+    );
+  });
+});
+
+describe('shared logins: private key format', () => {
+  it('accepts only text that starts with exactly 2. or 7.', async () => {
+    const v1 = await twoOrgs();
+    const v2 = await twoOrgs(v2UserKey());
+    for (const [t, type] of [[v1, '2'], [v2, '7']] as const) {
+      const body = t.profile.privateKey.slice(2);
+      const prefixes = [`0${type}`, `0x${type}`, ` ${type}`, `${type} `, `+${type}`, `${type}e0`];
+      for (const prefix of prefixes) {
+        const shared = await open({ ...t.profile, privateKey: `${prefix}.${body}` }, t.userKey);
+        assert.deepEqual(problems(shared), { A: 'account-key', B: 'account-key' }, prefix);
+      }
+    }
+  });
+
+  it('accepts only the official content type inside 7.', async () => {
+    const t = await twoOrgs(v2UserKey());
+    const types: CborValue[] = [
+      'application/x.bitwarden.legacy-key',
+      'application/x.bitwarden.utf8-padded',
+      'application/pkcs8',
+      '284',
+      101,
+      283,
+      null,
+    ];
+    for (const contentType of types) {
+      const privateKey = await wrapPrivateV2(rsa.pkcs8, contentType);
+      const shared = await open({ ...t.profile, privateKey }, t.userKey);
+      assert.deepEqual(problems(shared), { A: 'account-key', B: 'account-key' }, inspect(contentType));
+    }
   });
 });
 
@@ -377,7 +505,7 @@ describe('shared logins: damaged private key', () => {
       ['new format in a V1 account', await wrapPrivate(rsa.pkcs8, v2), t.userKey],
     ];
     for (const [label, privateKey, userKey] of cases) {
-      const shared = await SharedLogins.open({ ...t.profile, privateKey }, userKey);
+      const shared = await open({ ...t.profile, privateKey }, userKey);
       assert.deepEqual(problems(shared), { A: 'account-key', B: 'account-key' }, label);
       await refused(shared.detail(t.a), 'account-key', label);
       assert.equal((await shared.listForCore([t.a]))[0]!.failed, true, label);
@@ -388,7 +516,7 @@ describe('shared logins: damaged private key', () => {
 describe('shared logins: rights', () => {
   it('needs a clear yes before a password or hidden field is given', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     for (const viewPassword of [false, null, undefined, 'true', 1, 0, {}, []]) {
       const label = inspect(viewPassword);
       const item = { ...t.a, viewPassword } as unknown as RawCipher;
@@ -407,7 +535,7 @@ describe('shared logins: rights', () => {
 
   it('passes on the master password question and refuses odd values', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     assert.equal((await shared.detail({ ...t.a, reprompt: 1 })).reprompt, true);
     for (const reprompt of [2, '1', true]) {
       const item = { ...t.a, reprompt } as unknown as RawCipher;
@@ -419,7 +547,7 @@ describe('shared logins: rights', () => {
 
   it('opens logins only', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     await refused(shared.detail({ ...t.a, type: 3 }), 'not-a-login');
   });
 });
@@ -431,7 +559,7 @@ describe('shared logins: keys stay inside', () => {
       mock.method(console, m, () => {}),
     );
     try {
-      const shared = await SharedLogins.open(t.profile, t.userKey);
+      const shared = await open(t.profile, t.userKey);
       const seen: string[] = [inspect(shared, { showHidden: true, depth: 9 }), JSON.stringify(shared)];
       const bad = [
         { ...t.a, organizationId: 'B' },
@@ -465,7 +593,7 @@ describe('shared logins: keys stay inside', () => {
 
   it('gives no answer after closing, also when work was already running', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     const running = [
       refused(shared.detail(t.a), 'closed'),
       refused(shared.value(t.a, { kind: 'password' }), 'closed'),
@@ -481,7 +609,7 @@ describe('shared logins: keys stay inside', () => {
 
   it('drops a value that was opened just before closing', async () => {
     const t = await twoOrgs();
-    const shared = await SharedLogins.open(t.profile, t.userKey);
+    const shared = await open(t.profile, t.userKey);
     const real = crypto.subtle.decrypt.bind(crypto.subtle);
     let calls = 0;
     const decrypt = mock.method(crypto.subtle, 'decrypt', async (...args: Parameters<typeof real>) => {
@@ -499,6 +627,116 @@ describe('shared logins: keys stay inside', () => {
   });
 });
 
+describe('shared logins: lock while opening', () => {
+  for (const lockAt of [1, 2]) {
+    it(`gives no keys when the lock comes during RSA step ${lockAt}`, async () => {
+      const t = await twoOrgs();
+      const lock = new AbortController();
+      let steps = 0;
+      const keys = watchKeys((step) => {
+        if (step !== 'RSA-OAEP' || ++steps !== lockAt) return;
+        t.userKey.rawKey.fill(0);
+        lock.abort();
+      });
+      try {
+        await refused(open(t.profile, t.userKey, lock.signal), 'closed');
+        assert.equal(keys.of('RSA-OAEP').length, lockAt, 'no further key is opened');
+        assert.ok(keys.of('RSA-OAEP').every(wiped));
+      } finally {
+        keys.restore();
+      }
+    });
+  }
+
+  it('stops when the lock comes during the private key step', async () => {
+    const t = await twoOrgs();
+    const organizations = t.profile.organizations.map((o) => ({ ...(o as object), status: 0 }));
+    for (const profile of [t.profile, { ...t.profile, organizations }]) {
+      const lock = new AbortController();
+      const keys = watchKeys((step) => step === 'pkcs8' && lock.abort());
+      try {
+        await refused(open(profile, t.userKey, lock.signal), 'closed');
+        assert.equal(keys.of('RSA-OAEP').length, 0);
+      } finally {
+        keys.restore();
+      }
+    }
+  });
+
+  it('opens nothing when already locked', async () => {
+    const t = await twoOrgs();
+    const keys = watchKeys();
+    try {
+      await refused(open(t.profile, t.userKey, AbortSignal.abort()), 'closed');
+      await refused(open({}, t.userKey, AbortSignal.abort()), 'closed');
+      assert.equal(keys.of('AES-CBC').length, 0);
+    } finally {
+      keys.restore();
+    }
+  });
+
+  it('closes and wipes when the lock comes after opening', async () => {
+    const t = await twoOrgs();
+    const lock = new AbortController();
+    const keys = watchKeys();
+    try {
+      const shared = await open(t.profile, t.userKey, lock.signal);
+      lock.abort();
+      assert.ok(keys.of('RSA-OAEP').every(wiped));
+      await refused(shared.detail(t.a), 'closed');
+    } finally {
+      keys.restore();
+    }
+  });
+});
+
+describe('shared logins: wiping', () => {
+  for (const version of [1, 2] as const) {
+    it(`wipes both copies of a V${version} account's private key`, async () => {
+      const t = await twoOrgs(version === 2 ? v2UserKey() : undefined);
+      const small = await rsaPair(1024);
+      const cases: Array<[Uint8Array, SharedProblem | null]> = [
+        [rsa.pkcs8, null],
+        [small.pkcs8, 'account-key'],
+        [rsa.pkcs8.slice(0, 600), 'account-key'],
+      ];
+      for (const [pkcs8, problem] of cases) {
+        const privateKey = await wrapPrivate(pkcs8, t.userKey);
+        const keys = watchKeys();
+        try {
+          const shared = await open({ ...t.profile, privateKey }, t.userKey);
+          assert.equal(problems(shared).A, problem);
+          const source = keys.of(version === 1 ? 'AES-CBC' : 'AES-GCM');
+          const copy = keys.of('pkcs8');
+          assert.deepEqual([source.length, copy.length], [1, 1]);
+          assert.ok(wiped(source[0]!), 'the opened private key');
+          assert.ok(wiped(copy[0]!), 'the copy given to importKey');
+        } finally {
+          keys.restore();
+        }
+      }
+    });
+  }
+
+  it('wipes organisation keys on close, and one of the wrong length at once', async () => {
+    const t = await twoOrgs();
+    const [a, b] = t.profile.organizations as Array<Record<string, unknown>>;
+    const long = { ...a, key: await wrapFor(rsa.publicKey, new Uint8Array(65).fill(7)) };
+    const keys = watchKeys();
+    try {
+      const shared = await open({ ...t.profile, organizations: [long, b] }, t.userKey);
+      const [wrong, good] = keys.of('RSA-OAEP');
+      assert.equal(wrong!.length, 65);
+      assert.ok(wiped(wrong!));
+      assert.deepEqual(good, t.keyB);
+      shared.close();
+      assert.ok(wiped(good!));
+    } finally {
+      keys.restore();
+    }
+  });
+});
+
 describe('shared logins: speed', () => {
   it('opens each organisation key once for 1,000 items', async (ctx) => {
     const t = await twoOrgs();
@@ -510,7 +748,7 @@ describe('shared logins: speed', () => {
     const decrypt = mock.method(crypto.subtle, 'decrypt');
     try {
       const start = performance.now();
-      const shared = await SharedLogins.open(t.profile, t.userKey);
+      const shared = await open(t.profile, t.userKey);
       const opened = performance.now();
       const rows = await shared.listForCore(ciphers);
       const listed = performance.now();

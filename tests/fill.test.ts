@@ -55,6 +55,13 @@ before(async () => {
           enabled: true,
           key: `4.${bytesToBase64(new Uint8Array(wrappedOrg))}`,
         },
+        {
+          id: 'org-closed',
+          name: 'Closed Studio',
+          status: 2,
+          enabled: false,
+          key: `4.${bytesToBase64(new Uint8Array(wrappedOrg))}`,
+        },
       ],
     },
   };
@@ -66,17 +73,19 @@ interface LoginOptions {
   uri?: string;
   match?: number;
   reprompt?: number;
+  org?: 'org-1' | 'org-closed';
   hidden?: boolean;
 }
 
 async function login(id: string, o: LoginOptions = {}): Promise<RawCipher> {
-  const key = o.hidden ? organisation.key : account.key;
+  const org = o.org ?? (o.hidden ? 'org-1' : null);
+  const key = org ? organisation.key : account.key;
   const enc = (text: string) => encryptV1(utf8ToBytes(text), key);
   return {
     id,
     type: 1,
-    organizationId: o.hidden ? 'org-1' : null,
-    ...(o.hidden ? { viewPassword: false } : {}),
+    organizationId: org,
+    ...(org ? { viewPassword: !o.hidden } : {}),
     reprompt: o.reprompt ?? 0,
     name: await enc(id),
     login: {
@@ -304,6 +313,30 @@ describe('Fill: what is written and what the popup hears', () => {
       assert.equal((res as { reason: string }).reason, 'view_password_denied');
     }
     assert.ok(!JSON.stringify(t.said).includes(HIDDEN));
+  });
+
+  it('fills a shared login of an open organisation', async () => {
+    const t = await setup([await login('shared', { org: 'org-1' })]);
+    assert.deepEqual(await t.popup.press('shared'), { kind: 'done', done: 'filled' });
+    assert.deepEqual(t.page.written, [{ username: 'mira', password: SECRET }]);
+    assert.ok(!JSON.stringify(t.said).includes(SECRET));
+  });
+
+  it('never touches the page for a shared login of a closed organisation', async () => {
+    const closed = await login('closed', { org: 'org-closed' });
+    const alone = await setup([closed]);
+    assert.deepEqual(await alone.popup.open(), { kind: 'nologin' });
+    assert.notEqual((await alone.popup.press('closed')).kind, 'done');
+    assert.deepEqual(alone.page.calls, []);
+
+    // Next to a login that does fit, so the page is open for a fill
+    const t = await setup([await login('own'), closed]);
+    const answer = await t.popup.press('closed');
+    assert.equal(answer.kind, 'error');
+    assert.equal((answer as { reason: string }).reason, 'shared_unsupported');
+    assert.deepEqual(t.page.calls.map((c) => c.mode), ['open']);
+    assert.deepEqual(t.page.written, []);
+    assert.ok(!JSON.stringify([alone.said, t.said]).includes(SECRET));
   });
 });
 

@@ -52,6 +52,7 @@ export const MUTANTS = [
   { name: 'held Enter counts', file: BG, swap: [["if (req.repeat) return { kind: 'ignored' };", '']], unit: 'counts a second press only' },
   { name: 'any second press accepts', file: BG, swap: [['if (keys.some((k) => !before.includes(k))) {', 'if (keys.length && !s.armed) {']], unit: 'counts a second press only' },
   { name: 'no second look after the master password', file: BG, swap: [['      ready = await check();\n', '']], unit: 'looks again after checking it' },
+  { name: 'closed organisation opened', file: 'src/crypto/org-keys.ts', swap: [["if (entry.status !== 2 || entry.enabled !== true) {", 'if (false) {']], unit: 'shared login of a closed organisation' },
   { name: 'Fill opens Copy too', file: 'src/background/controller.ts', swap: [['verifyMasterPassword(itemId, masterPassword, false)', 'verifyMasterPassword(itemId, masterPassword, true)']], unit: 'is good for one fill and never opens Copy' },
 ];
 

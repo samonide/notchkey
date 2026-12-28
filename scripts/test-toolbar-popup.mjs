@@ -7,7 +7,9 @@
 //   --chosen (Firefox): drops the first focus every time, then something else takes the cursor as the popup opens.
 //     It must keep it. In Chrome the popup has the keyboard before anything is drawn, so this cannot happen there.
 //   shown: types a word once the popup is on screen. stream: types without a pause from the click on.
-// --type size: opens every screen and reads the popup's height from the screen. --case normal|zoom|small (see CASES)
+// --type size: opens every screen and reads the popup's height from the screen.
+//   --case zoom: Chrome at 200% page zoom, where the popup really is short. Firefox popups do not follow page zoom.
+//   --case small: a browser window of 420 px. --case scale: everything twice as big, like a 200% display.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -64,7 +66,7 @@ const OPS = String.raw`
     click: (sel) => { const el = document.querySelector(sel); el?.click(); return Boolean(el); },
     theme: async (theme) => { document.documentElement.dataset.theme = theme; await frame(); return true; },
     end: async (bottom) => { for (const el of document.querySelectorAll('#app, #app *')) if (/auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = bottom ? 1e6 : 0; await frame(); return true; },
-    page: () => ({ height: innerHeight, width: innerWidth, dpr: devicePixelRatio }),
+    page: () => ({ height: innerHeight, width: innerWidth, dpr: devicePixelRatio, bars: innerWidth - document.documentElement.clientWidth + innerHeight - document.documentElement.clientHeight }),
     // Brings every control and text into view like a scrolling person, and reports what stays hidden or cut off
     async scan() {
       const wrong = [], app = document.getElementById('app'), foot = app.querySelector('.foot');
@@ -76,7 +78,7 @@ const OPS = String.raw`
         if (Math.abs(b.bottom - innerHeight) > 1 || !foot.contains(hit)) wrong.push('bottom bar ' + when + ': ' + Math.round(b.bottom) + ' of ' + innerHeight);
       };
       await ops.end(false); footStays('at the top');
-      if (app.scrollWidth > app.clientWidth + 1 || root.scrollWidth > innerWidth + 1) wrong.push('wider than the popup');
+      if (innerWidth > root.clientWidth || innerHeight > root.clientHeight) wrong.push('the page itself has scrollbars');
       let seen = 0;
       const row = (n) => app.querySelector('[data-nav-i="' + n + '"]');
       for (const el of app.querySelectorAll('button,input,select,textarea,h1,h2,p,b')) {
@@ -89,7 +91,7 @@ const OPS = String.raw`
         if (root.scrollTop || document.body.scrollTop) { wrong.push('page itself scrolled for ' + name(el)); root.scrollTop = 0; document.body.scrollTop = 0; }
         const b = el.getBoundingClientRect();
         const hit = document.elementFromPoint(b.x + b.width / 2, b.y + Math.min(b.height / 2, 20));
-        const cut = b.left < -1 || b.right > innerWidth + 1 || b.top < -1 || (b.bottom > innerHeight + 1 && b.height < innerHeight / 2);
+        const cut = b.left < -1 || b.right > app.clientWidth + 1 || b.top < -1 || (b.bottom > innerHeight + 1 && b.height < innerHeight / 2);
         if (cut || !hit || !(el.contains(hit) || hit.contains(el) && hit !== app)) wrong.push(name(el) + ' at ' + [b.left, b.top, b.right, b.bottom].map(Math.round) + ' under ' + (hit ? name(hit) : 'nothing'));
       }
       await ops.end(true); await frame(); footStays('at the end');
@@ -173,7 +175,7 @@ async function start(server, beforeSignIn) {
       'termsofuse.bypassNotification': true, 'datareporting.policy.dataSubmissionEnabled': false,
       'browser.startup.homepage_override.mstone': 'ignore', 'trailhead.firstrun.didSeeAboutWelcome': true,
     }).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n'));
-    args = ['--no-remote', '--profile', profile, '--width', String(WIDTH), '--height', String(HEIGHT), '--remote-debugging-port=0', '--remote-allow-system-access', 'about:blank'];
+    args = ['--no-remote', '--profile', profile, '--width', String(WIDTH), '--height', String(HEIGHT), '--remote-debugging-port=0', 'about:blank'];
   }
   const proc = spawn(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, args, { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } });
   const stop = async () => {
@@ -230,14 +232,6 @@ async function start(server, beforeSignIn) {
         await bidi.send('browsingContext.close', { context });
         await bidi.send('browsingContext.activate', { context: page });
       };
-      if (CASE === 'zoom') { // The browser's own setting "Default zoom"
-        const { contexts } = await bidi.send('browsingContext.getTree', { 'moz:scope': 'chrome' });
-        const r = await bidi.send('script.evaluate', {
-          expression: `new Promise((done) => Cc['@mozilla.org/content-pref/service;1'].getService(Ci.nsIContentPrefService2).setGlobal('browser.content.full-zoom', 2, null, { handleCompletion: done }))`,
-          awaitPromise: true, target: { context: contexts.find((c) => c.url.endsWith('browser.xhtml')).context },
-        });
-        if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
-      }
       x('search', '--onlyvisible', '--name', 'Mozilla Firefox', 'windowmove', 0, 0); // the window manager puts it in the middle
       await sleep(500);
       await beforeSignIn?.();
@@ -281,7 +275,7 @@ function popupHeight() { // 0 while the popup is not on screen
 
 async function aimAtIcon() {
   // Closes an open popup and puts the cursor in the page, like a person
-  x('mousemove', 60, 330, 'click', 1);
+  x('mousemove', ...(CASE === 'zoom' ? [950, 600] : [60, 330]), 'click', 1);
   await sleep(500);
   let icon;
   await waitFor(async () => { icon = findIcon(); await sleep(120); return icon && String(icon) === String(findIcon()); }, 'icon standing still');
@@ -424,7 +418,9 @@ try {
 }
 if (TYPE === 'size') {
   fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, sizes }, null, 2));
-  const bad = sizes.filter((m) => m.height < 590 || m.wrong.length);
+  // 600 px less the few that lie over the toolbar. A small window: down to its lower edge, or past it.
+  const want = CASE === 'small' ? Math.min(590, HEIGHT - strip.top - 10) : 590;
+  const bad = sizes.filter((m) => m.height < want || m.wrong.length);
   console.log(`SUMMARY ${NAME} ${sizes.map((m) => `${m.screen} ${m.height}`).join(', ')}`);
   for (const m of bad) console.error(`WRONG ${m.screen}: ${m.height} px, ${m.wrong.join('; ')}`);
   if (failure) console.error(failure);

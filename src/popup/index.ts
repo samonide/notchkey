@@ -778,8 +778,10 @@ function getRecentItems(): VaultItemSummary[] {
 }
 
 function syncDefaultTabIfNeeded(): void {
-  if (ui.tabUserChosen) return;
+  // Decided once per opening, after the site check: a tab must not change under the user.
+  if (ui.tabUserChosen || ui.siteCoreStatus === 'idle' || ui.siteCoreStatus === 'loading') return;
   ui.tab = getRecentItems().length > 0 ? 'recent' : 'logins';
+  ui.tabUserChosen = true;
 }
 
 function recordRecentOptimistic(itemId: string): void {
@@ -1002,14 +1004,14 @@ function updateHomePlate(): void {
       const label = `${item.name}${item.username ? `, ${item.username}` : ''}${match.httpDowngrade ? ', page is not secure (HTTP)' : ''}`;
       const act = visibleMatches.length > 1 && !isSelected ? 'selectSiteAcct' : 'open';
       const xVal = item.id;
-      return `<button type="button" id="site-opt-${i}" class="acct${isSelected ? ' on' : ''}${isCur ? ' cur' : ''}" data-act="${act}" data-x="${esc(xVal)}" data-item-id="${esc(item.id)}" data-site-i="${i}" aria-label="${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${icon('chevron-right', 15)}</span></button>`;
+      return `<button type="button" id="site-opt-${i}" class="acct${isSelected ? ' on' : ''}${isCur ? ' cur' : ''}" data-act="${act}" data-x="${esc(xVal)}" data-item-id="${esc(item.id)}" data-site-i="${i}" ${isSelected ? 'aria-current="true"' : ''} aria-label="${isSelected ? 'Open' : 'Choose'} ${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${icon('chevron-right', 15)}</span></button>`;
     })
     .join('');
 
   const cpHomeBtn = (kind: 'username' | 'password' | 'totp', label: string) => {
     const key = `home:${kind}:${selItem.id}`;
     const isOk = ui.copiedKey === key;
-    return `<button type="button" class="btn tint" data-act="copyHome" data-kind="${kind}" data-x="${esc(selItem.id)}">${icon(isOk ? 'check' : 'copy', 16)}${isOk ? 'Copied' : label}</button>`;
+    return `<button type="button" class="btn tint" data-act="copyHome" data-kind="${kind}" data-x="${esc(selItem.id)}" aria-label="Copy ${kind === 'totp' ? '2FA code' : kind}" ${kind === 'username' && !selItem.username ? 'disabled' : ''}>${icon(isOk ? 'check' : 'copy', 16)}${isOk ? 'Copied' : label}</button>`;
   };
   const thirdBtn = selItem.hasTotp
     ? cpHomeBtn('totp', '2FA code')
@@ -1326,9 +1328,10 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
       </div>`;
       updateSrStatus(formatSearchResultCount(0, q));
     } else if (ui.tab === 'recent') {
+      const onlyHere = (ui.state?.recentIds?.length ?? 0) > 0;
       listEl.innerHTML = `<div class="empty">
-        <h2>No recent logins yet</h2>
-        <p>Logins you copy or show a password from appear here.</p>
+        <h2>${onlyHere ? 'Nothing from other sites yet' : 'No recent logins yet'}</h2>
+        <p>${onlyHere ? 'The logins for this site are above. Others show up here once you use them.' : 'Copy something from a login or show its password, and it appears here.'}</p>
       </div>`;
     } else if (ui.tab === 'fav') {
       listEl.innerHTML = `<div class="empty">
@@ -1480,7 +1483,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
 
   if (detail.username) {
     parts.push(
-      `<div class="f cp"><div class="b"><div class="k">Username</div><div class="val" dir="auto">${esc(detail.username)}</div></div>${copyDetailBtn('detail:username', 'Copy username', 'username')}</div>`,
+      `<div class="f cp f-top"><div class="b"><div class="k">Username</div><div class="val" dir="auto">${esc(detail.username)}</div></div><div class="f-acts">${copyDetailBtn('detail:username', 'Copy username', 'username')}</div></div>`,
     );
   }
 
@@ -1556,7 +1559,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
         : '';
     const heading = detail.uris.length > 1 || detail.omittedUriCount > 1 ? 'Websites' : 'Website';
     secondaryParts.push(
-      `<div class="f f-top"><div class="b"><div class="k">${heading}</div><div class="detail-uris">${rows}${omittedNote}</div></div></div>`,
+      `<div class="f cp f-top"><div class="b"><div class="k">${heading}</div><div class="detail-uris">${rows}${omittedNote}</div></div></div>`,
     );
   }
 
@@ -1640,7 +1643,7 @@ function renderItemPage(): string {
 
   let bodyHtml = '';
   if (item.shared) {
-    bodyHtml = `<div class="note tall" role="status" style="margin-top:8px">${icon('user')}<p><b>Shared item</b>Shared items can’t be opened here yet. Use your server’s web vault.</p></div>`;
+    bodyHtml = `<div class="note tall" role="status" style="margin-top:8px">${icon('user')}<p><b>Can’t be opened here yet</b>Use your server’s web vault for shared items.</p></div>`;
   } else if (item.error) {
     bodyHtml = `<div class="note tall" role="alert" style="margin-top:8px">${icon('alert-triangle')}<p><b>It may be damaged</b>Nothing was changed. Try opening it in your server’s web vault.</p></div>`;
   } else if (item.type !== 1) {
@@ -2801,6 +2804,7 @@ function openHomeReprompt(
   ui.homeRepromptBusy = false;
   ui.homeRepromptError = '';
   updateHomePlate();
+  document.querySelector('#site-accts .acct.on')?.scrollIntoView({ block: 'nearest' });
   document.getElementById('hrmp')?.focus({ preventScroll: true });
 }
 

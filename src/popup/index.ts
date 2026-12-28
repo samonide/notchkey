@@ -912,6 +912,7 @@ function updateHomePlate(): void {
   if (!plate || !siteSlot || !edgeSlot || !ui.state) return;
 
   if (ui.state.items.length === 0) {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue own';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
@@ -935,6 +936,7 @@ function updateHomePlate(): void {
   );
 
   if (siteState.kind === 'not_site') {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate plain';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
@@ -954,6 +956,7 @@ function updateHomePlate(): void {
   }
 
   if (siteState.kind === 'stale') {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
     siteSlot.innerHTML = `${headingHtml}<div class="site-body"><div class="site-err" role="status"><span>Vault updated while checking.</span><button type="button" class="btn tint" data-act="retryCore">Try again</button></div></div>`;
@@ -962,6 +965,7 @@ function updateHomePlate(): void {
   }
 
   if (siteState.kind === 'failed') {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
     const retryBtn = shouldShowRetryButton('failed')
@@ -973,6 +977,7 @@ function updateHomePlate(): void {
   }
 
   if (siteState.kind === 'empty') {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
     siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">No login for this site yet.</p></div>`;
@@ -991,6 +996,9 @@ function updateHomePlate(): void {
   const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
   const { idx: selIdx, entry: selEntry } = resolveSelectedSiteMatch(visibleMatches);
   const selItem = selEntry!.item;
+  if (ui.homeRepromptOpen && ui.homeRepromptItemId !== selItem.id) {
+    clearHomeReprompt();
+  }
 
   const rowsHtml = visibleMatches
     .map(({ match, item }, i) => {
@@ -1387,6 +1395,7 @@ function refreshSelectionVisuals(scrollToActive: boolean): void {
     const curItemId = visibleMatches[ui.cur]!.item.id;
     if (curItemId !== ui.siteSelectedItemId) {
       ui.siteSelectedItemId = curItemId;
+      ui.copySeq++;
       clearHomeReprompt();
       updateHomePlate();
     }
@@ -1969,9 +1978,9 @@ function resetSelectionForSiteChange(): void {
 }
 
 function syncHomeAfterSiteChange(): void {
-  if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
   const prevTab = ui.tab;
-  syncDefaultTabIfNeeded();
+  if (ui.state?.screen === 'unlocked') syncDefaultTabIfNeeded();
+  if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
   updateHomePlate();
   if (ui.tab !== prevTab) {
     updateHomeTabs();
@@ -2514,6 +2523,8 @@ function openRepromptPrompt(
     | { kind: 'copy'; target: CopyTarget; copyKey: string; label: string; focusSelector: string },
   returnFocus: string,
 ): void {
+  clearStatusBanner();
+  ui.copiedKey = null;
   detailState.repromptOpen = true;
   detailState.repromptReveal = false;
   detailState.repromptBusy = false;
@@ -2794,6 +2805,8 @@ function openHomeReprompt(
   label: string,
   focusSelector: string,
 ): void {
+  clearStatusBanner();
+  ui.copiedKey = null;
   ui.homeRepromptOpen = true;
   ui.homeRepromptItemId = itemId;
   ui.homeRepromptTarget = target;
@@ -2804,6 +2817,7 @@ function openHomeReprompt(
   ui.homeRepromptBusy = false;
   ui.homeRepromptError = '';
   updateHomePlate();
+  updateHomeFooter();
   document.querySelector('#site-accts .acct.on')?.scrollIntoView({ block: 'nearest' });
   document.getElementById('hrmp')?.focus({ preventScroll: true });
 }
@@ -3422,6 +3436,7 @@ app.addEventListener('click', (e) => {
     if (idx >= 0) {
       ui.siteSelectedItemId = itemId;
       ui.cur = idx;
+      ui.copySeq++;
       clearHomeReprompt();
       updateHomePlate();
       const row = document.getElementById(`site-opt-${idx}`);

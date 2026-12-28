@@ -4,25 +4,26 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { BiDi, CDP, CHROME_BIN, FIREFOX_BIN, sleep, unwrapBiDiValue } from './test-browsers.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
-const DIST_FIREFOX = path.join(ROOT, 'dist', 'firefox');
+export const DIST_CHROME = path.join(ROOT, 'dist', 'chrome');
+export const DIST_FIREFOX = path.join(ROOT, 'dist', 'firefox');
 
 const args = process.argv.slice(2);
 const ssIdx = args.indexOf('--screenshots');
 const SCREENSHOT_DIR = ssIdx >= 0 ? path.resolve(args[ssIdx + 1]) : null;
 if (SCREENSHOT_DIR) fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 const browserIdx = args.indexOf('--browser');
-const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
+export const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
 
-function assert(cond, msg) {
+export function assert(cond, msg) {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
 }
 
 let cryptoHelper = null;
-async function loadCryptoHelper() {
+export async function loadCryptoHelper() {
   const helperOut = path.join(ROOT, 'out', 'test-2d2-crypto-helper.mjs');
   fs.mkdirSync(path.dirname(helperOut), { recursive: true });
   await esbuild.build({
@@ -76,7 +77,7 @@ const SECRETS = {
   v2Pass: '  V2-Copy-Exact-55!  ',
 };
 
-function verifyManifestPermissions(distDir, label) {
+export function verifyManifestPermissions(distDir, label) {
   const m = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
   const perms = m.permissions || [];
   assert(!perms.includes('clipboardWrite'), `${label}: manifest must not request clipboardWrite`);
@@ -88,7 +89,7 @@ function verifyManifestPermissions(distDir, label) {
   );
 }
 
-function makeTestExtCopy(srcDir, activeSiteUrl) {
+export function makeTestExtCopy(srcDir, activeSiteUrl) {
   const copyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-2d2-ext-'));
   fs.cpSync(srcDir, copyDir, { recursive: true });
   const mPath = path.join(copyDir, 'manifest.json');
@@ -139,7 +140,7 @@ function makeTestExtCopy(srcDir, activeSiteUrl) {
   return copyDir;
 }
 
-async function startMockServer() {
+export async function startMockServer() {
   const accounts = new Map();
 
   async function addV1Account(email, password, buildCiphers) {
@@ -452,7 +453,7 @@ async function startMockServer() {
   };
 }
 
-async function waitFor(fn, label, timeoutMs = 15000) {
+export async function waitFor(fn, label, timeoutMs = 15000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     try {
@@ -463,7 +464,7 @@ async function waitFor(fn, label, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for: ${label}`);
 }
 
-async function launchChrome(extDir, profileDir, pasteUrl) {
+export async function launchChrome(extDir, profileDir, pasteUrl) {
   const proc = spawn(
     CHROME_BIN,
     [
@@ -561,7 +562,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
           await evalJs(`document.querySelector(${JSON.stringify(focusSelector)})?.focus()`);
         }
         const code = key === 'Enter' ? 'Enter' : key === 'Escape' ? 'Escape' : key;
-        const vkMap = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, Tab: 9 };
+        const vkMap = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Tab: 9 };
         const vk = vkMap[key] || 0;
         const extra = key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {};
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, ...extra }, sessionId);
@@ -630,7 +631,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
   };
 }
 
-async function launchFirefox(extDir, profileDir, pasteUrl) {
+export async function launchFirefox(extDir, profileDir, pasteUrl) {
   const EXT_ID = 'notchkey@notchkey.example';
   const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
   fs.mkdirSync(profileDir, { recursive: true });
@@ -742,7 +743,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
         await chromeEval(`(() => {
           const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);
           if (!tip.beginInputTransactionForTests(window)) throw new Error('no input transaction');
-          const map = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38 };
+          const map = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39 };
           const ev = new KeyboardEvent('', { key: ${JSON.stringify(key)}, code: ${JSON.stringify(key)}, keyCode: map[${JSON.stringify(key)}] || 0 });
           tip.keydown(ev);
           tip.keyup(ev);
@@ -820,7 +821,7 @@ async function launchFirefox(extDir, profileDir, pasteUrl) {
   };
 }
 
-async function shotBothThemes(popup, prefix) {
+export async function shotBothThemes(popup, prefix) {
   if (!SCREENSHOT_DIR) return;
   await popup.setTheme('light');
   await popup.screenshot(path.join(SCREENSHOT_DIR, `${prefix}-light.png`));
@@ -848,7 +849,7 @@ async function assertNoSecretLeak(popup, secret, label) {
   assert(!popup.consoleLogs.join('\n').includes(secret), `${label}: secret leaked in console`);
 }
 
-async function connectInPopup(popup, serverUrl, email, password) {
+export async function connectInPopup(popup, serverUrl, email, password) {
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("srv"))'), 'setup screen');
   await popup.evalJs(`(() => {
     document.getElementById('srv').value = ${JSON.stringify(serverUrl)};
@@ -1435,7 +1436,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

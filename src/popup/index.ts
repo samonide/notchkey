@@ -105,6 +105,7 @@ const ui = {
   error: '',
   errorField: '' as '' | 'srv' | 'mp' | 'totp',
   statusMsg: '',
+  statusBad: false,
   copiedKey: null as string | null,
   copySeq: 0,
   saveError: '',
@@ -485,6 +486,11 @@ function formatSyncClock(ts: number | null): string {
   return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}, ${time}`;
 }
 
+const POPUP_ORIGIN_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `popup-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 function renderFooter(st: PopupStateSnapshot): string {
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
   const syncLabel = st.offline
@@ -496,7 +502,7 @@ function renderFooter(st: PopupStateSnapshot): string {
         : 'Sync now';
 
   const left = ui.statusMsg
-    ? `<div class="msg ok" role="status">${icon('check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
+    ? `<div class="msg ${ui.statusBad ? 'bad' : 'ok'}" role="${ui.statusBad ? 'alert' : 'status'}">${icon(ui.statusBad ? 'alert-triangle' : 'check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
     : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
 
   return `<footer class="foot">${left}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('settings', 'settings', 'Settings')}</footer>`;
@@ -1028,6 +1034,15 @@ function updateHomePlate(): void {
         </form>`
       : '';
 
+  const prevHrmp = document.getElementById('hrmp') as HTMLInputElement | null;
+  const prevHrmpState = prevHrmp
+    ? {
+        value: prevHrmp.value,
+        start: prevHrmp.selectionStart,
+        end: prevHrmp.selectionEnd,
+        dir: prevHrmp.selectionDirection,
+      }
+    : null;
   const prevSiteFocus = (() => {
     const active = document.activeElement as HTMLElement | null;
     if (!siteSlot.contains(active) || !active) return null;
@@ -1040,11 +1055,26 @@ function updateHomePlate(): void {
     }
     return null;
   })();
+  const acctScroll = document.getElementById('site-accts')?.scrollTop ?? 0;
   siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${homeRepromptHtml}${warnHtml}`;
   edgeSlot.innerHTML = plateEdge(siteState.host, 400);
+  const nextAccts = document.getElementById('site-accts');
+  if (nextAccts) nextAccts.scrollTop = acctScroll;
+  const nextHrmp = document.getElementById('hrmp') as HTMLInputElement | null;
+  if (nextHrmp && prevHrmpState) {
+    nextHrmp.value = prevHrmpState.value;
+  }
   if (prevSiteFocus) {
     if (prevSiteFocus.kind === 'id') {
-      document.getElementById(prevSiteFocus.val)?.focus({ preventScroll: true });
+      const targetEl = document.getElementById(prevSiteFocus.val);
+      targetEl?.focus({ preventScroll: true });
+      if (targetEl === nextHrmp && nextHrmp && prevHrmpState && prevHrmpState.start !== null && prevHrmpState.end !== null) {
+        try {
+          nextHrmp.setSelectionRange(prevHrmpState.start, prevHrmpState.end, prevHrmpState.dir ?? undefined);
+        } catch {
+          // Some input types do not support selection ranges.
+        }
+      }
     } else if (prevSiteFocus.kind === 'copyHome') {
       const [k, x] = prevSiteFocus.val.split(':');
       siteSlot
@@ -1789,8 +1819,18 @@ function updateFooterInPlace(): void {
   }
 }
 
+function clearStatusBanner(): void {
+  ui.statusMsg = '';
+  ui.statusBad = false;
+  if (statusTimer) {
+    clearTimeout(statusTimer);
+    statusTimer = null;
+  }
+}
+
 function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string | null): void {
   ui.statusMsg = msg;
+  ui.statusBad = copiedKey === null;
   if (copiedKey !== undefined) {
     ui.copiedKey = copiedKey;
   }
@@ -1826,6 +1866,7 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
     const activeAct = active?.dataset?.act;
     const hadCopied = ui.copiedKey !== null;
     ui.statusMsg = '';
+    ui.statusBad = false;
     ui.copiedKey = null;
     if (ui.view === 'unlocked' && ui.homeMounted) {
       if (hadCopied) updateHomePlate();
@@ -1840,7 +1881,7 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
       render(activeAct ? `[data-act=${CSS.escape(activeAct)}]` : (refocusSelector ?? null));
     }
   };
-  statusTimer = setTimeout(clearLater, 1800);
+  statusTimer = setTimeout(clearLater, ui.statusBad ? 5000 : 1800);
 }
 
 // --- Core messaging ---
@@ -2898,7 +2939,23 @@ async function performCopy(opts: {
       }
       return;
     }
-    flashStatus(res.error, focusSelector, null);
+    const msg =
+      res.reason === 'unreadable'
+        ? 'Not copied. This login may be damaged.'
+        : res.reason === 'view_password_denied'
+          ? 'Not allowed by the owner of this item.'
+          : res.reason === 'not_found' || res.reason === 'totp_missing'
+            ? target.kind === 'password'
+              ? 'No password saved in this login.'
+              : target.kind === 'username'
+                ? 'No username saved in this login.'
+                : target.kind === 'totp'
+                  ? 'No 2FA code saved in this login.'
+                  : target.kind === 'notes'
+                    ? 'No notes saved in this login.'
+                    : 'Not saved in this login.'
+            : res.error;
+    flashStatus(msg, focusSelector, null);
     return;
   }
 
@@ -2924,12 +2981,13 @@ async function performCopy(opts: {
     await navigator.clipboard.writeText(res.value);
   } catch {
     if (isStale()) return;
-    flashStatus('Press copy again', focusSelector, null);
+    flashStatus('Not copied. Press copy again.', focusSelector, null);
     return;
   }
 
   if (isStale()) return;
   recordRecentOptimistic(itemId);
+  void sendItemRequest({ type: 'recordRecent', itemId });
   flashStatus(copiedLabel, focusSelector, copyKey);
 }
 
@@ -2964,6 +3022,7 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   ui.returnFocusTarget = source;
   ui.returnFocusItemId = itemId;
   ui.selectedItemId = itemId;
+  clearStatusBanner();
   ui.view = 'item';
   if (item.type === 1 && !item.error && !item.shared) {
     void loadLoginDetail(itemId, { focusSelector: '[data-act=back]' });
@@ -2974,6 +3033,7 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
 
 function returnToHome(): void {
   clearDetailMemory({ notifyBackground: true });
+  clearStatusBanner();
   ui.copiedKey = null;
   ui.copySeq++;
   ui.view = ui.state?.screen === 'unlocked' ? 'unlocked' : (ui.state?.screen ?? 'locked');
@@ -3551,7 +3611,7 @@ app.addEventListener('click', (e) => {
 
   if (act === 'sync') {
     ui.saveError = '';
-    ui.statusMsg = ''; // "Up to date" may still show from the sync before
+    clearStatusBanner(); // "Up to date" may still show from the sync before
     if (ui.state) {
       ui.state = { ...ui.state, syncing: true };
       if (ui.view === 'unlocked' && ui.homeMounted) {
@@ -3563,7 +3623,7 @@ app.addEventListener('click', (e) => {
       }
     }
     const started = visit;
-    void send({ type: 'sync' }).then((res) => {
+    void send({ type: 'sync', syncOriginId: POPUP_ORIGIN_ID }).then((res) => {
       if (started !== visit) return;
       if (res.ok) {
         const keepView = shouldKeepViewOnSync(ui.view, res.state.screen);
@@ -3601,6 +3661,7 @@ app.addEventListener('click', (e) => {
   if (act === 'settings') {
     pendingSearchEnter.clear();
     clearDetailMemory({ notifyBackground: true });
+    clearStatusBanner();
     ui.saveError = '';
     if (ui.view === 'unlocked' && !isSearching()) {
       const listEl = document.getElementById('list');
@@ -4077,6 +4138,9 @@ async function handleStateChanged(): Promise<void> {
       return;
     }
     const prevScreen = ui.state?.screen;
+    if (ui.view === 'setup' && res.state.screen === 'setup') {
+      return;
+    }
     if (res.state.screen !== prevScreen || ui.view === 'unreadable') {
       ui.error = '';
       ui.errorField = '';
@@ -4116,8 +4180,9 @@ async function init(): Promise<void> {
   ext.runtime.onMessage?.addListener((msg, sender) => {
     // Only accept stateChanged from our own extension background, never from a tab.
     if (sender.id !== ext.runtime.id || sender.tab) return;
-    const ev = msg as { type?: string; source?: string } | null;
+    const ev = msg as { type?: string; source?: string; originId?: string } | null;
     if (ev?.type !== 'stateChanged') return;
+    if (ev.source === 'sync' && ev.originId === POPUP_ORIGIN_ID) return;
     if (ev.source === 'sync' && ui.view !== 'unlocked' && ui.view !== 'item') return;
     void handleStateChanged();
   });

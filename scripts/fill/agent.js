@@ -37,6 +37,8 @@
       const [ns, name] = path.split('.');
       return api[ns][name](...args);
     },
+    ready: async ({ tabId }) =>
+      (await inject({ target: { tabId }, func: () => [document.documentURI, document.readyState] }))[0]?.result ?? null,
     // In the page's own world, like the page's own code
     page: async ({ tabId, js }) =>
       (await inject({ target: { tabId }, world: 'MAIN', func: (code) => (0, eval)(code), args: [js] }))[0]?.result ?? null,

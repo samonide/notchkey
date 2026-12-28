@@ -276,10 +276,16 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
     },
     async goto(url) {
       const tab = await call('tabs.create', { url, active: true });
-      // Firefox calls a new tab complete while it is still blank
+      const html = /^https?:/.test(url) && !/\/(doc\.pdf|plain\.txt|sandboxed)$/.test(url);
+      const want = html ? new URL(url).href : url;
+      // Firefox can report status complete and the target URL while the tab is still on about:blank or interactive
       await until(async () => {
         const now = await call('tabs.get', tab.id);
-        return now.status === 'complete' && (now.url !== 'about:blank' || url === 'about:blank');
+        if (now.status !== 'complete' || (now.url === 'about:blank' && url !== 'about:blank')) return false;
+        if (!html) return true;
+        if (!now.url || new URL(now.url).href !== want) return false;
+        const doc = await ask('tab', 'ready', { tabId: tab.id }).catch(() => null);
+        return doc?.[0] === want && doc?.[1] === 'complete';
       }, `load ${url}`);
       return tab.id;
     },
@@ -467,7 +473,9 @@ async function race(b) {
     tally[answer] = (tally[answer] ?? 0) + 1;
     await until(async () => {
       const tab = await b.call('tabs.get', tabId);
-      return tab.url.endsWith(`?${i}`) && tab.status === 'complete';
+      if (!tab.url?.endsWith(`?${i}`) || tab.status !== 'complete') return false;
+      const doc = await b.ask('tab', 'ready', { tabId }).catch(() => null);
+      return Boolean(doc?.[0]?.endsWith(`?${i}`) && doc?.[1] === 'complete');
     }, 'next page');
     const fields = await b.ask('tab', 'fields', { tabId });
     same(fields.filter(([, v]) => isSecret(v)), [], `new page in round ${i}`);

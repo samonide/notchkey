@@ -263,6 +263,7 @@ const isGreen = (px, i) => px[i] < 12 && px[i + 1] > 180 && px[i + 2] < 12;
 function findPageTop([ix, iy]) {
   const px = pixels(1, 400, ix - 10, iy);
   for (let y = 0; y < 400; y++) if (isGreen(px, y * 3)) return { left: ix - 10, top: iy + y };
+  shot('page-not-found');
   throw new Error('page not found below the icon');
 }
 function popupHeight() { // 0 while the popup is not on screen

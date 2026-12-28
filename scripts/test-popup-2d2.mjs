@@ -117,6 +117,15 @@ function makeTestExtCopy(srcDir, activeSiteUrl) {
           return origAdd(fn);
         };
       }
+      window.__nkAct = [];
+      const act = api.tabs?.onActivated;
+      if (act) {
+        const add = act.addListener.bind(act);
+        act.addListener = (fn) => add((info) => {
+          window.__nkAct.push(info.windowId);
+          if (!${JSON.stringify(process.env.BLOCK_TABS === '1')}) fn(info);
+        });
+      }
       window.__nkSetTabUrl = (url) => {
         window.__nkTestTabUrl = url;
         const tab = { id: 101, windowId: 1, url, active: true };
@@ -1077,7 +1086,11 @@ async function runBrowserSuite(bname, server) {
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: copy sync-c after insert above`);
     assert((await browser.readClipboard(popup)) === 'Pass-Sync-C!', `${bname}: Copy must stay on sync-c after insert above`);
+    const probe = `JSON.stringify({ on: document.querySelector('#site-accts .acct.on')?.dataset.itemId, cur: document.querySelector('#site-accts .acct.cur')?.dataset.itemId, act: window.__nkAct, title: document.querySelector('.ttl h1')?.textContent })`;
+    console.log('DIAG before', await popup.evalJs(probe));
     await popup.realKey('Enter', '#q');
+    await sleep(800);
+    console.log('DIAG after', await popup.evalJs(probe));
     await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Gamma")'), `${bname}: Enter must stay on sync-c after insert above`);
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from sync-c`);

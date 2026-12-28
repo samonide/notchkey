@@ -70,7 +70,7 @@ const DATA = {
   acct2Pass: 'Second-Master-Pass-2!',
   siteA: {
     id: 'site-login-a',
-    name: 'Shop Primary',
+    name: 'Shop 1 Primary',
     username: '  alpha@shop.example  ',
     password: '  Alpha-Pass-1!\nLine2  ',
     totp: base32Encode(Buffer.from('12345678901234567890')),
@@ -79,7 +79,7 @@ const DATA = {
   },
   siteB: {
     id: 'site-login-b',
-    name: 'Shop Secondary',
+    name: 'Shop 2 Secondary',
     username: 'beta@shop.example',
     password: 'Beta-Pass-2!',
     totp: base32Encode(Buffer.from('ABCDEFGHIJKLMNOPQRST')),
@@ -88,7 +88,7 @@ const DATA = {
   },
   siteC: {
     id: 'site-login-c',
-    name: 'Shop Protected',
+    name: 'Shop 3 Protected',
     username: 'gamma@shop.example',
     password: 'Gamma-Reprompt-3!',
     totp: base32Encode(Buffer.from('ZYXWVUTSRQPONMLKJIHG')),
@@ -443,6 +443,7 @@ async function launchChrome(extDir, profileDir, pasteUrl) {
       await cdp.send('Browser.close').catch(() => {});
       cdp.close();
       proc.kill('SIGKILL');
+      await sleep(150);
     },
   };
 }
@@ -955,8 +956,8 @@ async function runSuite(bname) {
   } finally {
     await browser.close().catch(() => {});
     await mock.close().catch(() => {});
-    fs.rmSync(extDir, { recursive: true, force: true });
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    try { fs.rmSync(extDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
+    try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
   }
 }
 

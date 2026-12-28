@@ -186,6 +186,12 @@ function fillDisk(filePath) {
   }
 }
 
+function safeRm(target) {
+  try {
+    fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch {}
+}
+
 async function launchChrome(extDir, profileDir) {
   const proc = spawn(
     CHROME_BIN,
@@ -262,6 +268,7 @@ async function launchChrome(extDir, profileDir) {
       await cdp.send('Browser.close').catch(() => {});
       cdp.close();
       proc.kill('SIGKILL');
+      await sleep(150);
     },
   };
 }
@@ -383,7 +390,7 @@ async function main() {
       mock.state.disabled = false;
       await inst?.stop().catch(() => {});
       free();
-      fs.rmSync(dir, { recursive: true, force: true });
+      safeRm(dir);
     }
   };
 
@@ -571,7 +578,7 @@ async function main() {
       } finally {
         await inst?.stop().catch(() => {});
         free();
-        fs.rmSync(dir, { recursive: true, force: true });
+        safeRm(dir);
       }
     }
 
@@ -580,7 +587,7 @@ async function main() {
   } finally {
     free();
     await mock.close();
-    fs.rmSync(extDir, { recursive: true, force: true });
+    safeRm(extDir);
   }
 }
 

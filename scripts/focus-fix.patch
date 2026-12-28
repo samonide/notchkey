@@ -1,9 +1,7 @@
-src/popup/index.ts | 18 ++++++++++++++++--
- 1 file changed, 16 insertions(+), 2 deletions(-)
-
-Changes:
-
-src/popup/index.ts
+diff --git a/src/popup/index.ts b/src/popup/index.ts
+index d555c74..d17d2c8 100644
+--- a/src/popup/index.ts
++++ b/src/popup/index.ts
 @@ -1912,6 +1912,20 @@ function renderUnreadable(): string {
    </div>`;
  }
@@ -43,4 +41,3 @@ src/popup/index.ts
  }
  
  function updateFooterInPlace(): void {
-  +16 -2

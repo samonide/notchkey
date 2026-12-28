@@ -558,6 +558,45 @@ export function findEntryByItemIndex(
   return null;
 }
 
+export interface HighlightTarget {
+  section: 'site' | 'list';
+  itemId: string;
+}
+
+export function resolveHighlightIndex(
+  target: HighlightTarget | null,
+  siteIds: readonly string[],
+  listIds: readonly string[],
+  opts?: { searching?: boolean },
+): { cur: number; target: HighlightTarget | null } {
+  const searching = Boolean(opts?.searching);
+  if (target) {
+    if (!searching && target.section === 'site') {
+      const idx = siteIds.indexOf(target.itemId);
+      if (idx >= 0) return { cur: idx, target };
+      return { cur: -1, target: null };
+    }
+    if (target.section === 'list') {
+      const idx = listIds.indexOf(target.itemId);
+      if (idx >= 0) {
+        return { cur: (searching ? 0 : siteIds.length) + idx, target };
+      }
+      if (searching) {
+        return listIds.length > 0
+          ? { cur: 0, target: { section: 'list', itemId: listIds[0]! } }
+          : { cur: -1, target: null };
+      }
+      return { cur: -1, target: null };
+    }
+  }
+  if (searching) {
+    return listIds.length > 0
+      ? { cur: 0, target: { section: 'list', itemId: listIds[0]! } }
+      : { cur: -1, target: null };
+  }
+  return { cur: -1, target: null };
+}
+
 export function buildRecentList(
   itemsById: ReadonlyMap<string, VaultItemSummary>,
   recentIds: readonly string[] | undefined,

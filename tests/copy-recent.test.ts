@@ -12,6 +12,7 @@ import { deriveMasterKey, stretchMasterKey, hashMasterPassword } from '../src/cr
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { utf8ToBytes } from '../src/crypto/bytes.js';
 import { LOCAL_RECENT } from '../src/platform/storage-keys.js';
+import { resolveHighlightIndex } from '../src/popup/home-helpers.js';
 import type { WebExtApi } from '../src/platform/ext.js';
 import type { BgCopyValueResponse } from '../src/types/messages.js';
 import type { KdfParams } from '../src/types/vault.js';
@@ -785,5 +786,45 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
       assert.notEqual(deletedRes.reason, emptyRes.reason, 'deleted login must have a distinct reason from empty value');
       assert.equal(deletedRes.error, 'This login is no longer in your vault.');
     }
+  });
+
+  it('resolveHighlightIndex follows site, list, and search highlights by id across removals, inserts, and reorders', () => {
+    // 1. Chosen site login removed -> cur resets to -1 so first site login owns highlight, Copy, and Enter
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'site', itemId: 'b' }, ['a', 'c'], ['x', 'y']),
+      { cur: -1, target: null },
+    );
+
+    // 2. Login added above chosen site login -> cur moves to new index
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'site', itemId: 'b' }, ['new', 'a', 'b', 'c'], ['x', 'y']),
+      { cur: 2, target: { section: 'site', itemId: 'b' } },
+    );
+
+    // 3. Site logins reordered -> cur follows itemId
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'site', itemId: 'b' }, ['c', 'a', 'b'], ['x', 'y']),
+      { cur: 2, target: { section: 'site', itemId: 'b' } },
+    );
+
+    // 4. List row highlighted while site count changes (even when same itemId exists in site section)
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'list', itemId: 'b' }, ['a', 'b', 'c'], ['x', 'b', 'y']),
+      { cur: 4, target: { section: 'list', itemId: 'b' } },
+    );
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'list', itemId: 'b' }, ['a'], ['x', 'b', 'y']),
+      { cur: 2, target: { section: 'list', itemId: 'b' } },
+    );
+
+    // 5. Sync during search keeps highlight on same result, or falls back to 0 if removed
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'list', itemId: 'r2' }, ['a'], ['r0', 'r1', 'r2'], { searching: true }),
+      { cur: 2, target: { section: 'list', itemId: 'r2' } },
+    );
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'list', itemId: 'r2' }, ['a'], ['r0', 'r1'], { searching: true }),
+      { cur: 0, target: { section: 'list', itemId: 'r0' } },
+    );
   });
 });

@@ -51,12 +51,14 @@ import {
   readActiveTab,
   RequestTracker,
   resolveCoreLockedAction,
+  resolveHighlightIndex,
   resolveSearchListItems,
   resolveSearchListState,
   resolveSiteViewState,
   shouldBumpVisitOnScreenChange,
   shouldKeepViewOnSync,
   shouldShowRetryButton,
+  type HighlightTarget,
   type HomeTab,
   type SiteCoreStatus,
   type VirtualEntry,
@@ -129,16 +131,10 @@ const ui = {
   homeRepromptReveal: false,
   homeRepromptBusy: false,
   homeRepromptError: '',
-  homeRepromptDraft: null as {
-    value: string;
-    start: number | null;
-    end: number | null;
-    dir: 'forward' | 'backward' | 'none' | null;
-    focused: boolean;
-  } | null,
   query: '',
   isComposing: false,
   cur: -1,
+  curTarget: null as HighlightTarget | null,
   homeScrollTop: 0,
   selectedItemId: null as string | null,
   returnFocusTarget: 'q' as 'q' | 'site' | 'row',
@@ -343,7 +339,6 @@ function clearHomeReprompt(): void {
   ui.homeRepromptReveal = false;
   ui.homeRepromptBusy = false;
   ui.homeRepromptError = '';
-  ui.homeRepromptDraft = null;
 }
 
 function clearHomeMemory(): void {
@@ -362,6 +357,7 @@ function clearHomeMemory(): void {
   ui.query = '';
   ui.isComposing = false;
   ui.cur = -1;
+  ui.curTarget = null;
   ui.homeScrollTop = 0;
   ui.selectedItemId = null;
   ui.returnFocusTarget = 'q';
@@ -913,6 +909,33 @@ function resolveSelectedSiteMatch<T extends { item: { id: string } }>(
   return { idx: 0, entry: visibleMatches[0]! };
 }
 
+function setCurIndex(nextCur: number): void {
+  ui.cur = nextCur;
+  if (nextCur < 0) {
+    ui.curTarget = null;
+    return;
+  }
+  const searching = isSearching();
+  const siteMatches = searching ? [] : getVisibleSiteMatches();
+  if (!searching && nextCur < siteMatches.length) {
+    ui.curTarget = { section: 'site', itemId: siteMatches[nextCur]!.item.id };
+    return;
+  }
+  const listItems = getVisibleListItems();
+  const listIdx = nextCur - siteMatches.length;
+  const item = listItems[listIdx];
+  ui.curTarget = item ? { section: 'list', itemId: item.id } : null;
+}
+
+function syncHighlightToRows(): void {
+  const searching = isSearching();
+  const siteIds = searching ? [] : getVisibleSiteMatches().map((x) => x.item.id);
+  const listIds = getVisibleListItems().map((x) => x.id);
+  const resolved = resolveHighlightIndex(ui.curTarget, siteIds, listIds, { searching });
+  ui.cur = resolved.cur;
+  ui.curTarget = resolved.target;
+}
+
 function updateHomePlate(): void {
   const plate = document.getElementById('home-plate');
   const siteSlot = document.getElementById('site-slot');
@@ -929,6 +952,7 @@ function updateHomePlate(): void {
   }
 
   if (isSearching()) {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate plain';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
@@ -1061,10 +1085,7 @@ function updateHomePlate(): void {
         dir: prevHrmp.selectionDirection,
         focused: document.activeElement === prevHrmp,
       }
-    : ui.homeRepromptDraft;
-  if (ui.homeRepromptOpen && prevHrmpState) {
-    ui.homeRepromptDraft = prevHrmpState;
-  }
+    : null;
   const prevSiteFocus = (() => {
     const active = document.activeElement as HTMLElement | null;
     if (!siteSlot.contains(active) || !active) return null;
@@ -1991,7 +2012,7 @@ async function send(req: BgRequest): Promise<BgResponse> {
 
 function resetSelectionForSiteChange(): void {
   if (!isSearching() && ui.cur !== -1) {
-    ui.cur = -1;
+    setCurIndex(-1);
     if (ui.view === 'unlocked' && ui.homeMounted) {
       refreshSelectionVisuals(false);
     }
@@ -2000,13 +2021,19 @@ function resetSelectionForSiteChange(): void {
 
 function syncHomeAfterSiteChange(): void {
   const prevTab = ui.tab;
+  const prevCur = ui.cur;
   if (ui.state?.screen === 'unlocked') syncDefaultTabIfNeeded();
   if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
+  syncHighlightToRows();
   updateHomePlate();
   if (ui.tab !== prevTab) {
     updateHomeTabs();
     updateHomeList({ resetScroll: true });
-  } else if (getVisibleSiteMatches().length !== ui.drawnSiteCount || ui.tab === 'recent') {
+  } else if (
+    getVisibleSiteMatches().length !== ui.drawnSiteCount ||
+    ui.tab === 'recent' ||
+    ui.cur !== prevCur
+  ) {
     updateHomeList();
   }
   updateActiveDescendant();
@@ -2115,7 +2142,7 @@ function handleSearchInput(raw: string): void {
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'idle';
-    ui.cur = -1;
+    setCurIndex(-1);
     updateSearchInputChrome();
     if (wasSearching) {
       updateHomePlate();
@@ -2136,7 +2163,11 @@ function handleSearchInput(raw: string): void {
   void runSearchQuery(raw.trim(), !wasSearching);
 }
 
-async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): Promise<void> {
+async function runSearchQuery(
+  trimmed: string,
+  transitionedToSearch: boolean,
+  opts?: { preserveHighlight?: boolean },
+): Promise<void> {
   const st = ui.state;
   if (!st || st.screen !== 'unlocked' || !trimmed) return;
 
@@ -2166,19 +2197,23 @@ async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): P
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'stale';
-    ui.cur = -1;
+    setCurIndex(-1);
   } else if (result.status === 'failed') {
     pendingSearchEnter.clear();
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'failed';
-    ui.cur = -1;
+    setCurIndex(-1);
   } else {
     ui.searchMatches = result.matches;
     ui.searchTotal = result.totalMatched;
     ui.searchCoreStatus = 'ready';
     const visible = getVisibleListItems();
-    ui.cur = visible.length > 0 ? 0 : -1;
+    if (opts?.preserveHighlight) {
+      syncHighlightToRows();
+    } else {
+      setCurIndex(visible.length > 0 ? 0 : -1);
+    }
     if (pendingSearchEnter.consumeIfMatches(reqId) && ui.view === 'unlocked' && visible[0]) {
       openItem(visible[0].id, 'row');
       return;
@@ -2186,7 +2221,7 @@ async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): P
   }
 
   if (ui.view === 'unlocked' && ui.homeMounted) {
-    updateHomeList({ resetScroll: true });
+    updateHomeList(opts?.preserveHighlight ? undefined : { resetScroll: true });
     updateActiveDescendant();
   }
 }
@@ -2839,7 +2874,6 @@ function openHomeReprompt(
   ui.homeRepromptReveal = false;
   ui.homeRepromptBusy = false;
   ui.homeRepromptError = '';
-  ui.homeRepromptDraft = null;
   updateHomePlate();
   updateHomeFooter();
   document.querySelector('#site-accts .acct.on')?.scrollIntoView({ block: 'nearest' });
@@ -2863,7 +2897,6 @@ async function handleHomeRepromptSubmit(): Promise<void> {
   if (!itemId || !target || !ui.homeRepromptOpen || ui.homeRepromptBusy) return;
   const input = document.getElementById('hrmp') as HTMLInputElement | null;
   const masterPassword = input?.value ?? '';
-  ui.homeRepromptDraft = null;
   if (!masterPassword) {
     ui.homeRepromptError = 'Enter your master password.';
     updateHomePlate();
@@ -2903,6 +2936,10 @@ async function handleHomeRepromptSubmit(): Promise<void> {
       return;
     }
     ui.homeRepromptError = res.error;
+    if (res.reason === 'wrong_password') {
+      const curInput = document.getElementById('hrmp') as HTMLInputElement | null;
+      if (curInput) curInput.value = '';
+    }
     updateHomePlate();
     const hrmpEl = document.getElementById('hrmp') as HTMLInputElement | null;
     if (hrmpEl) {
@@ -3445,7 +3482,7 @@ app.addEventListener('click', (e) => {
     if (!nextTab) return;
     ui.tab = nextTab;
     ui.tabUserChosen = true;
-    ui.cur = -1;
+    setCurIndex(-1);
     ui.homeScrollTop = 0;
     updateHomeTabs();
     updateHomeList({ resetScroll: true });
@@ -3460,7 +3497,7 @@ app.addEventListener('click', (e) => {
     const idx = visibleMatches.findIndex((m) => m.item.id === itemId);
     if (idx >= 0) {
       ui.siteSelectedItemId = itemId;
-      ui.cur = idx;
+      setCurIndex(idx);
       ui.copySeq++;
       clearHomeReprompt();
       updateHomePlate();
@@ -3681,8 +3718,9 @@ app.addEventListener('click', (e) => {
           updateHomeTabs();
           updateHomeFooter();
           if (isSearching()) {
-            void runSearchQuery(ui.query.trim(), false);
+            void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
           } else {
+            syncHighlightToRows();
             void querySiteMatches();
             updateHomeList();
           }
@@ -3984,7 +4022,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     e.preventDefault();
     const min = isSearching() ? 0 : -1;
     const delta = e.key === 'ArrowDown' ? 1 : -1;
-    ui.cur = Math.max(min, Math.min(total - 1, ui.cur + delta));
+    setCurIndex(Math.max(min, Math.min(total - 1, ui.cur + delta)));
     refreshSelectionVisuals(true);
     document.getElementById('q')?.focus({ preventScroll: true });
     return;
@@ -4202,8 +4240,9 @@ async function handleStateChanged(): Promise<void> {
       updateHomeTabs();
       updateHomeFooter();
       if (isSearching()) {
-        void runSearchQuery(ui.query.trim(), false);
+        void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
       } else {
+        syncHighlightToRows();
         void querySiteMatches();
         updateHomeList();
       }

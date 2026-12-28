@@ -12,6 +12,7 @@ import { deriveMasterKey, stretchMasterKey, hashMasterPassword } from '../src/cr
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { utf8ToBytes } from '../src/crypto/bytes.js';
 import { LOCAL_RECENT } from '../src/platform/storage-keys.js';
+import { resolveHighlightIndex } from '../src/popup/home-helpers.js';
 import type { WebExtApi } from '../src/platform/ext.js';
 import type { BgCopyValueResponse } from '../src/types/messages.js';
 import type { KdfParams } from '../src/types/vault.js';
@@ -698,5 +699,132 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
     assert.equal(conn2.ok, true);
     assert.equal(conn2.state?.email, acct2.email);
     assert.equal(mock.localData.has(LOCAL_RECENT), false, 'connecting a new account must remove leftover LOCAL_RECENT');
+  });
+
+  it('recordRecent ignores ids over 128 chars, unknown ids, and non-login items without evicting real logins', async () => {
+    const acct = await makeV1Account('recent-guard@example.test', async (enc) => {
+      const list: unknown[] = [];
+      for (let i = 1; i <= 20; i++) {
+        list.push({
+          id: `real-${i}`,
+          type: 1,
+          name: await enc(`Real ${i}`),
+          login: { username: await enc(`u${i}@real.example`), password: await enc(`pw-${i}`) },
+        });
+      }
+      list.push({
+        id: 'note-1',
+        type: 2,
+        name: await enc('Secure Note'),
+        notes: await enc('not a login'),
+      });
+      return list;
+    });
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, acct.fetchFn);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+
+    for (let i = 1; i <= 20; i++) {
+      await ctrl.handleItemMessage({ type: 'recordRecent', itemId: `real-${i}` });
+    }
+    const before = (await ctrl.handleMessage({ type: 'getState' })).state?.recentIds ?? [];
+    assert.equal(before.length, 20);
+    assert.equal(before[0], 'real-20');
+    assert.equal(before[19], 'real-1');
+
+    // Attempt to inject unknown id, >128-char id, and non-login id
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'unknown-ghost-id' });
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'x'.repeat(129) });
+    await ctrl.handleItemMessage({ type: 'recordRecent', itemId: 'note-1' });
+
+    const after = (await ctrl.handleMessage({ type: 'getState' })).state?.recentIds ?? [];
+    assert.deepEqual(after, before, 'unknown, overlong, and non-login ids must not enter Recent or evict real logins');
+  });
+
+  it('deleted login returns a distinct reason and message from an empty value', async () => {
+    const acct = await makeV1Account('deleted-vs-empty@example.test', async (enc) => [
+      {
+        id: 'empty-pw-login',
+        type: 1,
+        name: await enc('No Password Login'),
+        login: { username: await enc('u@empty.example') },
+      },
+    ]);
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, acct.fetchFn);
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: TEST_URL,
+      email: acct.email,
+      masterPassword: TEST_PW,
+      stayDuration: '4h',
+    });
+    await ctrl.handleMessage({ type: 'sync' });
+
+    const emptyRes = (await ctrl.handleItemMessage({
+      type: 'copyItemValue',
+      itemId: 'empty-pw-login',
+      target: { kind: 'password' },
+    })) as BgCopyValueResponse;
+    assert.equal(emptyRes.ok, false);
+
+    const deletedRes = (await ctrl.handleItemMessage({
+      type: 'copyItemValue',
+      itemId: 'deleted-login-id',
+      target: { kind: 'password' },
+    })) as BgCopyValueResponse;
+    assert.equal(deletedRes.ok, false);
+
+    if (!emptyRes.ok && !deletedRes.ok) {
+      assert.notEqual(deletedRes.reason, emptyRes.reason, 'deleted login must have a distinct reason from empty value');
+      assert.equal(deletedRes.error, 'This login is no longer in your vault.');
+    }
+  });
+
+  it('resolveHighlightIndex follows site, list, and search highlights by id across removals, inserts, and reorders', () => {
+    // 1. Chosen site login removed -> cur resets to -1 so first site login owns highlight, Copy, and Enter
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'site', itemId: 'b' }, ['a', 'c'], ['x', 'y']),
+      { cur: -1, target: null },
+    );
+
+    // 2. Login added above chosen site login -> cur moves to new index
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'site', itemId: 'b' }, ['new', 'a', 'b', 'c'], ['x', 'y']),
+      { cur: 2, target: { section: 'site', itemId: 'b' } },
+    );
+
+    // 3. Site logins reordered -> cur follows itemId
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'site', itemId: 'b' }, ['c', 'a', 'b'], ['x', 'y']),
+      { cur: 2, target: { section: 'site', itemId: 'b' } },
+    );
+
+    // 4. List row highlighted while site count changes (even when same itemId exists in site section)
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'list', itemId: 'b' }, ['a', 'b', 'c'], ['x', 'b', 'y']),
+      { cur: 4, target: { section: 'list', itemId: 'b' } },
+    );
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'list', itemId: 'b' }, ['a'], ['x', 'b', 'y']),
+      { cur: 2, target: { section: 'list', itemId: 'b' } },
+    );
+
+    // 5. Sync during search keeps highlight on same result, or falls back to 0 if removed
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'list', itemId: 'r2' }, ['a'], ['r0', 'r1', 'r2'], { searching: true }),
+      { cur: 2, target: { section: 'list', itemId: 'r2' } },
+    );
+    assert.deepEqual(
+      resolveHighlightIndex({ section: 'list', itemId: 'r2' }, ['a'], ['r0', 'r1'], { searching: true }),
+      { cur: 0, target: { section: 'list', itemId: 'r0' } },
+    );
   });
 });

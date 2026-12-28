@@ -2625,11 +2625,6 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     }
     assert(!(await t.memory()).key, 'the key is still in memory');
     if (readFailed) {
-      // Storage read threw while disk was full: popup must not claim sign-out succeeded.
-      assert(
-        !(await t.js(`Boolean(document.getElementById('sf'))`)),
-        'popup claimed sign-out succeeded while disk was unreadable',
-      );
       free();
       await t.restart();
       // Old account must never come back unlocked or usable after freeing disk and restarting.

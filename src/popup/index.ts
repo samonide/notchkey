@@ -51,12 +51,14 @@ import {
   readActiveTab,
   RequestTracker,
   resolveCoreLockedAction,
+  resolveHighlightIndex,
   resolveSearchListItems,
   resolveSearchListState,
   resolveSiteViewState,
   shouldBumpVisitOnScreenChange,
   shouldKeepViewOnSync,
   shouldShowRetryButton,
+  type HighlightTarget,
   type HomeTab,
   type SiteCoreStatus,
   type VirtualEntry,
@@ -132,6 +134,7 @@ const ui = {
   query: '',
   isComposing: false,
   cur: -1,
+  curTarget: null as HighlightTarget | null,
   homeScrollTop: 0,
   selectedItemId: null as string | null,
   returnFocusTarget: 'q' as 'q' | 'site' | 'row',
@@ -354,6 +357,7 @@ function clearHomeMemory(): void {
   ui.query = '';
   ui.isComposing = false;
   ui.cur = -1;
+  ui.curTarget = null;
   ui.homeScrollTop = 0;
   ui.selectedItemId = null;
   ui.returnFocusTarget = 'q';
@@ -905,6 +909,33 @@ function resolveSelectedSiteMatch<T extends { item: { id: string } }>(
   return { idx: 0, entry: visibleMatches[0]! };
 }
 
+function setCurIndex(nextCur: number): void {
+  ui.cur = nextCur;
+  if (nextCur < 0) {
+    ui.curTarget = null;
+    return;
+  }
+  const searching = isSearching();
+  const siteMatches = searching ? [] : getVisibleSiteMatches();
+  if (!searching && nextCur < siteMatches.length) {
+    ui.curTarget = { section: 'site', itemId: siteMatches[nextCur]!.item.id };
+    return;
+  }
+  const listItems = getVisibleListItems();
+  const listIdx = nextCur - siteMatches.length;
+  const item = listItems[listIdx];
+  ui.curTarget = item ? { section: 'list', itemId: item.id } : null;
+}
+
+function syncHighlightToRows(): void {
+  const searching = isSearching();
+  const siteIds = searching ? [] : getVisibleSiteMatches().map((x) => x.item.id);
+  const listIds = getVisibleListItems().map((x) => x.id);
+  const resolved = resolveHighlightIndex(ui.curTarget, siteIds, listIds, { searching });
+  ui.cur = resolved.cur;
+  ui.curTarget = resolved.target;
+}
+
 function updateHomePlate(): void {
   const plate = document.getElementById('home-plate');
   const siteSlot = document.getElementById('site-slot');
@@ -912,6 +943,7 @@ function updateHomePlate(): void {
   if (!plate || !siteSlot || !edgeSlot || !ui.state) return;
 
   if (ui.state.items.length === 0) {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue own';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
@@ -920,6 +952,7 @@ function updateHomePlate(): void {
   }
 
   if (isSearching()) {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate plain';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
@@ -935,6 +968,7 @@ function updateHomePlate(): void {
   );
 
   if (siteState.kind === 'not_site') {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate plain';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
@@ -954,6 +988,7 @@ function updateHomePlate(): void {
   }
 
   if (siteState.kind === 'stale') {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
     siteSlot.innerHTML = `${headingHtml}<div class="site-body"><div class="site-err" role="status"><span>Vault updated while checking.</span><button type="button" class="btn tint" data-act="retryCore">Try again</button></div></div>`;
@@ -962,6 +997,7 @@ function updateHomePlate(): void {
   }
 
   if (siteState.kind === 'failed') {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
     const retryBtn = shouldShowRetryButton('failed')
@@ -973,6 +1009,7 @@ function updateHomePlate(): void {
   }
 
   if (siteState.kind === 'empty') {
+    if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
     siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">No login for this site yet.</p></div>`;
@@ -991,6 +1028,9 @@ function updateHomePlate(): void {
   const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
   const { idx: selIdx, entry: selEntry } = resolveSelectedSiteMatch(visibleMatches);
   const selItem = selEntry!.item;
+  if (ui.homeRepromptOpen && ui.homeRepromptItemId !== selItem.id) {
+    clearHomeReprompt();
+  }
 
   const rowsHtml = visibleMatches
     .map(({ match, item }, i) => {
@@ -1043,6 +1083,7 @@ function updateHomePlate(): void {
         start: prevHrmp.selectionStart,
         end: prevHrmp.selectionEnd,
         dir: prevHrmp.selectionDirection,
+        focused: document.activeElement === prevHrmp,
       }
     : null;
   const prevSiteFocus = (() => {
@@ -1086,6 +1127,15 @@ function updateHomePlate(): void {
       siteSlot
         .querySelector<HTMLElement>(`#site-accts [data-item-id="${CSS.escape(prevSiteFocus.val)}"]`)
         ?.focus({ preventScroll: true });
+    }
+  } else if (nextHrmp && prevHrmpState?.focused) {
+    nextHrmp.focus({ preventScroll: true });
+    if (prevHrmpState.start !== null && prevHrmpState.end !== null) {
+      try {
+        nextHrmp.setSelectionRange(prevHrmpState.start, prevHrmpState.end, prevHrmpState.dir ?? undefined);
+      } catch {
+        // Ignore if input type does not support selection ranges.
+      }
     }
   }
 }
@@ -1387,6 +1437,7 @@ function refreshSelectionVisuals(scrollToActive: boolean): void {
     const curItemId = visibleMatches[ui.cur]!.item.id;
     if (curItemId !== ui.siteSelectedItemId) {
       ui.siteSelectedItemId = curItemId;
+      ui.copySeq++;
       clearHomeReprompt();
       updateHomePlate();
     }
@@ -1961,7 +2012,7 @@ async function send(req: BgRequest): Promise<BgResponse> {
 
 function resetSelectionForSiteChange(): void {
   if (!isSearching() && ui.cur !== -1) {
-    ui.cur = -1;
+    setCurIndex(-1);
     if (ui.view === 'unlocked' && ui.homeMounted) {
       refreshSelectionVisuals(false);
     }
@@ -1969,14 +2020,20 @@ function resetSelectionForSiteChange(): void {
 }
 
 function syncHomeAfterSiteChange(): void {
-  if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
   const prevTab = ui.tab;
-  syncDefaultTabIfNeeded();
+  const prevCur = ui.cur;
+  if (ui.state?.screen === 'unlocked') syncDefaultTabIfNeeded();
+  if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
+  syncHighlightToRows();
   updateHomePlate();
   if (ui.tab !== prevTab) {
     updateHomeTabs();
     updateHomeList({ resetScroll: true });
-  } else if (getVisibleSiteMatches().length !== ui.drawnSiteCount || ui.tab === 'recent') {
+  } else if (
+    getVisibleSiteMatches().length !== ui.drawnSiteCount ||
+    ui.tab === 'recent' ||
+    ui.cur !== prevCur
+  ) {
     updateHomeList();
   }
   updateActiveDescendant();
@@ -1995,7 +2052,9 @@ async function querySiteMatches(): Promise<void> {
   }
 
   ui.siteCoreStatus = 'loading';
-  if (ui.view === 'unlocked' && ui.homeMounted && !isSearching()) updateHomePlate();
+  if (ui.view === 'unlocked' && ui.homeMounted && !isSearching() && !ui.homeRepromptOpen) {
+    updateHomePlate();
+  }
 
   const pageUrl = ui.currentPageUrl;
   const result = await queryCoreWithRetry(
@@ -2083,7 +2142,7 @@ function handleSearchInput(raw: string): void {
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'idle';
-    ui.cur = -1;
+    setCurIndex(-1);
     updateSearchInputChrome();
     if (wasSearching) {
       updateHomePlate();
@@ -2104,7 +2163,11 @@ function handleSearchInput(raw: string): void {
   void runSearchQuery(raw.trim(), !wasSearching);
 }
 
-async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): Promise<void> {
+async function runSearchQuery(
+  trimmed: string,
+  transitionedToSearch: boolean,
+  opts?: { preserveHighlight?: boolean },
+): Promise<void> {
   const st = ui.state;
   if (!st || st.screen !== 'unlocked' || !trimmed) return;
 
@@ -2134,19 +2197,23 @@ async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): P
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'stale';
-    ui.cur = -1;
+    setCurIndex(-1);
   } else if (result.status === 'failed') {
     pendingSearchEnter.clear();
     ui.searchMatches = [];
     ui.searchTotal = 0;
     ui.searchCoreStatus = 'failed';
-    ui.cur = -1;
+    setCurIndex(-1);
   } else {
     ui.searchMatches = result.matches;
     ui.searchTotal = result.totalMatched;
     ui.searchCoreStatus = 'ready';
     const visible = getVisibleListItems();
-    ui.cur = visible.length > 0 ? 0 : -1;
+    if (opts?.preserveHighlight) {
+      syncHighlightToRows();
+    } else {
+      setCurIndex(visible.length > 0 ? 0 : -1);
+    }
     if (pendingSearchEnter.consumeIfMatches(reqId) && ui.view === 'unlocked' && visible[0]) {
       openItem(visible[0].id, 'row');
       return;
@@ -2154,7 +2221,7 @@ async function runSearchQuery(trimmed: string, transitionedToSearch: boolean): P
   }
 
   if (ui.view === 'unlocked' && ui.homeMounted) {
-    updateHomeList({ resetScroll: true });
+    updateHomeList(opts?.preserveHighlight ? undefined : { resetScroll: true });
     updateActiveDescendant();
   }
 }
@@ -2514,6 +2581,8 @@ function openRepromptPrompt(
     | { kind: 'copy'; target: CopyTarget; copyKey: string; label: string; focusSelector: string },
   returnFocus: string,
 ): void {
+  clearStatusBanner();
+  ui.copiedKey = null;
   detailState.repromptOpen = true;
   detailState.repromptReveal = false;
   detailState.repromptBusy = false;
@@ -2794,6 +2863,8 @@ function openHomeReprompt(
   label: string,
   focusSelector: string,
 ): void {
+  clearStatusBanner();
+  ui.copiedKey = null;
   ui.homeRepromptOpen = true;
   ui.homeRepromptItemId = itemId;
   ui.homeRepromptTarget = target;
@@ -2804,6 +2875,7 @@ function openHomeReprompt(
   ui.homeRepromptBusy = false;
   ui.homeRepromptError = '';
   updateHomePlate();
+  updateHomeFooter();
   document.querySelector('#site-accts .acct.on')?.scrollIntoView({ block: 'nearest' });
   document.getElementById('hrmp')?.focus({ preventScroll: true });
 }
@@ -2864,6 +2936,10 @@ async function handleHomeRepromptSubmit(): Promise<void> {
       return;
     }
     ui.homeRepromptError = res.error;
+    if (res.reason === 'wrong_password') {
+      const curInput = document.getElementById('hrmp') as HTMLInputElement | null;
+      if (curInput) curInput.value = '';
+    }
     updateHomePlate();
     const hrmpEl = document.getElementById('hrmp') as HTMLInputElement | null;
     if (hrmpEl) {
@@ -2944,21 +3020,23 @@ async function performCopy(opts: {
       return;
     }
     const msg =
-      res.reason === 'unreadable'
-        ? 'Not copied. This login may be damaged.'
-        : res.reason === 'view_password_denied'
-          ? 'Not allowed by the owner of this item.'
-          : res.reason === 'not_found' || res.reason === 'totp_missing'
-            ? target.kind === 'password'
-              ? 'No password saved in this login.'
-              : target.kind === 'username'
-                ? 'No username saved in this login.'
-                : target.kind === 'totp'
-                  ? 'No 2FA code saved in this login.'
-                  : target.kind === 'notes'
-                    ? 'No notes saved in this login.'
-                    : 'Not saved in this login.'
-            : res.error;
+      res.reason === 'not_found'
+        ? 'This login is no longer in your vault.'
+        : res.reason === 'unreadable'
+          ? 'Not copied. This login may be damaged.'
+          : res.reason === 'view_password_denied'
+            ? 'Not allowed by the owner of this item.'
+            : res.reason === 'value_missing' || res.reason === 'totp_missing'
+              ? target.kind === 'password'
+                ? 'No password saved in this login.'
+                : target.kind === 'username'
+                  ? 'No username saved in this login.'
+                  : target.kind === 'totp'
+                    ? 'No 2FA code saved in this login.'
+                    : target.kind === 'notes'
+                      ? 'No notes saved in this login.'
+                      : 'Not saved in this login.'
+              : res.error;
     flashStatus(msg, focusSelector, null);
     return;
   }
@@ -3404,7 +3482,7 @@ app.addEventListener('click', (e) => {
     if (!nextTab) return;
     ui.tab = nextTab;
     ui.tabUserChosen = true;
-    ui.cur = -1;
+    setCurIndex(-1);
     ui.homeScrollTop = 0;
     updateHomeTabs();
     updateHomeList({ resetScroll: true });
@@ -3419,7 +3497,8 @@ app.addEventListener('click', (e) => {
     const idx = visibleMatches.findIndex((m) => m.item.id === itemId);
     if (idx >= 0) {
       ui.siteSelectedItemId = itemId;
-      ui.cur = idx;
+      setCurIndex(idx);
+      ui.copySeq++;
       clearHomeReprompt();
       updateHomePlate();
       const row = document.getElementById(`site-opt-${idx}`);
@@ -3639,8 +3718,9 @@ app.addEventListener('click', (e) => {
           updateHomeTabs();
           updateHomeFooter();
           if (isSearching()) {
-            void runSearchQuery(ui.query.trim(), false);
+            void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
           } else {
+            syncHighlightToRows();
             void querySiteMatches();
             updateHomeList();
           }
@@ -3942,7 +4022,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     e.preventDefault();
     const min = isSearching() ? 0 : -1;
     const delta = e.key === 'ArrowDown' ? 1 : -1;
-    ui.cur = Math.max(min, Math.min(total - 1, ui.cur + delta));
+    setCurIndex(Math.max(min, Math.min(total - 1, ui.cur + delta)));
     refreshSelectionVisuals(true);
     document.getElementById('q')?.focus({ preventScroll: true });
     return;
@@ -4160,8 +4240,9 @@ async function handleStateChanged(): Promise<void> {
       updateHomeTabs();
       updateHomeFooter();
       if (isSearching()) {
-        void runSearchQuery(ui.query.trim(), false);
+        void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
       } else {
+        syncHighlightToRows();
         void querySiteMatches();
         updateHomeList();
       }
@@ -4194,6 +4275,7 @@ async function init(): Promise<void> {
 }
 
 function wipeOnClose(): void {
+  clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });
   app.textContent = '';
 }

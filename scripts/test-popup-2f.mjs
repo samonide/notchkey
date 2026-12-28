@@ -574,7 +574,8 @@ async function runBrowserSuite(bname, server, fixture) {
     ok('closed organisation notice before/after sync, two closed, and in search, personal logins unaffected');
 
     // 13. Lock and verify console leak check (including Chrome background console)
-    await popup2.evalJs('document.querySelector("[data-act=lock]")?.click()');
+    await waitFor(() => popup2.evalJs('Boolean(document.querySelector("[data-act=lock]"))'), 'lock button visible after Synced toast');
+    await popup2.evalJs('document.querySelector("[data-act=lock]").click()');
     await waitFor(() => popup2.evalJs('Boolean(document.getElementById("mp"))'), 'locked');
     const logs = await popup2.readConsole();
     for (const [k, v] of Object.entries(SECRETS)) {

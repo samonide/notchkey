@@ -5,6 +5,12 @@ import {
   formatUntilLabel,
   STAY_LABELS,
 } from '../lock/state.js';
+import {
+  GEN_MAX_LENGTH,
+  GEN_MAX_WORDS,
+  GEN_MIN_LENGTH,
+  GEN_MIN_WORDS,
+} from '../core/generator.js';
 import { ext } from '../platform/ext.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
@@ -29,6 +35,7 @@ import {
   formatTotpCode,
   renderPasswordHtml,
 } from './detail-helpers.js';
+import { GeneratorSession } from './generator-session.js';
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import {
   activeLetterAt,
@@ -79,6 +86,7 @@ type View =
   | 'unlocked'
   | 'item'
   | 'settings'
+  | 'generator'
   | 'unreadable';
 
 // Pending credentials live ONLY in popup memory while awaiting a 2FA code or weak-KDF confirmation, never in storage.
@@ -341,7 +349,127 @@ function clearHomeReprompt(): void {
   ui.homeRepromptError = '';
 }
 
+// --- Password generator ---
+
+const GEN_SR_DELAY_MS = 700;
+const GEN_FAILED_TEXT = 'notchkey couldn’t make a new one. Try again.';
+let genReturnView: 'unlocked' | 'item' | 'settings' = 'unlocked';
+let genSrTimer: ReturnType<typeof setTimeout> | null = null;
+
+const genSession = new GeneratorSession({
+  send: (options) => ext.runtime.sendMessage({ type: 'generatePassword', options }),
+  writeClipboard: (text) => navigator.clipboard.writeText(text),
+  onChange: () => {
+    if (genSession.status === 'loading' && ui.statusMsg) {
+      // "Password copied" was about the result before.
+      clearStatusBanner();
+      ui.copiedKey = null;
+      updateFooterInPlace();
+    }
+    updateGenerator();
+    announceGenerator();
+  },
+});
+
+/** Screen readers hear the result once the user stops changing options, not on every slider step. */
+function announceGenerator(): void {
+  if (genSrTimer) clearTimeout(genSrTimer);
+  genSrTimer = null;
+  const srEl = document.getElementById('gen-sr');
+  if (srEl) srEl.textContent = '';
+  if (genSession.status !== 'ready' && genSession.status !== 'error') return;
+  genSrTimer = setTimeout(() => {
+    const el = document.getElementById('gen-sr');
+    if (el) el.textContent = genSession.status === 'error' ? GEN_FAILED_TEXT : genSession.value;
+  }, GEN_SR_DELAY_MS);
+}
+
+/** Fills the parts that change, in place: replacing the slider would end a drag. */
+function updateGenerator(): void {
+  if (ui.view !== 'generator') return;
+  const out = document.getElementById('gout');
+  const copyBtn = app.querySelector<HTMLButtonElement>('[data-act=copyGen]');
+  const againBtn = app.querySelector<HTMLButtonElement>('[data-act=again]');
+  const range = document.getElementById('len') as HTMLInputElement | null;
+  const rangeOut = document.getElementById('lenv');
+  if (!out || !copyBtn || !againBtn || !range || !rangeOut) return;
+
+  const { status, value } = genSession;
+  if (status === 'ready') {
+    out.className = `out ${value.length > 44 ? 'sm' : value.length > 26 ? 'md' : ''}`;
+    out.textContent = value;
+  } else {
+    out.className = 'out say';
+    out.innerHTML =
+      status === 'error'
+        ? `${icon('alert-triangle')}<span>${GEN_FAILED_TEXT}</span>`
+        : status === 'loading'
+          ? '<span class="site-loading">Making a new one…</span>'
+          : '';
+  }
+
+  const copied = ui.copiedKey === 'gen';
+  copyBtn.disabled = status !== 'ready';
+  copyBtn.innerHTML = `${icon(copied ? 'check' : 'copy', 16)}${copied ? 'Copied' : 'Copy'}`;
+  againBtn.innerHTML = `${icon('refresh', 16)}${status === 'error' ? 'Try again' : 'Another'}`;
+  const [n, min, max] = [Number(range.value), Number(range.min), Number(range.max)];
+  rangeOut.textContent = String(n);
+  range.style.setProperty('--p', `${((n - min) / (max - min)) * 100}%`);
+
+  const active = document.activeElement;
+  if (active === app || active === document.body) {
+    if (status === 'ready') copyBtn.focus({ preventScroll: true });
+    else if (status === 'error') againBtn.focus({ preventScroll: true });
+  }
+}
+
+function openGenerator(): void {
+  if (ui.view !== 'unlocked' && ui.view !== 'item' && ui.view !== 'settings') return;
+  pendingSearchEnter.clear();
+  clearDetailMemory({ notifyBackground: true });
+  clearHomeReprompt();
+  clearStatusBanner();
+  ui.saveError = '';
+  ui.copiedKey = null;
+  ui.copySeq++;
+  if (ui.view === 'unlocked' && !isSearching()) {
+    const listEl = document.getElementById('list');
+    if (listEl) ui.homeScrollTop = listEl.scrollTop;
+  }
+  genReturnView = ui.view;
+  ui.view = 'generator';
+  render();
+  void genSession.request();
+}
+
+function leaveGenerator(): void {
+  genSession.close();
+  clearStatusBanner();
+  ui.copiedKey = null;
+  if (genReturnView === 'unlocked') {
+    ui.returnFocusTarget = 'q';
+    returnToHome();
+    if (ui.cur >= 0) refreshSelectionVisuals(true);
+    return;
+  }
+  ui.view = genReturnView;
+  const item = ui.selectedItemId ? ui.itemsById.get(ui.selectedItemId) : undefined;
+  if (ui.view === 'item' && item?.type === 1 && !item.error && !item.shared) {
+    void loadLoginDetail(item.id, { focusSelector: '[data-act=gen]' });
+  } else {
+    render('[data-act=gen]');
+  }
+}
+
+async function copyGenerated(): Promise<void> {
+  const label = genSession.choices.kind === 'words' ? 'Words copied' : 'Password copied';
+  const result = await genSession.copy();
+  if (result === 'copied') flashStatus(label, undefined, 'gen');
+  else if (result === 'refused') flashStatus('Not copied. Press copy again.', undefined, null);
+}
+
 function clearHomeMemory(): void {
+  genSession.close();
   clearDetailMemory({ notifyBackground: false });
   clearHomeReprompt();
   ui.copiedKey = null;
@@ -509,7 +637,7 @@ function renderFooter(st: PopupStateSnapshot): string {
     ? `<div class="msg ${ui.statusBad ? 'bad' : 'ok'}" role="${ui.statusBad ? 'alert' : 'status'}">${icon(ui.statusBad ? 'alert-triangle' : 'check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
     : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
 
-  return `<footer class="foot">${left}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('settings', 'settings', 'Settings')}</footer>`;
+  return `<footer class="foot">${left}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('gen', 'dice', 'Password generator')}${ib('settings', 'settings', 'Settings')}</footer>`;
 }
 
 function renderItemTile(item: VaultItemSummary): string {
@@ -1010,9 +1138,11 @@ function updateHomePlate(): void {
 
   if (siteState.kind === 'empty') {
     if (ui.homeRepromptOpen) clearHomeReprompt();
+    const hadGenFocus = Boolean(siteSlot.querySelector('[data-act=gen]:focus'));
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
-    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">No login for this site yet.</p></div>`;
+    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">No login for this site yet.</p><div class="trio" style="grid-template-columns:1fr;margin-top:12px"><button type="button" class="btn tint" data-act="gen">${icon('dice', 16)}New password</button></div></div>`;
+    if (hadGenFocus) siteSlot.querySelector<HTMLElement>('[data-act=gen]')?.focus({ preventScroll: true });
     edgeSlot.innerHTML = plateEdge(siteState.host, 400, { blank: true });
     return;
   }
@@ -1768,6 +1898,38 @@ function renderSettings(st: PopupStateSnapshot): string {
   ${renderFooter(st)}`;
 }
 
+function renderGenerator(st: PopupStateSnapshot): string {
+  const { kind, length, words, caps, num, sym } = genSession.choices;
+  const isWords = kind === 'words';
+  const rangeLabel = isWords ? 'Words' : 'Length';
+  const kindBtn = (k: 'random' | 'words', label: string) =>
+    `<button type="button" role="radio" aria-checked="${kind === k}" tabindex="${kind === k ? 0 : -1}" data-act="genKind" data-x="${k}">${label}</button>`;
+  const toggle = (key: 'caps' | 'num' | 'sym', label: string, on: boolean) =>
+    `<label class="opt"><span class="g">${label}</span><input type="checkbox" class="sw" data-g="${key}" ${on ? 'checked' : ''}></label>`;
+  return `<section class="plate hue own gen">
+    <div class="dh">
+      ${ib('back', 'arrow-left', 'Back (Esc)')}
+      <h1 style="font-size:16px;font-weight:700;padding-left:9px">Password generator</h1>
+    </div>
+    <div class="out" id="gout"></div>
+    <div class="row2"><button type="button" class="btn solid" data-act="copyGen"></button><button type="button" class="btn tint" data-act="again"></button></div>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <div class="sr-only" id="gen-sr" role="status"></div>
+  <div class="scroll">
+    <div class="form" style="gap:10px;padding-top:30px">
+      <div class="seg" role="radiogroup" aria-label="Kind">${kindBtn('random', 'Random')}${kindBtn('words', 'Words')}</div>
+      <label>
+        <div class="opt" style="min-height:34px"><span class="g" style="font-weight:600">${rangeLabel}</span><output id="lenv" class="num" aria-live="off" style="font-weight:700;font-size:17px"></output></div>
+        <input type="range" id="len" aria-label="${rangeLabel}" min="${isWords ? GEN_MIN_WORDS : GEN_MIN_LENGTH}" max="${isWords ? GEN_MAX_WORDS : GEN_MAX_LENGTH}" value="${isWords ? words : length}">
+      </label>
+      <div>${toggle('caps', 'Capital letters', caps)}${toggle('num', 'Numbers', num)}${isWords ? '' : toggle('sym', 'Symbols', sym)}</div>
+      <p class="fine">${isWords ? 'Easier to type on a TV or phone.' : 'Leaves out look-alikes such as 0, O, 1 and l.'}</p>
+    </div>
+  </div>
+  ${renderFooter(st)}`;
+}
+
 function renderUnreadable(): string {
   let extra = '';
   if (ui.readFailedCount >= 2) {
@@ -1833,8 +1995,10 @@ function render(focusSelector?: string | null): void {
   else if (ui.view === 'syncing') html = renderSyncing(st!);
   else if (ui.view === 'item') html = renderItemPage();
   else if (ui.view === 'settings') html = renderSettings(st!);
+  else if (ui.view === 'generator') html = renderGenerator(st!);
 
   app.innerHTML = html;
+  updateGenerator();
 
   if (focusSelector === null) return;
   const defaultFocus: Record<View, string> = {
@@ -1846,6 +2010,7 @@ function render(focusSelector?: string | null): void {
     unlocked: '#q',
     item: '[data-act=back]',
     settings: '[data-act=back]',
+    generator: '[data-act=copyGen]',
     unreadable: '[data-act=retryInit]',
   };
   const sel = focusSelector || defaultFocus[ui.view];
@@ -1908,6 +2073,9 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
         });
       }
     }
+  } else if (ui.view === 'generator') {
+    updateFooterInPlace();
+    updateGenerator();
   } else {
     render(refocusSelector ?? null);
   }
@@ -1931,6 +2099,9 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
       } else {
         updateFooterInPlace();
       }
+    } else if (ui.view === 'generator') {
+      updateFooterInPlace();
+      updateGenerator();
     } else {
       render(activeAct ? `[data-act=${CSS.escape(activeAct)}]` : (refocusSelector ?? null));
     }
@@ -3161,6 +3332,7 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
   if (!keepView) {
     ui.view = st.screen;
   }
+  if (ui.view !== 'generator') genSession.close();
   if (st.screen === 'unlocked' && !wasUnlocked) {
     syncDefaultTabIfNeeded();
     void refreshCurrentTab();
@@ -3681,7 +3853,7 @@ app.addEventListener('click', (e) => {
         if (ui.state?.screen === 'unlocked') {
           ui.tab = prevTab;
           indexItemsById(ui.state.items);
-          if (ui.view === 'item') ui.view = 'unlocked';
+          if (ui.view === 'item' || ui.view === 'generator') ui.view = 'unlocked';
         }
         render('[data-act=lock]');
         if (ui.state?.screen === 'unlocked') {
@@ -3699,7 +3871,7 @@ app.addEventListener('click', (e) => {
       ui.state = { ...ui.state, syncing: true };
       if (ui.view === 'unlocked' && ui.homeMounted) {
         updateHomeFooter();
-      } else if (ui.view === 'item') {
+      } else if (ui.view === 'item' || ui.view === 'generator') {
         updateFooterInPlace();
       } else {
         render('[data-act=sync]');
@@ -3729,6 +3901,9 @@ app.addEventListener('click', (e) => {
           refreshOpenItemAfterSync();
           if (!res.state.serverNote) flashStatus('Up to date');
           else updateFooterInPlace();
+        } else if (ui.view === 'generator') {
+          if (!res.state.serverNote) flashStatus('Up to date');
+          else updateFooterInPlace();
         } else if (!res.state.serverNote) {
           flashStatus('Up to date', '[data-act=sync]');
         } else {
@@ -3743,6 +3918,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'settings') {
+    genSession.close();
     pendingSearchEnter.clear();
     clearDetailMemory({ notifyBackground: true });
     clearStatusBanner();
@@ -3753,6 +3929,34 @@ app.addEventListener('click', (e) => {
     }
     ui.view = 'settings';
     render();
+    return;
+  }
+
+  if (act === 'gen') {
+    openGenerator();
+    return;
+  }
+
+  if (act === 'genKind') {
+    const kind = btn.dataset.x === 'words' ? 'words' : 'random';
+    if (kind === genSession.choices.kind) return;
+    void genSession.choose({ kind });
+    render('[aria-checked=true]');
+    return;
+  }
+
+  if (act === 'again') {
+    void genSession.request();
+    return;
+  }
+
+  if (act === 'copyGen') {
+    void copyGenerated();
+    return;
+  }
+
+  if (act === 'back' && ui.view === 'generator') {
+    leaveGenerator();
     return;
   }
 
@@ -3908,6 +4112,17 @@ async function continueFromWeak(): Promise<void> {
   }
 }
 
+app.addEventListener('input', (e) => {
+  if (ui.view !== 'generator') return;
+  const el = e.target as HTMLInputElement;
+  if (el.id === 'len') {
+    const n = Number(el.value);
+    void genSession.choose(genSession.choices.kind === 'words' ? { words: n } : { length: n });
+  } else if (el.dataset.g) {
+    void genSession.choose({ [el.dataset.g]: el.checked });
+  }
+});
+
 app.addEventListener('change', (e) => {
   const el = e.target as HTMLSelectElement;
   if (el.id === 'stay') {
@@ -3929,11 +4144,11 @@ app.addEventListener('change', (e) => {
 });
 
 window.addEventListener('keydown', (e: KeyboardEvent) => {
-  // A held Enter from the form before must not press "Go back" on arrival or confirm a local reset.
+  // A held Enter from the screen before must not press "Go back" or Copy on arrival, or confirm a local reset.
   if (
     e.key === 'Enter' &&
     e.repeat &&
-    (ui.view === 'weak' || (ui.view === 'unreadable' && ui.resetArmed))
+    (ui.view === 'weak' || ui.view === 'generator' || (ui.view === 'unreadable' && ui.resetArmed))
   ) {
     e.preventDefault();
     return;
@@ -3959,6 +4174,11 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       returnToHome();
       return;
     }
+    if (ui.view === 'generator') {
+      e.preventDefault();
+      leaveGenerator();
+      return;
+    }
     if (ui.view === '2fa') {
       e.preventDefault();
       goBackFromTwoFactor();
@@ -3975,6 +4195,16 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       return;
     }
     // When on home with empty search, do not preventDefault so the browser closes the popup.
+    return;
+  }
+
+  if (
+    ui.view === 'generator' &&
+    e.key.startsWith('Arrow') &&
+    document.activeElement?.getAttribute('role') === 'radio'
+  ) {
+    e.preventDefault();
+    app.querySelector<HTMLElement>('[role=radio][aria-checked=false]')?.click();
     return;
   }
 
@@ -4249,6 +4479,9 @@ async function handleStateChanged(): Promise<void> {
     } else if (ui.view === 'item') {
       applySnapshot(res.state, true);
       refreshOpenItemAfterSync();
+    } else if (ui.view === 'generator') {
+      applySnapshot(res.state, true);
+      updateFooterInPlace();
     }
   } finally {
     stateRefreshInFlight = false;
@@ -4268,13 +4501,14 @@ async function init(): Promise<void> {
     const ev = msg as { type?: string; source?: string; originId?: string } | null;
     if (ev?.type !== 'stateChanged') return;
     if (ev.source === 'sync' && ev.originId === POPUP_ORIGIN_ID) return;
-    if (ev.source === 'sync' && ui.view !== 'unlocked' && ui.view !== 'item') return;
+    if (ev.source === 'sync' && !['unlocked', 'item', 'generator'].includes(ui.view)) return;
     void handleStateChanged();
   });
   await loadInitialState();
 }
 
 function wipeOnClose(): void {
+  genSession.close();
   clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });
   app.textContent = '';

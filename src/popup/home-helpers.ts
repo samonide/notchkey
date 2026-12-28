@@ -285,7 +285,7 @@ export class PendingSearchEnter {
 export function shouldKeepViewOnSync(view: string, nextScreen: string): boolean {
   return (
     nextScreen === 'unlocked' &&
-    (view === 'unlocked' || view === 'item' || view === 'settings')
+    (view === 'unlocked' || view === 'item' || view === 'settings' || view === 'generator')
   );
 }
 
@@ -305,7 +305,10 @@ export function resolveCoreLockedAction(params: {
 }): CoreLockedAction {
   const { visitChanged, currentView, stateScreen } = params;
   const showingVault =
-    currentView === 'unlocked' || currentView === 'item' || currentView === 'settings';
+    currentView === 'unlocked' ||
+    currentView === 'item' ||
+    currentView === 'settings' ||
+    currentView === 'generator';
   if (visitChanged) {
     if (stateScreen && stateScreen !== 'unlocked') {
       return { kind: 'apply', screen: stateScreen };
@@ -374,6 +377,7 @@ export function mayShowVaultItems(
     view === 'unlocked' ||
     view === 'item' ||
     view === 'settings' ||
+    view === 'generator' ||
     stateScreen === 'unlocked' ||
     itemCount > 0
   );

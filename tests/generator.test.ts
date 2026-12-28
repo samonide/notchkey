@@ -136,7 +136,7 @@ describe('Generator option validation (bad cases refused, never silently clamped
     );
 
     assert.deepEqual(normalizeWordsOptions({ kind: 'words' }), {
-      words: 4,
+      words: 5,
       flags: WORD_FLAG_CAPS | WORD_FLAG_NUM,
     });
     assert.deepEqual(normalizeWordsOptions({ kind: 'words', words: 3, caps: false, num: false }), {

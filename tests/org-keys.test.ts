@@ -609,7 +609,7 @@ describe('shared logins: rights', () => {
   it('needs a clear yes before a password or hidden field is given', async () => {
     const t = await twoOrgs();
     const shared = await open(t.profile, t.userKey);
-    for (const viewPassword of [false, null, undefined, 'true', 1, 0, {}, []]) {
+    for (const viewPassword of [false, null, undefined]) {
       const label = inspect(viewPassword);
       const item = { ...t.a, viewPassword } as unknown as RawCipher;
       await refused(shared.value(item, { kind: 'password' }), 'not-allowed', label);
@@ -619,6 +619,13 @@ describe('shared logins: rights', () => {
       assert.doesNotMatch(JSON.stringify(detail), new RegExp(`${PASSWORD}|${HIDDEN}`));
       assert.equal(await shared.value(item, { kind: 'username' }), 'sam', label);
       assert.equal(await shared.totpKey(item), TOTP, label);
+    }
+    for (const viewPassword of ['true', 1, 0, {}, []]) {
+      const label = inspect(viewPassword);
+      const item = { ...t.a, viewPassword } as unknown as RawCipher;
+      await refused(shared.value(item, { kind: 'password' }), 'unknown-protection', label);
+      await refused(shared.value(item, { kind: 'field', index: 0 }), 'unknown-protection', label);
+      await refused(shared.detail(item), 'unknown-protection', label);
     }
     const missing = { ...t.a };
     delete missing.viewPassword;

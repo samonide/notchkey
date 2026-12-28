@@ -192,7 +192,7 @@ export class BackgroundCoreIndex {
     expectedLockWipeGen: number;
     syncKey: string;
     loadCiphers: () => Promise<RawCipher[] | null>;
-    getSharedLogins?: () => Promise<SharedLogins | null>;
+    getSharedLogins?: () => Promise<SharedLogins | 'stale' | null>;
     userKey: UnwrappedUserKey;
     isSessionValid: () => boolean;
   }): Promise<BuildStatus> {
@@ -234,11 +234,14 @@ export class BackgroundCoreIndex {
           const shared = params.getSharedLogins ? await params.getSharedLogins() : null;
           const v2b = checkValid();
           if (v2b !== 'ok') return v2b;
+          if (shared === 'stale') return 'stale';
           if (shared) {
             try {
               sharedItems = await shared.listForCore(sharedCiphers);
             } catch (err) {
-              if (err instanceof SharedLoginError && err.problem === 'closed') return 'locked';
+              const v = checkValid();
+              if (v !== 'ok') return v;
+              if (err instanceof SharedLoginError && err.problem === 'closed') return 'stale';
               sharedItems = [];
             }
           } else {
@@ -343,7 +346,7 @@ export class BackgroundCoreIndex {
     expectedLockWipeGen: number;
     syncKey: string;
     loadCiphers: () => Promise<RawCipher[] | null>;
-    getSharedLogins?: () => Promise<SharedLogins | null>;
+    getSharedLogins?: () => Promise<SharedLogins | 'stale' | null>;
     userKey: UnwrappedUserKey;
     isSessionValid: () => boolean;
     pageUrl: string | null;

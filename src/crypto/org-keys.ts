@@ -274,9 +274,13 @@ export class SharedLogins {
     if (!org.key) throw new SharedLoginError(org.problem);
     if (cipher.type !== 1) throw new SharedLoginError('not-a-login');
     // Personal items allow the password when the right is missing. Shared ones need a clear yes.
+    // Odd values (like strings or numbers) fail checkCipherProtection as unknown-protection.
     const protection = checkCipherProtection({
       ...cipher,
-      viewPassword: cipher.viewPassword === true,
+      viewPassword:
+        cipher.viewPassword === undefined || cipher.viewPassword === null
+          ? false
+          : cipher.viewPassword,
     });
     if (!protection.ok) throw new SharedLoginError('unknown-protection');
 

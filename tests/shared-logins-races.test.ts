@@ -189,8 +189,8 @@ function makeFakeFetch(opts: {
   };
 }
 
-describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
-  it('P2-1: org-keys.ts rejects odd viewPassword values as unknown-protection (matching controller.ts)', async () => {
+describe('Shared logins background sync races and strict protection checks', () => {
+  it('org-keys.ts rejects odd viewPassword values as unknown-protection (matching controller.ts)', async () => {
     const acct = await makeV1AccountData();
     const rsa = await rsaPair();
     const orgKey = randomBytes(64);
@@ -228,7 +228,7 @@ describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
     shared.close();
   });
 
-  it('P2-2: sanitizeSyncProfile narrows odd org fields so org stays closed (never open)', async () => {
+  it('sanitizeSyncProfile narrows odd org fields so org stays closed (never open)', async () => {
     const acct = await makeV1AccountData();
     const rsa = await rsaPair();
     const orgKey = randomBytes(64);
@@ -257,7 +257,7 @@ describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
     assert.ok(synced.state.organizations?.every((o) => o.state === 'closed'));
   });
 
-  it('P1-1: core-index returns stale (not locked) when SharedLogins throws closed while session is still valid', async () => {
+  it('core-index returns stale (not locked) when SharedLogins throws closed while session is still valid', async () => {
     const acct = await makeV1AccountData();
     const rsa = await rsaPair();
     const orgKey = randomBytes(64);
@@ -292,7 +292,7 @@ describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
     assert.equal(out.reason, 'stale', 'must return stale, not locked, when session is still valid');
   });
 
-  it('P1-2: performSync prunes removed/revoked org item IDs from encrypted LOCAL_RECENT on disk', async () => {
+  it('performSync prunes removed/revoked org item IDs from encrypted LOCAL_RECENT on disk', async () => {
     const acct = await makeV1AccountData();
     const rsa = await rsaPair();
     const orgKey = randomBytes(64);
@@ -333,7 +333,7 @@ describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
     assert.equal(after.some((e) => e.id === 's-recent-rm'), false, 'removed org item ID must be pruned from LOCAL_RECENT on disk');
   });
 
-  it('P0-1: two calls at once with old and new snapshots — old caller never closes/replaces newer org keys', async () => {
+  it('two calls at once with old and new snapshots — old caller never closes/replaces newer org keys', async () => {
     const acct = await makeV1AccountData();
     const rsa = await rsaPair();
     const orgKeyA = randomBytes(64);
@@ -431,7 +431,7 @@ describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
     }
   });
 
-  it('P0-2: sync switching reprompt on, viewPassword off, or removing member mid-flight is caught without reporting locked', async () => {
+  it('sync switching reprompt on, viewPassword off, or removing member mid-flight is caught without reporting locked', async () => {
     const acct = await makeV1AccountData();
     const rsa = await rsaPair();
     const orgKey = randomBytes(64);
@@ -490,6 +490,10 @@ describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
     assert.equal(vpRes.ok, false);
     if (!vpRes.ok) assert.equal(vpRes.reason, 'view_password_denied');
 
+    // Reset back to baseCipher before next sub-case
+    syncState = { profile: { privateKey: wrappedPrivateKey, organizations: [orgEntry] }, ciphers: [baseCipher] };
+    await ctrl.handleMessage({ type: 'sync' });
+
     // 2. reprompt flipped to 1 mid-flight -> retry catches it -> reprompt_required
     const repRes = await runWithMidFlightSync({
       profile: { privateKey: wrappedPrivateKey, organizations: [orgEntry] },
@@ -497,6 +501,10 @@ describe('PR 27 fix round: P0-1, P0-2, P1-1, P1-2, P2-1, P2-2', () => {
     });
     assert.equal(repRes.ok, false);
     if (!repRes.ok) assert.equal(repRes.reason, 'reprompt_required');
+
+    // Reset back to baseCipher before next sub-case
+    syncState = { profile: { privateKey: wrappedPrivateKey, organizations: [orgEntry] }, ciphers: [baseCipher] };
+    await ctrl.handleMessage({ type: 'sync' });
 
     // 3. member removed mid-flight -> retry catches it -> not_found (never locked, never password)
     const rmRes = await runWithMidFlightSync({

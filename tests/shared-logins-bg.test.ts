@@ -420,7 +420,7 @@ describe('Point 6: viewPassword strict handling + SECURITY.md honesty', () => {
     const shared = await SharedLogins.open(profile, userKey, new AbortController().signal);
     await assert.rejects(
       () => shared.value(cipher, { kind: 'password' }),
-      (err: unknown) => err instanceof SharedLoginError && err.problem === 'not-allowed',
+      (err: unknown) => err instanceof SharedLoginError && err.problem === 'unknown-protection',
     );
     shared.close();
   });

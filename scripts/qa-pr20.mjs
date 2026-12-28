@@ -1401,7 +1401,8 @@ async function main() {
                   ext.configure({ bg: { blockBackupDel: true, failMarkReadCount: 1 } });
                 },
               });
-              await p.waitForSelector('#sf', 15000);
+              const gotSt1 = await waitUntil(async () => Boolean((await getState(p))?.state), 15000, 100);
+              expect(gotSt1, 'getState never returned after cold start');
               const st1 = (await getState(p))?.state;
               const stats1 = await p.eval(`chrome.runtime.sendMessage({ type: '__qaGetBgStats' })`);
               const left1 = await getLocalRaw(p, ['account', 'syncCache', 'signingOut', 'stateEpoch']);
@@ -1415,7 +1416,7 @@ async function main() {
               expect(stats1.state.backupDelBlockedCount >= 1, `Expected >=1 blocked backup delete, got ${stats1.state.backupDelBlockedCount}`);
 
               expect(!left1.account && !left1.syncCache, `Old account came back during blocked recovery: ${Object.keys(left1)}`);
-              expect(st1?.screen === 'setup', `Expected setup screen, got ${st1?.screen}`);
+              expect(st1?.screen === 'locked' && st1?.email === null && Boolean(st1?.signOutNote), `Expected locked unfinished-signout screen with no email, got ${JSON.stringify({ screen: st1?.screen, email: st1?.email, signOutNote: st1?.signOutNote })}`);
               expect(left1.signingOut === true, `Expected signingOut to remain true while backup is undeletable`);
               expect(
                 typeof left1.stateEpoch === 'number' && left1.stateEpoch >= highMarkEpoch,

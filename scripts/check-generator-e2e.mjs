@@ -275,7 +275,6 @@ const STUB = `(() => {
   let url = ${JSON.stringify(SITE_URL)};
   const updated = [];
   api.tabs.query = async () => [{ id: 101, windowId: 1, url, active: true }];
-  const addUpd = api.tabs.onUpdated.addListener.bind(api.tabs.onUpdated);
   api.tabs.onUpdated.addListener = (fn) => { updated.push(fn); };
   api.tabs.onActivated.addListener = () => {};
   qa.setUrl = (u) => { url = u; for (const fn of updated) fn(101, { url: u }, { id: 101, windowId: 1, url: u, active: true }); };
@@ -529,7 +528,7 @@ async function launchFirefox(extDir, prof, pasteUrl) {
     path.join(prof, 'user.js'),
     `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ 'notchkey@notchkey.example': UUID }))});\nuser_pref("xpinstall.signatures.required", false);\n`,
   );
-  const { proc, url } = await startProc(FIREFOX_BIN, ['--headless', '--no-remote', '--profile', prof, '--remote-debugging-port=0', 'about:blank'], { MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' }, /WebDriver BiDi listening on (ws:\/\/\S+)/, 40000);
+  const { proc, url } = await startProc(FIREFOX_BIN, ['--headless', '--no-remote', '--profile', prof, '--remote-debugging-port=0', 'about:blank'], { MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1', MOZ_HEADLESS_WIDTH: '460', MOZ_HEADLESS_HEIGHT: '760' }, /WebDriver BiDi listening on (ws:\/\/\S+)/, 40000);
   const bidi = new BiDi(`${url}/session`);
   await bidi.open();
   const logs = [];
@@ -544,9 +543,9 @@ async function launchFirefox(extDir, prof, pasteUrl) {
 
   async function openTab(u) {
     const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
-    await bidi.send('browsingContext.setViewport', { context, viewport: { width: 400, height: 600 } });
+    await bidi.send('browsingContext.setViewport', { context, viewport: { width: 400, height: 600 } }).catch(() => {}); // Firefox refuses this on extension pages
     await bidi.send('browsingContext.navigate', { context, url: u, wait: 'complete' });
-    const front = () => bidi.send('browsingContext.activate', { context });
+    const front = () => bidi.send('browsingContext.activate', { context }).catch(() => {});
     await front();
     const evalJs = async (expression) => {
       const r = await bidi.send('script.evaluate', { expression, target: { context }, awaitPromise: true, resultOwnership: 'none', serializationOptions: { maxObjectDepth: 12 } });
@@ -576,8 +575,8 @@ async function launchFirefox(extDir, prof, pasteUrl) {
       },
       combo: (ch) => keys([{ type: 'keyDown', value: '\uE009' }, { type: 'keyDown', value: ch }, { type: 'keyUp', value: ch }, { type: 'keyUp', value: '\uE009' }]),
       async shot(name) {
-        const r = await bidi.send('browsingContext.captureScreenshot', { context });
-        fs.writeFileSync(path.join(SHOTS, `${BNAME}-${name}.png`), Buffer.from(r.data, 'base64'));
+        const r = await bidi.send('browsingContext.captureScreenshot', { context }).catch((e) => void console.log(`      (no picture ${name}: ${e.message})`));
+        if (r) fs.writeFileSync(path.join(SHOTS, `${BNAME}-${name}.png`), Buffer.from(r.data, 'base64'));
       },
       close: () => bidi.send('browsingContext.close', { context }).catch(() => {}),
     };
@@ -1030,7 +1029,7 @@ function buildCases(b, server, extDir) {
     });
     add(`${how} returns to the open item`, async (p) => {
       await p.click(`#site-accts [data-item-id="${DATA.siteA.id}"]`);
-      await until(p, `document.querySelector('.ttl h1')?.textContent === ${JSON.stringify(DATA.siteA.name)}`, 'the item');
+      await until(p, `document.querySelector('.ttl h1')?.textContent === ${JSON.stringify(DATA.siteA.name)} && Boolean(document.querySelector('[data-act="copyDetail"]')) && /\\d{3} \\d{3}/.test(document.getElementById('detail-totp-code')?.textContent ?? '')`, 'the item with its 2FA code');
       await openGen(p);
       await go(p);
       await until(p, `document.querySelector('.ttl h1')?.textContent === ${JSON.stringify(DATA.siteA.name)} && Boolean(document.querySelector('[data-act="copyDetail"]'))`, 'the same item with its fields');
@@ -1066,13 +1065,6 @@ function buildCases(b, server, extDir) {
   });
 
   // With a sync while the generator is open
-  const enterOpens = async (p, want, label) => {
-    await p.click('#q').catch(() => {});
-    await p.key('Enter');
-    await until(p, `Boolean(document.querySelector('.ttl h1'))`, 'Enter opens a login');
-    const n = await nameOf(p);
-    assert(n === want, `${label}: Enter opened "${n}", expected "${want}"`);
-  };
   add('sync keeps the result on screen, with no new request, and Copy works', async (p) => {
     await openGen(p);
     const v = await shown(p);
@@ -1104,75 +1096,96 @@ function buildCases(b, server, extDir) {
     },
     leave: (p) => p.click(SEL.back),
   };
-  // Settings runs the same steps as a comparison: it shows whether a problem is new with the generator.
-  for (const [tag, via, info] of [['generator', viaGen, false], ['COMPARISON Settings', viaSettings, true]]) {
-    add(`${tag}: search highlight stays on the same login when a sync adds one above it`, async (p) => {
+  const viaItem = {
+    open: async (p) => {
+      await p.key('Enter');
+      await until(p, `Boolean(document.querySelector('[data-act="copyDetail"]'))`, 'an open item');
+    },
+    leave: (p) => p.click(SEL.back),
+  };
+  const syncElsewhere = async (p) => {
+    const p2 = await b.openPopup();
+    await until(p2, HOME, 'second popup');
+    await syncNow(p2);
+    await p2.close();
+    await p.front();
+    await sleep(700);
+  };
+  const setups = {
+    search: async (p) => {
       await search(p, 'Service');
       for (let i = 0; i < 3; i++) await p.key('ArrowDown');
-      const a = await place(p);
-      await via.open(p);
-      await addLogin('other-00', 'Service 00', 'https://svc00.example/login');
-      await syncNow(p);
-      await via.leave(p);
-      await until(p, HOME, 'home');
-      await sleep(900);
-      const z = await place(p);
-      const rows = await p.evalJs(`[...document.querySelectorAll('#list .row')].slice(0, 3).map((r) => r.dataset.itemId)`);
-      await p.shot(`${info ? 'settings' : 'gen'}-sync-search`);
-      assert(z.q === 'Service' && z.row === a.row, `highlight before ${JSON.stringify(a)}, after ${JSON.stringify(z)}`);
-      assert(rows.includes('other-00'), `the new login is missing from the results: ${rows.join(', ')}`);
-      await enterOpens(p, `Service ${a.row.slice(-2)}`, 'after the sync');
-    }, { info });
-    add(`${tag}: list highlight stays on the same login when a sync adds one above it`, async (p) => {
+    },
+    list: async (p) => {
       await p.click('#tab-logins');
       await p.click('#q');
       for (let i = 0; i < 6; i++) await p.key('ArrowDown');
-      const a = await place(p);
-      assert(a.row, `a list row is highlighted: ${JSON.stringify(a)}`);
-      await via.open(p);
-      await addLogin('other-aa', 'Aardvark Club', 'https://aardvark.example/login');
-      await syncNow(p);
-      await via.leave(p);
-      await until(p, HOME, 'home');
-      await sleep(900);
-      const z = await place(p);
-      await p.shot(`${info ? 'settings' : 'gen'}-sync-list`);
-      assert(z.row === a.row, `highlight before ${a.row}, after ${z.row}`);
-      await enterOpens(p, `Service ${a.row.slice(-2)}`, 'after the sync');
-    }, { info });
-    add(`${tag}: site logins and highlight are right after a sync adds one above`, async (p) => {
+    },
+    'site logins': async (p) => {
       await p.click('#q');
       await p.key('ArrowDown');
       await p.key('ArrowDown');
-      const a = await place(p);
-      assert(a.on === DATA.siteB.id, JSON.stringify(a));
-      await via.open(p);
-      await addLogin(DATA.site0.id, DATA.site0.name, DATA.site0.uri);
-      await syncNow(p);
-      await via.leave(p);
-      await until(p, HOME, 'home');
-      await sleep(900);
-      const z = await place(p);
-      const ids = await p.evalJs(`[...document.querySelectorAll('#site-accts .acct')].map((r) => r.dataset.itemId)`);
-      await p.shot(`${info ? 'settings' : 'gen'}-sync-site`);
-      assert(z.on === DATA.siteB.id, `highlight before ${a.on}, after ${z.on}`);
-      assert(ids.includes(DATA.site0.id), `the new login for this site is missing: ${ids.join(', ')}`);
-      await enterOpens(p, DATA.siteB.name, 'after the sync');
-    }, { info });
-    add(`${tag}: one valid highlight after a sync removes the highlighted site login`, async (p) => {
-      await p.click('#q');
-      await p.key('ArrowDown');
-      await p.key('ArrowDown');
+    },
+  };
+  const added = {
+    search: ['other-00', 'Service 00', 'https://svc00.example/login'],
+    list: ['other-aa', 'Aardvark Club', 'https://aardvark.example/login'],
+    'site logins': [DATA.site0.id, DATA.site0.name, DATA.site0.uri],
+  };
+  const NAMES = { [DATA.siteA.id]: DATA.siteA.name, [DATA.siteB.id]: DATA.siteB.name, [DATA.siteC.id]: DATA.siteC.name, 'other-00': 'Service 00', 'other-aa': 'Aardvark Club' };
+  const nameFor = (id) => NAMES[id] ?? `Service ${id.slice(-2)}`;
+  // Settings and an open item run the same steps as a comparison: they show whether a problem is new with the generator.
+  for (const [tag, via, sync, info] of [
+    ['generator, own sync', viaGen, syncNow, false],
+    ['generator, sync from another popup', viaGen, syncElsewhere, false],
+    ['COMPARISON Settings, own sync', viaSettings, syncNow, true],
+    ['COMPARISON open item, own sync', viaItem, syncNow, true],
+  ]) {
+    for (const spot of Object.keys(setups)) {
+      add(`${tag}: a login added above the highlighted one in ${spot}`, async (p) => {
+        await setups[spot](p);
+        const a = await place(p);
+        const mark = (x) => (spot === 'site logins' ? x.on : x.row);
+        assert(mark(a), `something is highlighted: ${JSON.stringify(a)}`);
+        await via.open(p);
+        await addLogin(...added[spot]);
+        await sync(p);
+        await via.leave(p);
+        await until(p, HOME, 'home');
+        await sleep(3000);
+        const z = await place(p);
+        const ids = await p.evalJs(`[...document.querySelectorAll('#site-accts .acct, #list .row')].map((r) => r.dataset.itemId)`);
+        await p.shot(`${tag}-${spot}`.replace(/\W+/g, '-'));
+        const wrong = [];
+        if (z.q !== a.q) wrong.push(`search text "${a.q}" became "${z.q}"`);
+        if (mark(z) !== mark(a)) wrong.push(`highlight moved from "${nameFor(mark(a))}" to "${mark(z) ? nameFor(mark(z)) : 'nothing'}"`);
+        if (z.siteCur && z.siteCur !== z.on) wrong.push('two site logins are highlighted');
+        if (!ids.includes(added[spot][0])) wrong.push(`the new login "${added[spot][1]}" is still missing after 3 s`);
+        await p.click('#q');
+        await p.key('Enter');
+        await until(p, `Boolean(document.querySelector('.ttl h1'))`, 'Enter opens a login');
+        const n = await nameOf(p);
+        if (n !== nameFor(mark(a))) wrong.push(`Enter opens "${n}" instead of "${nameFor(mark(a))}"`);
+        assert(wrong.length === 0, wrong.join('; '));
+      }, { info });
+    }
+    if (via === viaItem) continue;
+    add(`${tag}: the highlighted site login is removed`, async (p) => {
+      await setups['site logins'](p);
       await via.open(p);
       dropLogin(DATA.siteB.id);
-      await syncNow(p);
+      await sync(p);
       await via.leave(p);
       await until(p, HOME, 'home');
       await sleep(900);
       const z = await place(p);
       assert(z.on && z.on !== DATA.siteB.id, `highlight after: ${JSON.stringify(z)}`);
-      assert(!z.siteCur || z.siteCur === z.on, `two highlights: ${JSON.stringify(z)}`);
-      await enterOpens(p, z.on === DATA.siteA.id ? DATA.siteA.name : DATA.siteC.name, 'after the removal');
+      assert(!z.siteCur || z.siteCur === z.on, `two highlights: ${nameFor(z.on)} and ${nameFor(z.siteCur ?? '')}`);
+      await p.click('#q');
+      await p.key('Enter');
+      await until(p, `Boolean(document.querySelector('.ttl h1'))`, 'Enter opens a login');
+      const n = await nameOf(p);
+      assert(n === nameFor(z.on), `Enter opened "${n}", highlighted was "${nameFor(z.on)}"`);
     }, { info });
   }
   add('open item renamed by a sync: Back shows the new name', async (p) => {
@@ -1395,7 +1408,7 @@ function buildCases(b, server, extDir) {
     assert(await p.evalJs(`document.querySelector('.foot .msg').getAttribute('role') === 'status'`), 'copied message is a status');
     const inAttr = await p.evalJs(`(() => { const v = document.getElementById('gout').textContent; return [...document.querySelectorAll('*')].flatMap((e) => [...e.attributes]).filter((a) => a.value.includes(v)).map((a) => a.name); })()`);
     assert(inAttr.length === 0, `the result is in attributes: ${inAttr}`);
-    let ax = '';
+    let ax = `; page ${await p.evalJs('innerWidth + "x" + innerHeight')}`;
     if (p.axTree) {
       const t = await p.axTree();
       const has = (role, name) => t.find((n) => n.role === role && n.name === name);
@@ -1403,7 +1416,7 @@ function buildCases(b, server, extDir) {
       for (const n of ['Capital letters', 'Numbers', 'Symbols']) assert(t.some((x) => ['checkbox', 'switch'].includes(x.role) && x.name === n), `switch ${n} has a name`);
       assert(has('radio', 'Random') && has('radio', 'Words') && has('radiogroup', 'Kind'), 'kinds have names');
       assert(t.some((x) => x.role === 'button' && x.name === 'Password generator') && t.some((x) => x.role === 'button' && /^Back/.test(x.name)), 'buttons have names');
-      ax = `; slider value ${has('slider', 'Length').value}`;
+      ax += `; slider value ${has('slider', 'Length').value}`;
     }
     return `announced ${openAfter} ms after opening, ${dragAfter} ms after the last drag step; ${still ? 'keeps the result until it is replaced or you leave' : 'empty again after 3 s'}${ax}`;
   });
@@ -1482,7 +1495,7 @@ async function main() {
       const bg = b.backgroundLogs ? await b.backgroundLogs() : 'not read';
       const inLogs = all.filter((v) => b.logs.some((l) => l.includes(v) || l.includes(JSON.stringify(v).slice(1, -1))));
       assert(inLogs.length === 0, `${inLogs.length} results in the console`);
-      return `${all.length} results; ${looked.join(', ')}; ${b.logs.length} console lines; background console ${bg}`;
+      return `${all.length} results; ${looked.join(', ')}; ${b.logs.length} console lines (${b.logs.filter((l) => !l.includes('QaCanary')).slice(0, 2).map((l) => l.slice(0, 160)).join(' | ')}); background console ${bg}`;
     },
   }, b, server);
   const plant = 'QaDiskCanary5519';

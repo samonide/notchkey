@@ -238,12 +238,12 @@ async function runBrowserSuite(bname, server) {
     await js('window.__nkSetTabUrl("https://atlas.example/login")');
     await until('document.querySelectorAll("#site-accts .acct").length === 2', 'site logins');
     await js('document.querySelector("#site-accts .acct.on").click()');
-    await until('Boolean(document.querySelector(\'[data-act="copyDetail"]\'))', 'item page');
+    await until('Boolean(document.querySelector(\'[data-act="copyDetail"]\')) && !document.querySelector(\'.detail-wait\')', 'item page');
     const title = await js('document.querySelector(".ttl h1").textContent');
     await popup.realClick('.foot [data-act="gen"]');
     await ready('from an item');
     await popup.realKey('Escape');
-    await until(`Boolean(document.querySelector('[data-act="copyDetail"]')) && document.querySelector(".ttl h1")?.textContent === ${JSON.stringify(title)}`, 'back to the item');
+    await until(`Boolean(document.querySelector('[data-act="copyDetail"]')) && !document.querySelector('.detail-wait') && document.querySelector(".ttl h1")?.textContent === ${JSON.stringify(title)}`, 'back to the item');
     await popup.realClick('.foot [data-act="settings"]');
     await until('Boolean(document.getElementById("stay"))', 'Settings');
     await popup.realClick('.foot [data-act="gen"]');
@@ -328,7 +328,10 @@ async function runScreensOnTop(bname, server) {
     const siteRows = (ids) =>
       `JSON.stringify([...document.querySelectorAll('#site-accts .acct')].map((r) => r.dataset.itemId)) === ${JSON.stringify(JSON.stringify(ids))}`;
     const goHome = async () => {
-      if (!(await js('Boolean(document.getElementById("q"))'))) await popup.realClick('[data-act="back"]');
+      if (!(await js('Boolean(document.getElementById("q"))'))) {
+        await until('!document.querySelector(".detail-loading, .detail-wait")', 'item loaded');
+        await popup.realClick('[data-act="back"]');
+      }
       await until('Boolean(document.getElementById("q"))', 'home');
     };
 
@@ -336,6 +339,15 @@ async function runScreensOnTop(bname, server) {
     await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'three logins for this site');
 
     const footerSync = () => popup.realClick('.foot [data-act="sync"]');
+    const syncIdle = (label) =>
+      until('!document.querySelector(\'.foot [data-act="sync"]\')?.disabled', label);
+    const syncDone = async (label) => {
+      await syncIdle(`${label} ready`);
+      const count = acct.syncCount;
+      await footerSync();
+      await waitFor(() => acct.syncCount > count, `${bname}: ${label}`);
+      await syncIdle(`${label} finished`);
+    };
     const otherPopupSync = () =>
       js('(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: "sync", syncOriginId: "another-popup" }).then(() => true)');
     const screens = [
@@ -375,7 +387,7 @@ async function runScreensOnTop(bname, server) {
       });
       acct.ciphers = original;
       await goHome();
-      await footerSync();
+      await syncDone('restore logins');
       await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'logins are back');
     }
 
@@ -420,7 +432,7 @@ async function runScreensOnTop(bname, server) {
       acct.ciphers = original;
       await goHome();
       await type('');
-      await footerSync();
+      await syncDone('restore logins');
       await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'logins are back');
     };
     const syncWithout = async (id) => {
@@ -491,7 +503,7 @@ async function runScreensOnTop(bname, server) {
     acct.ciphers = original;
     await goHome();
     await type('');
-    await footerSync();
+    await syncDone('restore logins');
     await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'logins are back');
 
     await step('the site plate goes away when a sync empties the vault', async () => {

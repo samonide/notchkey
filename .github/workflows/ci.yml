@@ -230,6 +230,48 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  browser-popup-focus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+        screen: [home, locked]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Virtual screen, window manager, real mouse and keyboard
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb openbox xdotool imagemagick >/dev/null
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+      - name: Open the real toolbar popup 20 times and type at once
+        run: scripts/test-popup-focus.sh --browser ${{ matrix.browser }} --screen ${{ matrix.screen }} --opens 20
+      - name: Something else that takes the cursor first keeps it
+        run: scripts/test-popup-focus.sh --browser ${{ matrix.browser }} --screen ${{ matrix.screen }} --opens 10 --chosen --part -chosen
+      - name: Upload popup focus results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: popup-focus-${{ matrix.browser }}-${{ matrix.screen }}
+          path: out/popup-focus/
+          retention-days: 7
+
   vaultwarden-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

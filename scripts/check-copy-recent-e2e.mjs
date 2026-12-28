@@ -737,8 +737,7 @@ async function runSuite(bname) {
     await popup.realClick('[data-act="back"]');
     await waitFor(() => popup.evalJs(`Boolean(document.getElementById('q'))`), 'back to home');
 
-    // Sync that removes the chosen login (siteB)
-    await popup.realClick(`#site-accts [data-item-id="${DATA.siteB.id}"]`);
+    // Sync that removes the chosen login (siteB) — siteB stays selected after Back
     await waitFor(
       () => popup.evalJs(`document.querySelector('#site-accts .acct.on')?.dataset?.itemId === ${JSON.stringify(DATA.siteB.id)}`),
       'siteB selected before removal sync',

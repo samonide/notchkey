@@ -67,7 +67,7 @@ async function proveAccount(label) {
   let privPkcs8;
   if (encPriv.startsWith('7.')) {
     const raw = app.base64ToBytes(encPriv.slice(2));
-    privPkcs8 = await app.decryptV2LegacyKey(raw, userKey);
+    privPkcs8 = await app.decryptV2(raw, userKey);
   } else {
     privPkcs8 = await app.decryptV1(encPriv, userKey);
   }

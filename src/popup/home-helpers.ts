@@ -261,24 +261,29 @@ export function resolveSearchListItems(
 /**
  * Tracks Enter pressed while a search query is in flight so it opens
  * the first result of that exact newest search and never an older one.
+ * While a sync refreshes the same search, it opens the login that was highlighted, or nothing if it is gone.
  */
 export class PendingSearchEnter {
   private targetReqId = 0;
+  private keptId: string | null = null;
 
-  arm(reqId: number): void {
+  arm(reqId: number, keptId: string | null): void {
     this.targetReqId = reqId > 0 ? reqId : 0;
+    this.keptId = keptId;
   }
 
-  consumeIfMatches(reqId: number): boolean {
-    if (this.targetReqId > 0 && this.targetReqId === reqId) {
-      this.targetReqId = 0;
-      return true;
-    }
-    return false;
+  /** The login to open now that this search has its results. */
+  consume(reqId: number, resultIds: string[]): string | null {
+    if (this.targetReqId === 0 || this.targetReqId !== reqId) return null;
+    const keptId = this.keptId;
+    this.clear();
+    if (keptId === null) return resultIds[0] ?? null;
+    return resultIds.includes(keptId) ? keptId : null;
   }
 
   clear(): void {
     this.targetReqId = 0;
+    this.keptId = null;
   }
 }
 

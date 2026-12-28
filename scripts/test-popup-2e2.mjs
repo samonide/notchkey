@@ -379,6 +379,97 @@ async function runScreensOnTop(bname, server) {
       await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'logins are back');
     }
 
+    // Enter while a search is still loading. The hook holds each search answer back until it is released.
+    await js(`(() => {
+      const api = globalThis.browser || globalThis.chrome;
+      const send = api.runtime.sendMessage.bind(api.runtime);
+      const hold = (window.__hold = { on: false, waiting: [], enters: 0 });
+      api.runtime.sendMessage = async (msg) => {
+        const res = await send(msg);
+        if (hold.on && msg?.type === 'queryCore' && msg.query) await new Promise((r) => hold.waiting.push(r));
+        return res;
+      };
+      addEventListener('keyup', (e) => { if (e.key === 'Enter') hold.enters++; }, true);
+    })()`);
+    const type = (text) =>
+      js(`(() => { const q = document.getElementById('q'); q.value = ${JSON.stringify(text)}; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    const found = '[...document.querySelectorAll("#list .row .open")].map((r) => r.dataset.x).join()';
+    const lit = 'document.querySelector("#list .row.cur .open")?.dataset.x';
+    const held = (n) => until(`window.__hold.waiting.length === ${n}`, `${n} search answers held back`);
+    const release = () => js('(() => { window.__hold.on = false; for (const r of window.__hold.waiting.splice(0)) r(); })()');
+    const pressEnter = async () => {
+      const n = await js('window.__hold.enters');
+      await popup.realKey('Enter', '#q');
+      await until(`window.__hold.enters === ${n + 1}`, 'Enter arrived');
+      assert(await js('Boolean(document.getElementById("q"))'), 'Enter must wait for the answer');
+    };
+    const opened = (name) =>
+      until(`document.querySelector('.ttl h1')?.textContent.includes(${JSON.stringify(name)})`, `${name} opens`, 5000).catch(async (err) => {
+        throw new Error(`${err.message}, on screen: ${await js('document.querySelector(".ttl h1")?.textContent ?? "home"')}`);
+      });
+    const searchCase = async (label, row, run) => {
+      await step(label, async () => {
+        await type('Sync');
+        await until(`${found} === 'sync-a,sync-b,sync-c' && ${lit} === 'sync-a'`, 'three results');
+        for (let i = 0; i < row; i++) await popup.realKey('ArrowDown', '#q');
+        await until(`${lit} === ${JSON.stringify(['sync-a', 'sync-b', 'sync-c'][row])}`, 'the row is highlighted');
+        await js('window.__hold.on = true');
+        await run();
+      });
+      await release();
+      acct.ciphers = original;
+      await goHome();
+      await type('');
+      await footerSync();
+      await until(siteRows(['sync-a', 'sync-b', 'sync-c']), 'logins are back');
+    };
+    const syncWithout = async (id) => {
+      acct.ciphers = original.filter((c) => c.id !== id);
+      await footerSync();
+    };
+
+    await searchCase('Enter during a refresh opens the highlighted login, which moved up', 2, async () => {
+      await syncWithout('sync-a');
+      await held(1);
+      await pressEnter();
+      await release();
+      await opened('Sync Gamma');
+    });
+    await searchCase('Enter during a refresh opens nothing when the sync deleted the highlighted login', 1, async () => {
+      await syncWithout('sync-b');
+      await held(1);
+      await pressEnter();
+      await release();
+      await until(`${found} === 'sync-a,sync-c' || Boolean(document.querySelector('.ttl h1'))`, 'refreshed results');
+      await sleep(400);
+      assert(await js(`${found} === 'sync-a,sync-c'`), `${bname}: opened ${await js('document.querySelector(".ttl h1")?.textContent')}`);
+    });
+    await searchCase('Arrow keys during a refresh change what Enter opens', 1, async () => {
+      await syncWithout('sync-b');
+      await held(1);
+      await popup.realKey('ArrowDown', '#q');
+      await until(`${lit} === 'sync-c'`, 'next login highlighted');
+      await pressEnter();
+      await release();
+      await opened('Sync Gamma');
+    });
+    await searchCase('Enter during a new search opens its first result', 2, async () => {
+      await type('Syn');
+      await held(1);
+      await pressEnter();
+      await release();
+      await opened('Sync Alpha');
+    });
+    await searchCase('Enter during a new search that a sync restarts opens its first result', 2, async () => {
+      await type('Syn');
+      await held(1);
+      await syncWithout('sync-a');
+      await held(2);
+      await pressEnter();
+      await release();
+      await opened('Sync Beta');
+    });
+
     const diceMark = 'document.querySelector(\'.foot [data-act="gen"]\').getAttribute("aria-current")';
     assert((await js(diceMark)) === null, `${bname}: dice button is not marked on home`);
     await popup.realClick('.foot [data-act="gen"]');

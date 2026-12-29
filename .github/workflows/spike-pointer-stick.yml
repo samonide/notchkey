@@ -85,4 +85,4 @@ jobs:
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/firefox/firefox" --version
       - name: Run real-mouse pointer-stick check (${{ matrix.label }})
-        run: node scripts/spike-pointer-stick.mjs --browser ${{ matrix.browser }}
+        run: node scripts/spike-fail-first.mjs --browser ${{ matrix.browser }}

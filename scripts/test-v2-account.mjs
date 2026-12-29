@@ -177,6 +177,12 @@ async function addLogin(app, email, version) {
     console.log(`PRIVATE_KEYS V${version} ${where}: inside ${typeof key} ${String(key).slice(0, 2)}, outside ${typeof outside} ${String(outside).slice(0, 2)}, equal ${key === outside}`);
     assert(typeof key === 'string' && key === outside && key.startsWith(version === 1 ? '2.' : '7.'), `V${version} ${where}: two private keys`);
   }
+  // A save checks the account through this smaller answer, so it must carry the same keys and signatures
+  const own = await (await fetch(`${VW_URL}/api/accounts/profile`, { headers: { Authorization: `Bearer ${tok.accessToken}` } })).json();
+  for (const name of ['id', 'key', 'privateKey', 'accountKeys']) {
+    assert(own[name] && JSON.stringify(own[name]) === JSON.stringify(profile[name]), `V${version}: ${name} differs between profile and sync`);
+  }
+  console.log(`PROFILE V${version}: same key, private key and account keys as in the sync`);
   const size = app.base64ToBytes(tok.wrappedUserKey.split('|')[1]).length;
   console.log(`WRAPPED_USER_KEY V${version}: ${size} bytes`);
   return { accountKeys: profile.accountKeys, userKey: userKey.rawKey };

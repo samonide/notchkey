@@ -54,7 +54,7 @@ jobs:
           path: screen-tools/
           retention-days: 1
 
-  compare:
+  isolate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     needs: [build-main, screen-tools]
@@ -62,17 +62,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [ff-latest, ff140-hover, ff140-base-clicktest]
+        mode: [hover-only, page-click-only]
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
-        exclude:
-          - mode: ff140-base-clicktest
-            shard: 5
-          - mode: ff140-base-clicktest
-            shard: 6
-          - mode: ff140-base-clicktest
-            shard: 7
-          - mode: ff140-base-clicktest
-            shard: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,7 +92,6 @@ jobs:
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
       - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
       - name: Older Firefox (140 ESR)
-        if: matrix.mode != 'ff-latest'
         run: |
           curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
           echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
@@ -109,19 +99,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/firefox/distribution"
           echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
-      - name: Browser version
-        run: |
-          "${FIREFOX_BIN:-firefox}" --version
       - name: Run ${{ matrix.mode }} shard ${{ matrix.shard }}
         run: |
-          extra=""
-          if [ "${{ matrix.mode }}" = "ff140-hover" ]; then extra="--hover-first"; fi
-          node scripts/test-fill.mjs --browser firefox --label "${{ matrix.mode }}-s${{ matrix.shard }}" --group mainprobe --opens 71 $extra --out fill-results
+          node scripts/test-fill.mjs --browser firefox --label "${{ matrix.mode }}-s${{ matrix.shard }}" --group mainprobe --opens 71 --${{ matrix.mode }} --out fill-results
       - name: Upload trace results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cmp-${{ matrix.mode }}-s${{ matrix.shard }}
+          name: iso-${{ matrix.mode }}-s${{ matrix.shard }}
           path: fill-results/
           retention-days: 7
           if-no-files-found: warn

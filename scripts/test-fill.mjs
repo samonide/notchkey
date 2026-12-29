@@ -24,7 +24,8 @@ const opt = (name, fallback) => {
 const BROWSER = opt('browser', 'chrome');
 const GROUP = opt('group', 'cases');
 const ONLY = opt('only', '');
-const HOVER_FIRST = process.argv.includes('--hover-first');
+const HOVER_ONLY = process.argv.includes('--hover-only');
+const PAGE_CLICK_ONLY = process.argv.includes('--page-click-only');
 const OUT = path.resolve(opt('out', 'out/fill'));
 fs.mkdirSync(OUT, { recursive: true });
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-fill-'));
@@ -555,7 +556,7 @@ async function headed(run) {
     };
     const openPopup = async () => {
       for (let tries = 0; tries < 3; tries++) {
-        if (HOVER_FIRST) {
+        if (PAGE_CLICK_ONLY) {
           x('mousemove', 60, 330, 'click', 1);
           await sleep(100);
         } else {
@@ -567,7 +568,7 @@ async function headed(run) {
           return one && String(one) === String(findIcon()) && one;
         }, 'toolbar button');
         const before = xShort();
-        if (HOVER_FIRST) {
+        if (HOVER_ONLY) {
           x('mousemove', ...icon);
           await sleep(120);
           x('click', 1);

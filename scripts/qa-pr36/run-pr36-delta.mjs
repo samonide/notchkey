@@ -36,10 +36,57 @@ const EMAIL = `qa36d-${CASE}-${BROWSER}-${TS}@example.test`;
 const PASSWORD = `${crypto.randomBytes(12).toString('base64url')}Aa1!`;
 const NEW_PASSWORD = `${crypto.randomBytes(12).toString('base64url')}Bb2@`;
 const ITEM_NAME = 'QA36 Delta Login';
+const POST_ITEM_NAME = 'QA36 Post-Rotation Login';
 const ITEM_USER = 'akane-delta@example.test';
 const ITEM_PASS = 'DeltaFill-Pass-36!';
 const STOPPED = 'Sync stopped for your safety';
 const DISK_MSG = 'couldn’t save to this computer';
+
+const sameOrDiff = (a, b) => (a === b ? 'same' : 'different');
+
+async function fetchKeySnapshot(app, email, password) {
+  const kdf = await app.fetchPrelogin(VW_URL, email);
+  const masterKey = await app.deriveMasterKey(password, email, kdf);
+  const tok = await app.requestPasswordToken({
+    serverUrl: VW_URL,
+    email,
+    passwordHash: await app.hashMasterPassword(masterKey, password),
+    deviceId: crypto.randomUUID(),
+  });
+  const userKey = await app.unwrapUserKey(tok.wrappedUserKey, await app.stretchMasterKey(masterKey));
+  const { profile } = await app.fetchSync(VW_URL, tok.accessToken);
+  const ak = profile.accountKeys;
+  return {
+    accessToken: tok.accessToken,
+    userKeyVersion: userKey.version,
+    userKeyHex: app.bytesToBase64(userKey.rawKey),
+    verifyingKey: ak?.signatureKeyPair?.verifyingKey ?? null,
+    securityVersion: ak?.securityState?.securityVersion ?? null,
+    wrappedPrivateKey: ak?.publicKeyEncryptionKeyPair?.wrappedPrivateKey ?? profile.privateKey ?? null,
+    rawUserKey: userKey.rawKey,
+  };
+}
+
+async function addCipherWithToken(app, accessToken, rawUserKey, version, name, user, pass, uri) {
+  const enc = async (text) =>
+    version === 1
+      ? app.encryptV1(app.utf8ToBytes(text), rawUserKey)
+      : `7.${app.bytesToBase64(await app.encryptV2Text(text, rawUserKey))}`;
+  const res = await fetch(`${VW_URL}/api/ciphers`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 1,
+      name: await enc(name),
+      login: {
+        username: await enc(user),
+        password: await enc(pass),
+        uris: uri ? [{ uri: await enc(uri), match: 1 }] : [],
+      },
+    }),
+  });
+  assert(res.ok, `add cipher failed: ${res.status}`);
+}
 
 const results = [];
 function record(id, status, detail) {
@@ -408,17 +455,24 @@ async function runCase() {
       const hasDisk = b.snippet.includes(DISK_MSG);
       record('d-unlock-refused-full-disk', hasStopped && !hasDisk ? 'PASS' : 'FAIL', `tokenCallsDelta=${tokenCallsAfter - tokenCallsBefore}, hasStopped=${hasStopped}, hasDisk=${hasDisk}, banner=${JSON.stringify(b)}`);
     } else if (CASE === 'e') {
+      // Ensure Fill button is visible while sync is still honest
+      const honestHasFill = await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="fill"]'))`), 'fill button on honest sync', 8000).then(() => true).catch(() => false);
+      const honestSnippet = (await getBannerTexts(popup)).snippet;
+      console.log(`CASE_E_HONEST honestHasFill=${honestHasFill} snippet=${JSON.stringify(honestSnippet)}`);
+      if (!honestHasFill) {
+        await popupShot(popup, 'case-e-no-fill-honest');
+        record('e-fill-while-stopped', 'FAIL', `Fill button absent even on honest sync (harness active-tab matching): snippet=${JSON.stringify(honestSnippet)}`);
+        return;
+      }
       proxy.state.mode = 'server-keys';
       await popup.evalJs(`document.querySelector('.foot [data-act=sync]').click()`);
       await waitFor(() => popup.evalJs(`document.body.textContent.includes(${JSON.stringify(STOPPED)})`), 'sync stopped for case e', 15000);
-      const hasFillBtn = await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="fill"]'))`), 'fill button visible', 8000).then(() => true).catch(() => false);
       await popupShot(popup, 'case-e-stopped-before-fill');
-      if (hasFillBtn) {
-        await popup.evalJs(`document.querySelector('[data-act="fill"]')?.click()`);
-      }
+      await popup.evalJs(`document.querySelector('[data-act="fill"]')?.click()`);
       const askedHttp = await waitFor(() => popup.evalJs(`document.body.textContent.includes('Fill anyway')`), 'HTTP confirm button', 5000).then(() => true).catch(() => false);
       if (askedHttp) {
-        await sleep(300);
+        // Second press within 600 ms is ignored on purpose
+        await sleep(800);
         await popup.evalJs(`document.querySelector('[data-act="fill"]')?.click()`);
       }
       const filled = await waitFor(() => {
@@ -428,8 +482,12 @@ async function runCase() {
       }, 'login form filled', 8000).then(() => true).catch(() => false);
       const afterE = await getBannerTexts(popup);
       await popupShot(popup, 'case-e-after-fill');
-      record('e-fill-while-stopped', filled ? 'PASS' : 'FAIL', `hasFillBtn=${hasFillBtn}, askedHttp=${askedHttp}, filled=${filled}, events=${JSON.stringify(loginEvents)}, snippet=${JSON.stringify(afterE.snippet)}`);
+      record('e-fill-while-stopped', filled ? 'PASS' : 'FAIL', `honestHasFill=${honestHasFill}, askedHttp=${askedHttp}, filled=${filled}, events=${JSON.stringify(loginEvents)}, snippet=${JSON.stringify(afterE.snippet)}`);
     } else {
+      // Snapshot keys BEFORE rotation (never log raw values!)
+      const beforeSnap = await fetchKeySnapshot(app, EMAIL, PASSWORD);
+      console.log(`BEFORE_SNAP_${CASE} version=V${beforeSnap.userKeyVersion} hasVerifyingKey=${Boolean(beforeSnap.verifyingKey)} hasSecurityVersion=${beforeSnap.securityVersion !== null}`);
+
       // Cases a, b, c: change password (and optionally rotate key) in the ALREADY-SIGNED-IN web vault
       await wv.nav(`${WEB_VAULT}/#/settings/security/password`);
       await waitFor(() => wv.evalJs(`document.querySelectorAll('input[type=password]').length >= 3`), 'password change form', 30000).catch(async (e) => {
@@ -519,8 +577,7 @@ async function runCase() {
         record('a-master-pw-only', !hasKeysChanged && unlockedOk && atSync.hasItem ? 'PASS' : 'FAIL',
           `sessionEnded=${sessionEnded}, hasKeysChanged=${hasKeysChanged}, syncReadable=${atSync.hasItem}, unlockedOk=${unlockedOk}, atSync=${JSON.stringify(atSync.note || atSync.status)}, atUnlock=${JSON.stringify(atUnlock.note || atUnlock.status)}`);
       } else {
-        // Case b or c: key rotated!
-        const hasChangedText = atSync.snippet.includes('keys have changed') || atSync.snippet.includes('vault key changed') || atSync.snippet.includes('sign in again');
+        // Case b or c: unlock with NEW_PASSWORD first and snapshot server keys
         if (atSync.view === 'home') {
           await popup.evalJs(`document.querySelector('[data-act=lock]')?.click()`);
           await waitFor(() => popup.evalJs('Boolean(document.getElementById("mp"))'), `locked after case ${CASE} sync`);
@@ -529,16 +586,60 @@ async function runCase() {
         await sleep(2000);
         const atUnlock = await getBannerTexts(popup);
         await popupShot(popup, `case-${CASE}-after-unlock-new-pw`);
+
+        // Measure actual server key changes (log ONLY same or different!)
+        const afterSnap = await fetchKeySnapshot(app, EMAIL, NEW_PASSWORD);
+        const cmp = {
+          userKey: sameOrDiff(beforeSnap.userKeyHex, afterSnap.userKeyHex),
+          verifyingKey: sameOrDiff(beforeSnap.verifyingKey, afterSnap.verifyingKey),
+          securityVersion: sameOrDiff(beforeSnap.securityVersion, afterSnap.securityVersion),
+          wrappedPrivateKey: sameOrDiff(beforeSnap.wrappedPrivateKey, afterSnap.wrappedPrivateKey),
+        };
+        console.log(`KEY_DIFF_${CASE}: ${JSON.stringify(cmp)}`);
+
+        // Verify old password no longer works on server
+        let oldPwRejected = false;
+        try {
+          await fetchKeySnapshot(app, EMAIL, PASSWORD);
+        } catch {
+          oldPwRejected = true;
+        }
+
+        // Add a post-rotation login via the API
+        await addCipherWithToken(app, afterSnap.accessToken, afterSnap.rawUserKey, afterSnap.userKeyVersion, POST_ITEM_NAME, 'post-rot@example.test', 'PostRot-Pass-36!', '');
+
+        if (cmp.userKey === 'same') {
+          record(`${CASE}-key-rotated`, 'FAIL', `userKey=same (rotation did NOT happen on server!), cmp=${JSON.stringify(cmp)}, oldPwRejected=${oldPwRejected}`);
+          return;
+        }
+
+        const expectedRefusal = CASE === 'b' && cmp.verifyingKey === 'different';
+        if (expectedRefusal) {
+          const refused = atUnlock.snippet.includes('keys have changed') || atUnlock.view === 'locked';
+          record(`${CASE}-key-rotated`, refused ? 'PASS' : 'FAIL', `verifyingKey changed -> expected refusal! cmp=${JSON.stringify(cmp)}, refused=${refused}, oldPwRejected=${oldPwRejected}, atUnlock=${JSON.stringify(atUnlock.snippet)}`);
+          return;
+        }
+
+        // userKey different and (verifyingKey same or V1): quiet unlock + sync + both old & post-rotation logins readable + old pw rejected + reconnect works
+        const noSafetyNote = !atUnlock.snippet.includes('keys have changed') && !atUnlock.snippet.includes(STOPPED);
+        await waitSynced();
+        await popup.evalJs(`document.querySelector('.foot [data-act=sync]')?.click()`);
+        await waitFor(() => popup.evalJs(`document.body.textContent.includes(${JSON.stringify(POST_ITEM_NAME)})`), 'post-rotation login visible after sync', 15000).catch(() => {});
+        const afterSync2 = await getBannerTexts(popup);
+        const bothReadable = afterSync2.hasItem && afterSync2.snippet.includes(POST_ITEM_NAME);
+        await popupShot(popup, `case-${CASE}-both-logins`);
+
         // Sign out and connect again with NEW_PASSWORD
         await popup.evalJs(`(globalThis.browser ?? chrome).runtime.sendMessage({ type: 'signOut' })`);
         await sleep(400);
         await popup.close();
         const p2 = await browser.openPopup();
         await connectInPopup(p2, proxy.url, EMAIL, NEW_PASSWORD);
-        const reconnected = await waitFor(() => p2.evalJs(`document.body.textContent.includes(${JSON.stringify(ITEM_NAME)})`), 'reconnected with new key', 20000).then(() => true).catch(() => false);
+        const reconnected = await waitFor(() => p2.evalJs(`document.body.textContent.includes(${JSON.stringify(ITEM_NAME)}) && document.body.textContent.includes(${JSON.stringify(POST_ITEM_NAME)})`), 'reconnected with both logins', 20000).then(() => true).catch(() => false);
         await popupShot(p2, `case-${CASE}-after-reconnect`);
-        record(`${CASE}-key-rotated`, hasChangedText && atSync.hasItem && reconnected ? 'PASS' : 'FAIL',
-          `atSync=${JSON.stringify(atSync.note || atSync.status || atSync.snippet)}, atUnlock=${JSON.stringify(atUnlock.note || atUnlock.status || atUnlock.snippet)}, reconnected=${reconnected}`);
+        const ok = noSafetyNote && bothReadable && oldPwRejected && reconnected;
+        record(`${CASE}-key-rotated`, ok ? 'PASS' : 'FAIL',
+          `cmp=${JSON.stringify(cmp)}, noSafetyNote=${noSafetyNote}, bothReadable=${bothReadable}, oldPwRejected=${oldPwRejected}, reconnected=${reconnected}, atSync=${JSON.stringify(atSync.snippet)}, atUnlock=${JSON.stringify(atUnlock.note || atUnlock.status || atUnlock.snippet)}`);
       }
     }
   } catch (e) {

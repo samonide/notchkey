@@ -1,9 +1,10 @@
 import { ext } from '../platform/ext.js';
-import type {
-  BgCoreRequest,
-  BgGeneratorRequest,
-  BgItemRequest,
-  BgRequest,
+import {
+  FILL_PORT,
+  type BgCoreRequest,
+  type BgGeneratorRequest,
+  type BgItemRequest,
+  type BgRequest,
 } from '../types/messages.js';
 import { createBackgroundController } from './controller.js';
 import { BackgroundGenerator, createGeneratorAssetLoader } from './generator.js';
@@ -29,6 +30,14 @@ ext.runtime.onStartup?.addListener(() => {
 
 ext.alarms.onAlarm.addListener((alarm) => {
   void controller.handleAlarm(alarm.name);
+});
+
+ext.runtime.onConnect?.addListener((port) => {
+  if (port.name === FILL_PORT && isAllowedSender(port.sender, ext.runtime.id, ext.runtime.getURL(''))) {
+    controller.handleFillPort(port);
+  } else {
+    port.disconnect();
+  }
 });
 
 ext.runtime.onMessage.addListener((message, sender, sendResponse) => {

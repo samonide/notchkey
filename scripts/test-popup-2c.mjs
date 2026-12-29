@@ -54,7 +54,7 @@ function checkShippedBuildClean() {
     const m = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
     assert(
       JSON.stringify(m.permissions) ===
-        JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab']),
+        JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']),
       `${name}: unexpected permissions ${JSON.stringify(m.permissions)}`,
     );
     assert(!m.host_permissions, `${name}: must not declare host_permissions`);

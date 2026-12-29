@@ -126,7 +126,8 @@ function buildManifest(target) {
     },
     // unlimitedStorage: Chrome stops an extension at 10 MB without it. No warning at install.
     // activeTab: reads the current tab address only while the user opens the popup from the toolbar. No warning at install.
-    permissions: ['storage', 'unlimitedStorage', 'alarms', 'activeTab'],
+    // scripting: fills the current tab after a press in the popup. Only together with activeTab. No warning at install.
+    permissions: ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'],
     content_security_policy: {
       extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
     },

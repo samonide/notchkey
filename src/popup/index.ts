@@ -1372,6 +1372,8 @@ async function pressFill(itemId: string, masterPassword?: string): Promise<void>
     if (result.kind === 'warn' || (result.kind === 'password' && result.reason === 'wrong_password')) input.value = '';
     input.focus({ preventScroll: true });
     document.querySelector('#site-accts .pick')?.scrollIntoView({ block: 'nearest' });
+  } else if (result.kind === 'stop' && result.stop !== 'half' && result.stop !== 'gone' && !document.getElementById('fill-msg')) {
+    flashStatus(NOTHING_FILLED, undefined, null); // A sync took the login, and its message with it
   }
 }
 

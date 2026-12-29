@@ -186,4 +186,4 @@ export const cases = [
   { id: 'O blank page', url: 'about:blank', want: 'stop:blocked', noFields: true },
   { id: 'O browser page', url: 'chrome://version/', browser: 'chrome', want: 'stop:blocked', noFields: true },
 ];
-export { LOGIN };
+export { form, LOGIN, P, script, U };

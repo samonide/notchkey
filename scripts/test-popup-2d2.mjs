@@ -45,6 +45,7 @@ export async function loadCryptoHelper() {
     outfile: helperOut,
   });
   cryptoHelper = await import(helperOut);
+  return cryptoHelper;
 }
 
 function base32Encode(bytes) {
@@ -174,6 +175,7 @@ export async function startMockServer() {
       wrappedUserKey,
       ciphers,
       enc,
+      userKey: rawUserKey,
       syncCount: 0,
     });
   }
@@ -471,7 +473,7 @@ export async function startMockServer() {
         const acct = accounts.get(email);
         if (!acct) return json(401, { message: 'unauthorized' });
         acct.syncCount++;
-        return json(200, { ciphers: acct.ciphers });
+        return json(200, { ciphers: acct.ciphers, ...(acct.profile && { profile: acct.profile }) });
       }
       res.writeHead(404);
       res.end('not found');
@@ -1256,9 +1258,7 @@ async function runBrowserSuite(bname, server) {
     // Case 4: Highlighted list row below while site count changes -> Enter still opens same list item
     await popup.evalJs('document.getElementById("tab-logins").click()');
     const firstListRow = await popup.evalJs('document.querySelector("#list .row").dataset.itemId');
-    await popup.realKey('ArrowDown', '#q');
-    await popup.realKey('ArrowDown');
-    await popup.realKey('ArrowDown');
+    await popup.realKey('ArrowDown', '#q'); // From the chosen login, the last of three
     await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(firstListRow)}`), `${bname}: first list row highlighted`);
     const listRowBefore = await popup.evalJs(`(() => {
       const r = document.querySelector('#list .row.cur [data-act="open"]');

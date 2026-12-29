@@ -32,6 +32,21 @@
   const waiting = new Map();
   let nextId = 1;
 
+  // What the popup's own connection hears, and how often a held key repeats
+  const popupHeard = [];
+  let repeats = 0;
+  if (who === 'popup') {
+    const realConnect = api.runtime.connect.bind(api.runtime);
+    api.runtime.connect = (...a) => {
+      const p = realConnect(...a);
+      p.onMessage.addListener((m) => void popupHeard.push(JSON.stringify(m)));
+      return p;
+    };
+    addEventListener('keydown', (e) => (repeats += Number(e.repeat)), true);
+  }
+  const corner = () =>
+    'mozInnerScreenX' in window ? [mozInnerScreenX, mozInnerScreenY] : [screenX, screenY + outerHeight - innerHeight];
+
   const ops = {
     call: ({ path, args = [] }) => {
       const [ns, name] = path.split('.');
@@ -96,6 +111,33 @@
     unhold: () => {
       hold = null;
     },
+    // For real clicks and pictures: the popup's place on the screen, and what it shows
+    spot: ({ sel }) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      el.scrollIntoView({ block: 'nearest' });
+      const r = el.getBoundingClientRect();
+      return corner().map((c, i) => Math.round(c + (i ? r.y + r.height / 2 : r.x + r.width / 2)));
+    },
+    see: ({ secret }) => ({
+      text: document.getElementById('app').innerText.replace(/\s+/g, ' '),
+      fill: document.querySelector('[data-act=fill]')?.getAttribute('aria-label') ?? document.querySelector('[data-act=fill]')?.textContent ?? null,
+      chosen: document.querySelector('#site-accts .fill')?.dataset.itemId ?? null,
+      message: document.getElementById('fill-msg')?.innerText.replace(/\s+/g, ' ') ?? null,
+      foot: document.querySelector('.foot .msg')?.textContent ?? '',
+      focus: document.activeElement?.id || document.activeElement?.dataset.act || document.activeElement?.tagName,
+      prompt: Boolean(document.getElementById('hrf')),
+      wide: document.documentElement.scrollWidth > innerWidth,
+      heard: popupHeard.length,
+      leak: document.documentElement.outerHTML.includes(secret) || popupHeard.some((m) => m.includes(secret)),
+      repeats,
+    }),
+    theme: async ({ theme }) => {
+      document.documentElement.dataset.theme = theme;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return [...corner(), innerWidth, innerHeight].map(Math.round);
+    },
+    stayOpen: () => void (window.close = () => {}),
     self: () => ({ hasFocus: globalThis.document?.hasFocus() }),
     close: () => void setTimeout(() => window.close(), 50),
   };

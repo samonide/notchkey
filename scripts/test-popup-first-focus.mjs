@@ -73,7 +73,7 @@ async function run(bname, server) {
       await show(...syncing);
       await show({ screen: 'locked', items: [] }, '#mp');
     });
-    await check('same screen drawn again without a focus wish', 'back', async ({ js, until }) => {
+    await check('same screen drawn again without a focus wish', 'fill', async ({ js, until }) => {
       await js(`document.querySelector('#list .row .open').click()`);
       await until(`Boolean(document.querySelector('[data-act=togglePassword]'))`, 'item');
       await js(`window.__back = document.querySelector('[data-act=back]'); document.querySelector('[data-act=togglePassword]').click()`);

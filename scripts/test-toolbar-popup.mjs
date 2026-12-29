@@ -29,6 +29,7 @@ const CASE = opt('case', 'normal');
 const [WIDTH, HEIGHT] = CASE === 'small' ? [1100, 420] : [1100, 800]; // of the browser window
 const ZOOM = Number(opt('zoom', '2'));
 const CHOSEN = process.argv.includes('--chosen');
+const DELAY_GET_STATE = Number(opt('delay-get-state', '0'));
 const OPENS = Number(opt('opens', '20'));
 const OUT = path.resolve(opt('out', 'out/toolbar-popup'));
 const FIELD = SCREEN === 'home' ? 'q' : 'mp';
@@ -37,7 +38,7 @@ const WORD = 'atlas7';
 const EXT_ID = 'notchkey@notchkey.example';
 const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 fs.mkdirSync(OUT, { recursive: true });
-const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}${opt('zoom', '')}` : TYPE === 'shared' ? `${LABEL}-shared-${CASE}` : TYPE === 'esc' ? `${LABEL}-esc` : `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
+const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}${opt('zoom', '')}` : TYPE === 'shared' ? `${LABEL}-shared-${CASE}` : TYPE === 'esc' ? `${LABEL}-esc` : `${LABEL}-${SCREEN}-${START}-${TYPE}${DELAY_GET_STATE ? `-delay${DELAY_GET_STATE}` : ''}${opt('part', '')}`;
 
 // ---------- notes from the popup and the page ----------
 const events = [], orders = []; // orders go to the popup in the answer to its notes
@@ -140,10 +141,29 @@ const PROBE = `(() => { // Only watches
       .catch(() => out.unshift(...batch));
     setTimeout(send, 50);
   })();
-  let last = '';
+  const api = globalThis.browser || globalThis.chrome;
+  if (${DELAY_GET_STATE} > 0 && api?.runtime?.sendMessage) {
+    let held = false;
+    const origSend = api.runtime.sendMessage.bind(api.runtime);
+    api.runtime.sendMessage = (msg, ...rest) => {
+      if (!held && msg?.type === 'getState' && rest.length === 0) {
+        held = true;
+        say('holdStart', { ms: ${DELAY_GET_STATE} });
+        const real = Promise.resolve(origSend(msg));
+        return Promise.all([real, new Promise((r) => setTimeout(r, ${DELAY_GET_STATE}))]).then(([res]) => {
+          say('holdEnd');
+          return res;
+        });
+      }
+      return origSend(msg, ...rest);
+    };
+  }
+  let last = '', lastVal = null;
   setInterval(() => {
-    const now = { active: active(), hasFocus: document.hasFocus(), field: Boolean(document.getElementById('${FIELD}')) };
+    const fieldEl = document.getElementById('${FIELD}');
+    const now = { active: active(), hasFocus: document.hasFocus(), field: Boolean(fieldEl) };
     if (JSON.stringify(now) !== last) { last = JSON.stringify(now); say('state', now); }
+    if (${DELAY_GET_STATE} > 0 && fieldEl && fieldEl.value !== lastVal) { lastVal = fieldEl.value; say('fieldVal', { value: lastVal }); }
   }, 10);
   addEventListener('keydown', (e) => { if (e.key.length === 1) say('key', { key: e.key, active: active() }); }, true);
   addEventListener('input', (e) => say('input', { id: e.target.id, value: e.target.value }), true);
@@ -311,12 +331,20 @@ async function openAndType(mode) {
     let typing = Promise.resolve(), shown = null;
     if (mode === 'stream') typing = new Promise((r) => spawn('xdotool', ['click', '1', 'type', '--delay', '40', STREAM]).on('close', r));
     else x('click', 1);
-    while (shown === null && Date.now() - t0 < 6000) if (popupHeight()) shown = Date.now() - t0;
-    if (mode === 'shown' && shown !== null) x('type', '--delay', '25', WORD);
+    const maxShownWait = DELAY_GET_STATE > 0 ? Math.max(150, DELAY_GET_STATE - 200) : 6000;
+    while (shown === null && Date.now() - t0 < maxShownWait) if (popupHeight()) shown = Date.now() - t0;
+    const typedAt = Date.now() - t0;
+    if (mode === 'shown' && (shown !== null || DELAY_GET_STATE > 0)) x('type', '--delay', '25', WORD);
+    if (shown === null && DELAY_GET_STATE > 0) {
+      while (shown === null && Date.now() - t0 < 6000) if (popupHeight()) shown = Date.now() - t0;
+    }
     await typing;
     const sent = mode === 'stream' ? STREAM : WORD;
     // Until every key is accounted for, so a late note is not taken for a lost letter
     await waitFor(() => events.filter((e) => e.at >= t0 && e.type === 'key').length >= sent.length, 'all keys', 3000).catch(() => {});
+    if (DELAY_GET_STATE > 0) {
+      await waitFor(() => events.some((e) => e.at >= t0 && e.type === 'state' && e.field), 'field drawn after delay', 3000).catch(() => {});
+    }
     await sleep(200);
     const mine = events.filter((e) => e.at >= t0);
     const from = mine.findLast((e) => e.type === 'start')?.from;
@@ -325,8 +353,10 @@ async function openAndType(mode) {
     const popup = mine.filter((e) => e.from === from);
     const when = (e) => (e ? e.at - t0 : null);
     const inputs = popup.filter((e) => e.type === 'input' && e.id === FIELD);
-    const value = inputs.at(-1)?.value ?? '';
+    const fieldVals = popup.filter((e) => e.type === 'fieldVal');
+    const value = (DELAY_GET_STATE > 0 ? fieldVals.at(-1)?.value : undefined) ?? inputs.at(-1)?.value ?? '';
     const missed = popup.filter((e) => e.type === 'key' && e.active !== FIELD);
+    const keysInPage = mine.filter((e) => e.from === 'page').map((e) => e.key).join('');
     if (CHOSEN) {
       const chose = popup.find((e) => e.type === 'chose')?.active, last = popup.findLast((e) => e.type === 'state')?.active;
       if (chose === 'BODY') continue; // The popup got the keyboard before it had anything to choose: open it again
@@ -335,12 +365,15 @@ async function openAndType(mode) {
     return {
       mode, clicks,
       // Stream: whatever was typed before the popup existed went to the page; from the first key on, none may be lost
-      ok: value.length > 0 && !missed.length && (mode === 'stream' ? sent.endsWith(value) : value === sent),
-      popupStart: when(popup[0]), fieldDrawn: when(popup.find((e) => e.field)), shown, height,
+      // Delayed getState: keys are expected to arrive on BODY first and must all land in the first field once drawn.
+      ok: DELAY_GET_STATE > 0
+        ? value === sent && keysInPage === ''
+        : value.length > 0 && !missed.length && (mode === 'stream' ? sent.endsWith(value) : value === sent),
+      popupStart: when(popup[0]), fieldDrawn: when(popup.find((e) => e.field)), shown, ...(DELAY_GET_STATE > 0 ? { typedAt, holdStart: when(popup.find((e) => e.type === 'holdStart')), holdEnd: when(popup.find((e) => e.type === 'holdEnd')) } : {}), height,
       cursorReady: when(popup.find((e) => e.type === 'state' && e.active === FIELD && e.hasFocus)),
       firstLetter: when(inputs[0]), value,
       keysInPopupButNotInField: missed.map((e) => `${e.key}>${e.active}@${when(e)}`),
-      keysInPage: mine.filter((e) => e.from === 'page').map((e) => e.key).join(''),
+      keysInPage,
       states: popup.filter((e) => e.type === 'state').map((e) => `${when(e)}:${e.active}${e.hasFocus ? '' : ' (window not focused)'}${e.field ? '' : ' (no field yet)'}`),
     };
   }

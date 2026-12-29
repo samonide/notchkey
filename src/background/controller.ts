@@ -1507,11 +1507,10 @@ export function createBackgroundController(
     }
 
     if (copy?.securityVersion === found.securityVersion) return;
-    // The second copy goes first: news that Chrome could lose unnoticed is not used at all.
-    // Without news, or when the copy couldn't be read either, the saved note is enough to go on.
-    const isNews = found.securityVersion !== known?.securityVersion;
+    // The second copy goes first: a first note that Chrome could lose unnoticed is not used at all.
+    // With a saved note that fits, the account goes on, or it would stop for good where OPFS doesn't work.
     const written = await healer.saveV2Note(account.deviceId, found);
-    if (!written && isNews && !isUnreadable) throw new SaveError();
+    if (!written && !saved) throw new SaveError();
   }
 
   async function performSync(
@@ -1602,7 +1601,13 @@ export function createBackgroundController(
         }
       }
 
-      const found = await checkAccountKeys(syncData.profile?.accountKeys, syncData.profile?.privateKey, userKey);
+      const { profile: answer } = syncData;
+      const found = await checkAccountKeys(answer?.accountKeys, answer?.privateKey, userKey).catch((err) => {
+        // The user key was replaced elsewhere, so the open one can't open the new signing key
+        const isNewKey = typeof answer?.key === 'string' && answer.key !== account.wrappedUserKey;
+        const isReplaced = err instanceof AccountSignatureError && err.problem === 'signing_key' && isNewKey;
+        throw isReplaced ? new AccountSignatureError('changed') : err;
+      });
 
       // R2: verify epoch and expiry INSIDE the write queue before writing syncCache.
       const saved = await enqueueWrite(async () => {
@@ -1809,8 +1814,8 @@ export function createBackgroundController(
             state: await buildSnapshotInQueue(),
           };
         }
-        // The second copy goes first: a note that Chrome could lose unnoticed is not used at all
-        if (v2 && !(await healer.saveV2Note(deviceId, v2))) throw new SaveError();
+        // Without the second copy it goes on: there is no older note to protect yet, and every sync tries again
+        if (v2) await healer.saveV2Note(deviceId, v2);
         const { prefs } = cur;
         const account: StoredAccount = {
           serverUrl,

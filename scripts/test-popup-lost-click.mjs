@@ -21,6 +21,7 @@ const PASSWORD = 'LostClick-Master-Password!';
 const KDF = { kdf: 0, kdfIterations: 600000 };
 const HOST = 'github.com';
 const SHARED_PASS = 'LostClick-Shared-Pass!';
+const SHARED_PASS_NEXT = 'LostClick-Shared-Pass-Next!';
 
 async function loadCryptoHelper() {
   const helperOut = path.join(ROOT, 'out', 'test-popup-lost-click-crypto.mjs');
@@ -86,6 +87,10 @@ async function makeFixture(c) {
     'org-lab', orgLab, 's-gh', 'GitHub deploys', 'holt-deploy', SHARED_PASS,
     `https://${HOST}/login`, { totp: 'JBSWY3DPEHPK3PXP' },
   );
+  const sharedGhNewPass = await makeSharedLogin(
+    'org-lab', orgLab, 's-gh', 'GitHub deploys', 'holt-deploy', SHARED_PASS_NEXT,
+    `https://${HOST}/login`, { totp: 'JBSWY3DPEHPK3PXP' },
+  );
   const sharedGh2 = await makeSharedLogin(
     'org-lab', orgLab, 's-gh-2', 'GitHub alt', 'alt-deploy', SHARED_PASS,
     `https://${HOST}/login`,
@@ -94,10 +99,16 @@ async function makeFixture(c) {
     'org-lab', orgLab, 's-grafana', 'Grafana', 'ops@holt.example', SHARED_PASS,
     'https://grafana.holt.internal',
   );
+  const sharedGrafanaUpdated = await makeSharedLogin(
+    'org-lab', orgLab, 's-grafana', 'Grafana updated', 'ops@holt.example', SHARED_PASS_NEXT,
+    'https://grafana.holt.internal',
+  );
   const orgs = [{ id: 'org-lab', name: 'Holt Homelab', status: 2, enabled: true, key: await wrapOrg(orgLab) }];
   return {
     wrappedUserKey,
     syncOpen: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGh, sharedGrafana] },
+    syncOtherChanged: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGh, sharedGrafanaUpdated] },
+    syncPasswordChanged: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGhNewPass, sharedGrafana] },
     syncAddedSite: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGh, sharedGh2, sharedGrafana] },
     syncRemoved: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGrafana] },
   };
@@ -154,6 +165,9 @@ const INSTALL_HOLD_HOOK = `(() => {
   window.__lcClicks = 0;
   window.__lcFillPresses = [];
   window.__lcFillMode = 'pass'; // 'pass' | 'warn'
+  window.__lcQueryCoreDone = 0;
+  window.__lcQueryCoreDoneAt = 0;
+  window.__lcPointerUpAt = 0;
 
   if (origConnect) {
     api.runtime.connect = (info) => {
@@ -198,6 +212,10 @@ const INSTALL_HOLD_HOOK = `(() => {
     }
   }, true);
 
+  window.addEventListener('pointerup', () => {
+    window.__lcPointerUpAt = performance.now();
+  }, true);
+
   window.addEventListener('click', (e) => {
     const h = window.__lcHold;
     if (h && e.target?.closest?.(h.selector)) window.__lcClicks++;
@@ -224,7 +242,14 @@ const INSTALL_HOLD_HOOK = `(() => {
         setTimeout(() => { if (!released) { released = true; tryFinish(); } }, 3000);
       });
     }
-    return origSend(msg);
+    const p = origSend(msg);
+    if (msg?.type === 'queryCore') {
+      p.finally(() => {
+        window.__lcQueryCoreDone++;
+        window.__lcQueryCoreDoneAt = performance.now();
+      });
+    }
+    return p;
   };
   window.__lcHooks = true;
 })()`;
@@ -425,6 +450,37 @@ async function runSuite(bname, server, fixture) {
     await waitFor(() => popup2.evalJs('document.querySelector("#home-plate h1")?.textContent.includes("grafana.holt.internal")'), `${bname}: switched to grafana after release`);
     assert((await popup2.evalJs('window.__lcFillPresses.length')) === 0, 'held click on Fill must not fire after active tab URL changed');
     ok('held press on Fill does nothing when active tab URL changes during press');
+
+    // 9d-f. Held press on Fill while a sync changes nothing here, only another login, or this login's password -> fills once
+    const fillSyncFailures = [];
+    for (const [label, syncPayload] of [
+      ['changes nothing here', fixture.syncOpen],
+      ['only changes another login', fixture.syncOtherChanged],
+      ["changes this login's password", fixture.syncPasswordChanged],
+    ]) {
+      server.setSync(syncPayload);
+      const p = await browser.openPopup();
+      const pjs = (e) => p.evalJs(e);
+      await waitFor(() => pjs('Boolean(document.querySelector("#site-accts [data-act=fill]"))'), `${bname}: popup ready (${label})`);
+      await pjs('window.__lcFillMode = "pass"; window.__lcFillPresses = []; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }');
+      await p.realClick('.foot [data-act="sync"]');
+      await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: sync held (${label})`);
+      await pjs('window.__lcQueryCoreDoneBefore = window.__lcQueryCoreDone; window.__lcQueryCoreDoneAt = 0; window.__lcPointerUpAt = 0;');
+      await p.realClickHold('#site-accts [data-act="fill"]', 300);
+      await waitFor(() => pjs('window.__lcQueryCoreDone > window.__lcQueryCoreDoneBefore'), `${bname}: queryCore finished (${label})`);
+      const presses = await pjs('window.__lcFillPresses');
+      const qAt = await pjs('Math.round(window.__lcQueryCoreDoneAt)');
+      const upAt = await pjs('Math.round(window.__lcPointerUpAt)');
+      await pjs('window.__lcHold = null');
+      if (presses.length === 1 && presses[0].itemId === 's-gh') {
+        ok(`held press on Fill fires once when sync ${label} (qDoneAt=${qAt}, upAt=${upAt})`);
+      } else {
+        const msg = `${label}: got ${JSON.stringify(presses)} (qDoneAt=${qAt}, upAt=${upAt})`;
+        fillSyncFailures.push(msg);
+        console.log(`  [FAIL] ${bname}: held press on Fill fires once when sync ${msg}`);
+      }
+    }
+    assert(fillSyncFailures.length === 0, `Fill dropped during held sync: ${fillSyncFailures.join('; ')}`);
   } finally {
     await browser.close();
     try { fs.rmSync(profDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}

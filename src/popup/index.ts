@@ -209,18 +209,15 @@ const afterPointerUp = new Map<string, () => void>();
 let pointerFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingListOpts: { resetScroll?: boolean; restoreScroll?: number } | undefined;
 let pendingItemFocus: string | null = null;
-let fillContextRev = 0;
 let pressedFill: {
   itemId: string;
   tabId: number | null;
   pageUrl: string | null;
   siteStatus: SiteCoreStatus;
   siteIds: string;
-  itemsRef: VaultItemSummary[] | null;
   fillMsg: typeof fill.message;
   fillAsking: boolean;
   fillItemId: string | null;
-  rev: number;
 } | null = null;
 
 function currentFillSiteIds(): string {
@@ -234,11 +231,9 @@ function snapshotPressedFill(btn: HTMLElement): void {
     pageUrl: ui.currentPageUrl,
     siteStatus: ui.siteCoreStatus,
     siteIds: currentFillSiteIds(),
-    itemsRef: ui.state?.items ?? null,
     fillMsg: fill.message,
     fillAsking: fill.asking,
     fillItemId: fill.itemId,
-    rev: fillContextRev,
   };
 }
 
@@ -252,11 +247,9 @@ function pressedFillMatches(btn: HTMLElement): boolean {
     snap.pageUrl === ui.currentPageUrl &&
     snap.siteStatus === ui.siteCoreStatus &&
     snap.siteIds === currentFillSiteIds() &&
-    snap.itemsRef === (ui.state?.items ?? null) &&
     snap.fillMsg === fill.message &&
     snap.fillAsking === fill.asking &&
-    snap.fillItemId === fill.itemId &&
-    snap.rev === fillContextRev
+    snap.fillItemId === fill.itemId
   );
 }
 
@@ -2575,7 +2568,6 @@ async function send(req: BgRequest): Promise<BgResponse> {
 // --- Active tab reading (activeTab only, no URL override or test hook) ---
 
 function resetSelectionForSiteChange(): void {
-  fillContextRev++;
   fill.onPageChange();
   if (!isSearching() && home.target) {
     home.choose(null);
@@ -2647,7 +2639,6 @@ async function querySiteMatches(): Promise<void> {
     ui.siteMatches = [];
     ui.siteCoreStatus = 'failed';
   } else {
-    fillContextRev++;
     ui.siteMatches = result.matches;
     ui.pageDomain = result.pageDomain;
     ui.siteCoreStatus = 'ready';
@@ -3779,7 +3770,6 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
 
 /** Every new vault state that arrives while the vault is open, whichever screen is on top of home. */
 function applyVaultUpdate(st: PopupStateSnapshot): void {
-  fillContextRev++;
   // Before the new items move the highlight. A search still loading keeps what it had: a login, or null when new.
   if (ui.searchCoreStatus !== 'loading') ui.searchKeptId = home.target?.itemId ?? '';
   applySnapshot(st, shouldKeepViewOnSync(ui.view, st.screen));

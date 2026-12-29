@@ -302,11 +302,23 @@ async function aimAtIcon() {
   return icon;
 }
 
+async function waitForValue(fn, label, timeoutMs = 15000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch {}
+    await sleep(30);
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
+}
+
 let orderId = 0;
 async function ask(from, op, arg) {
   const id = ++orderId;
   orders.push({ to: from, id, op, arg });
-  const r = await waitFor(() => events.find((e) => e.from === from && e.type === 'done' && e.id === id), `op ${op}`, 8000);
+  const r = await waitForValue(() => events.find((e) => e.from === from && e.type === 'done' && e.id === id), `op ${op}`, 8000);
   return r.answer;
 }
 
@@ -437,10 +449,10 @@ async function openPopup(holdMs = 0) {
   const t0 = Date.now();
   x('click', 1);
   // Wait for popup probe to report start
-  const startEv = await waitFor(() => events.find((e) => e.at >= t0 && e.type === 'start'), 'popup start', 8000);
+  const startEv = await waitForValue(() => events.find((e) => e.at >= t0 && e.type === 'start'), 'popup start', 8000);
   if (holdMs > 0) {
     try {
-      await waitFor(() => events.find((e) => e.from === startEv.from && e.type === 'holdStart'), 'holdStart', 4000);
+      await waitForValue(() => events.find((e) => e.from === startEv.from && e.type === 'holdStart'), 'holdStart', 4000);
     } catch (e) {
       const seen = events.filter((ev) => ev.at >= t0).map((ev) => ({ from: ev.from, type: ev.type, msg: ev.msg, ms: ev.ms, restLen: ev.restLen }));
       throw new Error(`${e.message}; seen=${JSON.stringify(seen.slice(0, 20))}`);

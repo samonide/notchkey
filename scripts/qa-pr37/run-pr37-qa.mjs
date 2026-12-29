@@ -33,15 +33,15 @@ const notes = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', '*');
   if (req.method === 'OPTIONS') { res.statusCode = 204; return res.end(); }
+  if (req.method === 'GET' && req.url === '/hold') {
+    const ms = nextHoldMs;
+    nextHoldMs = 0;
+    return res.end(JSON.stringify({ ms }));
+  }
   if (req.method === 'POST') {
     let body = '';
     for await (const c of req) body += c;
     const urlPath = req.url.slice(1);
-    if (urlPath.startsWith('config-')) {
-      const ms = nextHoldMs;
-      nextHoldMs = 0; // consume once
-      return res.end(JSON.stringify([{ op: 'hold', arg: ms }]));
-    }
     try {
       const list = JSON.parse(body);
       events.push(...list);
@@ -115,19 +115,22 @@ function makeProbeScript() {
     // Read current holdMs from storage.local key _qa_hold_ms if set? No, we don't want to touch storage.
     // Instead, holdMs is baked into a tiny config endpoint on the local test server via sync XHR? No, fetch.
     // Wait: synchronous XHR blocks the main thread, so we patch sendMessage to await the config fetch first!
+    window.addEventListener('error', (e) => say('winErr', { msg: e.message || String(e.error) }));
+    window.addEventListener('unhandledrejection', (e) => say('rejErr', { msg: String(e.reason) }));
     if (api?.runtime?.sendMessage) {
       const origSend = api.runtime.sendMessage.bind(api.runtime);
       api.runtime.sendMessage = (msg, ...rest) => {
         cfg.sent.push(msg);
+        say('sendCall', { type: msg?.type, restLen: rest.length });
         if (!cfg.held && msg?.type === 'getState' && rest.length === 0) {
           cfg.held = true;
-          const configP = fetch(notesUrl + 'config-' + from, { method: 'POST', body: JSON.stringify([{ from, type: 'configReq', at: Date.now() }]) })
+          const configP = fetch(notesUrl + 'hold')
             .then((r) => r.json())
-            .catch(() => []);
-          return configP.then((list) => {
-            const c = list.find((o) => o.op === 'hold');
-            const ms = c ? Number(c.arg) : 0;
+            .catch((e) => { say('holdErr', { msg: String(e) }); return { ms: 0 }; });
+          return configP.then((c) => {
+            const ms = Number(c?.ms ?? 0);
             cfg.holdMs = ms;
+            say('holdResp', { ms });
             const real = Promise.resolve(origSend(msg));
             if (ms > 0) {
               say('holdStart', { ms });
@@ -142,6 +145,8 @@ function makeProbeScript() {
         }
         return origSend(msg, ...rest);
       };
+    } else {
+      say('noSendMessage');
     }
 
     for (const lvl of ['log', 'info', 'warn', 'error', 'debug']) {
@@ -434,7 +439,12 @@ async function openPopup(holdMs = 0) {
   // Wait for popup probe to report start
   const startEv = await waitFor(() => events.find((e) => e.at >= t0 && e.type === 'start'), 'popup start', 8000);
   if (holdMs > 0) {
-    await waitFor(() => events.find((e) => e.from === startEv.from && e.type === 'holdStart'), 'holdStart', 4000);
+    try {
+      await waitFor(() => events.find((e) => e.from === startEv.from && e.type === 'holdStart'), 'holdStart', 4000);
+    } catch (e) {
+      const seen = events.filter((ev) => ev.at >= t0).map((ev) => ({ from: ev.from, type: ev.type, msg: ev.msg, ms: ev.ms, restLen: ev.restLen }));
+      throw new Error(`${e.message}; seen=${JSON.stringify(seen.slice(0, 20))}`);
+    }
   }
   return { from: startEv.from, t0, icon };
 }

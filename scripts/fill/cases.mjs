@@ -92,9 +92,12 @@ export const cases = [
   // The button name alone must not turn these into "no form found"
   { id: 'E hidden new-password field, Create button', html: form(`${U}<input id=p type=password autocomplete=new-password style="display:none"><button>Create account</button>`), want: 'stop:signup' },
   { id: 'E unmarked email, hidden new-password field, Create button', html: form('<input id=u type=email name=email><input id=p type=password autocomplete=new-password style="display:none"><button>Create</button>'), want: 'stop:signup' },
-  // Records what happens today. Whether these should stop is not decided yet.
-  { id: 'E today: visible password, hidden new-password field', html: form(`${U}${P}<input id=p2 type=password autocomplete=new-password style="display:none">${GO}`), want: 'done:filled', filled: both },
-  { id: 'E today: visible password, hidden second password field', html: form(`${U}${P}<input id=p2 type=password name=again style="display:none">${GO}`), want: 'done:filled', filled: both },
+  // One visible password field and a hidden one: what the visible one says comes first, then the hidden one
+  { id: 'E visible current-password, hidden new-password', html: form(`${U}<input id=p type=password autocomplete=current-password><input id=p2 type=password autocomplete=new-password style="display:none">${GO}`), want: 'done:filled', filled: both },
+  { id: 'E unmarked visible password, hidden new-password', html: form(`${U}${P}<input id=p2 type=password autocomplete=new-password style="display:none">${GO}`), want: 'stop:signup' },
+  { id: 'E unmarked visible password, hidden unmarked one', html: form(`${U}${P}<input id=p2 type=password name=again style="display:none">${GO}`), want: 'done:filled', filled: both },
+  { id: 'E LinkedIn: visible and hidden current-password', html: form(`${U}<input id=p type=password autocomplete=current-password><div style="display:none"><input id=p2 type=password autocomplete=current-password></div>${GO}`), want: 'done:filled', filled: both },
+  { id: 'E visible new-password, hidden current-password', html: form(`${U}<input id=p type=password autocomplete=new-password><input id=p2 type=password autocomplete=current-password style="display:none">${GO}`), want: 'stop:signup' },
   { id: 'E current-password login', html: form(`${U}<input id=p type=password autocomplete=current-password>${GO}`), want: 'done:filled', filled: both },
   { id: 'E known limit: one-field sign-up without hints is filled', html: form(U + P + '<button>Create account</button>'), want: 'done:filled', filled: both },
 
@@ -112,6 +115,7 @@ export const cases = [
     want: 'done:userStep',
     filled: { u: true },
   })),
+  { id: 'F step one like X, inert password field laid over the username', html: form(`<div style="position:relative;width:240px">${U.replace('<input', '<input style="width:240px;height:40px;box-sizing:border-box"')}<input id=p name=password type=password inert style="position:absolute;inset:0;width:240px;height:40px;opacity:0;pointer-events:none"></div><button>Next</button>`), want: 'done:userStep', filled: { u: true } },
   // Parked outside counts as a field that can't be reached, not as a hidden one, so nothing is filled
   { id: 'F step one, password field parked outside', html: form(`${U}<input id=p name=password type=password style="position:absolute;left:-9999px"><button>Next</button>`), want: 'stop:noform' },
   { id: 'F step two', html: form(`<input name=email value=mira readonly>${P}${GO}`), want: 'done:passStep', filled: { p: true } },

@@ -227,7 +227,11 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     for (const form of new Set(passwords.map((el) => el.form))) {
       const own = passwords.filter((el) => el.form === form);
       const pass = own[0]!;
-      if (own.length > 1 || tokens(pass).includes('new-password')) signup = true;
+      // A hidden new-password field means sign-up, unless the visible field says it is the current one
+      const hiddenNew =
+        !tokens(pass).includes('current-password') &&
+        anyPasswords.some((el) => el.form === form && tokens(el).includes('new-password'));
+      if (own.length > 1 || tokens(pass).includes('new-password') || hiddenNew) signup = true;
       else if (canWrite(pass)) {
         found.push({ form, pass, user: findUser(inputs.filter((el) => el.form === form), pass) });
       }

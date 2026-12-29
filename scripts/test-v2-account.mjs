@@ -253,12 +253,13 @@ async function run(app, { accountKeys, userKey }, proxy) {
       await waitFor(() => text(STOPPED), `${label}: the note`);
       assert(await text(reason), `${label}: the reason`);
       assert(await text(ITEM), `${label}: the saved login stays`);
+      assert(await popup.evalJs(`Boolean(document.querySelector('.note .keep + .btn'))`), `${label}: the button is next to the last line`);
       const now = await disk();
       assert(now.vault === before.vault, `${label}: the saved vault changed`);
       assert(JSON.stringify(now.v2) === JSON.stringify(before.v2), `${label}: the note on disk changed`);
     };
-    const NO_MATCH = 'don’t match the ones saved here';
-    const NOT_VALID = 'didn’t pass a safety check';
+    const NO_MATCH = 'Your account’s keys on the server have changed.';
+    const NOT_VALID = 'didn’t pass a safety check, so they weren’t used.';
 
     // Sign-in
     for (const mode of ['v1', 'changed signature', 'made by the server', 'private key as signing key']) {

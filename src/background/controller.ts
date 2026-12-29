@@ -138,7 +138,10 @@ const OPFS_UNAVAILABLE =
 
 const OLD_PASSWORD_WORKS = 'Your saved vault still opens with your old master password.';
 const NEW_PASSWORD_REFUSED =
-  `The server took that password, but its keys for your account don’t match the ones saved here. ${OLD_PASSWORD_WORKS} If you changed your keys, choose “Use another account or server” and connect again.`;
+  `The server accepted that password, but your account’s keys there have changed. ${OLD_PASSWORD_WORKS} If you changed the keys or restored a server backup, choose “Use another account or server” and connect again. If not, check what changed there, or ask whoever runs it.`;
+/** The vault stays shut and the Locked screen has no sign-out button. */
+const CHANGED_WHILE_DISABLED =
+  'Your account’s keys on the server have changed. If you changed them or restored a server backup, choose “Use another account or server” and connect again. If not, check what changed there, or ask whoever runs it.';
 
 function signOutNoteFor(reason: 'storage' | 'backup' | 'opfs' | undefined, hasAccount: boolean): string {
   if (hasAccount || reason === 'storage') return STILL_HERE;
@@ -167,7 +170,7 @@ class SaveError extends Error {
 class NoteUnreadableError extends Error {
   constructor() {
     super(
-      'notchkey couldn’t read a safety note on this computer. Restart your browser, then try again. If that doesn’t help, sign out and connect again.',
+      'notchkey can’t read a file it needs to check the server’s keys. Restart your browser, then try again. If that doesn’t help and the server seems fine, sign out and connect again.',
     );
   }
 }
@@ -258,8 +261,10 @@ function mapSharedLoginError(
 
 function noteFor(err: unknown): ServerNote {
   if (err instanceof RefusedError) return { kind: 'refused', message: err.message };
-  if (err instanceof AccountSignatureError) return { kind: 'account', message: err.message };
-  if (err instanceof ServerError || err instanceof SaveError || err instanceof NoteUnreadableError) {
+  if (err instanceof AccountSignatureError || err instanceof NoteUnreadableError) {
+    return { kind: 'account', message: err.message };
+  }
+  if (err instanceof ServerError || err instanceof SaveError) {
     return { kind: 'problem', message: err.message };
   }
   if (err instanceof NetworkError) return { kind: 'offline' };
@@ -2107,8 +2112,8 @@ export function createBackgroundController(
           if (err instanceof AccountSignatureError || err instanceof NoteUnreadableError) {
             // Nothing from this sign-in is used, so there is no sync either.
             if (!localMatched || knownDisabled) {
-              if (localMatched) return { ok: false, error: err.message };
               const isChanged = err instanceof AccountSignatureError && err.problem === 'changed';
+              if (localMatched) return { ok: false, error: isChanged ? CHANGED_WHILE_DISABLED : err.message };
               return {
                 ok: false,
                 error: isChanged ? NEW_PASSWORD_REFUSED : `${err.message} ${OLD_PASSWORD_WORKS}`,

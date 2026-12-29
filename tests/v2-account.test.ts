@@ -236,7 +236,9 @@ function dropNote(t: Setup): void {
   t.files.delete('nk-v2');
 }
 
-function assertStopped(st: PopupStateSnapshot, label: string, text = /don’t match the ones saved here/): void {
+const CHANGED = /^Your account’s keys on the server have changed\. If you changed them or restored a server backup, sign out/;
+
+function assertStopped(st: PopupStateSnapshot, label: string, text = CHANGED): void {
   const note = st.serverNote as { kind: string; message: string } | null | undefined;
   assert.equal(note?.kind, 'account', `${label}: must say why the sync stopped`);
   assert.match(note!.message, text, label);
@@ -404,7 +406,7 @@ describe('V2 account: sync', () => {
       t.server.keys = keys;
       const st = await t.sync();
       const downgrade = DOWNGRADES.some(([l]) => l === label);
-      const text = downgrade ? /don’t match the ones saved here/ : /safety check/;
+      const text = downgrade ? CHANGED : /safety check, so they weren’t used/;
       assertStopped(st, label, text);
       assert.deepEqual(snapshot(t.local), before, `${label}: nothing on disk may change`);
       const copy = await t.item({ type: 'copyItemValue', itemId: 'login-1', target: { kind: 'password' } });
@@ -526,7 +528,7 @@ describe('V2 account: unlock', () => {
         const { account, syncCache } = snapshot(t.local);
         t.restart();
         Object.assign(t.server, { refreshWorks: false, key, keys, ciphers: LOGINS.v2Next, syncs: 0 });
-        assertStopped(okState(await t.unlock()), label, /don’t match|safety check/);
+        assertStopped(okState(await t.unlock()), label, /keys on the server have changed|safety check/);
         assert.equal(t.account()!.wrappedUserKey, account.wrappedUserKey, label);
         assert.deepEqual(t.account()!.v2, account.v2, label);
         assert.deepEqual(t.local.get('syncCache'), syncCache, label);
@@ -569,6 +571,49 @@ describe('V2 account: unlock', () => {
       t.server.keys = V1_KEYS;
       assertStopped(okState(await t.unlock()), 'old password');
     }
+  });
+
+  it('says how to go on when the vault stays shut after a refused sign-in', async () => {
+    const changed = 'If you changed the keys or restored a server backup, choose “Use another account or server” and connect again. If not, check what changed there, or ask whoever runs it.';
+    const refused = async (t: Setup, password?: string) => {
+      const before = snapshot(t.local);
+      const res = await t.unlock(password);
+      assert.equal(t.session.get('userKeyB64'), undefined);
+      assert.deepEqual(snapshot(t.local), before);
+      return res.ok ? 'opened' : res.error;
+    };
+    let t = await openV2();
+    t.restart();
+    Object.assign(t.server, { key: WRAPPED.v1New, keys: V1_KEYS });
+    assert.equal(
+      await refused(t, NEW_PASSWORD),
+      `The server accepted that password, but your account’s keys there have changed. Your saved vault still opens with your old master password. ${changed}`,
+    );
+
+    // The right password, but the account was disabled: this vault doesn't open, so the text must not say so
+    t = await openV2();
+    t.restart();
+    t.local.set('lockReason', { kind: 'disabled', at: Date.now() });
+    t.server.keys = OTHER;
+    assert.equal(
+      await refused(t),
+      `Your account’s keys on the server have changed. ${changed.replace('the keys', 'them')}`,
+    );
+    t.server.keys = BROKEN[0]![1];
+    const notValid = 'The server’s keys for your account didn’t pass a safety check, so they weren’t used. Check the server for problems, or ask whoever runs it.';
+    assert.equal(await refused(t), notValid);
+
+    t = await openV2('chrome');
+    dropNote(t);
+    t.files.set('nk-v2', 'damaged');
+    t.restart();
+    t.server.key = WRAPPED.v2New;
+    assert.equal(
+      await refused(t, NEW_PASSWORD),
+      'notchkey can’t read a file it needs to check the server’s keys. Restart your browser, then try again. If that doesn’t help and the server seems fine, sign out and connect again. Your saved vault still opens with your old master password.',
+    );
+    t.server.keys = BROKEN[0]![1];
+    assert.equal(await refused(t, NEW_PASSWORD), `${notValid} Your saved vault still opens with your old master password.`);
   });
 
   it('takes a new password with the same account', async () => {
@@ -695,7 +740,7 @@ describe('V2 note on this computer', () => {
     t.restart();
     st = okState(await t.unlock());
     assert.deepEqual(names(st), ['Saved login']);
-    assert.match((st.serverNote as Json).message, /couldn’t read/);
+    assertStopped(st, 'unreadable second copy', /^notchkey can’t read a file it needs to check the server’s keys/);
     assert.equal(t.account()!.v2, undefined);
   });
 

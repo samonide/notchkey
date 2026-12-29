@@ -876,6 +876,28 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
           ],
         });
       },
+      async realClickHold(selector, holdMs = 300) {
+        await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
+        const box = await evalJs(
+          `(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.scrollIntoView({block:'center'}); const r = el.getBoundingClientRect(); return { x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2) }; })()`,
+        );
+        await bidi.send('input.performActions', {
+          context: ctx,
+          actions: [
+            {
+              type: 'pointer',
+              id: 'mouse',
+              parameters: { pointerType: 'mouse' },
+              actions: [
+                { type: 'pointerMove', x: box.x, y: box.y, origin: 'viewport' },
+                { type: 'pointerDown', button: 0 },
+                { type: 'pause', duration: holdMs },
+                { type: 'pointerUp', button: 0 },
+              ],
+            },
+          ],
+        });
+      },
       async realKey(key, focusSelector) {
         await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
         await chromeEval(`(async () => {

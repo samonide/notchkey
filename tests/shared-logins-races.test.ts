@@ -1092,6 +1092,12 @@ describe('Shared logins background sync races and strict protection checks', () 
         true,
         'organisation must be marked closed when listForCore throws',
       );
+      const placeholder = res.state.items.find((i) => i.id === 's-list-throw');
+      assert.ok(placeholder, 'closed placeholder item must be emitted when listForCore throws');
+      assert.equal(placeholder.shared, true);
+      assert.equal(placeholder.sharedState, 'closed');
+      assert.equal(placeholder.organisation, 'Open Org');
+      assert.match(placeholder.error ?? '', /Open Org/);
     } finally {
       SharedLogins.prototype.listForCore = origListForCore;
     }

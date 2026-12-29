@@ -1257,6 +1257,23 @@ export function createBackgroundController(
                   : o,
               );
             }
+            const orgNameById = new Map((organizations ?? []).map((o) => [o.id, o.name]));
+            for (const c of sharedCiphers) {
+              if (!c?.id || c.deletedDate) continue;
+              const orgName = c.organizationId ? (orgNameById.get(c.organizationId) ?? '') : '';
+              items.push({
+                id: c.id,
+                type: c.type ?? 1,
+                name: 'Shared item',
+                username: '',
+                host: '',
+                favorite: Boolean(c.favorite),
+                shared: true,
+                ...(orgName ? { organisation: orgName } : {}),
+                sharedState: 'closed',
+                error: closedOrganisationMessage(orgName),
+              });
+            }
           }
           const sharedById = new Map<string, RawCipher>();
           for (const c of sharedCiphers) {

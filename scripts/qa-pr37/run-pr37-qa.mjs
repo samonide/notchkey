@@ -525,11 +525,11 @@ try {
     const storage = await ask(from, 'storageDump');
     const consoleLogs = await ask(from, 'consoleLogs');
     const leakMsgs = sentMsgs.filter((m) => m.raw?.includes(secret));
-    const unexpectedLeakMsg = leakMsgs.some((m) => m.type !== 'search');
+    const unexpectedLeakMsg = leakMsgs.some((m) => m.type !== 'queryCore');
     const leakStorage = JSON.stringify(storage).includes(secret);
     const leakConsole = JSON.stringify(consoleLogs).includes(secret);
     const ok = val === secret && Boolean(holdEv) && pageLeaks.length === 0 && !unexpectedLeakMsg && !leakStorage && !leakConsole;
-    record('1-home-hold400', ok ? 'PASS' : 'FAIL', `q=${secret}, no unexpected leaks`, `q=${JSON.stringify(val)}, holdEnd=${Boolean(holdEv)}, pageLeaks=${pageLeaks.length}, msgTypes=${JSON.stringify(leakMsgs.map((m) => m.type))}, leakStorage=${leakStorage}, leakConsole=${leakConsole}`);
+    record('1-home-hold400', ok ? 'PASS' : 'FAIL', `q=${secret}, no unexpected leaks (queryCore allowed after render)`, `q=${JSON.stringify(val)}, holdEnd=${Boolean(holdEv)}, pageLeaks=${pageLeaks.length}, msgTypes=${JSON.stringify(leakMsgs.map((m) => m.type))}, leakStorage=${leakStorage}, leakConsole=${leakConsole}`);
     record('6-cursor-home', active === 'q' ? 'PASS' : 'FAIL', 'active=q', `active=${active}`);
     shot('home-hold400');
   }
@@ -645,15 +645,22 @@ try {
     await waitForField(from, 'q');
     await sleep(400);
     const fillClicked = await ask(from, 'click', '[data-act="fill"]');
+    let warnedHttp = false;
     let filled = false;
     if (fillClicked) {
+      await sleep(300);
+      const bodyText = await ask(from, 'text', '#app');
+      if (bodyText.includes('Fill anyway')) {
+        warnedHttp = true;
+        await ask(from, 'click', '[data-act="fill"]');
+      }
       filled = await waitFor(() => {
         const u = events.find((e) => e.at >= t0 && e.from === 'page' && e.type === 'fillInput' && e.id === 'user');
         const p = events.find((e) => e.at >= t0 && e.from === 'page' && e.type === 'fillInput' && e.id === 'pass');
         return u?.value === 'akane@qa.example' && p?.value === 'FillTest-Pass-37!';
       }, 'fill inputs', 5000).then(() => true).catch(() => false);
     }
-    record('6-fill', filled ? 'PASS' : 'FAIL', 'user+pass filled on /login', `clicked=${fillClicked}, filled=${filled}`);
+    record('6-fill', filled ? 'PASS' : 'FAIL', 'user+pass filled on /login (after HTTP confirm)', `clicked=${fillClicked}, warnedHttp=${warnedHttp}, filled=${filled}`);
     shot('fill-after');
   }
 

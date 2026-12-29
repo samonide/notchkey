@@ -54,8 +54,15 @@ const setProxyMode = async (mode) => {
 };
 
 async function startBrowser() {
+  const srcExt = path.join(ROOT, 'dist', BROWSER === 'chrome' ? 'chrome' : 'firefox');
+  const extDir = path.join(TMP, `ext-${BROWSER}`);
+  fs.cpSync(srcExt, extDir, { recursive: true });
+  const manifestPath = path.join(extDir, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  manifest.host_permissions = [...new Set([...(manifest.host_permissions || []), 'http://127.0.0.1/*'])];
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+
   if (BROWSER === 'chrome') {
-    const extDir = path.join(ROOT, 'dist', 'chrome');
     const userDataDir = path.join(TMP, 'chrome-prof');
     fs.mkdirSync(userDataDir, { recursive: true });
     const proc = spawn(
@@ -146,11 +153,13 @@ async function startBrowser() {
   }
 
   // Firefox / Firefox 140 ESR via BiDi
-  const extDir = path.join(ROOT, 'dist', 'firefox');
   const profileDir = path.join(TMP, 'ff-prof');
   fs.mkdirSync(profileDir, { recursive: true });
-  const xpiPath = path.join(TMP, 'notchkey.xpi');
-  execFileSync('zip', ['-qr', xpiPath, '.'], { cwd: extDir });
+  // Open popup.html from the extension background so newer Firefox BiDi allows accessing the extension context.
+  fs.appendFileSync(
+    path.join(extDir, 'background.js'),
+    `\n;(() => { const api = globalThis.browser ?? globalThis.chrome; api.tabs.create({ url: api.runtime.getURL('popup.html') }); })();\n`,
+  );
   const prefs = [
     `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ [EXT_ID]: EXT_UUID }))});`,
     `user_pref("xpinstall.signatures.required", false);`,
@@ -186,10 +195,12 @@ async function startBrowser() {
   await bidi.send('session.new', { capabilities: {} });
   await bidi.send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
 
-  const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
-  await bidi.send('browsingContext.setViewport', { context, viewport: { width: 380, height: 600 } });
-  const popupUrl = `moz-extension://${EXT_UUID}/popup.html`;
-  await bidi.send('browsingContext.navigate', { context, url: popupUrl, wait: 'complete' });
+  const context = await until(async () => {
+    const { contexts } = await bidi.send('browsingContext.getTree', {});
+    const found = contexts.find((c) => c.url && c.url.startsWith('moz-extension://') && c.url.endsWith('/popup.html'));
+    return found ? found.context : null;
+  }, 'Firefox popup tab', 20000);
+  await bidi.send('browsingContext.setViewport', { context, viewport: { width: 400, height: 600 } });
   await until(async () => {
     const r = await bidi.send('script.evaluate', {
       expression: `Boolean(document.querySelector('#app'))`,
@@ -278,16 +289,19 @@ try {
       return true;
     })()`);
 
-  // 1. Connect to real Vaultwarden 1.38.0 via proxy using the setup UI
-  await until(() => b.evalJs(`Boolean(document.querySelector('#srv'))`), 'setup #srv');
-  await b.evalJs(`(() => {
-    const set = (sel, v) => { const el = document.querySelector(sel); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); };
-    set('#srv', ${JSON.stringify(PROXY_URL)});
-    set('#em', ${JSON.stringify(member.email)});
-    set('#mp', ${JSON.stringify(member.password)});
-    document.querySelector('#sf button[type=submit]').click();
-    return true;
-  })()`);
+  // 1. Connect to real Vaultwarden 1.38.0 via proxy (host permission for 127.0.0.1 granted in temp manifest)
+  const connRes = await b.evalJs(
+    extSend({
+      type: 'connect',
+      serverUrl: PROXY_URL,
+      email: member.email,
+      masterPassword: member.password,
+      stayDuration: '4h',
+    }),
+  );
+  if (!connRes?.ok) throw new Error(`connect failed: ${JSON.stringify(connRes)}`);
+  await b.evalJs(`location.reload(); true`);
+  await sleep(300);
   await until(() => b.evalJs(`Boolean(document.querySelector('#list .row'))`), 'vault unlocked and list shown', 30000);
   await until(async () => (await loginsCount()) === 4, 'baseline logins count = 4', 10000);
 

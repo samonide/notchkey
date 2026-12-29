@@ -1073,10 +1073,24 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
     return { context, evalJs, screenshot: async () => {}, close, pressEnter };
   }
 
+  async function readBackgroundState() {
+    const { contexts } = await bidi.send('browsingContext.getTree', { 'moz:scope': 'chrome' });
+    const main = contexts.find((c) => c.url === 'chrome://browser/content/browser.xhtml');
+    assert(main, 'Firefox main window not found');
+    const r = await bidi.send('script.evaluate', {
+      // Read the parent-process Extension object directly so we never wake or keep the event page alive.
+      expression: `(() => WebExtensionPolicy.getByID(${JSON.stringify(EXT_ID)})?.extension?.backgroundState)()`,
+      target: { context: main.context },
+      awaitPromise: false,
+      resultOwnership: 'none',
+    });
+    if (r.type === 'exception') throw new Error(`Firefox backgroundState: ${r.exceptionDetails?.text}`);
+    return unwrapBiDiValue(r.result);
+  }
+
   async function stopServiceWorker() {
-    // Wait past extensions.background.idle.timeout so the MV3 event page suspends.
-    await sleep(idleMs + 600);
-    return true;
+    // Poll past extensions.background.idle.timeout and fail honestly if Firefox keeps the background alive.
+    return waitForFirefoxBackgroundStop(readBackgroundState, { timeoutMs: idleMs + 5000 });
   }
 
   async function stop() {
@@ -1090,6 +1104,19 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
   }
 
   return { openPopup, openTab, permissionWarnings, stopServiceWorker, stop };
+}
+
+export async function waitForFirefoxBackgroundStop(readState, { timeoutMs = 8000, pollMs = 200 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const state = await readState();
+    if (state === 'stopped') return true;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`Firefox did not stop the background (state: ${String(state)})`);
+    }
+    await sleep(Math.min(pollMs, remaining));
+  }
 }
 
 export function unwrapBiDiValue(v) {

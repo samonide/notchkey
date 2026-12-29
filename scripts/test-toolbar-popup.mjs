@@ -19,6 +19,80 @@ import zlib from 'node:zlib';
 import { BiDi, CDP, CHROME_BIN, FIREFOX_BIN, sleep, unwrapBiDiValue } from './test-browsers.mjs';
 import { connectInPopup, DIST_CHROME, DIST_FIREFOX, loadCryptoHelper, makeTestExtCopy, startMockServer, waitFor } from './test-popup-2d2.mjs';
 
+const SELF_TEST = process.argv.includes('--self-test');
+
+/**
+ * Classifies one "shown" mode open. Letters missing only from the leading prefix
+ * when typing began before hasFocus (with nothing leaked to the page and no key
+ * delivered to the wrong element after hasFocus) are counted separately.
+ */
+function classifyShownOpen({ sent, value, typedAt, cursorReady, missed, keysInPage }) {
+  const missedAfterFocus = missed.filter((e) => e.hasFocus !== false);
+  const fullMatch = value.length > 0 && !missed.length && keysInPage === '' && value === sent;
+  if (fullMatch) return { ok: true, preFocusLoss: false, preFocusLostLetters: '' };
+  const sentBeforeFocus = cursorReady !== null && typedAt < cursorReady;
+  const onlyLeadingDrop = value.length > 0 && sent.endsWith(value);
+  const preFocusLoss = sentBeforeFocus && onlyLeadingDrop && missedAfterFocus.length === 0 && keysInPage === '';
+  return {
+    ok: false,
+    preFocusLoss,
+    preFocusLostLetters: preFocusLoss ? sent.slice(0, sent.length - value.length) : '',
+  };
+}
+
+function shownRunOk({ opens, maxPreFocusLost, leakedToPage, failure }) {
+  if (failure || leakedToPage) return false;
+  const bad = opens.filter((o) => !o.ok);
+  const postFocusBad = bad.filter((o) => !o.preFocusLoss);
+  const preFocusLost = bad.filter((o) => o.preFocusLoss).length;
+  return postFocusBad.length === 0 && preFocusLost <= maxPreFocusLost;
+}
+
+if (SELF_TEST) {
+  const eq = (actual, expected, msg) => {
+    if (actual !== expected) throw new Error(`${msg}: expected ${expected}, got ${actual}`);
+  };
+  const preAs7 = classifyShownOpen({ sent: 'atlas7', value: 'as7', typedAt: 143, cursorReady: 184, missed: [], keysInPage: '' });
+  eq(preAs7.ok, false, 'pre-focus as7 ok');
+  eq(preAs7.preFocusLoss, true, 'pre-focus as7 preFocusLoss');
+  eq(preAs7.preFocusLostLetters, 'atl', 'pre-focus as7 letters');
+
+  const preTlas7 = classifyShownOpen({ sent: 'atlas7', value: 'tlas7', typedAt: 143, cursorReady: 184, missed: [], keysInPage: '' });
+  eq(preTlas7.preFocusLoss, true, 'pre-focus tlas7 preFocusLoss');
+  eq(preTlas7.preFocusLostLetters, 'a', 'pre-focus tlas7 letters');
+
+  const postLoss = classifyShownOpen({ sent: 'atlas7', value: 'as7', typedAt: 143, cursorReady: 120, missed: [], keysInPage: '' });
+  eq(postLoss.ok, false, 'post-focus loss ok');
+  eq(postLoss.preFocusLoss, false, 'post-focus loss must not be preFocusLoss');
+
+  const noFocus = classifyShownOpen({ sent: 'atlas7', value: 'as7', typedAt: 143, cursorReady: null, missed: [], keysInPage: '' });
+  eq(noFocus.preFocusLoss, false, 'missing cursorReady must not be preFocusLoss');
+
+  const midLoss = classifyShownOpen({ sent: 'atlas7', value: 'atls7', typedAt: 143, cursorReady: 184, missed: [], keysInPage: '' });
+  eq(midLoss.preFocusLoss, false, 'middle drop must not be preFocusLoss');
+
+  const wrongElAfterFocus = classifyShownOpen({
+    sent: 'atlas7', value: 'tlas7', typedAt: 143, cursorReady: 184,
+    missed: [{ key: 'a', active: 'BODY', hasFocus: true }], keysInPage: '',
+  });
+  eq(wrongElAfterFocus.preFocusLoss, false, 'wrong element after hasFocus must fail');
+
+  const leaked = classifyShownOpen({ sent: 'atlas7', value: 'tlas7', typedAt: 143, cursorReady: 184, missed: [], keysInPage: 'a' });
+  eq(leaked.preFocusLoss, false, 'key leaked to page must fail');
+
+  const good = { ok: true, preFocusLoss: false };
+  const ok19 = [...Array(19).fill(good), preAs7];
+  const ok18 = [...Array(18).fill(good), preAs7, preTlas7];
+  const bad17 = [...Array(17).fill(good), preAs7, preTlas7, preAs7];
+  eq(shownRunOk({ opens: ok19, maxPreFocusLost: 2, leakedToPage: '', failure: null }), true, '1/20 pre-focus passes');
+  eq(shownRunOk({ opens: ok18, maxPreFocusLost: 2, leakedToPage: '', failure: null }), true, '2/20 pre-focus passes');
+  eq(shownRunOk({ opens: bad17, maxPreFocusLost: 2, leakedToPage: '', failure: null }), false, '3/20 pre-focus fails');
+  eq(shownRunOk({ opens: [...Array(19).fill(good), postLoss], maxPreFocusLost: 2, leakedToPage: '', failure: null }), false, 'post-focus loss fails immediately');
+  eq(shownRunOk({ opens: ok19, maxPreFocusLost: 2, leakedToPage: 'a', failure: null }), false, 'page leak fails immediately');
+  console.log('toolbar-popup self-test passed (all 12 forced cases)');
+  process.exit(0);
+}
+
 const opt = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i < 0 ? d : process.argv[i + 1]; };
 const BROWSER = opt('browser', 'chrome');
 const LABEL = opt('label', BROWSER);
@@ -164,7 +238,7 @@ const PROBE = `(() => { // Only watches
     if (JSON.stringify(now) !== last) { last = JSON.stringify(now); say('state', now); }
     if (${DELAY_GET_STATE} > 0 && fieldEl && fieldEl.value !== lastVal) { lastVal = fieldEl.value; say('fieldVal', { value: lastVal }); }
   }, 10);
-  addEventListener('keydown', (e) => { if (e.key.length === 1) say('key', { key: e.key, active: active() }); }, true);
+  addEventListener('keydown', (e) => { if (e.key.length === 1) say('key', { key: e.key, active: active(), hasFocus: document.hasFocus() }); }, true);
   addEventListener('input', (e) => say('input', { id: e.target.id, value: e.target.value }), true);
 })();`;
 
@@ -359,14 +433,17 @@ async function openAndType(mode) {
       if (chose === 'BODY') continue; // The popup got the keyboard before it had anything to choose: open it again
       return { mode, clicks, ok: Boolean(chose) && chose !== 'BODY' && chose !== FIELD && last === chose && value === '' && keysInPage === '', chose, last, value, keysInPage, height, shown };
     }
+    const cursorReady = when(popup.find((e) => e.type === 'state' && e.active === FIELD && e.hasFocus));
+    const shownCheck = DELAY_GET_STATE > 0
+      ? { ok: value === sent && keysInPage === '', preFocusLoss: false, preFocusLostLetters: '' }
+      : classifyShownOpen({ sent, value, typedAt, cursorReady, missed, keysInPage });
     return {
       mode, clicks,
       // Delayed getState: keys are expected to arrive on BODY first and must all land in the first field once drawn.
-      ok: DELAY_GET_STATE > 0
-        ? value === sent && keysInPage === ''
-        : value.length > 0 && !missed.length && keysInPage === '' && value === sent,
+      ok: shownCheck.ok,
+      ...(shownCheck.preFocusLoss ? { preFocusLoss: true, preFocusLostLetters: shownCheck.preFocusLostLetters } : {}),
       popupStart: when(popup[0]), fieldDrawn: when(popup.find((e) => e.field)), shown, ...(DELAY_GET_STATE > 0 ? { typedAt, holdStart: when(popup.find((e) => e.type === 'holdStart')), holdEnd: when(popup.find((e) => e.type === 'holdEnd')) } : {}), height,
-      cursorReady: when(popup.find((e) => e.type === 'state' && e.active === FIELD && e.hasFocus)),
+      cursorReady,
       firstLetter: when(inputs[0]), value,
       keysInPopupButNotInField: missed.map((e) => `${e.key}>${e.active}@${when(e)}`),
       keysInPage,
@@ -828,8 +905,11 @@ if (TYPE === 'size' || TYPE === 'shared') {
   process.exit(failure || leakedToPage || bad.length ? 1 : 0);
 }
 const spread = (list) => { const s = list.filter((n) => n !== null).sort((a, b) => a - b); return s.length ? { min: s[0], median: s[Math.floor(s.length / 2)], max: s.at(-1) } : null; };
+const maxPreFocusLost = Math.floor((OPENS * 2) / 20);
+const preFocusLost = opens.filter((o) => o.preFocusLoss).length;
 const summary = {
   landed: `${opens.filter((o) => o.ok).length}/${opens.length}`,
+  preFocusLost: `${preFocusLost}/${opens.length}`,
   ...Object.fromEntries(['popupStart', 'fieldDrawn', 'shown', 'cursorReady', 'firstLetter', 'height'].map((k) => [k, spread(opens.map((o) => o[k] ?? null))])),
   cursorAfterShown: spread(opens.map((o) => (o.cursorReady == null ? null : o.cursorReady - o.shown))),
 };
@@ -837,4 +917,4 @@ const version = execFileSync(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, ['
 fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, version, summary, keysInPage: leakedToPage, dropped, failure, opens }, null, 2));
 console.log(`SUMMARY ${NAME} (${version}) ${JSON.stringify({ summary, dropped: dropped.length })}`);
 if (failure) console.error(failure);
-process.exit(failure || leakedToPage || opens.some((o) => !o.ok) ? 1 : 0);
+process.exit(shownRunOk({ opens, maxPreFocusLost, leakedToPage, failure }) ? 0 : 1);

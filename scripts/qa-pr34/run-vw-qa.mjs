@@ -91,7 +91,8 @@ async function startBrowser() {
         reject(new Error(`Chrome exited early: ${code}\n${buf}`));
       });
     });
-    const browserCdp = await CDP.connect(wsUrl);
+    const browserCdp = new CDP(wsUrl);
+    await browserCdp.open();
     const port = new URL(wsUrl).port;
     const extId = await until(async () => {
       const { targetInfos } = await browserCdp.send('Target.getTargets');
@@ -102,7 +103,8 @@ async function startBrowser() {
     const { targetId } = await browserCdp.send('Target.createTarget', { url: popupUrl });
     const pages = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());
     const pageInfo = pages.find((p) => p.id === targetId);
-    const cdp = await CDP.connect(pageInfo.webSocketDebuggerUrl);
+    const cdp = new CDP(pageInfo.webSocketDebuggerUrl);
+    await cdp.open();
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 380, height: 600, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Runtime.enable');
     await cdp.send('Page.enable');
@@ -168,7 +170,8 @@ async function startBrowser() {
       reject(new Error(`Firefox exited early: ${code}\n${buf}`));
     });
   });
-  const bidi = await BiDi.connect(wsUrl);
+  const bidi = new BiDi(wsUrl);
+  await bidi.open();
   await bidi.send('session.new', { capabilities: {} });
   await bidi.send('webExtension.install', { extensionData: { type: 'archivePath', path: xpiPath } });
 

@@ -522,6 +522,17 @@ async function headed(run) {
       await b.sock.send('Runtime.evaluate', { awaitPromise: true, expression: `chrome.developerPrivate.updateExtensionConfiguration({ extensionId: '${id}', pinnedToToolbar: true })` }, sessionId);
       await b.sock.send('Target.closeTarget', { targetId });
     }
+    let lastOpenX = null;
+    const xShort = () => {
+      try {
+        const fw = execFileSync('xdotool', ['getwindowfocus'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        const name = /^\d+$/.test(fw) ? execFileSync('xdotool', ['getwindowname', fw], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() : '';
+        const aw = execFileSync('xdotool', ['getactivewindow'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        return { focusWin: fw, focusName: name, activeWin: aw };
+      } catch (e) {
+        return { err: e.message.split('\n')[0] };
+      }
+    };
     const openPopup = async () => {
       for (let tries = 0; tries < 3; tries++) {
         x('mousemove', 500, 650);
@@ -530,9 +541,12 @@ async function headed(run) {
           await sleep(120);
           return one && String(one) === String(findIcon()) && one;
         }, 'toolbar button');
+        const before = xShort();
         x('mousemove', ...icon, 'click', 1);
         await until(() => b.isUp('popup'), 'popup', 3000).catch(() => {});
         await sleep(400);
+        const after = xShort();
+        lastOpenX = { tries, before, after, icon };
         if (b.isUp('popup') && (await ask('popup', 'self', {}, 1500).catch(() => null))) return;
       }
       throw new Error('the popup did not open after 3 clicks');
@@ -596,14 +610,15 @@ async function headed(run) {
         execFileSync('import', ['-window', 'root', path.join(OUT, `${slug}.png`)]);
         const popupTrace = await ask('popup', 'trace', {}, 3000).catch((e) => ({ error: e.message }));
         const xinfo = xFocusInfo();
-        const dump = { id, label: opt('label', BROWSER), xinfo: { ...xinfo, winTree: undefined }, popupTrace };
+        const dump = { id, label: opt('label', BROWSER), lastOpenX, xinfo: { ...xinfo, winTree: undefined }, popupTrace };
         fs.writeFileSync(path.join(OUT, `trace-FAIL-${slug}.json`), JSON.stringify({ ...dump, winTree: xinfo.winTree }, null, 2));
-        console.log(`TRACE_FAIL ${id}: xFocus=${xinfo.focusWin} (${xinfo.focusName} / ${xinfo.focusClass}) active=${xinfo.activeWin} (${xinfo.activeName})`);
+        console.log(`TRACE_FAIL ${id}: openX=${JSON.stringify(lastOpenX)} xFocus=${xinfo.focusWin} (${xinfo.focusName} / ${xinfo.focusClass}) active=${xinfo.activeWin} (${xinfo.activeName}) xprop=${JSON.stringify(xinfo.focusXprop)}`);
         console.log(`TRACE_EVENTS ${id}: ${JSON.stringify(popupTrace.events?.filter((e) => e.ev !== 'poll') ?? popupTrace)}`);
       } else if (sampleSaved < 2 && id.startsWith('picture ')) {
         sampleSaved++;
         const popupTrace = await ask('popup', 'trace', {}, 3000).catch((e) => ({ error: e.message }));
-        fs.writeFileSync(path.join(OUT, `trace-OK-${slug}.json`), JSON.stringify({ id, label: opt('label', BROWSER), popupTrace }, null, 2));
+        const xinfo = xFocusInfo();
+        fs.writeFileSync(path.join(OUT, `trace-OK-${slug}.json`), JSON.stringify({ id, label: opt('label', BROWSER), lastOpenX, xinfo: { ...xinfo, winTree: undefined }, popupTrace }, null, 2));
       }
       await closePopup().catch(() => {});
       for (const t of await b.call('tabs.query', {})) if (t.id !== b.ownTab) spare.push(t.id);

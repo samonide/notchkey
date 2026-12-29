@@ -224,6 +224,13 @@ describe('Fill texts', () => {
     assert.equal(addressText('mailto:', page), 'mailto:');
   });
 
+  for (const scheme of ['ftp:', 'ws:', 'wss:']) {
+    it(`names a form that sends to ${scheme}`, () => {
+      assert.match(text({ kind: 'stop', stop: 'refused', to: scheme }), new RegExp(`^Not filled\\. This form sends to ${scheme} `));
+      assert.equal(addressText(scheme, null), scheme);
+    });
+  }
+
   it('has a text for every stop, and offers Copy only when it works', () => {
     const stops = ['blocked', 'changed', 'half', 'noform', 'signup', 'several', 'sealed', 'stale', 'gone'] as const;
     for (const stop of stops) {

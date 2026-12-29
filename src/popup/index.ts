@@ -212,7 +212,7 @@ let firstScreenPending = true;
 const afterPointerUp = new Map<string, () => void>();
 let pendingListOpts: { resetScroll?: boolean; restoreScroll?: number } | undefined;
 let pendingItemFocus: string | null = null;
-let pressedFill: { id: string; tab: number | null; url: string | null; ids: string; msg: typeof fill.message; ask: boolean; fId: string | null } | null = null;
+let pressedFill: { id: string; tab: number | null; url: string | null; ids: string; ready: boolean; msg: typeof fill.message; ask: boolean; fId: string | null } | null = null;
 
 const fillSiteIds = () => getVisibleSiteMatches().map((m) => m.item.id).join('\0');
 
@@ -277,7 +277,7 @@ window.addEventListener('pointerdown', (e: PointerEvent) => {
     clearTimeout(pointerSafetyTimer);
     pointerSafetyTimer = setTimeout(() => endPointer(false), POINTER_HOLD_MAX_MS);
     const b = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-act=fill]') : null;
-    pressedFill = b ? { id: b.dataset.x ?? '', tab: ui.activeTabId, url: ui.currentPageUrl, ids: fillSiteIds(), msg: fill.message, ask: fill.asking, fId: fill.itemId } : null;
+    pressedFill = b ? { id: b.dataset.x ?? '', tab: ui.activeTabId, url: ui.currentPageUrl, ids: fillSiteIds(), ready: ui.siteCoreStatus === 'ready', msg: fill.message, ask: fill.asking, fId: fill.itemId } : null;
   }
 }, true);
 // Flush on the next task so click runs synchronously on the original element before queued redraws apply.
@@ -4052,8 +4052,8 @@ app.addEventListener('click', (e) => {
 
   if (act === 'fill') {
     // The second half of a double click must not fill the login that the first half chose
-    const fromPress = pressedFill !== null;
-    if (e.detail < 2 && btn.dataset.x && pressedFillMatches(btn)) void pressFill(btn.dataset.x, undefined, fromPress);
+    const wasReady = Boolean(pressedFill?.ready);
+    if (e.detail < 2 && btn.dataset.x && pressedFillMatches(btn)) void pressFill(btn.dataset.x, undefined, wasReady);
     return;
   }
   if (act === 'fillPeek') {

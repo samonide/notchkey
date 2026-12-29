@@ -534,7 +534,7 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
   const proc = spawn(
     CHROME_BIN,
     [
-      '--headless=new',
+      ...(process.env.HEADED === '1' ? ['--window-position=300,150'] : ['--headless=new']),
       '--no-sandbox',
       '--disable-gpu',
       '--disable-dev-shm-usage',
@@ -799,7 +799,7 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
 
   const proc = spawn(
     FIREFOX_BIN,
-    ['--headless', '--no-remote', '--profile', profileDir, '--remote-debugging-port=0', 'about:blank'],
+    [...(process.env.HEADED === '1' ? ['-width', '400', '-height', '600'] : ['--headless']), '--no-remote', '--profile', profileDir, '--remote-debugging-port=0', 'about:blank'],
     { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } },
   );
   let wsUrl = '';

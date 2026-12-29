@@ -1934,7 +1934,7 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('one.example')`, 'one.example ready for keyboard flow');
     await popup.evalJs(`document.getElementById('q').focus()`);
     for (let i = 0; i < 5 && !(await popup.evalJs(`document.activeElement.matches('#site-accts .more')`)); i++) await popup.key('Tab', 'Tab');
-    await popup.key('Enter', 'Enter');
+    await popup.key('Enter', 'Enter', '\r');
     await waitForSelector(popup.evalJs, '.ttl h1');
     const itemTitle = await popup.evalJs(`document.querySelector('.ttl h1')?.textContent || ''`);
     assert(itemTitle.includes('One Site'), `${browserName}: expected One Site item page, got ${itemTitle}`);

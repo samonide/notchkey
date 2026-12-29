@@ -3038,7 +3038,6 @@ async function loadLoginDetail(
   }
   if (!res) {
     stopTotpTimers();
-    endPointer(false);
     hideRevealedSecretsOnly();
     detailState.detail = null;
     detailState.repromptGranted = false;
@@ -3049,6 +3048,7 @@ async function loadLoginDetail(
     detailState.status = 'error';
     detailState.errorKind = 'failed';
     detailState.errorMsg = 'notchkey didn’t answer.';
+    endPointer(false);
     renderItemPreservingScroll(null);
     return;
   }
@@ -3058,7 +3058,6 @@ async function loadLoginDetail(
       return;
     }
     stopTotpTimers();
-    endPointer(false);
     hideRevealedSecretsOnly();
     detailState.detail = null;
     detailState.repromptGranted = false;
@@ -3075,6 +3074,7 @@ async function loadLoginDetail(
         ? res.reason
         : 'failed';
     detailState.errorMsg = res.error;
+    endPointer(false);
     renderItemPreservingScroll(null);
     return;
   }
@@ -3091,20 +3091,26 @@ async function loadLoginDetail(
     detailState.repromptPending = null;
     detailState.repromptError = '';
   }
-  if (res.detail.hasTotp) {
-    if (res.detail.reprompt && !res.repromptGranted) {
-      stopTotpTimers();
-      endPointer(false);
-      detailState.totpCode = null;
-      detailState.totpStatus = 'locked_reprompt';
-    } else if (!isSilent || detailState.totpStatus !== 'ok') {
+  const hadTotp = detailState.totpCode !== null;
+  if (!res.repromptGranted) {
+    hideRevealedSecretsOnly();
+    stopTotpTimers();
+    detailState.totpCode = null;
+    detailState.totpStatus = res.detail.hasTotp ? 'locked_reprompt' : 'idle';
+    endPointer(false);
+  } else if (res.detail.hasTotp) {
+    if (!isSilent || detailState.totpStatus !== 'ok') {
       detailState.totpStatus = 'loading';
     }
   } else {
     stopTotpTimers();
-    if (detailState.totpCode !== null) endPointer(false);
     detailState.totpCode = null;
     detailState.totpStatus = 'idle';
+    if (hadTotp) endPointer(false);
+  }
+  if (!res.detail.viewPassword && prevDetail?.viewPassword !== false) {
+    hideRevealedSecretsOnly();
+    endPointer(false);
   }
   renderItemPreservingScroll(null);
   if (res.detail.hasTotp && (!res.detail.reprompt || res.repromptGranted)) {
@@ -3620,25 +3626,18 @@ async function performCopy(opts: {
 function refreshOpenItemAfterSync(): void {
   if (ui.view !== 'item' || !ui.selectedItemId) return;
   const item = ui.itemsById.get(ui.selectedItemId);
-  const viewTurnedOff =
-    item?.viewPassword === false &&
-    (detailState.detail?.viewPassword !== false ||
-      detailState.shownPassword !== null ||
-      detailState.shownFields.size > 0);
-  if (!item || item.error || isClosedSharedItem(item) || viewTurnedOff) {
-    endPointer(false);
-  } else if (whenPointerUp('refresh-item', refreshOpenItemAfterSync)) {
-    return;
-  }
   if (!item) {
     clearDetailMemory({ notifyBackground: true });
+    endPointer(false);
     render('[data-act=back]');
     return;
   }
   if (item.type === 1 && !item.error && !isClosedSharedItem(item)) {
+    // Let silent loadLoginDetail check reprompt/viewPassword/TOTP immediately; benign redraws still defer in renderItemPreservingScroll.
     void loadLoginDetail(item.id, { preserveScroll: true, focusSelector: null, silent: true });
   } else {
     clearDetailMemory({ notifyBackground: true });
+    endPointer(false);
     renderItemPreservingScroll(null);
   }
 }

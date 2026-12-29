@@ -75,7 +75,7 @@ async function makeFixture(c) {
     id,
     type: 1,
     organizationId: orgId,
-    reprompt: 0,
+    reprompt: extra.reprompt ?? 0,
     viewPassword: extra.viewPassword ?? true,
     name: await enc(name, orgKey),
     ...(extra.notes ? { notes: await enc(extra.notes, orgKey) } : {}),
@@ -114,6 +114,10 @@ async function makeFixture(c) {
     'org-lab', orgLab, 's-gh', 'GitHub deploys', 'holt-deploy', SHARED_PASS,
     `https://${HOST}/login`, { ...ghExtra, viewPassword: false },
   );
+  const sharedGhReprompt = await makeSharedLogin(
+    'org-lab', orgLab, 's-gh', 'GitHub deploys', 'holt-deploy', SHARED_PASS,
+    `https://${HOST}/login`, { ...ghExtra, reprompt: 1 },
+  );
   const sharedGh2 = await makeSharedLogin(
     'org-lab', orgLab, 's-gh-2', 'GitHub alt', 'alt-deploy', SHARED_PASS,
     `https://${HOST}/login`,
@@ -135,6 +139,7 @@ async function makeFixture(c) {
     syncOtherChanged: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGh, sharedGrafanaUpdated] },
     syncPasswordChanged: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGhNewPass, sharedGrafana] },
     syncNoViewPass: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGhNoView, sharedGrafana] },
+    syncRepromptOn: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGhReprompt, sharedGrafana] },
     syncOrgClosed: { profile: { privateKey: wrappedPrivateKey, organizations: orgsClosed }, ciphers: [sharedGh, sharedGrafana] },
     syncDamaged: {
       profile: { privateKey: wrappedPrivateKey, organizations: orgs },
@@ -498,26 +503,41 @@ async function runSuite(bname, server, fixture) {
     };
     const totpList = (t) => (t ? [t, t.replace(/\s+/g, '')] : []);
 
-    for (const [label, payload, onlyPwAndField] of [
-      ['syncRemoved', fixture.syncRemoved, false],
-      ['syncOrgClosed', fixture.syncOrgClosed, false],
-      ['syncDamaged', fixture.syncDamaged, false],
-      ['syncNoViewPass', fixture.syncNoViewPass, true],
+    for (const [label, payload, forbiddenFn] of [
+      ['syncRemoved', fixture.syncRemoved, (t) => [SHARED_PASS, SHARED_FIELD, SHARED_NOTES, ...totpList(t)]],
+      ['syncOrgClosed', fixture.syncOrgClosed, (t) => [SHARED_PASS, SHARED_FIELD, SHARED_NOTES, ...totpList(t)]],
+      ['syncDamaged', fixture.syncDamaged, (t) => [SHARED_PASS, SHARED_FIELD, SHARED_NOTES, ...totpList(t)]],
+      ['syncNoViewPass', fixture.syncNoViewPass, () => [SHARED_PASS, SHARED_FIELD]],
+      ['syncRepromptOn', fixture.syncRepromptOn, (t) => [SHARED_PASS, SHARED_FIELD, ...totpList(t)]],
     ]) {
       const p = await browser.openPopup();
       const totp = await openFullGhDetail(p);
       server.setSync(payload);
       const box = await p.realPointerDown('[data-act="back"]');
       await p.evalJs('document.querySelector(".foot [data-act=sync]").click()');
-      await checkGone(
-        p,
-        label,
-        onlyPwAndField
-          ? [SHARED_PASS, SHARED_FIELD]
-          : [SHARED_PASS, SHARED_FIELD, SHARED_NOTES, ...totpList(totp)],
-      );
+      await checkGone(p, label, forbiddenFn(totp));
       await p.realPointerUp(box);
       await p.evalJs('window.__lcHold = null; window.__lcOverride = null;');
+      server.setSync(fixture.syncOpen);
+    }
+
+    // 7d2. syncRepromptOn with no revealed password/field (only live TOTP visible)
+    {
+      const p = await browser.openPopup();
+      const pjs = (e) => p.evalJs(e);
+      server.setSync(fixture.syncOpen);
+      await pjs('window.__lcOverride = null; window.__lcFastAutohide = false; window.__lcHold = null;');
+      await waitFor(() => pjs('Boolean(document.querySelector(".foot [data-act=sync]"))'), `${bname}: footer sync ready (reprompt TOTP)`);
+      await p.realClick('.foot [data-act="sync"]');
+      await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (reprompt TOTP)`);
+      await p.realClick('#site-accts .more');
+      await waitFor(() => pjs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: totp ready (reprompt TOTP)`);
+      const totp = await pjs('document.getElementById("detail-totp-code")?.textContent?.trim() || ""');
+      server.setSync(fixture.syncRepromptOn);
+      const box = await p.realPointerDown('[data-act="back"]');
+      await pjs('document.querySelector(".foot [data-act=sync]").click()');
+      await checkGone(p, 'syncRepromptOn (TOTP only)', totpList(totp));
+      await p.realPointerUp(box);
       server.setSync(fixture.syncOpen);
     }
 

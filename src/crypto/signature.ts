@@ -1,6 +1,7 @@
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import { base64ToBytes, bytesToBase64, constantTimeEqual } from './bytes.js';
-import { cborDecode, cborEncode, type CborValue } from './cose.js';
+import { cborDecode, cborEncode, openV2CoseKey, type CborValue } from './cose.js';
+import type { UnwrappedUserKey } from './vault.js';
 
 export type AccountSignatureProblem =
   | 'mixed'
@@ -12,6 +13,7 @@ export type AccountSignatureProblem =
   | 'signature'
   | 'version'
   | 'public_key'
+  | 'signing_key'
   | 'changed';
 
 export class AccountSignatureError extends Error {
@@ -49,6 +51,7 @@ type CborMap = Map<CborValue, CborValue>;
 
 const KTY_AKP = 7;
 const ALG_ML_DSA_44 = -48;
+const KEY_OP_SIGN = 1;
 const KEY_OP_VERIFY = 2;
 const CONTENT_CBOR = 60;
 const HDR_NAMESPACE = -80000;
@@ -184,13 +187,51 @@ export function verifyAccountKeys(fields: AccountKeyFields): VerifiedV2Account |
 const asRecord = (v: unknown): Record<string, unknown> =>
   v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {};
 
-/** Checks a server's `accountKeys`, with the private key it sends next to them. Null for a V1 account. */
-export function checkAccountKeys(accountKeys: unknown, privateKey: unknown): VerifiedV2Account | null {
+/**
+ * Checks that the verifying key belongs to the signing key wrapped with the user key. Only someone with
+ * the user key can wrap one, so a server can't use keys of its own. The opened key never leaves here.
+ */
+async function checkSigningKey(wrapped: string, verifyingKey: string, userKey: Uint8Array): Promise<void> {
+  const secrets: Uint8Array[] = [];
+  try {
+    const { kid, pub } = parseVerifyingKey(base64ToBytes(verifyingKey));
+    const plain = await openV2CoseKey(decodeField(wrapped.slice(2)), userKey);
+    secrets.push(plain);
+    const key = decodeMap(plain);
+    for (const value of key.values()) if (value instanceof Uint8Array) secrets.push(value);
+    const id = key.get(2);
+    const ops = key.get(4);
+    const statedPub = key.get(-1);
+    const seed = key.get(-2);
+    check(key.get(1) === KTY_AKP && key.get(3) === ALG_ML_DSA_44, 'signing_key');
+    check(Array.isArray(ops) && ops.includes(KEY_OP_SIGN), 'signing_key');
+    check(id instanceof Uint8Array && constantTimeEqual(id, kid), 'signing_key');
+    check(statedPub instanceof Uint8Array && constantTimeEqual(statedPub, pub), 'signing_key');
+    check(seed instanceof Uint8Array && seed.length === ml_dsa44.lengths.seed, 'signing_key');
+    const pair = ml_dsa44.keygen(seed);
+    secrets.push(pair.secretKey);
+    check(constantTimeEqual(pair.publicKey, pub), 'signing_key');
+  } catch {
+    throw new AccountSignatureError('signing_key');
+  } finally {
+    for (const bytes of secrets) bytes.fill(0);
+  }
+}
+
+/**
+ * Checks a server's `accountKeys`, with the private key it sends next to them. Null for a V1 account.
+ * A V1 user key can't open a V2 signing key: `checkSameAccount` and sign-in refuse that pair.
+ */
+export async function checkAccountKeys(
+  accountKeys: unknown,
+  privateKey: unknown,
+  userKey: UnwrappedUserKey,
+): Promise<VerifiedV2Account | null> {
   const keys = asRecord(accountKeys);
   const pair = asRecord(keys.publicKeyEncryptionKeyPair);
   const signing = asRecord(keys.signatureKeyPair);
   const state = asRecord(keys.securityState);
-  return verifyAccountKeys({
+  const found = verifyAccountKeys({
     wrappedPrivateKey: pair.wrappedPrivateKey ?? privateKey,
     publicKey: pair.publicKey,
     signedPublicKey: pair.signedPublicKey,
@@ -199,6 +240,10 @@ export function checkAccountKeys(accountKeys: unknown, privateKey: unknown): Ver
     securityState: state.securityState,
     securityVersion: state.securityVersion,
   });
+  if (found && userKey.version === 2) {
+    await checkSigningKey(signing.wrappedSigningKey as string, found.verifyingKey, userKey.rawKey);
+  }
+  return found;
 }
 
 /**

@@ -1575,7 +1575,7 @@ export function createBackgroundController(
         }
       }
 
-      const found = checkAccountKeys(syncData.profile?.accountKeys, syncData.profile?.privateKey);
+      const found = await checkAccountKeys(syncData.profile?.accountKeys, syncData.profile?.privateKey, userKey);
 
       // R2: verify epoch and expiry INSIDE the write queue before writing syncCache.
       const saved = await enqueueWrite(async () => {
@@ -1765,7 +1765,7 @@ export function createBackgroundController(
       );
 
       const userKey = await unwrapUserKey(tokenRes.wrappedUserKey, stretchedKey);
-      const v2 = checkAccountKeys(tokenRes.accountKeys, tokenRes.privateKey);
+      const v2 = await checkAccountKeys(tokenRes.accountKeys, tokenRes.privateKey, userKey);
       if ((v2 !== null) !== (userKey.version === 2)) throw new AccountSignatureError('mixed');
       const encryptedRefreshToken = tokenRes.refreshToken
         ? await encryptRefreshToken(tokenRes.refreshToken, userKey, { serverUrl, email, deviceId })
@@ -2052,7 +2052,7 @@ export function createBackgroundController(
 
           // Accept the new key only if it unwraps cleanly!
           const serverUserKey = await unwrapUserKey(tokenRes.wrappedUserKey, serverStretched);
-          const found = checkAccountKeys(tokenRes.accountKeys, tokenRes.privateKey);
+          const found = await checkAccountKeys(tokenRes.accountKeys, tokenRes.privateKey, serverUserKey);
           // Before the first note, the saved vault itself can tell that the account is V2
           const savedPrivateKey = initial.loc.syncCache?.profile?.privateKey;
           const wasV2 =

@@ -397,6 +397,16 @@ export async function decryptV2(bytes: Uint8Array, key: Uint8Array): Promise<Uin
   return plain;
 }
 
+/** Opens a wrapped COSE key. The caller overwrites the returned bytes after use. */
+export async function openV2CoseKey(bytes: Uint8Array, key: Uint8Array): Promise<Uint8Array> {
+  const { header, plain } = await openCose(bytes, key);
+  if (header.has(HDR_OBJECT) || header.get(3) !== CT_V2_KEY) {
+    plain.fill(0);
+    throw new Error('Expected COSE key content type');
+  }
+  return plain;
+}
+
 export async function decryptV2LegacyKey(bytes: Uint8Array, key: Uint8Array): Promise<Uint8Array> {
   const { header, plain } = await openCose(bytes, key);
   if (header.has(HDR_OBJECT) || header.get(3) !== CT_V1_KEY) {

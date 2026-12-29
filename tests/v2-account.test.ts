@@ -582,6 +582,25 @@ describe('V2 account: unlock', () => {
   });
 });
 
+describe('Known limit, see SECURITY.md', () => {
+  it('an old copy of the account is not noticed after signing out and connecting again', async () => {
+    const old: Array<[string, Json]> = [
+      ['from before it became V2', { key: WRAPPED.v1, keys: V1_KEYS, ciphers: LOGINS.v1 }],
+      ['with a lower version', { keys: GOOD }],
+    ];
+    for (const [label, answer] of old) {
+      const t = await openV2();
+      t.server.keys = NEWER;
+      await t.sync();
+      Object.assign(t.server, answer);
+      assertStopped(await t.sync(), label);
+      assert.ok((await t.send({ type: 'signOut' })).ok);
+      okState(await t.connect());
+      assert.equal((await t.sync()).serverNote ?? null, null, label);
+    }
+  });
+});
+
 describe('V1 account', () => {
   it('notices nothing', async () => {
     for (const kind of ['chrome', 'firefox'] as const) {

@@ -373,6 +373,14 @@ export async function screens(t) {
     same(await values(tabId), ['root@pam', SECRET], 'after the master password');
   });
 
+  await test('held Enter: dropped on the button of the master password prompt', async () => {
+    await start(LOGIN, 'https://ask.test', '/held-submit');
+    await open();
+    await press('mouse');
+    await until(async () => (await see()).prompt, 'the master password prompt');
+    same(await ask('popup', 'heldEnterDropped', { sel: '#hrf [type=submit]' }), true, 'dropped');
+  });
+
   const all = account.ciphers;
   /** Changes the saved login "code" on the server, and syncs. */
   const changeLogin = async (how) => {

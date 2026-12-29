@@ -131,6 +131,12 @@
       siteHold?.release();
       siteHold = null;
     },
+    // Whether the popup drops the repeats of a held Enter there
+    heldEnterDropped: ({ sel }) => {
+      const el = document.querySelector(sel);
+      el.focus();
+      return !el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
+    },
     // For real clicks and pictures: the popup's place on the screen, and what it shows
     spot: ({ sel }) => {
       const el = document.querySelector(sel);

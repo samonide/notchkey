@@ -245,14 +245,14 @@ function endPointer(deferFlush: boolean): void {
   flushAfterPointerUp();
 }
 
-addEventListener('pointerdown', (e) => {
+window.addEventListener('pointerdown', (e: PointerEvent) => {
   if (e.isPrimary && e.button === 0) pointerIsDown = true;
 }, true);
 // Flush on the next task so click runs synchronously on the original element before queued redraws apply.
-addEventListener('pointerup', () => { endPointer(true); }, true);
-addEventListener('pointercancel', () => { endPointer(false); }, true);
-addEventListener('contextmenu', () => { endPointer(false); }, true);
-addEventListener('blur', () => { endPointer(false); });
+window.addEventListener('pointerup', () => { endPointer(true); }, true);
+window.addEventListener('pointercancel', () => { endPointer(false); }, true);
+window.addEventListener('contextmenu', () => { endPointer(false); }, true);
+window.addEventListener('blur', () => { endPointer(false); });
 
 // Goes up whenever the user leaves a screen or state moves between open and locked.
 let visit = 0;

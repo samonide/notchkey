@@ -498,7 +498,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chrome, firefox, firefox-140]
+        browser: [chrome, firefox, firefox-esr]
     services:
       vaultwarden:
         image: vaultwarden/server:1.38.0
@@ -527,17 +527,20 @@ jobs:
         with:
           name: dist-extensions
           path: dist/
-      - name: Older Firefox (140 ESR)
-        if: matrix.browser == 'firefox-140'
-        run: |
-          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
-          # From https://archive.mozilla.org/pub/firefox/releases/140.0esr/SHA256SUMS
-          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
-          # Or it updates itself to a newer version between two starts
-          mkdir -p "$RUNNER_TEMP/firefox/distribution"
-          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
-          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
+      - name: Firefox 153.9.0 ESR
+        if: matrix.browser == 'firefox-esr'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 153.9.0esr
+          # From https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/SHA256SUMS
+          sha256: 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99
       - name: The last official web vault that makes V1 accounts
         run: |
           curl -sSfL --max-time 90 -o "$RUNNER_TEMP/web-vault.tgz" https://github.com/dani-garcia/bw_web_builds/releases/download/v2026.10.1/bw_web_v2026.10.1.tar.gz
@@ -548,7 +551,7 @@ jobs:
           OLD_WEB_VAULT: ${{ runner.temp }}/web-vault
         run: |
           b="${{ matrix.browser }}"
-          node scripts/test-v2-account.mjs --browser "${b%-140}" --screenshots "screenshots-v2-$b"
+          node scripts/test-v2-account.mjs --browser "${b%-esr}" --screenshots "screenshots-v2-$b"
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

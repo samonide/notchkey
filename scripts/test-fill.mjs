@@ -537,7 +537,13 @@ async function headed(run) {
       }
       throw new Error('the popup did not open after 3 clicks');
     };
-    const closed = () => until(() => !b.isUp('popup'), 'popup closes');
+    // Between two orders the popup is silent for a moment too
+    const closed = () =>
+      until(async () => {
+        if (b.isUp('popup')) return false;
+        await sleep(200);
+        return !b.isUp('popup');
+      }, 'popup closes');
     const closePopup = async () => {
       if (b.isUp('popup')) await ask('popup', 'close', {}, 2000).catch(() => {});
       await closed();

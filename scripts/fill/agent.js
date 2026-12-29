@@ -164,6 +164,8 @@
       chosen: document.querySelector('#site-accts .fill')?.dataset.itemId ?? null,
       message: document.getElementById('fill-msg')?.innerText.replace(/\s+/g, ' ') ?? null,
       foot: document.querySelector('.foot .msg')?.textContent ?? '',
+      footCut: [...document.querySelectorAll('.foot .msg .trunc')].some((el) => el.scrollWidth > el.clientWidth),
+      locks: document.querySelectorAll('.foot .ib[data-act=lock]').length,
       focus: document.activeElement?.id || document.activeElement?.dataset.act || document.activeElement?.tagName,
       hasFocus: document.hasFocus(),
       prompt: Boolean(document.getElementById('hrf')),
@@ -173,6 +175,13 @@
       leak: document.documentElement.outerHTML.includes(secret) || popupHeard.some((m) => m.includes(secret)),
       repeats,
     }),
+    // Each "Not secure" tag against the space between the username and the end of its row
+    tags: () =>
+      [...document.querySelectorAll('#site-accts .acct .http-tag')].map((tag) => {
+        const row = tag.closest('.acct');
+        const [t, r, name] = [tag, row, row.querySelector('.trunc')].map((el) => el.getBoundingClientRect());
+        return { id: row.dataset.itemId, inside: t.width > 0 && t.right <= r.right && t.left >= name.right, tag: [t.left, t.right], name: name.right, row: r.right };
+      }),
     theme: async ({ theme }) => {
       document.documentElement.dataset.theme = theme;
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));

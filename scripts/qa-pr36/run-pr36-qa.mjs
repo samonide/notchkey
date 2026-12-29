@@ -182,7 +182,8 @@ async function loginAndChangeMasterPasswordInWebVault(email, oldPw, newPw) {
     }, 'login password step', 30000);
     await type('input[type=password]', 0, oldPw);
     await sleep(300);
-    await press('/log in/i');
+    const clickedLogin = await press('/^log in with master password$/i') || await press('/^log in$/i');
+    assert(clickedLogin, 'no Log in with master password button');
     try {
       await waitFor(() => evalJs(`location.hash.includes('/vault')`), 'vault loaded after login', 30000);
     } catch (e) {

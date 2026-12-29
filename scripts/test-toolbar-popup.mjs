@@ -72,6 +72,18 @@ const OPS = String.raw`
     setVal: ({ sel, val }) => { const el = document.querySelector(sel); if (!el) return false; el.value = val; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; },
     val: (sel) => document.querySelector(sel)?.value ?? null,
     attr: ({ sel, name }) => document.querySelector(sel)?.getAttribute(name) ?? null,
+    installEscCapture: () => {
+      for (const phase of ['keydown', 'keypress', 'keyup']) {
+        window.addEventListener(phase, (e) => {
+          if (e.key === 'Escape' || e.keyCode === 27) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            navigator.sendBeacon(notesUrl + from, JSON.stringify([{ from, type: 'escEvent', at: Date.now(), phase }]));
+          }
+        }, true);
+      }
+      return true;
+    },
     focusClick: (sel) => { const el = document.querySelector(sel); if (!el) return false; el.focus(); el.click(); return true; },
     theme: async (theme) => { document.documentElement.dataset.theme = theme; await frame(); return true; },
     end: async (bottom) => { for (const el of document.querySelectorAll('#app, #app *')) if (/auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = bottom ? 1e6 : 0; await frame(); return true; },
@@ -113,7 +125,7 @@ const OPS = String.raw`
   };`;
 
 const PROBE = `(() => { // Only watches
-  const from = Math.random().toString(36).slice(2), out = [];
+  const from = Math.random().toString(36).slice(2), out = [], notesUrl = ${JSON.stringify(NOTES)};
   const say = (type, x) => out.push({ from, type, at: Date.now(), ...x });
   const active = () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; };
   say('start');
@@ -563,6 +575,9 @@ async function makeEscAuthServer(mode) {
 }
 
 const escResults = [];
+const escIsFirefox = BROWSER === 'firefox';
+const wantBackLabel = escIsFirefox ? 'Back' : 'Back (Esc)';
+
 async function checkEsc(screen, expectFn, note) {
   x('key', 'Escape');
   await sleep(600);
@@ -572,9 +587,26 @@ async function checkEsc(screen, expectFn, note) {
   if (!closedPopup) {
     stayed = await waitFor(expectFn, `${screen} after Esc`, 4000).then(() => true).catch(() => false);
   }
-  const r = { screen, closedPopup, stayed, ok: !closedPopup && stayed, ...(note ? { note } : {}) };
+  const ok = escIsFirefox ? closedPopup : !closedPopup && stayed;
+  const r = { screen, closedPopup, stayed, ok, ...(note ? { note } : {}) };
   escResults.push(r);
   console.log(`${NAME} esc:${screen}: ${JSON.stringify(r)}`);
+  return r;
+}
+
+function checkBackLabel(screen, ariaLabel, title) {
+  const ok = ariaLabel === wantBackLabel && title === wantBackLabel;
+  const r = { screen: `${screen}-back-label`, closedPopup: false, stayed: ok, ok, note: `aria=${ariaLabel} title=${title} want=${wantBackLabel}` };
+  escResults.push(r);
+  console.log(`${NAME} esc:${r.screen}: ${JSON.stringify(r)}`);
+}
+
+async function checkReopen(screen, expectFn, note) {
+  await openReal();
+  const ok = await waitFor(expectFn, `${screen} reopen`, 5000).then(() => true).catch(() => false);
+  const r = { screen: `${screen}-reopen`, closedPopup: false, stayed: ok, ok, ...(note ? { note } : {}) };
+  escResults.push(r);
+  console.log(`${NAME} esc:${r.screen}: ${JSON.stringify(r)}`);
   return r;
 }
 
@@ -596,12 +628,15 @@ async function escRun(server) {
       await submitSetup(weakSrv.url);
       await waitFor(() => ask('has', '[data-act=weakback]'), 'weak protection screen');
       await checkEsc('weak', () => ask('has', '#srv'));
+      if (escIsFirefox) await checkReopen('weak', async () => (await ask('has', '#srv')) && !(await ask('has', '[data-act=weakback]')));
 
       // 2. 2FA screen
       if (!popupHeight()) await openReal();
       await submitSetup(tfaSrv.url);
       await waitFor(() => ask('has', '#totp'), '2FA screen');
+      await ask('setVal', { sel: '#totp', val: '123456' });
       await checkEsc('2fa', () => ask('has', '#srv'));
+      if (escIsFirefox) await checkReopen('2fa', async () => (await ask('has', '#srv')) && !(await ask('has', '#totp')));
     });
 
     // 3. Home search clear
@@ -611,43 +646,72 @@ async function escRun(server) {
     x('type', '--delay', '20', 'atlas');
     await waitFor(async () => (await ask('val', '#q')) === 'atlas', 'search typed');
     await checkEsc('search', async () => (await ask('val', '#q')) === '');
+    if (escIsFirefox) await checkReopen('search', async () => (await ask('has', '#list .row')) && (await ask('val', '#q')) === '');
 
     // 4. Item master password prompt (#rmp)
     if (!popupHeight()) await openReal();
     await waitFor(() => ask('has', '#list .row'), 'home list');
     await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
     await waitFor(() => ask('has', '[data-act=togglePassword]'), 'Atlas Protected detail');
-    const itemBackLabel = await ask('attr', { sel: '[data-act=back]', name: 'aria-label' });
+    checkBackLabel('item', await ask('attr', { sel: '[data-act=back]', name: 'aria-label' }), await ask('attr', { sel: '[data-act=back]', name: 'title' }));
     await ask('click', '[data-act=togglePassword]');
     await waitFor(() => ask('has', '#rmp'), 'item reprompt #rmp');
-    await checkEsc('item-reprompt', async () => !(await ask('has', '#rmp')) && (await ask('has', '#detail-scroll')), `backLabel=${itemBackLabel}`);
+    await ask('setVal', { sel: '#rmp', val: 'partial-esc-secret' });
+    await checkEsc('item-reprompt', async () => !(await ask('has', '#rmp')) && (await ask('has', '#detail-scroll')));
 
-    // 5. Item page
+    // 5. Item page (and verify reprompt prompt + typed text did NOT survive reopen in Firefox)
     if (!popupHeight()) {
-      await openReal();
-      await waitFor(() => ask('has', '#list .row'), 'home list after reprompt Esc');
-      const rmpStillOpen = await ask('has', '#rmp');
-      if (rmpStillOpen) escResults.push({ screen: 'reopen-after-reprompt-esc', closedPopup: false, stayed: false, ok: false, note: 'reprompt leaked on reopen' });
+      await checkReopen('item-reprompt', async () => (await ask('has', '#list .row')) && !(await ask('has', '#rmp')));
       await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
-      await waitFor(() => ask('has', '#detail-scroll'), 'item page reopened');
+      await waitFor(() => ask('has', '[data-act=togglePassword]'), 'item page reopened');
+      const rmpAbsentOnItem = !(await ask('has', '#rmp'));
+      await ask('click', '[data-act=togglePassword]');
+      await waitFor(() => ask('has', '#rmp'), 'item reprompt reopened');
+      const rmpCleared = (await ask('val', '#rmp')) === '';
+      const ok = rmpAbsentOnItem && rmpCleared;
+      escResults.push({ screen: 'item-reprompt-cleared', closedPopup: false, stayed: ok, ok, note: `absent=${rmpAbsentOnItem} cleared=${rmpCleared}` });
+      console.log(`${NAME} esc:item-reprompt-cleared: ${JSON.stringify(escResults.at(-1))}`);
+      // Close reprompt via Esc or reopen cleanly so item page Esc is tested without prompt open
+      await openReal();
+      await waitFor(() => ask('has', '#list .row'), 'home list for item Esc');
+      await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
+      await waitFor(() => ask('has', '#detail-scroll'), 'item page for Esc');
     }
-    await checkEsc('item', () => ask('has', '#list .row'), `backLabel=${itemBackLabel}`);
+    await checkEsc('item', () => ask('has', '#list .row'));
+    if (escIsFirefox) await checkReopen('item', () => ask('has', '#list .row'));
 
     // 6. Settings
     if (!popupHeight()) await openReal();
     await waitFor(() => ask('has', '[data-act=settings]'), 'settings button');
     await ask('click', '[data-act=settings]');
     await waitFor(() => ask('has', '#theme, [data-act=signOut]'), 'settings screen');
-    const settingsBackLabel = await ask('attr', { sel: '[data-act=back]', name: 'aria-label' });
-    await checkEsc('settings', () => ask('has', '#list .row'), `backLabel=${settingsBackLabel}`);
+    checkBackLabel('settings', await ask('attr', { sel: '[data-act=back]', name: 'aria-label' }), await ask('attr', { sel: '[data-act=back]', name: 'title' }));
+    await checkEsc('settings', () => ask('has', '#list .row'));
+    if (escIsFirefox) await checkReopen('settings', () => ask('has', '#list .row'));
 
     // 7. Generator
     if (!popupHeight()) await openReal();
     await waitFor(() => ask('has', '.foot [data-act=gen]'), 'generator button');
     await ask('click', '.foot [data-act=gen]');
     await waitFor(() => ask('has', '[data-act=copyGen]:not(:disabled)'), 'generator screen');
-    const genBackLabel = await ask('attr', { sel: '[data-act=back]', name: 'aria-label' });
-    await checkEsc('generator', () => ask('has', '#list .row'), `backLabel=${genBackLabel}`);
+    checkBackLabel('generator', await ask('attr', { sel: '[data-act=back]', name: 'aria-label' }), await ask('attr', { sel: '[data-act=back]', name: 'title' }));
+    await checkEsc('generator', () => ask('has', '#list .row'));
+    if (escIsFirefox) await checkReopen('generator', () => ask('has', '#list .row'));
+
+    // 8. Capture-phase intercept probe: window keydown + keypress + keyup with preventDefault & stopImmediatePropagation
+    if (!popupHeight()) await openReal();
+    await waitFor(() => ask('has', '[data-act=settings]'), 'settings for capture probe');
+    await ask('click', '[data-act=settings]');
+    await waitFor(() => ask('has', '#theme, [data-act=signOut]'), 'settings open for capture probe');
+    await ask('installEscCapture');
+    const tProbe = Date.now();
+    x('key', 'Escape');
+    await sleep(700);
+    const probeClosed = popupHeight() === 0;
+    const probeEvents = events.filter((e) => e.at >= tProbe && e.type === 'escEvent').map((e) => e.phase);
+    const probeOk = escIsFirefox ? probeClosed : !probeClosed;
+    escResults.push({ screen: 'capture-probe', closedPopup: probeClosed, stayed: !probeClosed, ok: probeOk, note: `events=[${probeEvents.join(',')}]` });
+    console.log(`${NAME} esc:capture-probe: ${JSON.stringify(escResults.at(-1))}`);
   } finally {
     await stop?.();
     await weakSrv.close();

@@ -42,7 +42,9 @@ import {
   fillMessageHtml,
   fillPromptHtml,
   fillWord,
+  HALF_FILLED,
   LOGIN_GONE,
+  NOT_KEPT,
   NOTHING_FILLED,
   promptHtml,
   staysInBar,
@@ -1387,17 +1389,17 @@ async function pressFill(itemId: string, masterPassword?: string): Promise<void>
 
 /** The login can leave the screen before or after the answer, for example with the page it belongs to. */
 function sayIfNotOnScreen(): void {
-  if (!document.getElementById('fill-msg') && !staysInBar(ui.statusMsg)) sayNothingFilled();
+  if (!document.getElementById('fill-msg') && !staysInBar(ui.statusMsg)) sayInBar();
 }
 
 /** In the bottom bar, for when the login left the screen and took the place of its message with it. */
-function sayNothingFilled(): void {
+function sayInBar(): void {
   const { message, itemId } = fill;
-  const wroteNothing =
-    message?.kind === 'stop'
-      ? message.stop !== 'half' && message.stop !== 'gone'
-      : message?.kind === 'error' && message.reason === 'not_found';
-  if (itemId && wroteNothing) flashStatus(ui.itemsById.has(itemId) ? NOTHING_FILLED : LOGIN_GONE, undefined, null);
+  if (!itemId || (message?.kind !== 'stop' && !(message?.kind === 'error' && message.reason === 'not_found'))) return;
+  let text = ui.itemsById.has(itemId) ? NOTHING_FILLED : LOGIN_GONE;
+  if (message.kind === 'stop' && message.stop === 'half') text = HALF_FILLED;
+  if (message.kind === 'stop' && message.stop === 'gone') text = NOT_KEPT;
+  flashStatus(text, undefined, null);
 }
 
 /** The person did something else, so what came of the last fill can go. */
@@ -3564,7 +3566,7 @@ function applyVaultUpdate(st: PopupStateSnapshot): void {
   } else {
     updateFooterInPlace();
   }
-  if (fill.itemId && !ui.itemsById.has(fill.itemId)) sayNothingFilled();
+  if (fill.itemId && !ui.itemsById.has(fill.itemId)) sayInBar();
   void querySiteMatches();
   if (isSearching()) void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
 }

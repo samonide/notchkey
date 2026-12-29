@@ -117,7 +117,7 @@ export class FillSession {
   /** Another tab or page. What is still on its way gets its own answer from the background. */
   onPageChange(): void {
     const { message } = this;
-    if (message?.kind === 'stop' && (message.stop === 'changed' || message.stop === 'half')) return;
+    if (message?.kind === 'stop' && ['changed', 'half', 'gone'].includes(message.stop)) return;
     if (!message && !this.asking) return;
     this.message = null;
     this.asking = false;

@@ -13,8 +13,11 @@ export const FILL_DONE: Record<FillDone, string> = {
 };
 export const NOTHING_FILLED = 'Nothing was filled.';
 export const LOGIN_GONE = 'Nothing filled. That login is gone.';
+export const HALF_FILLED = 'Only the username was filled.';
+export const NOT_KEPT = 'Filled, but the page didn’t keep it.';
 /** These have no other place on screen, so they stay in the bottom bar until the next action. */
-export const staysInBar = (text: string): boolean => text === NOTHING_FILLED || text === LOGIN_GONE;
+export const staysInBar = (text: string): boolean =>
+  [NOTHING_FILLED, LOGIN_GONE, HALF_FILLED, NOT_KEPT].includes(text);
 
 const WARNING_LINE = {
   http: () => 'This page isn’t secure',

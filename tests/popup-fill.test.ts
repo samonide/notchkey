@@ -199,6 +199,17 @@ describe('Fill in the popup', () => {
     });
   });
 
+  it('another page and a sync keep a result that did write something', async () => {
+    for (const stop of ['half', 'gone'] as const) {
+      const { fill, press } = setup();
+      await press({ kind: 'stop', stop });
+      fill.onPageChange();
+      fill.onSync();
+      assert.deepEqual(fill.message, { kind: 'stop', stop });
+      assert.equal(fill.itemId, 'a');
+    }
+  });
+
   it('a lock clears the screen but still hears whether anything was filled', async () => {
     const { fill, ports } = setup();
     const pressed = fill.press('a');

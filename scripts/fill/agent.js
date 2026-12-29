@@ -164,6 +164,8 @@
       chosen: document.querySelector('#site-accts .fill')?.dataset.itemId ?? null,
       message: document.getElementById('fill-msg')?.innerText.replace(/\s+/g, ' ') ?? null,
       foot: document.querySelector('.foot .msg')?.textContent ?? '',
+      footCut: [...document.querySelectorAll('.foot .msg .trunc')].some((el) => el.scrollWidth > el.clientWidth),
+      locks: document.querySelectorAll('.foot .ib[data-act=lock]').length,
       focus: document.activeElement?.id || document.activeElement?.dataset.act || document.activeElement?.tagName,
       hasFocus: document.hasFocus(),
       prompt: Boolean(document.getElementById('hrf')),

@@ -81,7 +81,11 @@ async function run(bname, server) {
     });
   } finally {
     await browser.close();
-    for (const dir of [extDir, profDir]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    for (const dir of [extDir, profDir]) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch {}
+    }
   }
   assert(!problems.length, `${bname}: ${problems.join('; ')}`);
 }

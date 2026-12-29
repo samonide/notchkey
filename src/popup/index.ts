@@ -36,6 +36,7 @@ import {
   formatTotpCode,
   renderPasswordHtml,
 } from './detail-helpers.js';
+import { EarlyTyping } from './early-typing.js';
 import { FillSession } from './fill-session.js';
 import {
   FILL_DONE,
@@ -201,7 +202,19 @@ const pendingSearchEnter = new PendingSearchEnter();
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 let scrollRaf = 0;
 let pointerIsDown = false;
-addEventListener('pointerdown', () => { pointerIsDown = true; }, true);
+const earlyTyping = new EarlyTyping();
+let firstScreenPending = true;
+addEventListener('pointerdown', () => { pointerIsDown = true; earlyTyping.drop(); }, true);
+addEventListener('keydown', (e: KeyboardEvent) => {
+  if (!earlyTyping.isActive) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== app) {
+    earlyTyping.drop();
+    return;
+  }
+  earlyTyping.onKey(e);
+}, true);
+addEventListener('compositionstart', () => { earlyTyping.drop(); }, true);
 addEventListener('pointerup', () => { setTimeout(() => { pointerIsDown = false; }, 0); }, true);
 addEventListener('pointercancel', () => { pointerIsDown = false; }, true);
 
@@ -2147,23 +2160,55 @@ let focusWish: { view: View; selector: string } | null = null;
 
 const findEnabled = (selector: string) => app.querySelector<HTMLElement>(`${selector}:not(:disabled)`);
 
+function applyEarlyTyping(target: HTMLElement): void {
+  if (!earlyTyping.isActive) return;
+  const text = earlyTyping.drain(ui.view, target.id);
+  if (!text || !(target instanceof HTMLInputElement)) return;
+  target.value = text;
+  target.setSelectionRange(text.length, text.length);
+  if (ui.view === 'unlocked' && target.id === 'q') {
+    handleSearchInput(text);
+  }
+}
+
 window.addEventListener('focus', () => {
   const wish = focusWish;
   focusWish = null;
-  if (wish?.view !== ui.view || document.activeElement !== document.body) return;
-  findEnabled(wish.selector)?.focus({ preventScroll: true });
+  if (!wish) return;
+  if (wish.view !== ui.view || document.activeElement !== document.body) {
+    earlyTyping.drop();
+    return;
+  }
+  const target = findEnabled(wish.selector);
+  target?.focus({ preventScroll: true });
+  if (target && document.activeElement === target) applyEarlyTyping(target);
+  else earlyTyping.drop();
 });
 
 function focusScreen(selector: string): HTMLElement {
   const target = findEnabled(selector) || app;
   target.focus({ preventScroll: true });
   focusWish = document.activeElement === target ? null : { view: ui.view, selector };
+  if (document.activeElement === target) {
+    applyEarlyTyping(target);
+  } else if (
+    !(ui.view === 'unlocked' && target.id === 'q') &&
+    !(ui.view === 'locked' && target.id === 'mp')
+  ) {
+    earlyTyping.drop();
+  }
   return target;
 }
 
 function render(focusSelector?: string | null): void {
   const st = ui.state;
   if (!st && ui.view !== 'unreadable') return;
+  if (!firstScreenPending) {
+    earlyTyping.drop();
+  } else {
+    firstScreenPending = false;
+    if (focusSelector === null) earlyTyping.drop();
+  }
   if (focusWish?.view !== ui.view) focusWish = null;
 
   if (ui.view === 'unlocked') {
@@ -4720,6 +4765,7 @@ async function init(): Promise<void> {
 }
 
 function wipeOnClose(): void {
+  earlyTyping.drop();
   genSession.close();
   clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });

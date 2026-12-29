@@ -2532,7 +2532,7 @@ export function createBackgroundController(
 
   async function handleSync(syncOriginId?: string): Promise<BgResponse> {
     const prep = await enqueueWrite(async () => {
-      // Explicit user Sync / Try again may retry Chrome's storage heal once disk space is freed.
+      // Manual Sync / Try again and triggerInitialSync may retry Chrome's storage heal once disk space is freed.
       if (healer.enabled && healer.isDamaged()) {
         await healer.healNow(await currentBackupMeta(), { force: true }).catch(() => false);
       }

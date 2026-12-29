@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createBackgroundController } from '../src/background/controller.js';
+import { createStorageHealer } from '../src/background/storage-heal.js';
 import { bytesToBase64, randomBytes, utf8ToBytes } from '../src/crypto/bytes.js';
 import { encryptV2Text } from '../src/crypto/cose.js';
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { deriveMasterKey, stretchMasterKey } from '../src/crypto/kdf.js';
+import { formatUntilLabel } from '../src/lock/state.js';
 import type { WebExtApi } from '../src/platform/ext.js';
 import { LOCAL_EPOCH } from '../src/platform/storage-keys.js';
 import type { BgResponse, PopupStateSnapshot, ServerNote } from '../src/types/messages.js';
@@ -853,13 +855,65 @@ describe('SESSION_UNSAVED design guarantees', () => {
     assert.ok(b.session.get('unsaved')?.account);
     assert.equal(b.session.get('unsaved')?.prefs?.stayDuration, '4h');
 
-    // Free disk and click Sync in the SAME service worker (no restart).
+    // Free disk and trigger Sync in the SAME service worker (no restart).
+    // Prove the full OPFS backup -> clear() -> restore -> verify flow actually ran before nk-clean.
+    const healEvents: string[] = [];
+    const origClear = b.ext.storage.local.clear.bind(b.ext.storage.local);
+    b.ext.storage.local.clear = async () => {
+      healEvents.push('clear');
+      return origClear();
+    };
     b.fail.localSet = false;
     const synced = okState(await ctrl.handleMessage({ type: 'sync' }));
+    assert.ok(healEvents.includes('clear'), 'forced heal must run full storage.local.clear() + restore, not short-circuit to markClean');
+    assert.ok(b.files.has('nk-clean'), 'nk-clean must be recreated after full heal');
     assert.equal(synced.serverNote ?? null, null, 'explicit sync must heal and clear warning after disk is freed');
     assert.equal(b.session.get('unsaved'), undefined, 'SESSION_UNSAVED must be flushed and cleared');
     assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '4h');
     assert.equal((b.local.get('account') as StoredAccount).wrappedUserKey, newFx.wrappedUserKey);
+  });
+
+  it('forced heal after opfsGen > localGen rollback never downgrades nk-gen on failed probe and runs clear() on recovery', async () => {
+    const b = makeBrowser('chrome');
+    b.local.set('storageGen', 3);
+    b.local.set('stateEpoch', 1);
+    b.files.set('nk-gen', '8');
+    // nk-clean absent, opfsGen (8) > localGen (3).
+    const healer = createStorageHealer(b.ext);
+    await healer.prepareRead();
+    assert.equal(await healer.checkNeedsHeal(3), true);
+    await healer.markDamaged(); // sets damagedThisSession = true before heal runs
+
+    let clearCalls = 0;
+    const origClear = b.ext.storage.local.clear.bind(b.ext.storage.local);
+    b.ext.storage.local.clear = async () => {
+      clearCalls += 1;
+      return origClear();
+    };
+
+    // While storage.local still rejects writes, forced heal fails closed without clearing or downgrading nk-gen.
+    b.fail.localSet = true;
+    const failed = await healer.healNow({ gen: 3, epoch: 1, deviceId: null }, { force: true });
+    assert.equal(failed, false);
+    assert.equal(clearCalls, 0, 'probe failure must not call clear()');
+    assert.equal(b.files.has('nk-clean'), false, 'nk-clean must stay absent when probe fails');
+    assert.equal(b.files.get('nk-gen'), '8', 'nk-gen must not be downgraded');
+
+    // Wait past the 1s write cooldown, allow writes, and force heal: must run full clear() + restore before nk-clean.
+    await new Promise((r) => setTimeout(r, 1050));
+    b.fail.localSet = false;
+    const healed = await healer.healNow({ gen: 3, epoch: 1, deviceId: null }, { force: true });
+    assert.equal(healed, true);
+    assert.equal(clearCalls, 1, 'forced heal must run full storage.local.clear() + restore before recreating nk-clean');
+    assert.equal(b.files.has('nk-clean'), true);
+  });
+
+  it('formatUntilLabel uses the actual lockAt clock time when shortening from browser on a full disk', () => {
+    const t0 = new Date('2026-12-29T10:00:00Z').getTime();
+    assert.equal(formatUntilLabel('browser', null, t0), 'the browser closes');
+    const label = formatUntilLabel('browser', t0 + 4 * 3600 * 1000, t0);
+    assert.notEqual(label, 'the browser closes');
+    assert.match(label, /\d{2}:\d{2}/);
   });
 
   it('shortening stayDuration on full disk keeps shorter lockAt for this unlock while keeping saved stayDuration at 12h', async () => {

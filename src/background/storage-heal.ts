@@ -794,22 +794,18 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
   ): Promise<boolean> {
     if (!damaged) return true;
     // Once Chrome refuses a storage.local write or times out in this session, skip automatic OPFS
-    // backup until restart. An explicit user Sync (force: true) probes a small write first so a
-    // freed disk recovers in-session without risking clear() while storage.local still refuses writes.
-    if (opts?.force && damagedThisSession) {
-      if (opfsDisabledThisSession || inWriteCooldown()) return false;
+    // backup until restart. When handleSync forces a retry, probe a 1-key write first so a still-full
+    // disk fails closed without calling clear(), then fall through to full backup/clear/restore/verify.
+    if (opfsDisabledThisSession || inWriteCooldown()) return false;
+    if (damagedThisSession) {
+      if (!opts?.force) return false;
       try {
         await ext.storage.local.set({ [LOCAL_STORAGE_GEN]: meta.gen });
       } catch {
         tripWriteCooldown();
         return false;
       }
-      damaged = false;
-      damagedThisSession = false;
-      await markClean(meta.gen);
-      return true;
     }
-    if (damagedThisSession || opfsDisabledThisSession || inWriteCooldown()) return false;
 
     let root: FileSystemDirectoryHandle;
     try {

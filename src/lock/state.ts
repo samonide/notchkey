@@ -97,7 +97,7 @@ export function formatUntilLabel(
   lockAt: number | null,
   now: number = Date.now(),
 ): string {
-  if (duration === 'browser' || lockAt === null) return 'the browser closes';
+  if (lockAt === null) return 'the browser closes';
   const target = new Date(lockAt);
   const current = new Date(now);
   const time = formatClockTime(lockAt);

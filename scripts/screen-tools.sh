@@ -3,6 +3,13 @@
 #   screen-tools.sh download DIR   fetch the packages and what they need into DIR
 #   screen-tools.sh install DIR    install them from DIR without network, or from the network if that fails
 set -euo pipefail
+case "${1-}:$#" in
+  download:2 | install:2) ;;
+  *)
+    echo "Usage: $0 download|install DIR" >&2
+    exit 2
+    ;;
+esac
 TOOLS=(xvfb openbox xdotool imagemagick x11-xserver-utils)
 DIR=$(realpath -m "$2")
 # apt gives up on a silent server after 15 s and asks again

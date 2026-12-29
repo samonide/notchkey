@@ -76,14 +76,14 @@ async function registerInWebVault() {
       if (r.exceptionDetails) throw new Error(`web vault: ${r.exceptionDetails.text}`);
       return r.result?.value;
     };
-    const type = (selector, index, text) =>
-      evalJs(`(() => {
+    const type = async (selector, index, text) => {
+      await evalJs(`(() => {
         const el = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
         el.focus();
-        el.value = ${JSON.stringify(text)};
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        el.select();
       })()`);
+      await cdp.send('Input.insertText', { text }, sessionId);
+    };
     const press = (words) =>
       evalJs(`(() => {
         const b = [...document.querySelectorAll('button')].find((x) => ${words}.test(x.textContent.trim()) && x.offsetParent);
@@ -91,10 +91,16 @@ async function registerInWebVault() {
         return Boolean(b);
       })()`);
     await waitFor(() => evalJs(`Boolean(document.querySelector('input[type=email]'))`), 'web vault register page', 45000);
-    await type('input[type=email]', 0, EMAIL);
-    await sleep(300);
-    assert(await press('/^(continue|create account)$/i'), 'no Continue button in the web vault');
-    await waitFor(() => evalJs(`document.querySelectorAll('input[type=password]').length >= 2`), 'web vault password step', 45000);
+    // The page draws itself again while it starts, which drops what was typed. So it can take more than one go.
+    const atPasswords = () => evalJs(`document.querySelectorAll('input[type=password]').length >= 2`);
+    await waitFor(async () => {
+      if (await atPasswords()) return true;
+      await type('input[type=email]', 0, EMAIL);
+      await sleep(300);
+      await press('/^continue$/i');
+      await sleep(3000);
+      return atPasswords();
+    }, 'web vault password step', 45000);
     await type('input[type=password]', 0, PASSWORD);
     await type('input[type=password]', 1, PASSWORD);
     await sleep(300);

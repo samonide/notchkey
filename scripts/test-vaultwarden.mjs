@@ -21,6 +21,7 @@ await esbuild.build({
       export * from './src/crypto/vault.ts';
       export * from './src/api/client.ts';
       export * from './src/background/controller.ts';
+      export * from './tests/v2-account-keys.ts';
     `,
     resolveDir: ROOT,
     loader: 'ts',
@@ -132,6 +133,10 @@ async function registerAccount({ email, password, kdf, v2 }) {
     ? '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(privPkcs8, rawUserKey))
     : await app.encryptV1(privPkcs8, rawUserKey);
 
+  const keys =
+    v2 &&
+    (await app.signedAccountKeys({ userKey: rawUserKey, wrappedPrivateKey: encryptedPrivateKey, publicKey: pubSpki }));
+
   // Step 1: request registration token (Vaultwarden returns it directly when email verification is off)
   const verRes = await fetch(`${VW_URL}/identity/accounts/register/send-verification-email`, {
     method: 'POST',
@@ -162,22 +167,14 @@ async function registerAccount({ email, password, kdf, v2 }) {
         encryptedPrivateKey,
       },
       // What the web vault sends too. The server then marks the account as V2 and checks the
-      // client version. It stores the signature parts without reading them, so fillers will do.
+      // client version. It stores the signature parts without reading them.
       ...(v2 && {
         accountKeys: {
           userKeyEncryptedAccountPrivateKey: encryptedPrivateKey,
           accountPublicKey: app.bytesToBase64(pubSpki),
-          publicKeyEncryptionKeyPair: {
-            wrappedPrivateKey: encryptedPrivateKey,
-            publicKey: app.bytesToBase64(pubSpki),
-            signedPublicKey: 'filler',
-          },
-          signatureKeyPair: {
-            signatureAlgorithm: 'ed25519',
-            wrappedSigningKey: '7.filler',
-            verifyingKey: 'filler',
-          },
-          securityState: { securityState: 'filler', securityVersion: 2 },
+          publicKeyEncryptionKeyPair: keys.publicKeyEncryptionKeyPair,
+          signatureKeyPair: { signatureAlgorithm: 'mldsa44', ...keys.signatureKeyPair },
+          securityState: keys.securityState,
         },
       }),
     }),

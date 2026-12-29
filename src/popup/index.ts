@@ -864,14 +864,17 @@ function renderServerNote(st: PopupStateSnapshot, vaultText: string): string {
   let title = 'The sync didn’t finish';
   if (refused) title = 'The server refused the sign-in';
   else if (note?.kind === 'problem') title = note.message;
+  else if (note?.kind === 'account') title = 'Sync stopped for your safety';
   else if (note) title = `Can’t reach ${st.serverHost || ''}`;
   // The message for an unknown refusal starts with the title
-  const reason = refused ? note.message.replace(`${title}. `, '') : '';
+  const reason = refused || note?.kind === 'account' ? note.message.replace(`${title}. `, '') : '';
+  // Next to the button, under the longer text
+  const vault = note?.kind === 'account' ? `</p><p class="keep">${esc(vaultText)}` : `${reason ? '<br>' : ''}${esc(vaultText)}`;
   // Signing in again needs the master password, so it goes through the lock screen
   const button = st.needsSignIn
     ? '<button type="button" class="btn" data-act="lock">Sign in again</button>'
     : '<button type="button" class="btn" data-act="sync">Try again</button>';
-  return `<div class="note${note?.kind === 'offline' ? '' : ' tall'}" role="status">${icon(note?.kind === 'offline' ? 'cloud-off' : refused ? 'ban' : 'alert-triangle')}<p><b>${esc(title)}</b>${reason ? `${esc(reason)}<br>` : ''}${esc(vaultText)}</p>${button}</div>`;
+  return `<div class="note${note?.kind === 'offline' ? '' : ' tall'}" role="status">${icon(note?.kind === 'offline' ? 'cloud-off' : refused ? 'ban' : 'alert-triangle')}<p><b>${esc(title)}</b>${esc(reason)}${vault}</p>${button}</div>`;
 }
 
 function renderFirstSyncFailed(st: PopupStateSnapshot): string {

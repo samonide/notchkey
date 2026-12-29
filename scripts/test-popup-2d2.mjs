@@ -33,6 +33,7 @@ export async function loadCryptoHelper() {
         export * from './src/crypto/kdf.ts';
         export * from './src/crypto/enc-v1.ts';
         export * from './src/crypto/cose.ts';
+        export * from './tests/v2-account-keys.ts';
       `,
       resolveDir: ROOT,
       loader: 'ts',
@@ -236,6 +237,7 @@ export async function startMockServer() {
       authHash,
       kdf,
       wrappedUserKey,
+      accountKeys: await cryptoHelper.signedAccountKeys({ userKey: rawKey }),
       ciphers,
       syncCount: 0,
     });
@@ -463,6 +465,7 @@ export async function startMockServer() {
           access_token: `tok:${email}`,
           refresh_token: `ref:${email}`,
           Key: acct.wrappedUserKey,
+          AccountKeys: acct.accountKeys,
           Kdf: acct.kdf.kdf,
           KdfIterations: acct.kdf.iterations,
         });
@@ -473,7 +476,7 @@ export async function startMockServer() {
         const acct = accounts.get(email);
         if (!acct) return json(401, { message: 'unauthorized' });
         acct.syncCount++;
-        return json(200, { ciphers: acct.ciphers, ...(acct.profile && { profile: acct.profile }) });
+        return json(200, { ciphers: acct.ciphers, profile: { ...acct.profile, accountKeys: acct.accountKeys } });
       }
       res.writeHead(404);
       res.end('not found');
@@ -759,6 +762,11 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
     openPopup,
     readClipboard,
     stopServiceWorker,
+    /** Like a crash: nothing gets the time to finish. */
+    kill() {
+      cdp.close();
+      proc.kill('SIGKILL');
+    },
     async close() {
       await cdp.send('Browser.close').catch(() => {});
       cdp.close();

@@ -1,0 +1,10 @@
+[extend]
+useDefault = true
+
+# A public key of a made-up account, not a secret. Everything else in that file is still scanned.
+[[allowlists]]
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^tests/fixtures/official-v2-account\.json$''']
+regexTarget = "line"
+regexes = ['''^\s*"verifyingKey": "''']

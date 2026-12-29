@@ -134,7 +134,7 @@ const PICTURES = [
 
 /** Runs everything. `t` is the open browser with its helpers from test-fill.mjs. */
 export async function screens(t) {
-  const { ask, inPage, openPopup, start, test, same, until, sleep, x, values, hits, account, b, master, picture } = t;
+  const { ask, inPage, openPopup, closed, start, test, same, until, sleep, x, values, hits, account, b, master, picture, browser } = t;
   const see = () => ask('popup', 'see', { secret: SECRET });
   const click = async (sel) => {
     const at = await until(() => ask('popup', 'spot', { sel }), `${sel} on screen`);
@@ -155,7 +155,10 @@ export async function screens(t) {
   };
   const open = async () => {
     await openPopup();
-    await until(async () => (await see()).chosen, 'the logins for this site');
+    await until(async () => {
+      const now = await see();
+      return now.chosen && now.hasFocus && now.focus === 'q';
+    }, 'the logins for this site');
   };
   const press = (by) => (by === 'key' ? void x('key', 'Return') : click('[data-act=fill]'));
   const choose = async (by, id) => {
@@ -287,6 +290,47 @@ export async function screens(t) {
       await shows('Nothing filled. No login form found.');
     });
   }
+
+  await test('esc: second press warning ends safely', async () => {
+    const tabId = await start(LOGIN, 'http://pve.lab.test', '/esc-http');
+    await open();
+    await press('mouse');
+    await shows(['Not filled yet. This page isn’t secure.', 'Fill anyway']);
+    x('key', 'Escape');
+    if (browser === 'firefox') {
+      await closed();
+      same(await values(tabId), ['', ''], 'after Esc closes the popup');
+      await open();
+    } else {
+      await until(async () => !(await see()).message, 'warning dismissed');
+    }
+    const now = await see();
+    same(now.message, null, 'warning gone');
+    same(now.fill?.startsWith('Fill:'), true, 'back to Fill');
+    same(await values(tabId), ['', ''], 'fields');
+  });
+
+  await test('esc: master password prompt ends safely', async () => {
+    const tabId = await start(LOGIN, 'https://ask.test', '/esc-ask');
+    await open();
+    await press('mouse');
+    await typeMaster('partial-fill-secret');
+    await until(async () => !(await see()).promptEmpty, 'text in the master password field');
+    x('key', 'Escape');
+    if (browser === 'firefox') {
+      await closed();
+      same(await values(tabId), ['', ''], 'after Esc closes the popup');
+      await open();
+    } else {
+      await until(async () => !(await see()).prompt, 'prompt dismissed');
+    }
+    same((await see()).prompt, false, 'prompt gone');
+    same(await values(tabId), ['', ''], 'after Esc');
+    await press('mouse');
+    await until(async () => (await see()).prompt, 'prompt reopened');
+    same((await see()).promptEmpty, true, 'nothing typed left');
+    same(await values(tabId), ['', ''], 'fields');
+  });
 
   const all = account.ciphers;
   for (const [i, s] of PICTURES.entries()) {

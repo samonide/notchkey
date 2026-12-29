@@ -589,7 +589,7 @@ async function headed(run) {
       }
       execFileSync('convert', [parts[0], '(', '-size', '24x1', 'xc:white', ')', parts[1], '-background', 'white', '+append', path.join(OUT, `${name}.png`)]);
     };
-    await run({ b, ask, inPage, openPopup, closePopup, closed, send, press, start, openAndLook, values, test, same, until, sleep, x, hits, account, master: MASTER, picture });
+    await run({ b, ask, inPage, openPopup, closePopup, closed, send, press, start, openAndLook, values, test, same, until, sleep, x, hits, account, master: MASTER, picture, browser: BROWSER });
   } finally {
     await b.stop();
   }

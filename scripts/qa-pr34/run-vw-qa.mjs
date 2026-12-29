@@ -69,8 +69,8 @@ async function startBrowser() {
         '--no-default-browser-check',
         '--remote-debugging-port=0',
         `--user-data-dir=${userDataDir}`,
-        `--load-extension=${extDir}`,
-        `--disable-extensions-except=${extDir}`,
+        '--enable-unsafe-extension-debugging',
+        '--window-size=400,600',
         'about:blank',
       ],
       { stdio: ['ignore', 'ignore', 'pipe'] },
@@ -93,41 +93,52 @@ async function startBrowser() {
     });
     const browserCdp = new CDP(wsUrl);
     await browserCdp.open();
-    const port = new URL(wsUrl).port;
-    const extId = await until(async () => {
-      const { targetInfos } = await browserCdp.send('Target.getTargets');
-      const sw = targetInfos.find((t) => t.type === 'service_worker' && t.url.startsWith('chrome-extension://'));
-      return sw ? new URL(sw.url).host : null;
-    }, 'Chrome extension service worker');
-    const popupUrl = `chrome-extension://${extId}/popup.html`;
-    const { targetId } = await browserCdp.send('Target.createTarget', { url: popupUrl });
-    const pages = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());
-    const pageInfo = pages.find((p) => p.id === targetId);
-    const cdp = new CDP(pageInfo.webSocketDebuggerUrl);
-    await cdp.open();
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 380, height: 600, deviceScaleFactor: 1, mobile: false });
-    await cdp.send('Runtime.enable');
-    await cdp.send('Page.enable');
+    const { id: extId } = await browserCdp.send('Extensions.loadUnpacked', { path: extDir });
     await until(async () => {
-      const r = await cdp.send('Runtime.evaluate', { expression: `document.readyState === 'complete' && Boolean(document.querySelector('#app'))`, returnByValue: true });
+      const { targetInfos } = await browserCdp.send('Target.getTargets');
+      return targetInfos.some(
+        (t) => t.type === 'service_worker' && t.url === `chrome-extension://${extId}/background.js`,
+      );
+    }, 'Chrome extension service worker');
+    const { targetId } = await browserCdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await browserCdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await browserCdp.send('Page.enable', {}, sessionId);
+    await browserCdp.send('Runtime.enable', {}, sessionId);
+    await browserCdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width: 400, height: 600, deviceScaleFactor: 2, mobile: false },
+      sessionId,
+    );
+    const loaded = browserCdp.waitForEvent('Page.loadEventFired', sessionId, 15000);
+    await browserCdp.send('Page.navigate', { url: `chrome-extension://${extId}/popup.html` }, sessionId);
+    await loaded;
+    await until(async () => {
+      const r = await browserCdp.send(
+        'Runtime.evaluate',
+        { expression: `Boolean(document.querySelector('#app'))`, returnByValue: true },
+        sessionId,
+      );
       return r.result?.value === true;
     }, 'Chrome popup ready');
 
     return {
       async evalJs(expr) {
-        const r = await cdp.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+        const r = await browserCdp.send(
+          'Runtime.evaluate',
+          { expression: expr, awaitPromise: true, returnByValue: true },
+          sessionId,
+        );
         if (r.exceptionDetails) {
           throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'JS error');
         }
         return r.result?.value;
       },
       async screenshot(name) {
-        const r = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        const r = await browserCdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
         fs.writeFileSync(path.join(SHOTS, `${name}.png`), Buffer.from(r.data, 'base64'));
       },
       async stop() {
         browserCdp.close();
-        cdp.close();
         proc.kill('SIGTERM');
         await sleep(300);
       },
@@ -170,10 +181,10 @@ async function startBrowser() {
       reject(new Error(`Firefox exited early: ${code}\n${buf}`));
     });
   });
-  const bidi = new BiDi(wsUrl);
+  const bidi = new BiDi(wsUrl + '/session');
   await bidi.open();
   await bidi.send('session.new', { capabilities: {} });
-  await bidi.send('webExtension.install', { extensionData: { type: 'archivePath', path: xpiPath } });
+  await bidi.send('webExtension.install', { extensionData: { type: 'path', path: extDir } });
 
   const { context } = await bidi.send('browsingContext.create', { type: 'tab' });
   await bidi.send('browsingContext.setViewport', { context, viewport: { width: 380, height: 600 } });

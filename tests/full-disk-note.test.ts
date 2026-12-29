@@ -147,13 +147,14 @@ async function makeV2Fixture() {
   const wrapped2 = await encryptV1(userKey, stretched2);
   const cipherName = `7.${bytesToBase64(await encryptV2Text('Bank', userKey))}`;
   const keysV1 = await signedAccountKeys({ userKey, version: 1 });
+  const keysV2 = await signedAccountKeys({ userKey, version: 2 });
   const keysV3 = await signedAccountKeys({ userKey, version: 3 });
   const downgraded = {
     publicKeyEncryptionKeyPair: { wrappedPrivateKey: '2.AAAA|AAAA|AAAA', publicKey: 'AAAA', signedPublicKey: null },
     signatureKeyPair: null,
     securityState: null,
   };
-  return { userKey, wrapped1, wrapped2, cipherName, keysV1, keysV3, downgraded };
+  return { userKey, wrapped1, wrapped2, cipherName, keysV1, keysV2, keysV3, downgraded };
 }
 
 describe('SESSION_UNSAVED design guarantees', () => {
@@ -203,15 +204,25 @@ describe('SESSION_UNSAVED design guarantees', () => {
     const u = b.session.get('unsaved');
     assert.ok(u, 'expected unsaved record in storage.session');
     assert.deepEqual(Object.keys(u).sort(), ['account', 'deviceId', 'epoch', 'prefs']);
-    assert.deepEqual(Object.keys(u.account).sort(), ['encryptedRefreshToken', 'kdf', 'wrappedUserKey']);
-    assert.deepEqual(u.prefs, { stayDuration: '4h' });
+    // Kept value is exactly the encrypted StoredAccount record that would have gone to disk.
+    assert.deepEqual(Object.keys(u.account).sort(), [
+      'deviceId',
+      'email',
+      'encryptedRefreshToken',
+      'kdf',
+      'serverUrl',
+      'wrappedUserKey',
+    ]);
+    assert.equal(u.account.wrappedUserKey, newFx.wrappedUserKey);
+    assert.deepEqual(u.account.kdf, newFx.kdf);
+    assert.deepEqual(u.prefs, { stayDuration: '4h', theme: null });
     const serialized = JSON.stringify(u);
     assert.ok(!serialized.includes(PW2));
     assert.ok(!serialized.includes('refresh-secret-plaintext'));
     assert.ok(!serialized.includes('userKey'));
   });
 
-  it('newer wins per field: refreshToken, v2 securityVersion, and stayDuration', async () => {
+  it('newer wins for unlock/refresh, failed sync write is not remembered, and Chrome second copy refuses v2: 2', async () => {
     const fx = await makeV2Fixture();
     let releaseRefresh!: () => void;
     const refreshGate = new Promise<void>((r) => { releaseRefresh = r; });
@@ -220,7 +231,7 @@ describe('SESSION_UNSAVED design guarantees', () => {
     let failSyncSave = false;
     let refreshToken = 'refresh-v2';
 
-    const b = makeBrowser('firefox', (items) => {
+    const b = makeBrowser('chrome', (items) => {
       if (failUnlock && 'account' in items && 'prefs' in items) {
         failUnlock = false;
         throw new Error('QuotaExceededError');
@@ -286,7 +297,7 @@ describe('SESSION_UNSAVED design guarantees', () => {
     okState(await ctrl.handleMessage({ type: 'unlock', masterPassword: PW1, stayDuration: '7d' }));
     assert.equal(b.session.get('unsaved')?.prefs?.stayDuration, '7d');
 
-    // Newer refreshToken from deferredRefresh beats pending encryptedRefreshToken even when save fails.
+    // Newer refreshToken from deferredRefresh beats kept encryptedRefreshToken even when save fails.
     serverKeys = fx.keysV3;
     refreshToken = 'refresh-v3';
     b.fail.localSet = true;
@@ -296,26 +307,27 @@ describe('SESSION_UNSAVED design guarantees', () => {
     assert.ok(afterRefreshUnsaved?.account?.encryptedRefreshToken);
     assert.notEqual(afterRefreshUnsaved.account.encryptedRefreshToken, beforeRefresh);
 
-    // Newer v2 securityVersion from performSync beats pending v2 even when save fails.
-    // Restart controller (preserving session) so it reads the injected pending v2 from storage.session.
-    b.local.set('account', { ...(b.local.get('account') as StoredAccount), v2: undefined });
-    b.session.set('unsaved', {
-      ...afterRefreshUnsaved,
-      account: {
-        ...afterRefreshUnsaved.account,
-        v2: { verifyingKey: fx.keysV1.signatureKeyPair.verifyingKey, securityVersion: 1 },
-      },
-    });
-    const ctrlAfterRestart = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
+    // Failed sync write carrying v2: 3 must NOT be remembered in unsaved (stays at older v2: 1),
+    // even though checkAgainstSaved already wrote the second copy (nk-v2) with securityVersion 3.
     failSyncSave = false;
     b.fail.localSet = true;
-    await ctrlAfterRestart.handleMessage({ type: 'sync' });
-    assert.equal(b.session.get('unsaved')?.account?.v2?.securityVersion, 3);
+    await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(b.session.get('unsaved')?.account?.v2?.securityVersion, 1);
     assert.equal(b.session.get('serverNote')?.kind, 'problem');
+    assert.equal(JSON.parse(b.files.get('nk-v2')!).securityVersion, 3);
 
-    // Once disk accepts writes, sync saves all pending fields and clears note + unsaved.
+    // In between, a sync answer with v2: 2 is still refused in Chrome because nk-v2 already says 3.
+    serverKeys = fx.keysV2;
     b.fail.localSet = false;
-    const finalSync = okState(await ctrlAfterRestart.handleMessage({ type: 'sync' }));
+    const refusedMid = okState(await ctrl.handleMessage({ type: 'sync' }));
+    assert.equal(refusedMid.serverNote?.kind, 'account');
+    assert.equal((b.local.get('account') as StoredAccount).v2?.securityVersion, 1);
+
+    // Next good sync (fresh controller after the session QuotaExceededError cooldown) brings v2: 3
+    // together with its vault and stayDuration: '7d', clearing unsaved and the note.
+    serverKeys = fx.keysV3;
+    const ctrlFinal = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
+    const finalSync = okState(await ctrlFinal.handleMessage({ type: 'sync' }));
     assert.equal(finalSync.serverNote ?? null, null);
     assert.equal(b.session.get('unsaved'), undefined);
     assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '7d');
@@ -384,18 +396,24 @@ describe('SESSION_UNSAVED design guarantees', () => {
     assert.equal(b.session.get('unsaved'), undefined);
   });
 
-  it('keeps pending v2 and note when Chrome second copy (OPFS) cannot be written yet', async () => {
+  it('refuses a first V2 note when OPFS and disk both fail during unlock, keeps no v2, and still opens the saved vault', async () => {
     const fx = await makeV2Fixture();
+    let serverWrapped = fx.wrapped1;
+    let refreshWorks = false;
     const b = makeBrowser('chrome');
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.endsWith('/prelogin/password')) return json({ kdf: KDF1.kdf, kdfIterations: KDF1.iterations });
       if (url.endsWith('/identity/connect/token')) {
-        if (String(init?.body ?? '').includes('refresh_token')) return json({ access_token: 'a2', refresh_token: 'r2' });
+        if (String(init?.body ?? '').includes('refresh_token')) {
+          return refreshWorks
+            ? json({ access_token: 'a2', refresh_token: 'r2' })
+            : json({ error: 'invalid_grant' }, 400);
+        }
         return json({
           access_token: 'a1',
           refresh_token: 'r1',
-          Key: fx.wrapped1,
+          Key: serverWrapped,
           PrivateKey: fx.keysV1.publicKeyEncryptionKeyPair.wrappedPrivateKey,
           AccountKeys: fx.keysV1,
         });
@@ -403,7 +421,7 @@ describe('SESSION_UNSAVED design guarantees', () => {
       if (url.endsWith('/api/sync')) {
         return json({
           profile: {
-            key: fx.wrapped1,
+            key: serverWrapped,
             privateKey: fx.keysV1.publicKeyEncryptionKeyPair.wrappedPrivateKey,
             accountKeys: fx.keysV1,
           },
@@ -415,40 +433,74 @@ describe('SESSION_UNSAVED design guarantees', () => {
 
     const ctrl = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
     okState(await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PW1, stayDuration: '12h' }));
+    await ctrl.handleMessage({ type: 'sync' });
     const acct = b.local.get('account') as StoredAccount;
-    const savedV2 = acct.v2!;
-    assert.ok(savedV2);
 
-    // Strip both copies of v2 and block OPFS writes.
+    // Strip both copies of v2 so the next unlock tries to store the first V2 note,
+    // and fail both OPFS and storage.local writes at once.
     b.local.set('account', { ...acct, v2: undefined });
     b.files.delete('nk-v2');
+    await ctrl.handleMessage({ type: 'lock' });
+    b.session.clear();
+    serverWrapped = fx.wrapped2;
+    refreshWorks = false;
     b.fail.opfsWrite = 'nk-v2';
+    b.fail.localSet = true;
 
-    const diskEpoch = b.local.get(LOCAL_EPOCH) as number;
-    b.session.set('unsaved', {
-      epoch: diskEpoch,
-      deviceId: acct.deviceId,
-      prefs: { stayDuration: '4h' },
-      account: { v2: savedV2 },
-    });
-    b.session.set('serverNote', { kind: 'problem', message: 'disk full' } satisfies ServerNote);
-
-    // Recover read flushes prefs, keeps v2 pending because OPFS failed, keeps note.
     const ctrl2 = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
-    await ctrl2.handleMessage({ type: 'getState' });
-    assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '4h');
+    const refused = await ctrl2.handleMessage({ type: 'unlock', masterPassword: PW2, stayDuration: '4h' });
+    assert.equal(refused.ok, false);
+    assert.match(refused.ok ? '' : refused.error, /couldn’t save.*old master password/);
     assert.equal((b.local.get('account') as StoredAccount).v2, undefined);
-    assert.deepEqual(b.session.get('unsaved')?.account?.v2, savedV2);
-    assert.equal(b.session.get('unsaved')?.prefs, undefined);
-    assert.equal(b.session.get('serverNote')?.kind, 'problem');
+    assert.equal(b.session.get('unsaved')?.account?.v2, undefined);
+    assert.equal(b.files.get('nk-v2'), undefined);
 
-    // Once OPFS recovers, next read writes nk-v2 and LOCAL_ACCOUNT.v2 together and clears unsaved.
-    b.fail.opfsWrite = '';
-    const ctrl3 = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
-    await ctrl3.handleMessage({ type: 'getState' });
-    assert.deepEqual((b.local.get('account') as StoredAccount).v2, savedV2);
-    assert.ok(b.files.get('nk-v2'), 'expected nk-v2 second copy on OPFS');
+    // The saved vault still opens if the matching password fits, with the right note and no v2 kept.
+    serverWrapped = fx.wrapped1;
+    const opened = okState(await ctrl2.handleMessage({ type: 'unlock', masterPassword: PW1, stayDuration: '4h' }));
+    assert.deepEqual(opened.items.map((i) => i.name), ['Bank']);
+    assert.equal(opened.serverNote?.kind, 'problem');
+    assert.match(opened.serverNote?.kind === 'problem' ? opened.serverNote.message : '', /couldn’t save/);
+    assert.equal((b.local.get('account') as StoredAccount).v2, undefined);
+    assert.equal(b.session.get('unsaved')?.account?.v2, undefined);
+    assert.equal(b.files.get('nk-v2'), undefined);
+  });
+
+  it('savePrefs with remember = false shows its error and does not come back later by itself', async () => {
+    const fx = await makeV1Fixture(PW1, KDF1);
+    const b = makeBrowser('firefox');
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/prelogin/password')) return json({ kdf: KDF1.kdf, kdfIterations: KDF1.iterations });
+      if (url.endsWith('/identity/connect/token')) {
+        if (String(init?.body ?? '').includes('refresh_token')) return json({ access_token: 'a2', refresh_token: 'r2' });
+        return json({ access_token: 'a1', refresh_token: 'r1', Key: fx.wrappedUserKey, Kdf: KDF1.kdf, KdfIterations: KDF1.iterations });
+      }
+      if (url.endsWith('/api/sync')) return json({ ciphers: [{ id: 'c1', type: 1, name: fx.cipherName, login: {} }] });
+      return json({}, 404);
+    };
+
+    const ctrl = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
+    okState(await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PW1, stayDuration: '12h' }));
+
+    b.fail.localSet = true;
+    const themeRes = await ctrl.handleMessage({ type: 'setTheme', theme: 'dark' });
+    assert.equal(themeRes.ok, false);
     assert.equal(b.session.get('unsaved'), undefined);
+    assert.equal((b.local.get('prefs') as StoredPrefs).theme, null);
+
+    const stayRes = await ctrl.handleMessage({ type: 'setStayDuration', stayDuration: '7d' });
+    assert.equal(stayRes.ok, false);
+    assert.equal(b.session.get('unsaved'), undefined);
+    assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '12h');
+
+    // Once disk space returns, neither failed setting comes back by itself.
+    b.fail.localSet = false;
+    const st = okState(await ctrl.handleMessage({ type: 'getState' }));
+    assert.equal(st.theme, null);
+    assert.equal(st.stayDuration, '12h');
+    assert.equal((b.local.get('prefs') as StoredPrefs).theme, null);
+    assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '12h');
   });
 
   it('keeps safety note (kind: account) over disk note and later errors while unsaved, then saves on next sync', async () => {
@@ -564,26 +616,34 @@ describe('SESSION_UNSAVED design guarantees', () => {
     await ctrl.handleMessage({ type: 'sync' });
     await ctrl.handleMessage({ type: 'lock' });
 
-    // Seed a pending encryptedRefreshToken + stayDuration before unlock on a fresh controller.
+    // Seed a complete StoredAccount with a real encryptedRefreshToken + stayDuration before unlock
+    // so deferredRefresh runs with that token and gets SessionEndedError.
     const acct = b.local.get('account') as StoredAccount;
     const diskEpoch = b.local.get(LOCAL_EPOCH) as number;
+    const seededToken = acct.encryptedRefreshToken!;
+    assert.ok(seededToken);
     b.session.set('unsaved', {
       epoch: diskEpoch,
       deviceId: acct.deviceId,
-      account: { encryptedRefreshToken: 'stale-enc-token' },
-      prefs: { stayDuration: '4h' },
+      account: { ...acct },
+      prefs: { stayDuration: '4h', theme: null },
     });
     const ctrl2 = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
     failUnlock = true;
     b.fail.localSet = true;
     okState(await ctrl2.handleMessage({ type: 'unlock', masterPassword: PW1, stayDuration: '4h' }));
-    assert.equal(b.session.get('unsaved')?.account?.encryptedRefreshToken, 'stale-enc-token');
+    assert.equal(b.session.get('unsaved')?.account?.encryptedRefreshToken, seededToken);
 
     releaseRefresh();
     await new Promise((r) => setTimeout(r, 80));
 
     const after = b.session.get('unsaved');
-    assert.equal(after?.account?.encryptedRefreshToken, undefined);
+    assert.equal(after?.account?.encryptedRefreshToken, null);
     assert.equal(after?.prefs?.stayDuration, '4h');
+    // When disk accepts writes again, the dead token is null on disk too and unsaved clears.
+    b.fail.localSet = false;
+    await ctrl2.handleMessage({ type: 'getState' });
+    assert.equal((b.local.get('account') as StoredAccount).encryptedRefreshToken, null);
+    assert.equal(b.session.get('unsaved'), undefined);
   });
 });

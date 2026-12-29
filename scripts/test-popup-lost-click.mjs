@@ -541,6 +541,28 @@ async function runSuite(bname, server, fixture) {
       server.setSync(fixture.syncOpen);
     }
 
+    // 7d3. Benign sync on already-locked reprompt: 1 item must preserve a held click on Back
+    {
+      const p = await browser.openPopup();
+      const pjs = (e) => p.evalJs(e);
+      server.setSync(fixture.syncRepromptOn);
+      await pjs('window.__lcOverride = null; window.__lcFastAutohide = false; window.__lcHold = null; window.__lcClicks = 0; window.__lcSameBtn = false;');
+      await waitFor(() => pjs('Boolean(document.querySelector(".foot [data-act=sync]"))'), `${bname}: footer sync ready (locked reprompt)`);
+      await p.realClick('.foot [data-act="sync"]');
+      await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (locked reprompt)`);
+      await p.realClick('#site-accts .more');
+      await waitFor(() => pjs('Boolean(document.querySelector("[data-act=unlockTotp]"))'), `${bname}: locked reprompt item shown`);
+      await pjs('window.__lcHold = { armed: true, held: false, released: false, msgType: "getItemDetail", selector: "[data-act=back]", release: null };');
+      await pjs('document.querySelector(".foot [data-act=sync]").click()');
+      await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: getItemDetail held for locked reprompt benign sync`);
+      await p.realClickHold('[data-act="back"]', 250);
+      await waitFor(() => pjs('Boolean(document.getElementById("q"))'), `${bname}: back to home after benign sync on locked reprompt item`);
+      assert((await pjs('window.__lcClicks')) >= 1 && (await pjs('window.__lcSameBtn')), 'Back click must fire on the same button during benign sync on locked reprompt item');
+      await pjs('window.__lcHold = null;');
+      server.setSync(fixture.syncOpen);
+      ok('benign sync on already-locked reprompt item keeps held Back click');
+    }
+
     // 7e. Timed hide (PASSWORD_AUTOHIDE_MS accelerated to 120 ms)
     {
       const p = await browser.openPopup();

@@ -3079,6 +3079,13 @@ async function loadLoginDetail(
     return;
   }
 
+  const prevRepromptGranted = detailState.repromptGranted;
+  const hadTotp = detailState.totpCode !== null;
+  const hadSecret =
+    prevRepromptGranted ||
+    hadTotp ||
+    detailState.shownPassword !== null ||
+    detailState.shownFields.size > 0;
   const unchanged =
     prevDetail !== null && JSON.stringify(prevDetail) === JSON.stringify(res.detail);
   detailState.status = 'ready';
@@ -3091,13 +3098,12 @@ async function loadLoginDetail(
     detailState.repromptPending = null;
     detailState.repromptError = '';
   }
-  const hadTotp = detailState.totpCode !== null;
   if (!res.repromptGranted) {
     hideRevealedSecretsOnly();
     stopTotpTimers();
     detailState.totpCode = null;
     detailState.totpStatus = res.detail.hasTotp ? 'locked_reprompt' : 'idle';
-    endPointer(false);
+    if (hadSecret) endPointer(false);
   } else if (res.detail.hasTotp) {
     if (!isSilent || detailState.totpStatus !== 'ok') {
       detailState.totpStatus = 'loading';

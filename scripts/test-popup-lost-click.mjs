@@ -209,6 +209,7 @@ const INSTALL_HOLD_HOOK = `(() => {
   window.__lcFillMode = 'pass'; // 'pass' | 'warn'
   window.__lcQueryCoreDone = 0;
   window.__lcQueryCoreDoneAt = 0;
+  window.__lcSyncDone = 0;
   window.__lcPointerUpAt = 0;
 
   const origSetTimeout = window.setTimeout.bind(window);
@@ -334,6 +335,11 @@ const INSTALL_HOLD_HOOK = `(() => {
       });
     }
     const p = sendRealOrOverride();
+    if (msg?.type === 'sync') {
+      p.finally(() => {
+        origSetTimeout(() => { window.__lcSyncDone++; }, 0);
+      });
+    }
     if (msg?.type === 'queryCore') {
       p.finally(() => {
         window.__lcQueryCoreDone++;
@@ -481,6 +487,13 @@ async function runSuite(bname, server, fixture) {
         console.log(`  [FAIL] ${bname}: safety redraw clears secrets before release: ${label} (leaked: ${leaked.join(', ')})`);
       }
     };
+    const syncAndWait = async (p, label) => {
+      const pjs = (e) => p.evalJs(e);
+      await waitFor(() => pjs('Boolean(document.querySelector(".foot [data-act=sync]:not(:disabled)"))'), `${bname}: footer sync ready (${label})`);
+      const before = await pjs('window.__lcSyncDone || 0');
+      await p.realClick('.foot [data-act="sync"]');
+      await waitFor(() => pjs(`(window.__lcSyncDone || 0) > ${before}`), `${bname}: sync finished (${label})`);
+    };
     const openFullGhDetail = async (p, fastAutohide = false) => {
       const pjs = (e) => p.evalJs(e);
       server.setSync(fixture.syncOpen);
@@ -489,8 +502,7 @@ async function runSuite(bname, server, fixture) {
         await p.realClick('[data-act="back"]');
         await waitFor(() => pjs('Boolean(document.getElementById("q"))'), `${bname}: home before reopen`);
       }
-      await waitFor(() => pjs('Boolean(document.querySelector(".foot [data-act=sync]"))'), `${bname}: footer sync ready`);
-      await p.realClick('.foot [data-act="sync"]');
+      await syncAndWait(p, 'open detail');
       await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready`);
       await p.realClick('#site-accts .more');
       await waitFor(() => pjs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: totp ready`);
@@ -513,10 +525,12 @@ async function runSuite(bname, server, fixture) {
       const p = await browser.openPopup();
       const totp = await openFullGhDetail(p);
       server.setSync(payload);
+      const syncBefore = await p.evalJs('window.__lcSyncDone || 0');
       const box = await p.realPointerDown('[data-act="back"]');
       await p.evalJs('document.querySelector(".foot [data-act=sync]").click()');
       await checkGone(p, label, forbiddenFn(totp));
       await p.realPointerUp(box);
+      await waitFor(() => p.evalJs(`(window.__lcSyncDone || 0) > ${syncBefore}`), `${bname}: sync finished (${label})`);
       await p.evalJs('window.__lcHold = null; window.__lcOverride = null;');
       server.setSync(fixture.syncOpen);
     }
@@ -527,17 +541,18 @@ async function runSuite(bname, server, fixture) {
       const pjs = (e) => p.evalJs(e);
       server.setSync(fixture.syncOpen);
       await pjs('window.__lcOverride = null; window.__lcFastAutohide = false; window.__lcHold = null;');
-      await waitFor(() => pjs('Boolean(document.querySelector(".foot [data-act=sync]"))'), `${bname}: footer sync ready (reprompt TOTP)`);
-      await p.realClick('.foot [data-act="sync"]');
+      await syncAndWait(p, 'reprompt TOTP');
       await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (reprompt TOTP)`);
       await p.realClick('#site-accts .more');
       await waitFor(() => pjs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: totp ready (reprompt TOTP)`);
       const totp = await pjs('document.getElementById("detail-totp-code")?.textContent?.trim() || ""');
       server.setSync(fixture.syncRepromptOn);
+      const syncBefore = await pjs('window.__lcSyncDone || 0');
       const box = await p.realPointerDown('[data-act="back"]');
       await pjs('document.querySelector(".foot [data-act=sync]").click()');
       await checkGone(p, 'syncRepromptOn (TOTP only)', totpList(totp));
       await p.realPointerUp(box);
+      await waitFor(() => pjs(`(window.__lcSyncDone || 0) > ${syncBefore}`), `${bname}: sync finished (reprompt TOTP)`);
       server.setSync(fixture.syncOpen);
     }
 
@@ -547,8 +562,7 @@ async function runSuite(bname, server, fixture) {
       const pjs = (e) => p.evalJs(e);
       server.setSync(fixture.syncRepromptOn);
       await pjs('window.__lcOverride = null; window.__lcFastAutohide = false; window.__lcHold = null; window.__lcClicks = 0; window.__lcSameBtn = false;');
-      await waitFor(() => pjs('Boolean(document.querySelector(".foot [data-act=sync]"))'), `${bname}: footer sync ready (locked reprompt)`);
-      await p.realClick('.foot [data-act="sync"]');
+      await syncAndWait(p, 'locked reprompt');
       await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (locked reprompt)`);
       await p.realClick('#site-accts .more');
       await waitFor(() => pjs('Boolean(document.querySelector("[data-act=unlockTotp]"))'), `${bname}: locked reprompt item shown`);
@@ -603,7 +617,7 @@ async function runSuite(bname, server, fixture) {
     server.setSync(fixture.syncOpen);
     await popup.realClick('[data-act="back"]');
     await until('Boolean(document.getElementById("q"))', 'back home for safety-net tests');
-    await popup.realClick('.foot [data-act="sync"]');
+    await syncAndWait(popup, 'safety-net reset');
     await until('Boolean(document.querySelector("#site-accts [data-act=fill]"))', 'fill button restored');
 
     // 8. Safety net (1b): real held press with ONLY pointerup swallowed must unstick on pointermove(buttons=0), pointerover(buttons=0), and keydown

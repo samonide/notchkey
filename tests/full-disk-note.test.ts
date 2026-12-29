@@ -816,4 +816,84 @@ describe('SESSION_UNSAVED design guarantees', () => {
     assert.deepEqual(leakedDuringReset, [], 'resetLocal must never write account/prefs back into storage.session');
     assert.equal(b.session.get('unsaved'), undefined);
   });
+
+  it('Chrome same-SW explicit sync heals and flushes unsaved unlock changes after disk is freed', async () => {
+    const oldFx = await makeV1Fixture(PW1, KDF1);
+    const newFx = await makeV1Fixture(PW2, KDF2);
+    let serverFx = oldFx;
+    const b = makeBrowser('chrome');
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/prelogin/password')) return json({ kdf: serverFx.kdf.kdf, kdfIterations: serverFx.kdf.iterations });
+      if (url.endsWith('/identity/connect/token')) {
+        if (String(init?.body ?? '').includes('refresh_token')) return json({ error: 'invalid_grant' }, 400);
+        return json({
+          access_token: 'access-2',
+          refresh_token: 'refresh-2',
+          Key: serverFx.wrappedUserKey,
+          Kdf: serverFx.kdf.kdf,
+          KdfIterations: serverFx.kdf.iterations,
+        });
+      }
+      if (url.endsWith('/api/sync')) {
+        return json({ ciphers: [{ id: 'c1', type: 1, name: serverFx.cipherName, login: {} }] });
+      }
+      return json({}, 404);
+    };
+
+    const ctrl = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
+    okState(await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PW1, stayDuration: '12h' }));
+    await ctrl.handleMessage({ type: 'lock' });
+
+    // Password changed on server; disk is full during unlock (sets damagedThisSession = true in Chrome).
+    serverFx = newFx;
+    b.fail.localSet = true;
+    const unlocked = okState(await ctrl.handleMessage({ type: 'unlock', masterPassword: PW2, stayDuration: '4h' }));
+    assert.equal(unlocked.serverNote?.kind, 'problem');
+    assert.ok(b.session.get('unsaved')?.account);
+    assert.equal(b.session.get('unsaved')?.prefs?.stayDuration, '4h');
+
+    // Free disk and click Sync in the SAME service worker (no restart).
+    b.fail.localSet = false;
+    const synced = okState(await ctrl.handleMessage({ type: 'sync' }));
+    assert.equal(synced.serverNote ?? null, null, 'explicit sync must heal and clear warning after disk is freed');
+    assert.equal(b.session.get('unsaved'), undefined, 'SESSION_UNSAVED must be flushed and cleared');
+    assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '4h');
+    assert.equal((b.local.get('account') as StoredAccount).wrappedUserKey, newFx.wrappedUserKey);
+  });
+
+  it('shortening stayDuration on full disk keeps shorter lockAt for this unlock while keeping saved stayDuration at 12h', async () => {
+    const fx = await makeV1Fixture(PW1, KDF1);
+    const b = makeBrowser('firefox');
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/prelogin/password')) return json({ kdf: KDF1.kdf, kdfIterations: KDF1.iterations });
+      if (url.endsWith('/identity/connect/token')) {
+        if (String(init?.body ?? '').includes('refresh_token')) return json({ access_token: 'a2', refresh_token: 'r2' });
+        return json({ access_token: 'a1', refresh_token: 'r1', Key: fx.wrappedUserKey, Kdf: KDF1.kdf, KdfIterations: KDF1.iterations });
+      }
+      if (url.endsWith('/api/sync')) return json({ ciphers: [{ id: 'c1', type: 1, name: fx.cipherName, login: {} }] });
+      return json({}, 404);
+    };
+
+    const ctrl = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
+    const connected = okState(await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PW1, stayDuration: '12h' }));
+    const lockAt12h = connected.lockAt!;
+    assert.ok(lockAt12h > 0);
+
+    b.fail.localSet = true;
+    const res = await ctrl.handleMessage({ type: 'setStayDuration', stayDuration: '4h' });
+    assert.equal(res.ok, false);
+    assert.match(res.ok ? '' : res.error, /this unlock.*didn’t change/i);
+    assert.equal(res.ok ? undefined : res.state?.stayDuration, '12h', 'UI stayDuration must stay at saved 12h');
+    assert.ok((res.ok ? Infinity : res.state?.lockAt ?? Infinity) < lockAt12h, 'active lockAt must still be shortened for safety');
+    assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '12h');
+    assert.equal(b.session.get('unsaved'), undefined);
+
+    // Once disk frees, getState still shows 12h (does not flip to 4h later).
+    b.fail.localSet = false;
+    const later = okState(await ctrl.handleMessage({ type: 'getState' }));
+    assert.equal(later.stayDuration, '12h');
+    assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '12h');
+  });
 });

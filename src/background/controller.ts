@@ -2532,6 +2532,10 @@ export function createBackgroundController(
 
   async function handleSync(syncOriginId?: string): Promise<BgResponse> {
     const prep = await enqueueWrite(async () => {
+      // Explicit user Sync / Try again may retry Chrome's storage heal once disk space is freed.
+      if (healer.enabled && healer.isDamaged()) {
+        await healer.healNow(await currentBackupMeta(), { force: true }).catch(() => false);
+      }
       const session = await readSessionRaw();
       let loc;
       try { loc = await readLocalOrLockExpired(session); } catch (err) {
@@ -2815,12 +2819,24 @@ export function createBackgroundController(
             if (resolved.state !== 'unlocked' || !session.userKey) return;
             await writeSessionRaw(session.userKey, session.accessToken, req.stayDuration, nextLockAt);
           };
-          // Locking sooner never waits for the disk. Staying open longer needs to be saved first.
+          // Locking sooner never waits for the disk, while keeping the displayed stayDuration equal
+          // to what is saved on disk until savePrefs succeeds.
+          const keptStay = session.stayDuration ?? loc.prefs.stayDuration;
           const sooner = nextLockAt !== null && nextLockAt < (session.lockAt ?? Infinity);
-          if (sooner) await apply();
+          if (sooner && resolved.state === 'unlocked' && session.userKey) {
+            await writeSessionRaw(session.userKey, session.accessToken, keptStay, nextLockAt);
+          }
           const failed = await savePrefs({ ...loc.prefs, stayDuration: req.stayDuration });
-          if (failed) return failed;
-          if (!sooner) await apply();
+          if (failed) {
+            if (!failed.ok && sooner && resolved.state === 'unlocked' && session.userKey) {
+              return {
+                ...failed,
+                error: `${failed.error} This unlock will still lock sooner; your saved setting didn’t change.`,
+              };
+            }
+            return failed;
+          }
+          await apply();
           return { ok: true, state: await buildSnapshotInQueue() };
         });
 

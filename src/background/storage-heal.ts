@@ -94,7 +94,10 @@ export interface StorageHealer {
    * Must only be called inside the single write queue (enqueueWrite).
    * Never clears storage.local unless the atomic OPFS backup succeeded.
    */
-  healNow(meta: { gen: number; epoch: number; deviceId: string | null }): Promise<boolean>;
+  healNow(
+    meta: { gen: number; epoch: number; deviceId: string | null },
+    opts?: { force?: boolean },
+  ): Promise<boolean>;
   readV2Note(deviceId: string): Promise<V2NoteRead>;
   /** False if the second copy could not be written. */
   saveV2Note(deviceId: string, note: VerifiedV2Account): Promise<boolean>;
@@ -781,16 +784,31 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     }
   }
 
-  async function healNow(meta: {
-    gen: number;
-    epoch: number;
-    deviceId: string | null;
-  }): Promise<boolean> {
+  async function healNow(
+    meta: {
+      gen: number;
+      epoch: number;
+      deviceId: string | null;
+    },
+    opts?: { force?: boolean },
+  ): Promise<boolean> {
     if (!damaged) return true;
-    // Once Chrome refuses a storage.local write or times out in this session, skip OPFS backup
-    // until restart. After a non-timeout write failure (such as QuotaExceededError), pause
-    // briefly so back-to-back calls inside one unlock/sync never hammer a full disk, while a
-    // later user action can still heal once space is freed.
+    // Once Chrome refuses a storage.local write or times out in this session, skip automatic OPFS
+    // backup until restart. An explicit user Sync (force: true) probes a small write first so a
+    // freed disk recovers in-session without risking clear() while storage.local still refuses writes.
+    if (opts?.force && damagedThisSession) {
+      if (opfsDisabledThisSession || inWriteCooldown()) return false;
+      try {
+        await ext.storage.local.set({ [LOCAL_STORAGE_GEN]: meta.gen });
+      } catch {
+        tripWriteCooldown();
+        return false;
+      }
+      damaged = false;
+      damagedThisSession = false;
+      await markClean(meta.gen);
+      return true;
+    }
     if (damagedThisSession || opfsDisabledThisSession || inWriteCooldown()) return false;
 
     let root: FileSystemDirectoryHandle;
@@ -916,6 +934,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     }
     backupChecked = true;
     damaged = false;
+    damagedThisSession = false;
     await markClean(meta.gen);
     return true;
   }

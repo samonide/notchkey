@@ -225,7 +225,13 @@ async function run(app, accountKeys, proxy) {
       );
       return { v2: all.account?.v2, account: all.account, vault: JSON.stringify([all.syncCache, all.syncStamp]) };
     };
-    const press = (selector) => popup.evalJs(`document.querySelector(${JSON.stringify(selector)}).click()`);
+    // Waits first: a short message can take the place of the button
+    const press = (selector) =>
+      waitFor(() => popup.evalJs(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        el?.click();
+        return Boolean(el);
+      })()`), `button ${selector}`);
     const synced = () =>
       waitFor(() => popup.evalJs(`!document.querySelector('.foot .spin') && Boolean(document.querySelector('.foot [data-act=sync]'))`), 'sync finished');
     const unlock = () =>

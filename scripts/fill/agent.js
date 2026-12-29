@@ -36,6 +36,7 @@
   const popupHeard = [];
   let repeats = 0;
   let siteHold = null;
+  let heldTabEvents = null;
   if (who === 'popup') {
     const realConnect = api.runtime.connect.bind(api.runtime);
     api.runtime.connect = (...a) => {
@@ -44,6 +45,10 @@
       return p;
     };
     addEventListener('keydown', (e) => (repeats += Number(e.repeat)), true);
+    for (const event of [api.tabs.onActivated, api.tabs.onUpdated]) {
+      const add = event.addListener.bind(event);
+      event.addListener = (cb) => add((...a) => (heldTabEvents ? void heldTabEvents.push(() => cb(...a)) : cb(...a)));
+    }
     const realSend = api.runtime.sendMessage.bind(api.runtime);
     api.runtime.sendMessage = async (...a) => {
       if (a[0]?.type === 'queryCore' && a[0].pageOnly && siteHold) {
@@ -130,6 +135,14 @@
     releaseSite: () => {
       siteHold?.release();
       siteHold = null;
+    },
+    // The popup hears about another tab or page only later
+    holdTabEvents: () => void (heldTabEvents = []),
+    tabEventsHeld: () => heldTabEvents.length,
+    releaseTabEvents: () => {
+      const late = heldTabEvents;
+      heldTabEvents = null;
+      for (const one of late) one();
     },
     // Whether the popup drops the repeats of a held Enter there
     heldEnterDropped: ({ sel }) => {

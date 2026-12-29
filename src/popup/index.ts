@@ -1380,9 +1380,14 @@ async function pressFill(itemId: string, masterPassword?: string): Promise<void>
     if (result.kind === 'warn' || (result.kind === 'password' && result.reason === 'wrong_password')) input.value = '';
     input.focus({ preventScroll: true });
     document.querySelector('#site-accts .pick')?.scrollIntoView({ block: 'nearest' });
-  } else if (!document.getElementById('fill-msg')) {
-    sayNothingFilled();
+  } else {
+    sayIfNotOnScreen();
   }
+}
+
+/** The login can leave the screen before or after the answer, for example with the page it belongs to. */
+function sayIfNotOnScreen(): void {
+  if (!document.getElementById('fill-msg') && !staysInBar(ui.statusMsg)) sayNothingFilled();
 }
 
 /** In the bottom bar, for when the login left the screen and took the place of its message with it. */
@@ -2382,8 +2387,10 @@ function syncHomeAfterSiteChange(): void {
   if (ui.view === 'item' && Boolean(app.querySelector('[data-act=fill]')) !== isSiteLogin(ui.selectedItemId)) {
     renderItemPreservingScroll(null);
   }
+  if (ui.view === 'item') sayIfNotOnScreen();
   if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
   updateHomePlate();
+  sayIfNotOnScreen();
   if (ui.tab !== prevTab) {
     updateHomeTabs();
     updateHomeList({ resetScroll: true });

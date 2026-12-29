@@ -395,6 +395,8 @@ jobs:
           sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
       - name: Run ${{ matrix.browser }} Step 2f shared logins popup tests and screenshots
         run: node scripts/test-popup-2f.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2f-${{ matrix.browser }}
+      - name: Run ${{ matrix.browser }} forced lost-click regression tests
+        run: node scripts/test-popup-lost-click.mjs --browser ${{ matrix.browser }}
       - name: Upload Step 2f ${{ matrix.browser }} screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

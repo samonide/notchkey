@@ -35,6 +35,7 @@
   // What the popup's own connection hears, and how often a held key repeats
   const popupHeard = [];
   let repeats = 0;
+  let siteHold = null;
   if (who === 'popup') {
     const realConnect = api.runtime.connect.bind(api.runtime);
     api.runtime.connect = (...a) => {
@@ -43,6 +44,14 @@
       return p;
     };
     addEventListener('keydown', (e) => (repeats += Number(e.repeat)), true);
+    const realSend = api.runtime.sendMessage.bind(api.runtime);
+    api.runtime.sendMessage = async (...a) => {
+      if (a[0]?.type === 'queryCore' && a[0].pageOnly && siteHold) {
+        siteHold.asked = true;
+        await siteHold.released;
+      }
+      return realSend(...a);
+    };
   }
   const realClose = globalThis.window?.close.bind(window);
   const corner = () =>
@@ -111,6 +120,22 @@
     release: () => holding.release(),
     unhold: () => {
       hold = null;
+    },
+    // The popup's question which logins belong to this site stays without an answer
+    holdSite: () => {
+      siteHold = { asked: false };
+      siteHold.released = new Promise((r) => (siteHold.release = r));
+    },
+    siteHeld: () => Boolean(siteHold?.asked),
+    releaseSite: () => {
+      siteHold?.release();
+      siteHold = null;
+    },
+    // Whether the popup drops the repeats of a held Enter there
+    heldEnterDropped: ({ sel }) => {
+      const el = document.querySelector(sel);
+      el.focus();
+      return !el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
     },
     // For real clicks and pictures: the popup's place on the screen, and what it shows
     spot: ({ sel }) => {

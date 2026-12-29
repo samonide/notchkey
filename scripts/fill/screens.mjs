@@ -333,6 +333,54 @@ export async function screens(t) {
     same(await values(tabId), ['', ''], 'fields');
   });
 
+  await test('warning: pushState takes it away, one press only brings it back', async () => {
+    const tabId = await start(LOGIN, 'http://pve.lab.test', '/warn-push');
+    await open();
+    await press('mouse');
+    await shows(['Not filled yet. This page isn’t secure.', 'Fill anyway']);
+    await inPage(tabId, `history.pushState(0, '', '/warn-pushed')`);
+    await until(async () => {
+      const now = await see();
+      return !now.message && now.fill?.startsWith('Fill:');
+    }, 'back to Fill without a warning');
+    await sleep(700); // Long enough to count as a second press
+    await press('mouse');
+    await shows(['Not filled yet. This page isn’t secure.', 'Fill anyway']);
+    same(await values(tabId), ['', ''], 'after one press on the changed page');
+    await sleep(700);
+    await press('mouse');
+    await shows('Filled. Press Enter on the page');
+    same(await values(tabId), ['root@pam', SECRET], 'after the second press');
+  });
+
+  await test('warning: pushState takes it away together with the master password prompt', async () => {
+    const tabId = await start(LOGIN, 'http://pve.asklab.test', '/warn-ask-push');
+    await open();
+    await press('mouse');
+    await shows(['Not filled yet. This page isn’t secure.', 'This login asks for it before filling.']);
+    await inPage(tabId, `history.pushState(0, '', '/warn-ask-pushed')`);
+    await until(async () => {
+      const now = await see();
+      return !now.message && !now.prompt && now.fill?.startsWith('Fill:');
+    }, 'back to Fill without a warning');
+    await sleep(700);
+    await press('mouse');
+    await shows(['Not filled yet. This page isn’t secure.', 'This login asks for it before filling.']);
+    await typeMaster(master);
+    same(await values(tabId), ['', ''], 'before the master password is sent');
+    await click('#hrf [type=submit]');
+    await shows('Filled. Press Enter on the page');
+    same(await values(tabId), ['root@pam', SECRET], 'after the master password');
+  });
+
+  await test('held Enter: dropped on the button of the master password prompt', async () => {
+    await start(LOGIN, 'https://ask.test', '/held-submit');
+    await open();
+    await press('mouse');
+    await until(async () => (await see()).prompt, 'the master password prompt');
+    same(await ask('popup', 'heldEnterDropped', { sel: '#hrf [type=submit]' }), true, 'dropped');
+  });
+
   const all = account.ciphers;
   /** Changes the saved login "code" on the server, and syncs. */
   const changeLogin = async (how) => {
@@ -394,6 +442,36 @@ export async function screens(t) {
       await undoChange();
     }
   });
+
+  for (const [where, by] of [['search box', 'key'], ['page of the login', 'mouse'], ['page of the login', 'key']]) {
+    await test(`loading: ${by} on the ${where} fills nothing until the logins for the site are there`, async () => {
+      const tabId = await start(LOGIN, code, `/loading-${where.length}-${by}`);
+      const onPage = where !== 'search box';
+      try {
+        await open();
+        if (onPage) {
+          await click('#site-accts .more');
+          await until(async () => (await see()).focus === 'fill', 'the page of the login');
+        }
+        await ask('popup', 'holdSite');
+        await changeLogin('edit');
+        await until(() => ask('popup', 'siteHeld'), 'the logins for the site are loading');
+        const now = await see();
+        same([now.chosen, now.focus], [null, onPage ? 'fill' : 'q'], 'chosen login and cursor while loading');
+        await press(by);
+        await sleep(1000);
+        same(await values(tabId), ['', ''], 'after a press while loading');
+        await ask('popup', 'releaseSite');
+        if (!onPage) await until(async () => (await see()).chosen === 'code', 'the logins for the site');
+        await sleep(600); // Past the double-click window
+        await press(by);
+        await shows('Filled. Press Enter on the page');
+        same(await values(tabId), [ME, 'Another-Pw-7!'], 'after a press when they are there');
+      } finally {
+        await undoChange();
+      }
+    });
+  }
 
   for (const [i, s] of PICTURES.entries()) {
     await test(`picture f-${s.id}`, async () => {

@@ -13,19 +13,19 @@ for (const v2 of [false, true]) {
   const tag = v2 ? 'V2' : 'V1';
   const acct = { email: `cap-${tag.toLowerCase()}@example.test`, password: 'MadeUpCapture!2026', kdf: { kdf: 0, iterations: 600000 }, v2 };
   const { rawUserKey, masterPasswordHash } = await registerRealAccount(app, URL_, acct);
-  const cli = officialCli(tls, acct);
+  const cli = await officialCli(tls, acct);
   const pk = await makePasskey('cap.example.test');
   const base = { organizationId: null, folderId: null, type: 1, name: 'Captured', notes: 'line1\nline2', favorite: true, reprompt: 0,
     fields: [{ name: 'pin', value: '1111', type: 1 }, { name: 'yes', value: 'true', type: 2 }, { name: 'link', value: null, type: 3, linkedId: 100 }],
     login: { uris: [{ uri: 'https://a.example.test/x', match: null }, { uri: 'https://b.example.test', match: 1 }], username: 'alice', password: 'old-one', totp: 'JBSWY3DPEHPK3PXP', fido2Credentials: [pk.credential] } };
   calls = [];
-  const made = cli.create(base);
+  const made = await cli.create(base);
   show(`${tag} CLI create answer`, made);
   const post = calls.find((c) => c.method === 'POST');
   const body = JSON.parse(post.body);
   show(`${tag} POST body`, body);
   console.log(tag, 'passkey kept by CLI:', Boolean(made.login.fido2Credentials?.length));
-  const back = cli.item(made.id);
+  const back = await cli.item(made.id);
   if (back.login.fido2Credentials?.length) console.log(tag, 'passkey signs after round trip:', await pk.verify(back.login.fido2Credentials[0]));
   // decode
   const open = async (b) => {
@@ -38,17 +38,17 @@ for (const v2 of [false, true]) {
   show(`${tag} POST opened`, await open(body));
   calls = [];
   let cur = back;
-  for (let i = 1; i <= 7; i++) { cur.login.password = `new-${i}`; if (i === 2) cur.fields[0].value = '2222'; cur = cli.edit(cur); cur = cli.item(cur.id); }
+  for (let i = 1; i <= 7; i++) { cur.login.password = `new-${i}`; if (i === 2) cur.fields[0].value = '2222'; cur = await cli.edit(cur); cur = await cli.item(cur.id); }
   const puts = calls.filter((c) => c.method === 'PUT').map((c) => JSON.parse(c.body));
   show(`${tag} PUT 2 opened`, await open(puts[1]));
   show(`${tag} PUT 7 body keys`, Object.keys(puts[6]));
   show(`${tag} PUT 7 opened`, await open(puts[6]));
   // empty parts
   calls = [];
-  const bare = cli.create({ type: 1, name: 'Bare', notes: null, login: { username: null, password: null, totp: null, uris: [] }, fields: [], reprompt: 0 });
+  const bare = await cli.create({ type: 1, name: 'Bare', notes: null, login: { username: null, password: null, totp: null, uris: [] }, fields: [], reprompt: 0 });
   show(`${tag} bare POST opened`, await open(JSON.parse(calls.find((c) => c.method === 'POST').body)));
   fs.writeFileSync('/tmp/att.txt', 'attachment bytes');
-  try { cli.run('create', 'attachment', '--file', '/tmp/att.txt', '--itemid', made.id); console.log(tag, 'attachment made'); } catch (e) { console.log(tag, 'attachment failed', String(e.stderr || e).slice(0, 300)); }
+  try { await cli.run('create', 'attachment', '--file', '/tmp/att.txt', '--itemid', made.id); console.log(tag, 'attachment made'); } catch (e) { console.log(tag, 'attachment failed', String(e.stderr || e).slice(0, 300)); }
   const tok = await app.requestPasswordToken({ serverUrl: URL_, email: acct.email, passwordHash: masterPasswordHash, deviceId: crypto.randomUUID() });
   const get = async (p) => (await fetch(URL_ + p, { headers: { Authorization: `Bearer ${tok.accessToken}` } })).json();
   const [one, sync, profile] = [await get(`/api/ciphers/${made.id}`), await get('/api/sync'), await get('/api/accounts/profile')];

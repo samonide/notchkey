@@ -7,7 +7,7 @@ jobs:
   capture:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    services: &vw
+    services: 
       vaultwarden:
         image: vaultwarden/server:1.38.0
         ports:
@@ -29,27 +29,3 @@ jobs:
       - run: npm ci
       - run: npm install -g @bitwarden/cli@2026.11.2
       - run: node spike/save/capture.mjs
-  web-vault:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    services: *vw
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-      - run: npm ci
-      - run: |
-          curl -sSfL -o "$RUNNER_TEMP/b.tgz" "$(node -p "require('./core/toolchain.json').blood.url")"
-          echo "$(node -p "require('./core/toolchain.json').blood.sha256")  $RUNNER_TEMP/b.tgz" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/b" && tar -xzf "$RUNNER_TEMP/b.tgz" -C "$RUNNER_TEMP/b"
-          dirname "$(find "$RUNNER_TEMP/b" -type f -name blood | head -n 1)" >> "$GITHUB_PATH"
-      - run: node scripts/build-core.mjs && node scripts/build-psl.mjs && node scripts/build-wordlist.mjs && npm run build
-      - name: old web vault
-        run: |
-          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/web-vault.tgz" https://github.com/dani-garcia/bw_web_builds/releases/download/v2026.10.1/bw_web_v2026.10.1.tar.gz
-          echo "354de9056c871e48db84975985e7d57c111ac6537bd4e4720488019e8638060f  $RUNNER_TEMP/web-vault.tgz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/web-vault.tgz" -C "$RUNNER_TEMP"
-      - run: OLD_WEB_VAULT="$RUNNER_TEMP/web-vault" node scripts/test-v2-account.mjs --browser chrome

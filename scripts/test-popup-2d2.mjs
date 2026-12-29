@@ -692,6 +692,20 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
         await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sessionId);
         await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sessionId);
       },
+      async realClickHold(selector, holdMs = 300, releaseOff = false) {
+        await cdp.send('Page.bringToFront', {}, sessionId);
+        const box = await evalJs(
+          `(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.scrollIntoView({block:'center'}); const r = el.getBoundingClientRect(); return { x: r.x + r.width/2, y: r.y + r.height/2 }; })()`,
+        );
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sessionId);
+        await new Promise((r) => setTimeout(r, holdMs));
+        const upX = releaseOff ? 2 : box.x;
+        const upY = releaseOff ? 2 : box.y;
+        if (releaseOff) {
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: upX, y: upY, button: 'left' }, sessionId);
+        }
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: upX, y: upY, button: 'left', clickCount: 1 }, sessionId);
+      },
       async realKey(key, focusSelector) {
         await cdp.send('Page.bringToFront', {}, sessionId);
         if (focusSelector) {
@@ -874,6 +888,23 @@ export async function launchFirefox(extDir, profileDir, pasteUrl) {
               ],
             },
           ],
+        });
+      },
+      async realClickHold(selector, holdMs = 300, releaseOff = false) {
+        await bidi.send('browsingContext.activate', { context: ctx }).catch(() => {});
+        const box = await evalJs(
+          `(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.scrollIntoView({block:'center'}); const r = el.getBoundingClientRect(); return { x: Math.round(r.x + r.width/2), y: Math.round(r.y + r.height/2) }; })()`,
+        );
+        const actions = [
+          { type: 'pointerMove', x: box.x, y: box.y, origin: 'viewport' },
+          { type: 'pointerDown', button: 0 },
+          { type: 'pause', duration: holdMs },
+        ];
+        if (releaseOff) actions.push({ type: 'pointerMove', x: 2, y: 2, origin: 'viewport' });
+        actions.push({ type: 'pointerUp', button: 0 });
+        await bidi.send('input.performActions', {
+          context: ctx,
+          actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions }],
         });
       },
       async realKey(key, focusSelector) {

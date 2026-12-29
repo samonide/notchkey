@@ -24,8 +24,9 @@ const WARNING_LINE = {
 
 /** The whole address, never cut. Port and scheme only when they are the difference. */
 export function addressText(to: string, pageUrl: string | null): string {
+  if (!URL.canParse(to)) return to; // Only a scheme, such as ftp:
   const a = new URL(to);
-  if (!a.hostname) return to; // Only a scheme, such as mailto:
+  if (!a.hostname) return to; // Also only a scheme, such as mailto:
   if (!pageUrl) return a.host;
   const b = new URL(pageUrl);
   if (a.hostname !== b.hostname) return a.host;

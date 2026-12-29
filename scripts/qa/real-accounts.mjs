@@ -1,11 +1,12 @@
 // Accounts on a real Vaultwarden, an extension storage in memory, and the official Bitwarden CLI, for tests.
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 function assert(cond, msg) {
   if (!cond) throw new Error(`Assertion failed: ${msg}`);
@@ -184,22 +185,22 @@ export async function startTls(target, port, onCall = () => {}) {
   };
 }
 
-/** The official CLI (`bw` on the PATH), signed in to its own folder. */
-export function officialCli(tls, { email, password }) {
+/** The official CLI (`bw` on the PATH), signed in to its own folder. Not blocking: `startTls` runs in this process. */
+export async function officialCli(tls, { email, password }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-bw-'));
   const env = { ...process.env, NODE_EXTRA_CA_CERTS: tls.cert, BW_NOINTERACTION: 'true', BITWARDENCLI_APPDATA_DIR: dir };
-  const run = (...args) => execFileSync('bw', args, { encoding: 'utf8', env, timeout: 60_000 }).trim();
+  const run = async (...args) => (await promisify(execFile)('bw', args, { env, timeout: 60_000 })).stdout.trim();
   const pack = (value) => Buffer.from(JSON.stringify(value)).toString('base64');
-  run('config', 'server', tls.url);
-  env.BW_SESSION = run('login', email, password, '--raw');
+  await run('config', 'server', tls.url);
+  env.BW_SESSION = await run('login', email, password, '--raw');
   return {
     run,
-    item(id) {
-      run('sync');
-      return JSON.parse(run('get', 'item', id));
+    async item(id) {
+      await run('sync');
+      return JSON.parse(await run('get', 'item', id));
     },
-    create: (item) => JSON.parse(run('create', 'item', pack(item))),
-    edit: (item) => JSON.parse(run('edit', 'item', item.id, pack(item))),
+    create: async (item) => JSON.parse(await run('create', 'item', pack(item))),
+    edit: async (item) => JSON.parse(await run('edit', 'item', item.id, pack(item))),
     close: () => fs.rmSync(dir, { recursive: true, force: true }),
   };
 }

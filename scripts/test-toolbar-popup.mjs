@@ -579,6 +579,7 @@ const escIsFirefox = BROWSER === 'firefox';
 const wantBackLabel = escIsFirefox ? 'Back' : 'Back (Esc)';
 
 async function checkEsc(screen, expectFn, note) {
+  if (!(popupHeight() > 0)) throw new Error(`${screen}: popup was not open before Esc`);
   x('key', 'Escape');
   await sleep(600);
   const height = popupHeight();
@@ -611,6 +612,18 @@ async function checkReopen(screen, expectFn, note) {
 }
 
 async function escRun(server) {
+  const v1 = server.accounts.get('v1@example.test');
+  v1.ciphers.push({
+    id: 'esc-home-reprompt',
+    type: 1,
+    reprompt: 1,
+    name: await v1.enc('Esc Home Protected'),
+    login: {
+      username: await v1.enc('home@esc.example'),
+      password: await v1.enc('Home-Reprompt-Pass!'),
+      uris: [{ uri: await v1.enc(NOTES), match: 1 }],
+    },
+  });
   const weakSrv = await makeEscAuthServer('weak');
   const tfaSrv = await makeEscAuthServer('2fa');
   const submitSetup = async (url) => {
@@ -628,7 +641,7 @@ async function escRun(server) {
       await submitSetup(weakSrv.url);
       await waitFor(() => ask('has', '[data-act=weakback]'), 'weak protection screen');
       await checkEsc('weak', () => ask('has', '#srv'));
-      if (escIsFirefox) await checkReopen('weak', async () => (await ask('has', '#srv')) && !(await ask('has', '[data-act=weakback]')));
+      if (escIsFirefox) await checkReopen('weak', async () => (await ask('has', '#srv')) && !(await ask('has', '[data-act=weakback]')) && (await ask('val', '#mp')) === '');
 
       // 2. 2FA screen
       if (!popupHeight()) await openReal();
@@ -636,7 +649,7 @@ async function escRun(server) {
       await waitFor(() => ask('has', '#totp'), '2FA screen');
       await ask('setVal', { sel: '#totp', val: '123456' });
       await checkEsc('2fa', () => ask('has', '#srv'));
-      if (escIsFirefox) await checkReopen('2fa', async () => (await ask('has', '#srv')) && !(await ask('has', '#totp')));
+      if (escIsFirefox) await checkReopen('2fa', async () => (await ask('has', '#srv')) && !(await ask('has', '#totp')) && (await ask('val', '#mp')) === '');
     });
 
     // 3. Home search clear
@@ -647,6 +660,24 @@ async function escRun(server) {
     await waitFor(async () => (await ask('val', '#q')) === 'atlas', 'search typed');
     await checkEsc('search', async () => (await ask('val', '#q')) === '');
     if (escIsFirefox) await checkReopen('search', async () => (await ask('has', '#list .row')) && (await ask('val', '#q')) === '');
+
+    // 3b. Home master password prompt (#hrmp)
+    if (!popupHeight()) await openReal();
+    await waitFor(() => ask('has', '[data-act=copyHome][data-kind=password]'), 'home reprompt copy password button');
+    await ask('click', '[data-act=copyHome][data-kind=password]');
+    await waitFor(() => ask('has', '#hrmp'), 'home reprompt #hrmp');
+    await ask('setVal', { sel: '#hrmp', val: 'partial-home-secret' });
+    await checkEsc('home-reprompt', async () => !(await ask('has', '#hrmp')) && (await ask('has', '#site-accts .acct')));
+    if (!popupHeight()) {
+      await checkReopen('home-reprompt', async () => (await ask('has', '#site-accts .acct')) && !(await ask('has', '#hrmp')));
+      await ask('click', '[data-act=copyHome][data-kind=password]');
+      await waitFor(() => ask('has', '#hrmp'), 'home reprompt reopened');
+      const hrmpCleared = (await ask('val', '#hrmp')) === '';
+      escResults.push({ screen: 'home-reprompt-cleared', closedPopup: false, stayed: hrmpCleared, ok: hrmpCleared, note: `cleared=${hrmpCleared}` });
+      console.log(`${NAME} esc:home-reprompt-cleared: ${JSON.stringify(escResults.at(-1))}`);
+      await openReal();
+      await waitFor(() => ask('has', '#list .row'), 'home list after home reprompt');
+    }
 
     // 4. Item master password prompt (#rmp)
     if (!popupHeight()) await openReal();
@@ -704,6 +735,7 @@ async function escRun(server) {
     await ask('click', '[data-act=settings]');
     await waitFor(() => ask('has', '#theme, [data-act=signOut]'), 'settings open for capture probe');
     await ask('installEscCapture');
+    if (!(popupHeight() > 0)) throw new Error('capture-probe: popup was not open before Esc');
     const tProbe = Date.now();
     x('key', 'Escape');
     await sleep(700);

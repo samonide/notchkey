@@ -89,6 +89,12 @@ export const cases = [
   { id: 'E one new-password field', html: form(`${U}<input type=password autocomplete=new-password>${GO}`), want: 'stop:signup' },
   { id: 'E hidden new-password field', html: form(`${U}<input id=p type=password autocomplete=new-password style="display:none"><button>Next</button>`), want: 'stop:signup' },
   { id: 'E two hidden password fields', html: form(`${U}<input id=p type=password style="display:none"><input type=password name=again style="display:none"><button>Next</button>`), want: 'stop:signup' },
+  // The button name alone must not turn these into "no form found"
+  { id: 'E hidden new-password field, Create button', html: form(`${U}<input id=p type=password autocomplete=new-password style="display:none"><button>Create account</button>`), want: 'stop:signup' },
+  { id: 'E unmarked email, hidden new-password field, Create button', html: form('<input id=u type=email name=email><input id=p type=password autocomplete=new-password style="display:none"><button>Create</button>'), want: 'stop:signup' },
+  // Records what happens today. Whether these should stop is not decided yet.
+  { id: 'E today: visible password, hidden new-password field', html: form(`${U}${P}<input id=p2 type=password autocomplete=new-password style="display:none">${GO}`), want: 'done:filled', filled: both },
+  { id: 'E today: visible password, hidden second password field', html: form(`${U}${P}<input id=p2 type=password name=again style="display:none">${GO}`), want: 'done:filled', filled: both },
   { id: 'E current-password login', html: form(`${U}<input id=p type=password autocomplete=current-password>${GO}`), want: 'done:filled', filled: both },
   { id: 'E known limit: one-field sign-up without hints is filled', html: form(U + P + '<button>Create account</button>'), want: 'done:filled', filled: both },
 

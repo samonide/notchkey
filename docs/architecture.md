@@ -101,7 +101,8 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 - Suggestions on the page itself (Step 3). Filling starts only in the popup.
 - Save and update prompts (Step 4)
-- Writing or modifying items on the server (Step 1 is strictly read-only)
+- Screens for adding and editing logins. The part that saves them is there (see [Save engine](#save-engine)), but nothing in the popup calls it yet
+- Deleting items, and changing shared logins, cards, notes, custom fields or address match settings
 - Non-authenticator two-step methods (WebAuthn/passkeys, email, Duo, YubiKey)
 - Legacy `EncType 0` (unauthenticated AES-CBC without HMAC)
 
@@ -110,6 +111,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 | Storage area | Stored data | Plaintext vault data? |
 | --- | --- | --- |
 | `storage.session` (memory, trusted contexts only) | Unwrapped user key (`userKeyB64`, `userKeyVersion`), `accessToken`, `lockAt`, `stayDuration`, `serverNote` (why the vault is not in sync), `signInId` (random, which sign-in opened the vault), `unsaved` (lock reason, state counter or unfinished sign-out that could not be written to disk) | No (key, access token and session details only; cleared on lock, timeout, or browser restart) |
+| `storage.session`, for saving | `saveDrafts` (unsaved typing), `savePending` (a save whose end isn’t known, with the item as it was), `saveAhead` (saved items that this device couldn’t write down yet), `saveDraftLost` | No (encrypted, except ids, dates, folder, favourite and similar settings; stays on lock, cleared on sign-out or browser restart) |
 | `storage.local` (disk) | `account` (`serverUrl`, `email`, `kdf`, `wrappedUserKey`, `deviceId`, `encryptedRefreshToken`, for V2 accounts `v2` with the public verifying key and security version), `syncCache` (raw encrypted ciphers + `syncedAt`), `recentUsed` (encrypted `{ id, at }` list, max 20), `prefs` (`stayDuration`, `theme`), `lockReason`, `stateEpoch`, `signingOut` (only while a sign-out is unfinished) | No (all vault items, recent list, and refresh token remain encrypted on disk) |
 | Never stored | Master password, decrypted passwords, decrypted vault items, plaintext refresh token | Never written to disk, logs, or sent to any server (only the PBKDF2 login hash goes to your server) |
 
@@ -121,6 +123,7 @@ Content scripts and web pages cannot access `storage.session` (`TRUSTED_CONTEXTS
 | --- | --- | --- | --- |
 | Prelogin, token refresh | 15 s for the whole reply | 1 MiB | Small lookups on the server |
 | Sign-in | 25 s for the whole reply | 1 MiB | Vaultwarden can wait up to 15 s on its mail server before it answers |
+| Account check, one login, saving a login | 25 s for the whole reply | 4 MiB | Ends before the browser stops the background part |
 | Sync | 25 s without any data, 4 minutes in total | 64 MiB | A big vault takes time to build. The 25 s start again with every piece that arrives. Chrome ends any single task after 5 minutes, so 4 leaves room for the requests before it |
 
 Waiting without an answer always ends before 30 s, when Chrome stops a background part whose request has no answer yet and Firefox stops an idle one. Firefox also counts waiting for the network as idle, so each new request and each arriving piece of a sync makes a harmless extension call that restarts its clock. A silent server cannot keep the background part running.
@@ -134,7 +137,7 @@ Redirects are never followed, not even on the same host. Following one could han
 - `core/`: Blood `0.0.23` WebAssembly core (`core.blood`, `package.blood`), pinned toolchain and PSL checksums (`toolchain.json`), and pinned Public Suffix List (`psl/public_suffix_list.dat`)
 - `src/core/`: TypeScript WHATWG `URL` parsing boundary (`url-parts.ts`), binary wire encoder/decoder (`wire.ts`), and zero-import WASM host wrapper (`engine.ts`)
 - `src/crypto/`: WebCrypto KDF (`kdf.ts`), V1 EncType 2 encrypt-then-MAC (`enc-v1.ts`), V2 CBOR/COSE XAES-256-GCM and A256GCM (`cose.ts`), signatures of V2 accounts (`signature.ts`), WebCrypto HMAC TOTP (`totp.ts`), and vault decryption with per-item isolation (`vault.ts`)
-- `src/api/`: HTTPS URL validation (`url.ts`) and read-only Vaultwarden HTTP client (`client.ts`)
+- `src/api/`: HTTPS URL validation (`url.ts`) and Vaultwarden HTTP client (`client.ts`)
 - `src/lock/`: Pure lock and session state machine (`state.ts`)
 - `src/background/`: MV3 service worker / event page (`index.ts`, `controller.ts`, `core-index.ts`, `security.ts`, `storage-heal.ts`)
 - `src/popup/`: Step 1 popup UI using `design/css/` tokens and components verbatim (`index.ts`, `keycut.ts`, `icons.ts`)
@@ -168,3 +171,18 @@ Fills one login into the current page after a press in the popup.
 - **Visible and hidden password field in one form:** a visible field marked `current-password` is filled whatever is hidden. If it isn’t marked and a hidden field is marked `new-password`, the form counts as sign-up and nothing is written; any other hidden field is ignored. A hidden field never gets a value.
 - **Same site** always comes from the Blood core’s Public Suffix List. Without a live core nothing is filled.
 - **Tests:** `scripts/test-fill.mjs` runs every bad case (`scripts/fill/cases.mjs`) in real browsers, and the real toolbar popup. `--group screens` presses the popup’s own buttons with a real mouse and keyboard (`scripts/fill/screens.mjs`) and takes a picture of every Fill screen, in the CI files `fill-<browser>-screens`. `scripts/fill/mutants.mjs` removes one check at a time and expects its test to fail.
+
+## Save engine
+
+Saves a new or changed personal login. It has no screens yet.
+
+- **Parts:** `src/crypto/save.ts` builds the request and checks it. `src/background/save.ts` decides, sends and keeps the drafts. `src/api/client.ts` has the three requests. The messages are in `src/types/messages.ts` (`BgSaveRequest`).
+- **One fixed order:** check the account’s keys on the server, load the login again, stop if it isn’t the version that the user saw, build the request, read it back, write a note to session memory, look that the vault is still open, send once, look at the server, update the local copy, delete the note and the draft.
+- **Four results:** `saved`, `notSaved` with a reason, `changed` (another device changed it) and `unsure`. The server’s answer alone never means saved: only a login on the server with exactly the parts that were sent does.
+- **Never sent twice by itself:** without a clear answer the result is `unsure` for 30 s, because the request can still arrive. After that a look decides. Before the user’s next try it looks once more. A new login is found by its random item key, so a late one doesn’t become a double.
+- **Nothing gets lost:** an edit starts from the server’s item and changes only the parts the user touched. The rest goes back as it was, with passkeys, custom fields and the item key, so attachments still open. If a sealed login has parts that notchkey doesn’t know, or an address fails its checksum, it refuses. Before sending, it opens its own request and compares it with the old login.
+- **Format:** V2 accounts get sealed logins, V1 accounts get logins with an own item key and a checksum for every address. The signed security version decides, never the server’s word. An old-format login in a V2 account can’t be edited.
+- **Drafts:** each window sends the number of the draft it knows. An older window gets `behind`, and nothing is overwritten. There is one draft for new logins, and `openForm` reports it. Drafts are encrypted for this account and device, and stay over a lock. If the user key changed, the draft is deleted, and `saveStatus` says so once.
+- **A stopped background part:** on its next start, and after an unlock, it looks how a noted save ended. It never sends it again.
+- **Not done yet:** a sync that started before a save can still put the older copy back until the next sync, and saved logins in `saveAhead` are written later but not shown meanwhile.
+- **Tests:** `tests/save-build.test.ts` and `tests/save-flow.test.ts` with a made-up server, `scripts/test-save.mjs` with a real Vaultwarden 1.38.0 and the official Bitwarden CLI, `scripts/test-save-browser.mjs` with a real browser that stops the background part.

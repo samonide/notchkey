@@ -2926,8 +2926,6 @@ async function loadTotp(
   }
   if (!res) {
     stopTotpTimers();
-  if (!res) {
-    stopTotpTimers();
     endPointer(false);
     detailState.totpCode = null;
     detailState.totpStatus = 'error';

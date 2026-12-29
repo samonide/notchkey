@@ -1484,8 +1484,11 @@ describe('A full disk never keeps a vault open', () => {
     const shorter = await open('7d');
     shorter.fill();
     const less = await shorter.ctrl.handleMessage({ type: 'setStayDuration', stayDuration: '4h' });
-    assert.equal(!less.ok && less.error, NO_ROOM);
-    assert.equal(less.state?.stayDuration, '4h');
+    assert.equal(
+      !less.ok && less.error,
+      `${NO_ROOM} This unlock will still lock sooner; your saved setting didn’t change.`,
+    );
+    assert.equal(less.state?.stayDuration, '7d');
     assert.ok((less.state?.lockAt ?? Infinity) <= Date.now() + 4 * HOUR);
     assert.equal(shorter.mock.sessionData.get('lockAt'), less.state?.lockAt);
     assert.equal(shorter.mock.alarms.get('notchkey-autolock'), less.state?.lockAt);

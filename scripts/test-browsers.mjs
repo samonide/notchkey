@@ -2749,9 +2749,9 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     await t.see('#theme');
     await t.choose('stay', '4h');
     await t.refused('.note', `(await l.get('prefs')).prefs?.stayDuration === '4h'`);
-    assert((await t.text('.note b')) === NO_ROOM, `note: ${await t.text('.note')}`);
+    assert((await t.text('.note b')) === `${NO_ROOM} This unlock will still lock sooner; your saved setting didn’t change.`, `note: ${await t.text('.note')}`);
     assert((await t.memory()).lockAt <= Date.now() + 4 * HOUR, '4 hours is not in force');
-    assert((await t.js(`document.getElementById('stay').value`)) === '4h', 'Settings shows another time');
+    assert((await t.js(`document.getElementById('stay').value`)) === '12h', 'Settings did not keep saved 12h');
     await t.shot('22-disk-full-setting');
 
     // Longer, and leaving Settings before the answer

@@ -208,9 +208,10 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
 
   function findLogin(): LoginForm | { stop: PageStop } {
     const inputs = all<HTMLInputElement>('input');
-    const passwords = inputs.filter(
-      (el) => el.type === 'password' && !tokens(el).includes('one-time-code') && isShown(el),
+    const anyPasswords = inputs.filter(
+      (el) => el.type === 'password' && !tokens(el).includes('one-time-code'),
     );
+    const passwords = anyPasswords.filter(isShown);
     let found: LoginForm[] = [];
     let signup = false;
     for (const form of new Set(passwords.map((el) => el.form))) {
@@ -221,7 +222,15 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
         found.push({ form, pass, user: findUser(inputs.filter((el) => el.form === form), pass) });
       }
     }
-    if (passwords.length === 0) found = findUserOnly(inputs);
+    if (passwords.length === 0) {
+      // One hidden password field is common in step one. Two, or a new one, mean sign-up.
+      found = findUserOnly(inputs).filter(({ form }) => {
+        const own = anyPasswords.filter((el) => el.form === form);
+        const isNew = own.length > 1 || own.some((el) => tokens(el).includes('new-password'));
+        if (isNew) signup = true;
+        return !isNew;
+      });
+    }
     if (found.length > 1) {
       const active = read<Element | null>(Document.prototype, 'activeElement', document);
       found = found.filter(

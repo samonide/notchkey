@@ -105,7 +105,7 @@ const PICTURES = [
   { id: 'extra-login-deleted', at: code, html: LOGIN, meanwhile: 'delete', says: ['Nothing was filled.'], ...NOPE },
   { id: 'locked', at: code, html: LOGIN, meanwhile: 'lock', says: ['Locked', 'Nothing was filled.'], ...NOPE },
   { id: 'noform', at: code, html: '<h1>News</h1>', by: 'key', says: ['Nothing filled. No login form found. Open the sign-in page and try again. If you can see a form, copy the password instead.'], fields: [] },
-  { id: 'changed', at: code, html: LOGIN, meanwhile: 'reload', says: ['Nothing filled. The page changed. Check the address, then close and reopen notchkey.'] },
+  { id: 'changed', at: code, html: LOGIN, meanwhile: 'move', says: ['Nothing filled. The page changed. Check the address, then close and reopen notchkey.'], ...NOPE },
   { id: 'http-before', at: 'http://pve.lab.test', html: LOGIN, press: 0, says: ['This page isn’t secure. Check the address before you type your password.'], ...NOPE },
   { id: 'http', at: 'http://pve.lab.test', html: LOGIN, says: ['Fill anyway', 'Not filled yet. This page isn’t secure. Your password could be read on the way.'], ...NOPE },
   { id: 'address', at: 'https://tidewater.test', html: to('https://accounts.tidewater.test/in'), says: ['Not filled yet. This form sends to accounts.tidewater.test The same site, at another address.'], ...NOPE },
@@ -269,6 +269,7 @@ export async function screens(t) {
       await submit();
       await shows('That master password didn’t match.');
       same(await values(tabId), ['', ''], 'after the wrong one');
+      await sleep(1100); // The next try has to wait this long
       await typeMaster(master);
       await submit();
       await shows('Filled. Press Enter on the page');
@@ -302,12 +303,7 @@ export async function screens(t) {
         }
         if (s.page || s.other) await until(async () => (await see()).chosen === null, 'the page of the login');
         if (s.other) same((await see()).fill, null, 'Fill button for another site');
-        if (s.meanwhile === 'reload') {
-          await b.call('tabs.reload', tabId);
-          await sleep(300);
-          await until(async () => (await b.call('tabs.get', tabId)).status === 'complete', 'reload');
-          await until(async () => (await see()).chosen, 'the logins again');
-        } else if (s.meanwhile) await ask('bg', 'hold', { at: 'tab' });
+        if (s.meanwhile) await ask('bg', 'hold', { at: 'tab' });
         for (let n = 0; n < (s.press ?? 1); n++) {
           if (n > 0) {
             await shows('Fill anyway');
@@ -316,9 +312,10 @@ export async function screens(t) {
           }
           await press(by);
         }
-        if (s.meanwhile && s.meanwhile !== 'reload') {
+        if (s.meanwhile) {
           await ask('bg', 'reached');
           if (s.meanwhile === 'lock') await b.say({ type: 'lock' });
+          else if (s.meanwhile === 'move') await inPage(tabId, `history.pushState(0, '', '/elsewhere')`);
           else {
             const { login } = all.find((c) => c.id === 'code');
             const edited = { ...login, password: await account.enc('Another-Pw-7!') };

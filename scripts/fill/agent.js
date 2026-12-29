@@ -44,6 +44,7 @@
     };
     addEventListener('keydown', (e) => (repeats += Number(e.repeat)), true);
   }
+  const realClose = globalThis.window?.close.bind(window);
   const corner = () =>
     'mozInnerScreenX' in window ? [mozInnerScreenX, mozInnerScreenY] : [screenX, screenY + outerHeight - innerHeight];
 
@@ -137,9 +138,9 @@
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       return [...corner(), innerWidth, innerHeight].map(Math.round);
     },
-    stayOpen: () => void (window.close = () => {}),
+    stayOpen: () => void (window.close = () => {}), // `close` below still works
     self: () => ({ hasFocus: globalThis.document?.hasFocus() }),
-    close: () => void setTimeout(() => window.close(), 50),
+    close: () => void setTimeout(realClose, 50),
   };
 
   const answer = async (cmd) => {

@@ -37,7 +37,76 @@
   let repeats = 0;
   let siteHold = null;
   let heldTabEvents = null;
+  // Focus trace for diagnosing intermittent missing #q cursor in Firefox 140 ESR
+  const t0 = performance.now();
+  const trace = [];
+  let traceTimer = null;
+  let qSeen = false;
+  let qElRef = null;
+  const dt = () => Math.round((performance.now() - t0) * 10) / 10;
+  const desc = (el) => {
+    if (!el) return null;
+    if (el === document.body) return 'BODY';
+    if (el === document.documentElement) return 'HTML';
+    const id = el.id ? `#${el.id}` : '';
+    const act = el.dataset?.act ? `[data-act=${el.dataset.act}]` : '';
+    return `${el.tagName}${id}${act}${el.disabled ? ':disabled' : ''}${el.isConnected ? '' : ':detached'}`;
+  };
+  const log = (ev, extra = {}) => {
+    if (trace.length < 400) {
+      trace.push({ t: dt(), ev, hasFocus: document.hasFocus(), active: desc(document.activeElement), ...extra });
+    }
+  };
   if (who === 'popup') {
+    log('agent-start', { wall: Date.now(), vis: document.visibilityState, w: innerWidth, h: innerHeight });
+    const origFocus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function (opts) {
+      const before = desc(document.activeElement);
+      const hasBefore = document.hasFocus();
+      const target = desc(this);
+      const stack = (new Error().stack || '').split('\n')[2]?.trim() ?? '';
+      const out = origFocus.call(this, opts);
+      const after = desc(document.activeElement);
+      log('focus-call', {
+        target,
+        worked: document.activeElement === this,
+        before,
+        after,
+        hasBefore,
+        stack: stack.slice(0, 120),
+      });
+      return out;
+    };
+    const obs = new MutationObserver(() => {
+      const q = document.getElementById('q');
+      if (q && (!qSeen || q !== qElRef)) {
+        log(qSeen ? 'q-replaced' : 'q-drawn', { disabled: q.disabled });
+        qSeen = true;
+        qElRef = q;
+      } else if (!q && qSeen) {
+        log('q-removed');
+        qElRef = null;
+      }
+    });
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+    for (const name of ['focus', 'blur', 'pageshow', 'visibilitychange', 'resize']) {
+      window.addEventListener(name, () => log(`win:${name}`, name === 'resize' ? { w: innerWidth, h: innerHeight } : {}), true);
+    }
+    for (const name of ['focusin', 'focusout']) {
+      document.addEventListener(name, (e) => log(`doc:${name}`, { target: desc(e.target), related: desc(e.relatedTarget) }), true);
+    }
+    let polls = 0;
+    traceTimer = setInterval(() => {
+      polls++;
+      log('poll', {
+        q: Boolean(document.getElementById('q')),
+        chosen: document.querySelector('#site-accts .fill')?.dataset.itemId ?? null,
+      });
+      if (polls >= 260) {
+        clearInterval(traceTimer);
+        traceTimer = null;
+      }
+    }, 50);
     const realConnect = api.runtime.connect.bind(api.runtime);
     api.runtime.connect = (...a) => {
       const p = realConnect(...a);
@@ -51,11 +120,21 @@
     }
     const realSend = api.runtime.sendMessage.bind(api.runtime);
     api.runtime.sendMessage = async (...a) => {
+      const type = a[0]?.type;
+      if (type === 'getState' || (type === 'queryCore' && a[0].pageOnly)) {
+        log('msg-send', { type, pageOnly: Boolean(a[0]?.pageOnly) });
+      }
       if (a[0]?.type === 'queryCore' && a[0].pageOnly && siteHold) {
         siteHold.asked = true;
         await siteHold.released;
       }
-      return realSend(...a);
+      const res = await realSend(...a);
+      if (type === 'getState') {
+        log('msg-recv', { type, ok: res?.ok, screen: res?.state?.screen, items: res?.state?.items?.length });
+      } else if (type === 'queryCore' && a[0].pageOnly) {
+        log('msg-recv', { type, pageOnly: true, ok: res?.ok, matches: res?.matches?.length ?? res?.results?.length ?? null });
+      }
+      return res;
     };
   }
   const realClose = globalThis.window?.close.bind(window);
@@ -179,6 +258,7 @@
       return [...corner(), innerWidth, innerHeight].map(Math.round);
     },
     stayOpen: () => void (window.close = () => {}), // `close` below still works
+    trace: () => ({ tNow: dt(), t0, qSeen, count: trace.length, events: trace }),
     self: () => ({ hasFocus: globalThis.document?.hasFocus() }),
     close: () => void setTimeout(realClose, 50),
   };

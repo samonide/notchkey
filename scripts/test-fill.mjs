@@ -564,11 +564,46 @@ async function headed(run) {
       return send({ type: 'open' });
     };
     const values = async (tabId) => JSON.parse(await inPage(tabId, 'JSON.stringify([...document.querySelectorAll("input")].map((i) => i.value))'));
+    const xFocusInfo = () => {
+      const run = (cmd, args) => {
+        try {
+          return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        } catch (e) {
+          return `ERR: ${e.message.split('\n')[0]}`;
+        }
+      };
+      const focusWin = run('xdotool', ['getwindowfocus']);
+      const activeWin = run('xdotool', ['getactivewindow']);
+      return {
+        focusWin,
+        focusName: /^\d+$/.test(focusWin) ? run('xdotool', ['getwindowname', focusWin]) : null,
+        focusClass: /^\d+$/.test(focusWin) ? run('xdotool', ['getwindowclassname', focusWin]) : null,
+        focusPid: /^\d+$/.test(focusWin) ? run('xdotool', ['getwindowpid', focusWin]) : null,
+        focusGeom: /^\d+$/.test(focusWin) ? run('xdotool', ['getwindowgeometry', '--shell', focusWin]) : null,
+        focusXprop: /^\d+$/.test(focusWin) ? run('xprop', ['-id', focusWin, 'WM_NAME', 'WM_CLASS', '_NET_WM_WINDOW_TYPE', '_NET_WM_STATE', 'WM_HINTS']) : null,
+        activeWin,
+        activeName: /^\d+$/.test(activeWin) ? run('xdotool', ['getwindowname', activeWin]) : null,
+        rootActive: run('xprop', ['-root', '_NET_ACTIVE_WINDOW']),
+        winTree: run('xwininfo', ['-root', '-tree']),
+      };
+    };
+    let sampleSaved = 0;
     const test = async (id, fn) => {
       if (!id.includes(ONLY)) return;
       await attempt(id, fn);
+      const slug = `${BROWSER}-${id.replace(/\W+/g, '-')}`;
       if (failures.includes(id)) {
-        execFileSync('import', ['-window', 'root', path.join(OUT, `${BROWSER}-${id.replace(/\W+/g, '-')}.png`)]);
+        execFileSync('import', ['-window', 'root', path.join(OUT, `${slug}.png`)]);
+        const popupTrace = await ask('popup', 'trace', {}, 3000).catch((e) => ({ error: e.message }));
+        const xinfo = xFocusInfo();
+        const dump = { id, label: opt('label', BROWSER), xinfo: { ...xinfo, winTree: undefined }, popupTrace };
+        fs.writeFileSync(path.join(OUT, `trace-FAIL-${slug}.json`), JSON.stringify({ ...dump, winTree: xinfo.winTree }, null, 2));
+        console.log(`TRACE_FAIL ${id}: xFocus=${xinfo.focusWin} (${xinfo.focusName} / ${xinfo.focusClass}) active=${xinfo.activeWin} (${xinfo.activeName})`);
+        console.log(`TRACE_EVENTS ${id}: ${JSON.stringify(popupTrace.events?.filter((e) => e.ev !== 'poll') ?? popupTrace)}`);
+      } else if (sampleSaved < 2 && id.startsWith('picture ')) {
+        sampleSaved++;
+        const popupTrace = await ask('popup', 'trace', {}, 3000).catch((e) => ({ error: e.message }));
+        fs.writeFileSync(path.join(OUT, `trace-OK-${slug}.json`), JSON.stringify({ id, label: opt('label', BROWSER), popupTrace }, null, 2));
       }
       await closePopup().catch(() => {});
       for (const t of await b.call('tabs.query', {})) if (t.id !== b.ownTab) spare.push(t.id);

@@ -152,14 +152,24 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     );
 
   /** First step of a two-step login: a form with one text box that clearly asks for the username. */
-  function findUserOnly(inputs: HTMLInputElement[]): LoginForm[] {
+  function findUserOnly(
+    inputs: HTMLInputElement[],
+    hidden: HTMLInputElement[],
+  ): { found: LoginForm[]; signup: boolean } {
     const found: LoginForm[] = [];
+    let signup = false;
     for (const form of new Set(inputs.map((el) => el.form))) {
       if (!form) continue;
       const boxes = inputs.filter((el) => el.form === form && isTextBox(el) && isShown(el));
       const user = boxes[0];
       if (!user || boxes.length !== 1 || notUsername(user)) continue;
       if (all<HTMLTextAreaElement>('textarea').some((t) => t.form === form && isShown(t))) continue;
+      // One hidden password field is common in step one. Two, or a new one, mean sign-up.
+      const own = hidden.filter((el) => el.form === form);
+      if (own.length > 1 || own.some((el) => tokens(el).includes('new-password'))) {
+        signup ||= canWrite(user);
+        continue;
+      }
       const about = ['id', 'name', 'action', 'class', 'role', 'aria-label']
         .map((n) => attr(form, n) ?? '')
         .join(' ');
@@ -171,7 +181,7 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
       if (!marked && !LOGIN_NAME.test(words(user)) && !LOGIN_NAME.test(about)) continue;
       if (canWrite(user)) found.push({ form, user, pass: null });
     }
-    return found;
+    return { found, signup };
   }
 
   /** Only says that a login may sit where notchkey doesn't reach. It never fills there. */
@@ -222,15 +232,7 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
         found.push({ form, pass, user: findUser(inputs.filter((el) => el.form === form), pass) });
       }
     }
-    if (passwords.length === 0) {
-      // One hidden password field is common in step one. Two, or a new one, mean sign-up.
-      found = findUserOnly(inputs).filter(({ form }) => {
-        const own = anyPasswords.filter((el) => el.form === form);
-        const isNew = own.length > 1 || own.some((el) => tokens(el).includes('new-password'));
-        if (isNew) signup = true;
-        return !isNew;
-      });
-    }
+    if (passwords.length === 0) ({ found, signup } = findUserOnly(inputs, anyPasswords));
     if (found.length > 1) {
       const active = read<Element | null>(Document.prototype, 'activeElement', document);
       found = found.filter(

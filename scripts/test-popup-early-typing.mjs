@@ -169,7 +169,7 @@ async function run(bname, server) {
       const js = (e) => p.evalJs(e);
       await waitFor(() => js('Boolean(window.__nkHoldStarted)'), 'hold started');
       await fireKeys(js, ['d', 'r', 'o', 'p']);
-      await js('document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }))');
+      await js('document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))');
       await fireKeys(js, ['m', 'e']);
       await waitFor(() => js('window.__nkGetStateDone && Boolean(document.getElementById("q"))'), 'home drawn');
       const val = await js('document.getElementById("q")?.value');

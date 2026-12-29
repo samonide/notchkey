@@ -2164,7 +2164,7 @@ function renderSettings(st: PopupStateSnapshot): string {
   <div class="scroll">
     <div class="form" style="gap:0;padding-top:30px">
       <div class="opt" style="min-height:56px">
-        <span class="g">Stay unlocked for<small>${st.stayDuration === 'browser' ? '' : `Until ${esc(until)}`}</small></span>
+        <span class="g">Stay unlocked for<small>${st.lockAt === null ? '' : `Until ${esc(until)}`}</small></span>
         ${staySelect(st.stayDuration)}
       </div>
       <div class="opt" style="min-height:56px">

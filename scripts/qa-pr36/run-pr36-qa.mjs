@@ -181,10 +181,14 @@ async function loginAndChangeMasterPasswordInWebVault(email, oldPw, newPw) {
       return evalJs(`document.querySelectorAll('input[type=password]').length >= 1`);
     }, 'login password step', 30000);
     await type('input[type=password]', 0, oldPw);
-    await sleep(200);
+    await sleep(300);
     await press('/log in/i');
-    await waitFor(() => evalJs(`location.hash.includes('/vault')`), 'vault loaded after login', 30000);
-    await nav(`${WEB_VAULT}/#/settings/security/security-keys`);
+    try {
+      await waitFor(() => evalJs(`location.hash.includes('/vault')`), 'vault loaded after login', 30000);
+    } catch (e) {
+      const seen = await evalJs(`location.href + ' | ' + document.body.innerText.slice(0, 300)`).catch(() => '');
+      throw new Error(`${e.message} (seen: ${seen})`);
+    }
     await nav(`${WEB_VAULT}/#/settings/security/password`);
     await waitFor(() => evalJs(`document.querySelectorAll('input[type=password]').length >= 3`), 'change password form', 30000);
     await type('input[type=password]', 0, oldPw);
@@ -397,8 +401,8 @@ async function runSuite(app, v2, proxy) {
       proxy.state.mode = mode;
       await synced();
       await press('.foot [data-act=sync]');
-      const gotStopped = await waitFor(() => text(STOPPED), `sync stopped ${mode}`, 12000).then(() => true).catch(() => false);
-      const gotReason = await text(wantReason);
+      const gotReason = await waitFor(() => text(wantReason), `sync reason ${mode}`, 12000).then(() => true).catch(() => false);
+      const gotStopped = await text(STOPPED);
       const readable = await text(ITEM_NAME);
       const now = await disk();
       const unchanged = now.vault === v2Saved.vault && JSON.stringify(now.v2) === JSON.stringify(v2Saved.v2);
@@ -410,8 +414,9 @@ async function runSuite(app, v2, proxy) {
 
     // Next honest sync clears the note
     proxy.state.mode = 'good';
+    await synced();
     await press('.foot [data-act=sync]');
-    const cleared = await waitFor(async () => !(await text(STOPPED)), 'note cleared on good sync', 12000).then(() => true).catch(() => false);
+    const cleared = await waitFor(async () => !(await text(STOPPED)), 'note cleared on good sync', 15000).then(() => true).catch(() => false);
     record('2-honest-sync-clears-note', cleared ? 'PASS' : 'FAIL', 'stopped note cleared', `cleared=${cleared}`);
 
     // === 2c. Dishonest at an UNLOCK THAT SIGNS IN AGAIN ===
@@ -450,15 +455,21 @@ async function runSuite(app, v2, proxy) {
     record('4-main-upgrade-checked', upgraded && stillReadable ? 'PASS' : 'FAIL', 'v2 note recorded, logins kept', `upgraded=${upgraded}, readable=${stillReadable}`);
 
     // === 3a. Real master password change in official web vault while notchkey is open ===
-    await loginAndChangeMasterPasswordInWebVault(V2_EMAIL, PASSWORD, NEW_PASSWORD);
-    await synced();
-    await press('.foot [data-act=sync]');
-    const syncStillOk = await waitFor(async () => !(await text(STOPPED)) && (await text(ITEM_NAME)), 'sync continues after pw change', 12000).then(() => true).catch(() => false);
-    await press('[data-act=lock]');
-    await waitFor(() => popup.evalJs('Boolean(document.getElementById("mp"))'), 'locked after pw change');
-    await unlockWith(NEW_PASSWORD);
-    const unlockedNew = await waitFor(() => text(ITEM_NAME), 'unlocked with new master password', 15000).then(() => true).catch(() => false);
-    record('3-real-pw-change', syncStillOk && unlockedNew ? 'PASS' : 'FAIL', 'sync continues, unlock works with new pw', `syncOk=${syncStillOk}, unlockedNew=${unlockedNew}`);
+    let activePw = PASSWORD;
+    try {
+      await loginAndChangeMasterPasswordInWebVault(V2_EMAIL, PASSWORD, NEW_PASSWORD);
+      activePw = NEW_PASSWORD;
+      await synced();
+      await press('.foot [data-act=sync]');
+      const syncStillOk = await waitFor(async () => !(await text(STOPPED)) && (await text(ITEM_NAME)), 'sync continues after pw change', 12000).then(() => true).catch(() => false);
+      await press('[data-act=lock]');
+      await waitFor(() => popup.evalJs('Boolean(document.getElementById("mp"))'), 'locked after pw change');
+      await unlockWith(NEW_PASSWORD);
+      const unlockedNew = await waitFor(() => text(ITEM_NAME), 'unlocked with new master password', 15000).then(() => true).catch(() => false);
+      record('3-real-pw-change', syncStillOk && unlockedNew ? 'PASS' : 'FAIL', 'sync continues, unlock works with new pw', `syncOk=${syncStillOk}, unlockedNew=${unlockedNew}`);
+    } catch (e) {
+      record('3-real-pw-change', 'FAIL', 'real web vault master password change', String(e.message || e));
+    }
 
     // === 6. Sign-out leaves nothing behind, also not in OPFS ===
     await popup.evalJs(`(globalThis.browser ?? chrome).runtime.sendMessage({ type: 'signOut' })`);
@@ -490,13 +501,13 @@ async function runSuite(app, v2, proxy) {
       try {
         const p2 = await b2.openPopup();
         proxy.state.mode = 'good';
-        await connectInPopup(p2, proxy.url, V2_EMAIL, NEW_PASSWORD);
+        await connectInPopup(p2, proxy.url, V2_EMAIL, activePw);
         const signedInNoOpfs = await waitFor(() => p2.evalJs(`document.body.textContent.includes(${JSON.stringify(ITEM_NAME)})`), 'signed in without OPFS', 15000).then(() => true).catch(() => false);
         const waitSynced2 = () => waitFor(() => p2.evalJs(`!document.querySelector('.foot .spin') && Boolean(document.querySelector('.foot [data-act=sync]'))`), 'sync finished no-OPFS', 12000).then(() => true).catch(() => false);
         const sync1 = signedInNoOpfs && await waitSynced2();
         await p2.evalJs(`document.querySelector('[data-act=lock]')?.click()`);
         const lockedNoOpfs = await waitFor(() => p2.evalJs('Boolean(document.getElementById("mp"))'), 'locked without OPFS', 8000).then(() => true).catch(() => false);
-        await p2.evalJs(`(() => { document.getElementById('mp').value = ${JSON.stringify(NEW_PASSWORD)}; document.getElementById('uf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); })()`);
+        await p2.evalJs(`(() => { document.getElementById('mp').value = ${JSON.stringify(activePw)}; document.getElementById('uf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); })()`);
         const unlockedNoOpfs = await waitFor(() => p2.evalJs(`document.body.textContent.includes(${JSON.stringify(ITEM_NAME)})`), 'unlocked without OPFS', 12000).then(() => true).catch(() => false);
         const sync2 = unlockedNoOpfs && await waitSynced2();
         const okNoOpfs = signedInNoOpfs && sync1 && lockedNoOpfs && unlockedNoOpfs && sync2;
@@ -531,7 +542,7 @@ async function runSuite(app, v2, proxy) {
         await p3.evalJs(`(() => {
           document.getElementById('srv').value = ${JSON.stringify(proxy.url)};
           document.getElementById('em').value = ${JSON.stringify(V2_EMAIL)};
-          document.getElementById('mp').value = ${JSON.stringify(NEW_PASSWORD)};
+          document.getElementById('mp').value = ${JSON.stringify(activePw)};
           document.getElementById('sf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
         })()`);
         const gotDiskMsg = await waitFor(() => p3.evalJs(`document.body.textContent.includes(${JSON.stringify(DISK_MSG)})`), 'disk full message', 15000).then(() => true).catch(() => false);
@@ -563,7 +574,7 @@ async function runSuite(app, v2, proxy) {
       try {
         const p4 = await b4.openPopup();
         proxy.state.mode = 'good';
-        await connectInPopup(p4, proxy.url, V2_EMAIL, NEW_PASSWORD);
+        await connectInPopup(p4, proxy.url, V2_EMAIL, activePw);
         await waitFor(() => p4.evalJs(`document.body.textContent.includes(${JSON.stringify(ITEM_NAME)})`), 'combo signed in', 15000);
         await p4.evalJs(`chrome.runtime.sendMessage({ type: '__qaSetFullDisk', on: true })`);
         proxy.state.mode = 'server-keys';

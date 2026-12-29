@@ -211,6 +211,33 @@ async function run(v2) {
   assert.equal(await countItems(), ++total);
   ok('cut after or before the server wrote it: the right result, never sent again by itself, one login each');
 
+  // --- Too long, and deleted elsewhere ---
+  if (!v2) {
+    assert.equal(kindOf(await one.save(null, { name: 'Long', notes: 'x'.repeat(12_000) })), 'notSaved: too_big');
+    await one.ask({ type: 'discardForm', form: 'new', rev: (await one.ask({ type: 'openForm', itemId: null })).rev });
+    ok('notes over the limit of the server: too big');
+  }
+  for (const forGood of [false, true]) {
+    const { id: gone } = await cli.create({
+      type: 1, name: 'Deleted', notes: 'kept', reprompt: 0, fields: [{ name: 'pin', value: '1', type: 0 }],
+      login: { username: 'old', password: 'kept too', totp: null, uris: [{ uri: 'https://gone.example.test', match: null }] },
+    });
+    await one.sync();
+    const saveGone = await one.open(gone);
+    await cli.run('delete', 'item', gone, ...(forGood ? ['--permanent'] : []));
+    assert.equal(kindOf(await saveGone({ username: 'typed' })), 'notSaved: deleted');
+    await one.sync();
+    const lost = await one.ask({ type: 'openForm', itemId: gone });
+    assert.equal(lost.reason, 'deleted');
+    const moved = await one.ask({ type: 'draftToNew', form: gone, rev: lost.rev });
+    assert.deepEqual(moved.left, { attachments: 0, passkeys: 0, fields: 1 });
+    const again = await one.ask({ type: 'save', form: 'new', rev: moved.rev, base: null });
+    assert.equal(kindOf(again), 'saved');
+    const item = await seen(again.id);
+    assert.deepEqual([item.name, item.notes, item.login.username, item.login.password, item.login.uris[0].uri], ['Deleted', 'kept', 'typed', 'kept too', 'https://gone.example.test']);
+  }
+  ok('deleted elsewhere, to the trash or for good: said so, and saved again as a new login that the CLI opens');
+
   // --- Two devices ---
   const two = await device(account);
   await sleep(5000);
@@ -221,7 +248,8 @@ async function run(v2) {
     return send();
   };
   await two.sync();
-  assert.equal(kindOf(await two.save(id, { username: 'second' })), 'changed');
+  const refused = await two.save(id, { username: 'second' });
+  assert.deepEqual([kindOf(refused), refused.changed], ['changed', ['username']]);
   two.hook = null;
   assert.deepEqual([theirs, (await seen(id)).login.username], ['saved', 'first']);
   assert.equal((await two.ask({ type: 'openForm', itemId: id })).draft.changes.username, 'second');

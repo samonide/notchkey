@@ -230,7 +230,7 @@ describe('save: another device', () => {
     const item = await makeItem(1);
     const app = await setup(1, [item]);
     app.server.items.delete(item.id);
-    assert.equal((await app.save(item.id, { name: 'x' })).reason, 'not_found');
+    assert.equal((await app.save(item.id, { name: 'x' })).reason, 'deleted');
     assert.equal(app.server.writes().length, 0);
   });
 });
@@ -526,7 +526,7 @@ describe('save: drafts', () => {
     app.session.set('userKeyB64', bytesToBase64(randomBytes(64)));
     const first = await app.ask({ type: 'saveStatus' });
     assert.deepEqual([first.draftLost, first.forms], [true, []]);
-    assert.equal((await app.ask({ type: 'saveStatus' })).draftLost, false);
+    await app.ask({ type: 'draftLostSeen' });
     assert.deepEqual(app.session.get('saveDrafts'), {});
     await put(app, 'new', 0, { name: 'x' });
     app.local.set('account', { ...app.local.get('account'), deviceId: 'device-2' });
@@ -562,7 +562,7 @@ describe('save: drafts', () => {
     const key = randomBytes(64);
     app.server.items.get(item.id)!.login.uris[0].uriChecksum = await encryptV1(base64ToBytes('AAAA'), key);
     const res = await app.ask({ type: 'save', form: item.id, rev, base: item.revisionDate });
-    assert.deepEqual([res.reason, res.address], ['bad_address', ' https://a.example.test/x ']);
+    assert.deepEqual([res.reason, res.addresses], ['bad_address', [' https://a.example.test/x ']]);
     assert.equal((await app.ask({ type: 'openForm', itemId: item.id })).draft.changes.name, 'x');
   });
 });

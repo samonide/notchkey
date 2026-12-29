@@ -165,6 +165,17 @@ describe('save screens: changed on another device', () => {
     assert.deepEqual([res.kind, res.changed], ['changed', ['password']]);
   });
 
+  it('never guesses: not known when another window opened a newer version since', async () => {
+    const item = await makeItem(1);
+    const app = await setup(1, [item]);
+    const form = await open(app, item.id);
+    await touchParts(app, item, { password: 'their secret' });
+    await app.controller.handleMessage({ type: 'sync' });
+    await open(app, item.id);
+    const res = await app.ask({ type: 'save', form: item.id, rev: form.rev, base: form.revision, changes: { name: 'x' } });
+    assert.deepEqual([res.kind, res.changed], ['changed', null]);
+  });
+
   it('a folder or another part: changed, with no box to show', async () => {
     const item = await makeItem(2);
     const app = await setup(2, [item]);

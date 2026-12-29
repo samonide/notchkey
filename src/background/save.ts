@@ -11,12 +11,15 @@ import {
   SessionEndedError,
 } from '../api/client.js';
 import {
+  asNewLogin,
   buildCreate,
   buildEdit,
+  changedParts,
   isStored,
   readFormValues,
   SaveRefusedError,
   type LoginChanges,
+  type LoginFormValues,
   type SaveAccount,
   type SaveBody,
   type StoredItem,
@@ -35,6 +38,7 @@ import {
   type BgSaveRequest,
   type BgSaveResponse,
   type BgSaveStatusResponse,
+  type LeftBehind,
   type BgVerifyRepromptResponse,
   type SaveForm,
   type SaveProblem,
@@ -48,6 +52,9 @@ const AHEAD = 'saveAhead';
 const DRAFT_LOST = 'saveDraftLost';
 /** Everything in it is encrypted, except ids, dates and flags. Stays when locking, goes when signing out. */
 export const SAVE_SESSION_KEYS = [DRAFTS, PENDING, AHEAD, DRAFT_LOST];
+/** The logins of forms as they were opened, as the server sent them. Goes when locking too: a draft has its own copy. */
+export const SAVE_SEEN_KEY = 'saveSeen';
+const MAX_SEEN = 3;
 
 /** A request without an answer may still be on its way for this long. */
 const LATE_MS = 30_000;
@@ -59,6 +66,10 @@ interface Draft {
   /** `revisionDate` of the login that the user saw. */
   base: string | null;
   changes: LoginChanges;
+  /** That login. Null for a new one, or when not known. */
+  seen: StoredItem | null;
+  /** A new login made from one that asks for the master password. */
+  reprompt?: true;
 }
 
 interface StoredDraft {
@@ -118,7 +129,9 @@ export interface SaveDeps<S extends SaveSession> {
   /** Puts the server's item into the local copy. `behind`: the disk refused. Null: locked. */
   storeItem(session: S, item: StoredItem, savedAt: number): Promise<'ok' | 'behind' | null>;
   hasPasswordAllowance(itemId: string): boolean;
-  verifyPassword(itemId: string, masterPassword: string): Promise<BgVerifyRepromptResponse>;
+  verifyPassword(masterPassword: string): Promise<BgVerifyRepromptResponse>;
+  /** What the last sync found wrong with the account. */
+  syncBlock(): Promise<'keys_changed' | 'sync_stopped' | null>;
   generate(options: GeneratorOptions): Promise<BgGeneratorResponse>;
   notify(): void;
 }
@@ -129,7 +142,7 @@ const ERRORS: Record<SaveProblem, string> = {
   not_login: 'This item is not a login.',
   shared: 'Shared logins can’t be edited in notchkey yet.',
   not_allowed: 'You’re not allowed to change this login.',
-  deleted: 'This login is in the trash.',
+  deleted: 'This login was deleted.',
   protection: 'This login has a protection setting that notchkey doesn’t know.',
   old_format: 'This login is stored in a format that doesn’t match your account. Edit it in the official app.',
   unknown_parts: NOT_ALL_KNOWN,
@@ -144,10 +157,12 @@ const ERRORS: Record<SaveProblem, string> = {
   behind: 'This login was changed in another notchkey window.',
   busy: 'This login is being saved in another window.',
   not_found: 'This login is no longer in your vault.',
+  draft_exists: 'There is another new login that isn’t saved yet.',
   reprompt_required: 'Enter your master password.',
   wrong_password: 'That master password didn’t match.',
   rate_limited: 'Too many wrong tries. Wait a moment and try again.',
   keys_changed: 'Your keys changed. Sign in again.',
+  sync_stopped: 'Sync stopped for your safety, so nothing was sent.',
   account_check: 'Your account’s keys couldn’t be checked, so nothing was sent. Sync, then try again.',
   offline: 'Can’t reach your server. Nothing was sent.',
   server: 'Your server had a problem. Nothing was sent.',
@@ -179,7 +194,7 @@ class Refused extends Error {
 /** For errors before anything was sent. */
 function beforeSending(err: unknown): NotSaved {
   if (err instanceof Refused) return err.result;
-  if (err instanceof SaveRefusedError) return no(err.reason, err.address === undefined ? {} : { address: err.address });
+  if (err instanceof SaveRefusedError) return no(err.reason, err.addresses === undefined ? {} : { addresses: err.addresses });
   if (err instanceof SessionEndedError) return no('session');
   if (err instanceof NetworkError) return no('offline');
   if (err instanceof ServerError) return no('server');
@@ -288,10 +303,35 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     deps.inSession(s, async () => {
       const old = await readDraft(s, form);
       if ((old?.rev ?? 0) !== rev) return { ok: false as const, rev: old?.rev ?? 0 };
-      const next: Draft = { start: old?.start ?? deps.now(), base, changes: changes ?? old?.changes ?? {} };
+      let seen = old?.seen ?? null;
+      if (base === null) seen = null;
+      else if (!old || old.base !== base) {
+        const opened = (await read<StoredItem>(SAVE_SEEN_KEY))[form];
+        seen = opened?.revisionDate === base ? opened : null;
+      }
+      const next: Draft = {
+        start: old?.start ?? deps.now(),
+        base,
+        changes: changes ?? old?.changes ?? {},
+        seen,
+        ...(old?.reprompt && { reprompt: true as const }),
+      };
       const isSame = old && old.base === base && JSON.stringify(old.changes) === JSON.stringify(next.changes);
       return { ok: true as const, draft: { ...next, rev: isSame ? rev : await writeDraft(s, form, next, rev) } };
     });
+
+  /** Remembers the version that the user gets to see. Without room for it, only `changed` stays unknown. */
+  const noteSeen = (s: S, form: SaveForm, item: StoredItem) =>
+    deps
+      .inSession(s, async () => {
+        const { [form]: _old, ...others } = await read<StoredItem>(SAVE_SEEN_KEY);
+        const latest = Object.entries(others).slice(1 - MAX_SEEN);
+        await area.set({ [SAVE_SEEN_KEY]: { ...Object.fromEntries(latest), [form]: item } });
+      })
+      .catch(() => null);
+
+  const compare = (s: S, before: StoredItem | null, after: StoredItem) =>
+    before ? changedParts(before, after, savedAccount(s)).catch(() => null) : Promise.resolve(null);
 
   // --- Pending saves ---
 
@@ -334,10 +374,18 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
   }
 
   /** Someone else's version, now also in the local copy. */
-  async function changedElsewhere(ctx: { s: S }, item: StoredItem): Promise<SaveResult> {
+  async function changedElsewhere(ctx: { s: S }, item: StoredItem, seen: StoredItem | null): Promise<SaveResult> {
     await deps.storeItem(ctx.s, item, deps.now());
-    const current = await readFormValues(item, savedAccount(ctx.s)).catch(() => null);
-    return { kind: 'changed', id: item.id, revision: item.revisionDate!, current };
+    await noteSeen(ctx.s, item.id, item);
+    const [changed, current] = [await compare(ctx.s, seen, item), await readFormValues(item, savedAccount(ctx.s)).catch(() => null)];
+    return { kind: 'changed', id: item.id, revision: item.revisionDate!, changed, current };
+  }
+
+  /** The values of a login that asks for the master password only after `openForm` got it. */
+  function withoutSecrets(result: SaveResult, stamp: string | null): SaveResult {
+    if (result.kind !== 'changed' || !result.current?.reprompt || (stamp && allowed.get(result.id) === stamp)) return result;
+    const { current: _current, ...rest } = result;
+    return { ...rest, needsPassword: true };
   }
 
   /** What was typed since the save goes on as an edit of the saved login. True when there is any. */
@@ -349,7 +397,7 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
       const isDone = isSaved && draft.rev === p.rev;
       if (!isDone) {
         const sent = await openBox<LoginChanges>(s, p.form, p.box);
-        const next = { start: draft.start, base: item.revisionDate!, changes: afterSave(draft.changes, sent) };
+        const next = { start: draft.start, base: item.revisionDate!, changes: afterSave(draft.changes, sent), seen: item };
         await writeDraft(s, item.id, next, draft.rev);
       }
       if (isDone || p.form !== item.id) await change<StoredDraft>(DRAFTS, (all) => delete all[p.form]);
@@ -381,21 +429,23 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
       await dropPending(p).catch(() => {});
       return { kind: 'saved', id: item.id, copy, ...(draftLeft && { draftLeft: true as const }) };
     }
+    if (p.itemId && (!item || item.deletedDate)) {
+      await dropPending(p);
+      return no('deleted');
+    }
     if (item && (!p.itemId || item.revisionDate !== p.base)) {
-      const result = await changedElsewhere(ctx, item);
+      const result = await changedElsewhere(ctx, item, p.before);
       if (!p.itemId) await settleDraft(ctx.s, p, item, false);
       await dropPending(p);
       return result;
     }
-    if (!item && p.itemId) {
-      await dropPending(p);
-      return no('not_found');
-    }
     if (answer) {
       await dropPending(p);
-      return no(/restricted from saving items to your personal vault/i.test(answer.refusal ?? '') ? 'policy' : 'refused');
+      const why = answer.refusal ?? '';
+      if (/restricted from saving items to your personal vault/i.test(why)) return no('policy');
+      return no(/exceeds the maximum encrypted value length/i.test(why) ? 'too_big' : 'refused');
     }
-    if (!isLate) return { kind: 'unsure', checkAfter };
+    if (!isLate) return { kind: 'unsure', checkAfter, notThereYet: true };
     await deps.inSession(ctx.s, () =>
       change<Pending>(PENDING, (all) => (all[pendingKey(p.form, p.start)] = { ...p, state: 'lost' })),
     );
@@ -413,6 +463,8 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     const { userKey, account } = ctx.s;
     // An old session can keep working after the keys were replaced. Nobody could open what we'd send.
     if (profile.key !== account.wrappedUserKey) throw new Refused(no('keys_changed'));
+    // Only a whole sync that passes ends this, not one good answer.
+    if ((await deps.syncBlock()) === 'sync_stopped') throw new Refused(no('sync_stopped'));
     try {
       const v2 = await checkAccountKeys(profile.accountKeys, profile.privateKey, userKey);
       checkSameAccount(v2, userKey.version, account.v2 ?? null);
@@ -426,7 +478,7 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
   async function checkPassword(s: S, id: string, masterPassword: string | undefined): Promise<NotSaved | null> {
     if (deps.hasPasswordAllowance(id)) return null;
     if (!masterPassword) return no('reprompt_required');
-    const res = await deps.verifyPassword(id, masterPassword);
+    const res = await deps.verifyPassword(masterPassword);
     if (res.ok) return null;
     const { retryAfterMs } = res;
     const reason = res.reason === 'wrong_password' || res.reason === 'rate_limited' || res.reason === 'locked' ? res.reason : 'failed';
@@ -442,16 +494,16 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     let raw: StoredItem | null = null;
     if (!isNew) {
       raw = await loadItem(ctx, req.form);
-      if (!raw) return no('not_found');
-      if (raw.revisionDate !== draft.base) return changedElsewhere(ctx, raw);
-      if (raw.reprompt && allowed.get(req.form) !== ctx.s.stamp) {
-        const refusal = await checkPassword(ctx.s, req.form, req.masterPassword);
-        if (refusal) return refusal;
-      }
+      if (!raw || raw.deletedDate) return no('deleted');
+      if (raw.revisionDate !== draft.base) return changedElsewhere(ctx, raw, draft.seen);
+    }
+    if ((raw ? raw.reprompt : draft.reprompt) && allowed.get(req.form) !== ctx.s.stamp) {
+      const refusal = await checkPassword(ctx.s, req.form, req.masterPassword);
+      if (refusal) return refusal;
     }
     const sent = raw
       ? await buildEdit(raw, draft.changes, account, new Date(deps.now()))
-      : await buildCreate(draft.changes, account);
+      : await buildCreate(draft.changes, account, draft.reprompt);
     const { s } = ctx;
     const box = await sealBox(s, req.form, draft.changes);
     const p: Pending = {
@@ -576,36 +628,47 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     if (!s) return problem(no('locked'));
     const form = req.itemId ?? NEW_LOGIN;
     if (!isChecked(s)) return problem(no('account_check'));
-    let values = null;
-    let revision: string | null = null;
+    const getDraft = () => deps.inSession(s, async () => ({ draft: await readDraft(s, form) }));
+    let item: StoredItem | null = null;
+    let values: LoginFormValues | null = null;
     if (req.itemId !== null) {
       const found = await deps.cachedItem(req.itemId);
       if (!found.ok) {
+        const left = found.reason === 'not_found' ? (await getDraft())?.draft : null;
+        if (left) return { ...problem(no('deleted')), rev: left.rev };
         const known = found.reason === 'locked' || found.reason === 'not_found' || found.reason === 'not_login';
         return { ...problem(no(known ? (found.reason as SaveProblem) : 'failed')), error: found.error };
       }
       try {
-        values = await readFormValues(found.item, savedAccount(s));
+        item = found.item;
+        values = await readFormValues(item, savedAccount(s));
       } catch (err) {
         return problem(beforeSending(err));
       }
-      revision = found.item.revisionDate ?? null;
-      if (values.reprompt) {
-        const refusal = await checkPassword(s, req.itemId, req.masterPassword);
-        if (refusal) return problem(refusal);
-      }
     }
-    const got = await deps.inSession(s, async () => ({ draft: await readDraft(s, form) }));
-    if (!got || !deps.isOpen(s)) return problem(no('locked'));
-    if (values?.reprompt) allowed.set(form, s.stamp);
+    const got = await getDraft();
+    if (!got) return problem(no('locked'));
     const { draft } = got;
+    const asks = values?.reprompt || draft?.reprompt;
+    if (asks && !(values === null && allowed.get(form) === s.stamp)) {
+      const refusal = await checkPassword(s, form, req.masterPassword);
+      if (refusal) return problem(refusal);
+    }
+    const revision = item?.revisionDate ?? null;
+    const isBehind = draft !== null && draft.base !== revision;
+    const changed = isBehind && item ? await compare(s, draft.seen, item) : [];
+    const blocked = await deps.syncBlock();
+    if (item) await noteSeen(s, form, item);
+    if (!deps.isOpen(s)) return problem(no('locked'));
+    if (asks) allowed.set(form, s.stamp);
     return {
       ok: true,
       form,
       rev: draft?.rev ?? 0,
       values,
       revision,
-      draft: draft && { changes: draft.changes, base: draft.base },
+      draft: draft && { changes: draft.changes, base: draft.base, changed },
+      blocked,
     };
   }
 
@@ -631,17 +694,24 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
 
   async function status(): Promise<BgSaveStatusResponse> {
     const s = await deps.openSession();
-    if (!s) return problem(no('locked'));
+    const locked = async () => {
+      const hasDraft = await deps.queue(async () => Object.keys(await read(DRAFTS)).length > 0).catch(() => false);
+      return { ...problem(no('locked')), hasDraft };
+    };
+    if (!s) return locked();
     const got = await deps.inSession(s, async () => {
       const drafts: SaveForm[] = [];
       for (const form of Object.keys(await read<StoredDraft>(DRAFTS))) if (await readDraft(s, form)) drafts.push(form);
       const draftLost = (await area.get(DRAFT_LOST))[DRAFT_LOST] === true;
-      if (draftLost) await area.remove(DRAFT_LOST);
       return { drafts, draftLost, pending: await pendingOf(s) };
     });
-    if (!got) return problem(no('locked'));
+    if (!got) return locked();
     const unsure = new Map<SaveForm, SaveResult>();
     for (const p of got.pending) if (p.state === 'sent') unsure.set(p.form, { kind: 'unsure', checkAfter: p.sentAt + LATE_MS });
+    const resultOf = (form: SaveForm) => {
+      const result = results.get(form) ?? unsure.get(form);
+      return result ? withoutSecrets(result, s.stamp) : null;
+    };
     const forms = [...new Set([...got.drafts, ...running.keys(), ...unsure.keys(), ...results.keys()])];
     return {
       ok: true,
@@ -650,7 +720,7 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
         form,
         hasDraft: got.drafts.includes(form),
         saving: running.has(form),
-        result: running.has(form) ? null : (results.get(form) ?? unsure.get(form) ?? null),
+        result: running.has(form) ? null : resultOf(form),
       })),
     };
   }
@@ -674,6 +744,58 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     return { ok: true, rev: 0 };
   }
 
+  async function toNew(req: Extract<BgSaveRequest, { type: 'draftToNew' }>): Promise<BgDraftResponse> {
+    const s = await deps.openSession();
+    if (!s) return problem(no('locked'));
+    const { form } = req;
+    if (form === NEW_LOGIN) return problem(no('failed'));
+    if (running.has(form) || running.has(NEW_LOGIN)) return problem(no('busy'));
+    const first = await deps.inSession(s, async () => ({ draft: await readDraft(s, form) }));
+    if (!first) return problem(no('locked'));
+    if (!first.draft) return { ...problem(no('behind')), rev: 0 };
+    // Without a copy of the old login nobody knows whether it asked for the password.
+    const asks = !first.draft.seen || first.draft.seen.reprompt === 1;
+    if (asks && allowed.get(form) !== s.stamp) {
+      const refusal = await checkPassword(s, form, req.masterPassword);
+      if (refusal) return problem(refusal);
+    }
+    const moved = await deps.inSession(s, async (): Promise<BgDraftResponse> => {
+      const draft = await readDraft(s, form);
+      if (!draft || draft.rev !== req.rev) return { ...problem(no('behind')), rev: draft?.rev ?? 0 };
+      if (await readDraft(s, NEW_LOGIN)) return problem(no('draft_exists'));
+      const { seen } = draft;
+      const values = seen && (await readFormValues(seen, savedAccount(s)));
+      const typed = { ...draft.changes, uris: draft.changes.uris?.map(({ uri }) => ({ was: null, uri })) ?? [] };
+      const changes = seen ? await asNewLogin(seen, draft.changes, savedAccount(s)) : typed;
+      const next: Draft = { start: deps.now(), base: null, changes, seen: null, ...(asks && { reprompt: true as const }) };
+      const rev = await writeDraft(s, NEW_LOGIN, next, 0);
+      await change<StoredDraft>(DRAFTS, (all) => delete all[form]);
+      if ((await read<Pending>(PENDING))[form]?.state === 'lost') await change<Pending>(PENDING, (all) => delete all[form]);
+      if (asks) allowed.set(NEW_LOGIN, s.stamp);
+      const left: LeftBehind | null = values && { attachments: values.attachments, passkeys: values.passkeys, fields: values.fields };
+      return { ok: true, rev, left };
+    }).catch((err: unknown) => problem(beforeSending(err)));
+    if (moved === null) return problem(no('locked'));
+    if (moved.ok) {
+      results.delete(form);
+      results.delete(NEW_LOGIN);
+      allowed.delete(form);
+    }
+    return moved;
+  }
+
+  async function lostSeen(): Promise<BgDraftResponse> {
+    const s = await deps.openSession();
+    const done = s && (await deps.inSession(s, async () => (await area.remove(DRAFT_LOST), true)));
+    return done ? { ok: true, rev: 0 } : problem(no('locked'));
+  }
+
+  /** For the window: the session that is open now decides what it may see. */
+  const answer = async (result: Promise<SaveResult>) => {
+    const done = await result;
+    return done.kind === 'changed' ? withoutSecrets(done, (await deps.openSession())?.stamp ?? null) : done;
+  };
+
   async function handleMessage(req: BgSaveRequest): Promise<BgSaveResponse> {
     switch (req.type) {
       case 'openForm':
@@ -682,13 +804,17 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
       case 'generateIntoDraft':
         return storeDraft(req);
       case 'save':
-        return runOne(req.form, JSON.stringify([req.rev, req.base, req.changes]), () => save(req));
+        return answer(runOne(req.form, JSON.stringify([req.rev, req.base, req.changes]), () => save(req)));
       case 'checkSave':
-        return runOne(req.form, 'check', () => check(req.form));
+        return answer(runOne(req.form, 'check', () => check(req.form)));
       case 'saveStatus':
         return status();
       case 'discardForm':
         return discard(req.form, req.rev);
+      case 'draftLostSeen':
+        return lostSeen();
+      case 'draftToNew':
+        return toNew(req);
     }
   }
 

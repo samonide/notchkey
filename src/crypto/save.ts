@@ -42,7 +42,14 @@ export interface LoginFormValues {
   hasPassword: boolean;
   hasTotp: boolean;
   reprompt: boolean;
+  /** How many of each there are. An edit leaves them as they are. */
+  attachments: number;
+  passkeys: number;
+  fields: number;
 }
+
+/** The parts with a box in the form. */
+export type LoginPart = 'name' | 'username' | 'password' | 'totp' | 'notes' | 'uris';
 
 export type SaveRefusal =
   | 'not_login'
@@ -62,12 +69,12 @@ export type SaveRefusal =
 
 export class SaveRefusedError extends Error {
   readonly reason: SaveRefusal;
-  /** The address that `bad_address` is about. */
-  readonly address?: string;
-  constructor(reason: SaveRefusal, address?: string) {
+  /** Every address that `bad_address` is about. */
+  readonly addresses?: string[];
+  constructor(reason: SaveRefusal, addresses?: string[]) {
     super(reason);
     this.reason = reason;
-    this.address = address;
+    this.addresses = addresses;
   }
 }
 
@@ -77,6 +84,7 @@ type Sealed = Map<CborValue, CborValue>;
 /** An item as the server sends it, with the parts that only saving needs. */
 export type StoredItem = RawCipher & {
   revisionDate?: string | null;
+  attachments?: unknown;
   folderId?: string | null;
   archivedDate?: string | null;
   edit?: boolean | null;
@@ -100,8 +108,8 @@ const MAX_HISTORY = 5;
 /** The server refuses more. */
 const MAX_DATA_LENGTH = 500_000;
 
-const refuse = (reason: SaveRefusal, address?: string): never => {
-  throw new SaveRefusedError(reason, address);
+const refuse = (reason: SaveRefusal, addresses?: string[]): never => {
+  throw new SaveRefusedError(reason, addresses);
 };
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const encText = (text: string, key: Uint8Array) => encryptV1(utf8ToBytes(text), key);
@@ -131,6 +139,14 @@ async function openSealed(data: string, itemKey: Uint8Array): Promise<Sealed> {
   return openV2Item(base64ToBytes(box.envelope), await decryptV1(box.wrapped_cek, itemKey), true);
 }
 
+const count = (v: unknown) => (Array.isArray(v) ? v.length : 0);
+const keptOf = (raw: StoredItem, passkeys: unknown, fields: unknown) => ({
+  reprompt: raw.reprompt === 1,
+  attachments: count(raw.attachments),
+  passkeys: count(passkeys),
+  fields: count(fields),
+});
+
 async function openFields(raw: StoredItem, itemKey: Uint8Array, account: SaveAccount): Promise<Opened> {
   const { login } = raw;
   if (!isObject(login) || (raw.data ?? null) !== null) return refuse('unknown_parts');
@@ -138,17 +154,19 @@ async function openFields(raw: StoredItem, itemKey: Uint8Array, account: SaveAcc
   const rows = login.uris ?? [];
   if (!Array.isArray(rows)) return refuse('unknown_parts');
   const uris: string[] = [];
+  const bad: string[] = [];
   for (const row of rows) {
     const uri = await decryptEncText(row?.uri, itemKey);
     const required = requiresUriChecksum(raw, account.userKey.version);
     // Writing a new checksum would vouch for an address that the server may have swapped.
-    if (!(await verifyV1UriChecksum(uri, row?.uriChecksum, itemKey, required))) refuse('bad_address', uri);
+    if (!(await verifyV1UriChecksum(uri, row?.uriChecksum, itemKey, required))) bad.push(uri);
     uris.push(uri);
   }
+  if (bad.length > 0) refuse('bad_address', bad);
   const text = (enc: string | null | undefined) => decryptEncText(enc, itemKey);
   const [name, username, notes] = [await text(raw.name), await text(login.username), await text(raw.notes)];
   const [password, totp] = [await text(login.password), await text(login.totp)];
-  const values = { name, username, notes, uris, hasPassword: password !== '', hasTotp: totp !== '', reprompt: raw.reprompt === 1 };
+  const values = { name, username, notes, uris, hasPassword: password !== '', hasTotp: totp !== '', ...keptOf(raw, login.fido2Credentials, raw.fields) };
   return { itemKey, values, password, totp, sealed: null, login };
 }
 
@@ -179,7 +197,7 @@ async function openForEdit(raw: StoredItem, account: SaveAccount): Promise<Opene
       uris,
       hasPassword: password !== '',
       hasTotp: totp !== '',
-      reprompt: raw.reprompt === 1,
+      ...keptOf(raw, login.get('fido2Credentials'), sealed.get('fields')),
     };
     return { itemKey, values, password, totp, sealed, login };
   } catch (err) {
@@ -193,6 +211,26 @@ export async function readFormValues(raw: StoredItem, account: SaveAccount): Pro
 }
 
 const TEXTS = ['name', 'username', 'password', 'totp', 'notes'] as const;
+
+/** Every part of the form, with the password and the 2FA key. Only for drafts, never for an answer. */
+async function readParts(raw: StoredItem, account: SaveAccount): Promise<Record<(typeof TEXTS)[number], string> & { uris: string[] }> {
+  const { values, password, totp } = await openForEdit(raw, account);
+  const { name, username, notes, uris } = values;
+  return { name, username, password, totp, notes, uris };
+}
+
+/** Which parts of the form differ between two versions of a login. */
+export async function changedParts(before: StoredItem, after: StoredItem, account: SaveAccount): Promise<LoginPart[]> {
+  const [a, b] = [await readParts(before, account), await readParts(after, account)];
+  return ([...TEXTS, 'uris'] as const).filter((part) => plain(a[part]) !== plain(b[part]));
+}
+
+/** The login as the user saw it with the typing on top, for saving it as a new one. */
+export async function asNewLogin(seen: StoredItem, changes: LoginChanges, account: SaveAccount): Promise<LoginChanges> {
+  const { uris, ...texts } = await readParts(seen, account);
+  const rows = changes.uris ?? uris.map((uri) => ({ was: uri, uri }));
+  return { ...texts, ...changes, uris: rows.map(({ uri }) => ({ was: null, uri })) };
+}
 
 /** Drops everything that is the same as before, so that opening and saving sends nothing. */
 function realChanges(changes: LoginChanges, now: Record<(typeof TEXTS)[number], string>, uris: string[]): LoginChanges {
@@ -377,7 +415,7 @@ export async function buildEdit(raw: StoredItem, changes: LoginChanges, account:
 }
 
 /** The request for a new login, in the format that the official apps use for this account. */
-export async function buildCreate(changes: LoginChanges, account: SaveAccount): Promise<SaveBody> {
+export async function buildCreate(changes: LoginChanges, account: SaveAccount, reprompt = false): Promise<SaveBody> {
   const uris = (changes.uris ?? []).map((row) => row.uri).filter((uri) => uri !== '');
   if (!changes.name) return refuse('no_name');
   const itemKey = randomBytes(64);
@@ -419,7 +457,7 @@ export async function buildCreate(changes: LoginChanges, account: SaveAccount): 
       },
     };
   }
-  const body: SaveBody = { ...madeFor(account), type: 1, favorite: false, reprompt: 0, ...parts, lastKnownRevisionDate: null };
+  const body: SaveBody = { ...madeFor(account), type: 1, favorite: false, reprompt: reprompt ? 1 : 0, ...parts, lastKnownRevisionDate: null };
   try {
     const { values, password, totp } = await openForEdit(body as unknown as StoredItem, account);
     const sent = [changes.name, changes.username ?? '', changes.notes ?? '', changes.password ?? '', changes.totp ?? '', uris];

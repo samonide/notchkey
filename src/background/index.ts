@@ -29,6 +29,8 @@ const SAVE_REQUEST_TYPES = new Set([
   'checkSave',
   'saveStatus',
   'discardForm',
+  'draftLostSeen',
+  'draftToNew',
 ]);
 
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));

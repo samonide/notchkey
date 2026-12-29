@@ -82,7 +82,7 @@ import {
 import type { GeneratorOptions } from '../core/generator.js';
 import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
-import { createSaver, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
+import { createSaver, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
 import type { StorageAccountHint } from '../platform/opfs.js';
 import type { WebExtApi } from '../platform/ext.js';
@@ -666,6 +666,7 @@ export function createBackgroundController(
     SESSION_SIGN_IN,
     SESSION_UNSAVED,
     ...SAVE_SESSION_KEYS,
+    SAVE_SEEN_KEY,
   ];
   const SESSION_CLEAR_ERROR = 'Could not lock the open session. Close the browser to clear it.';
 
@@ -3397,13 +3398,12 @@ export function createBackgroundController(
     }
   }
 
-  /** For Fill and Save: good for one press, and never opens Copy or Show. */
-  const checkPasswordOnce = (itemId: string, masterPassword: string) =>
-    verifyMasterPassword(itemId, masterPassword, false);
-
-  /** `allow` opens Copy and Show for this login for a minute. */
+  /**
+   * `allow` opens Copy and Show for this login for a minute. Fill and Save never ask for that.
+   * `itemId` null: no login to look up, as for a draft of one that is gone.
+   */
   async function verifyMasterPassword(
-    itemId: string,
+    itemId: string | null,
     masterPassword: string,
     allow: boolean,
   ): Promise<BgVerifyRepromptResponse> {
@@ -3433,9 +3433,20 @@ export function createBackgroundController(
     }
     repromptInFlight = true;
     try {
-      const lookup = await loadUnlockedItemInQueue(itemId);
-      if (lookup.status !== 'ok') return itemLookupError(lookup);
-      const { snap } = lookup;
+      let snap: UnlockedItemSnapshot | OpenSession;
+      let isOpen: () => boolean;
+      if (itemId === null) {
+        const session = await openSaveSession();
+        if (!session) return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+        snap = session;
+        isOpen = () => isSessionOpen(session);
+      } else {
+        const lookup = await loadUnlockedItemInQueue(itemId);
+        if (lookup.status !== 'ok') return itemLookupError(lookup);
+        const item = lookup.snap;
+        snap = item;
+        isOpen = () => isItemSnapshotValid(item);
+      }
 
       // KDF and local key-unwrap ALWAYS run outside enqueueWrite so lock/signOut never block.
       let matched = false;
@@ -3451,7 +3462,7 @@ export function createBackgroundController(
       }
 
       return await enqueueWrite(async (): Promise<BgVerifyRepromptResponse> => {
-        if (!isItemSnapshotValid(snap)) {
+        if (!isOpen()) {
           return { ok: false, reason: 'locked', error: 'Vault is locked.' };
         }
         const session = await readSessionRaw();
@@ -3471,7 +3482,7 @@ export function createBackgroundController(
           await lockWithReasonInQueue(resolved.lockReason);
           return { ok: false, reason: 'locked', error: 'Vault is locked.' };
         }
-        if (resolved.state !== 'unlocked' || !isItemSnapshotValid(snap)) {
+        if (resolved.state !== 'unlocked' || !isOpen()) {
           return { ok: false, reason: 'locked', error: 'Vault is locked.' };
         }
         if (!matched) {
@@ -3489,8 +3500,8 @@ export function createBackgroundController(
         repromptFailCount = 0;
         repromptNextTryAt = 0;
         const expiresAt = nowFn() + repromptTtlMs;
-        if (allow) repromptAllowance = {
-          itemId: itemId,
+        if (allow && itemId !== null) repromptAllowance = {
+          itemId,
           expiresAt,
           sessionGen: snap.sessionGen,
           lockWipeGen: snap.lockWipeGen,
@@ -3553,7 +3564,7 @@ export function createBackgroundController(
     },
     matchPage: (pageUrl) => handleCoreQuery({ type: 'queryCore', pageUrl, pageOnly: true }),
     registrableDomain: (host) => coreIndex.registrableDomain(host),
-    verifyPassword: checkPasswordOnce,
+    verifyPassword: (itemId, masterPassword) => verifyMasterPassword(itemId, masterPassword, false),
   });
 
   type OpenSession = SaveSession & { sessionGen: number; lockWipeGen: number; lockAt: number | null };
@@ -3633,7 +3644,12 @@ export function createBackgroundController(
         return copy;
       }),
     hasPasswordAllowance: (id) => hasValidRepromptAllowance(id, sessionGen, coreIndex.getLockWipeGen()),
-    verifyPassword: checkPasswordOnce,
+    verifyPassword: (masterPassword) => verifyMasterPassword(null, masterPassword, false),
+    async syncBlock() {
+      if (keyRotationWarning) return 'keys_changed';
+      const note = (await ext.storage.session.get(SESSION_NOTE))[SESSION_NOTE] as ServerNote | null | undefined;
+      return note?.kind === 'account' ? 'sync_stopped' : null;
+    },
     generate:
       opts?.generate ?? (async () => ({ ok: false, reason: 'core_failed', error: 'Generator failed' })),
     notify: () => notifyStateChanged('sync'),

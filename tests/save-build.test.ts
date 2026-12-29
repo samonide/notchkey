@@ -101,7 +101,7 @@ for (const [label, v, keyed] of KINDS) {
       assert.equal(await reasonOf(edit(v, item, {})), 'nothing_changed');
       assert.equal(await reasonOf(edit(v, item, same)), 'nothing_changed');
       const { hasPassword, hasTotp, ...values } = await readFormValues(asStored(item), accountOf(v));
-      assert.deepEqual(values, { name: ' Made up ', username: 'alice ', notes: NOTES, uris: URIS, reprompt: false });
+      assert.deepEqual(values, { name: ' Made up ', username: 'alice ', notes: NOTES, uris: URIS, reprompt: false, attachments: 1, passkeys: 1, fields: 1 });
       assert.ok(hasPassword && hasTotp);
     });
 
@@ -152,7 +152,7 @@ describe('save: addresses with a bad checksum', () => {
       const enc = encWith(await itemKeyOf(item));
       item.login.uris[1].uriChecksum = bad === 'missing' ? null : await enc(await checksum('https://other.example.test'));
       const err = await refusal(edit(1, item, { name: 'x' }));
-      assert.deepEqual([err.reason, err.address], ['bad_address', URIS[1]]);
+      assert.deepEqual([err.reason, err.addresses], ['bad_address', [URIS[1]]]);
     }
   });
   it('allows a missing one only on a login without its own key, and keeps it so', async () => {

@@ -1,6 +1,6 @@
 import type { GeneratorErrorCode, GeneratorOptions } from '../core/generator.js';
 import type { MatchStrength } from '../core/url-parts.js';
-import type { LoginChanges, LoginFormValues, SaveRefusal } from '../crypto/save.js';
+import type { LoginChanges, LoginFormValues, LoginPart, SaveRefusal } from '../crypto/save.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
   KdfParams,
@@ -270,6 +270,13 @@ export type BgSaveRequest =
   | { type: 'checkSave'; form: SaveForm }
   /** For a popup that opens, and after unlocking. */
   | { type: 'saveStatus' }
+  /** The user has seen that a draft is lost. */
+  | { type: 'draftLostSeen' }
+  /**
+   * For a login that was deleted elsewhere: the draft and everything the user saw become the draft of a new
+   * login. Attachments, passkeys and custom fields can't come along, `left` counts them.
+   */
+  | { type: 'draftToNew'; form: SaveForm; rev: number; masterPassword?: string }
   | { type: 'discardForm'; form: SaveForm; rev: number };
 
 export type SaveProblem =
@@ -278,12 +285,16 @@ export type SaveProblem =
   | 'behind'
   | 'busy'
   | 'not_found'
+  /** `draftToNew` while there is another draft for a new login. */
+  | 'draft_exists'
   | 'reprompt_required'
   | 'wrong_password'
   | 'rate_limited'
   /** The user key is another one than here, so nothing may be encrypted with the old one. */
   | 'keys_changed'
-  /** The signatures of the account don't pass, or were never checked. */
+  /** A sync stopped for safety, and none has passed since. */
+  | 'sync_stopped'
+  /** The signatures of the account don't pass right now, or were never checked. */
   | 'account_check'
   | 'offline'
   | 'server'
@@ -299,13 +310,27 @@ export type SaveProblem =
 export type SaveResult =
   /** `behind`: safe on the server, but not in this device's copy yet (full disk, or no sync so far). `draftLeft`: typed since, under `id`. */
   | { kind: 'saved'; id: string; copy: 'ok' | 'behind'; draftLeft?: true }
-  | { kind: 'notSaved'; reason: SaveProblem; error: string; address?: string; retryAfterMs?: number }
-  /** Another device changed it. `current` is null when it can't be edited any more. The draft is still there. */
-  | { kind: 'changed'; id: string; revision: string; current: LoginFormValues | null }
-  /** Nobody knows yet. `checkSave` can tell for sure from `checkAfter` (a time in ms) on. */
-  | { kind: 'unsure'; checkAfter: number };
+  | { kind: 'notSaved'; reason: SaveProblem; error: string; addresses?: string[]; retryAfterMs?: number }
+  /**
+   * Another device changed it, and the draft is still there. `changed`: the parts that differ from what the user
+   * saw. Empty: only something without a box, such as the folder. Null: not known. `current` is null when it
+   * can't be edited any more, and left out with `needsPassword`: then `openForm` has to ask for that first.
+   */
+  | {
+      kind: 'changed';
+      id: string;
+      revision: string;
+      changed: LoginPart[] | null;
+      current?: LoginFormValues | null;
+      needsPassword?: true;
+    }
+  /**
+   * Nobody knows yet. `checkSave` can tell for sure from `checkAfter` (a time in ms) on. `notThereYet`: the
+   * server answered, and it isn't there so far. Left out: no answer.
+   */
+  | { kind: 'unsure'; checkAfter: number; notThereYet?: true };
 
-type SaveError = { ok: false; reason: SaveProblem; error: string; address?: string; retryAfterMs?: number };
+type SaveError = { ok: false; reason: SaveProblem; error: string; addresses?: string[]; retryAfterMs?: number };
 
 export type BgOpenFormResponse =
   | {
@@ -315,11 +340,22 @@ export type BgOpenFormResponse =
       /** Null for a new login. */
       values: LoginFormValues | null;
       revision: string | null;
-      /** `base` differs from `revision` when the login changed since the draft was started. */
-      draft: { changes: LoginChanges; base: string | null } | null;
+      /** `base` differs from `revision` when the login changed since the draft was started, `changed` as above. */
+      draft: { changes: LoginChanges; base: string | null; changed: LoginPart[] | null } | null;
+      /** Saving would be refused for this reason. The form still opens, so that typing can be copied out of it. */
+      blocked: 'keys_changed' | 'sync_stopped' | null;
     }
-  | SaveError;
-export type BgDraftResponse = { ok: true; rev: number; value?: string } | (SaveError & { rev?: number });
+  /** `deleted` with a `rev`: the login is gone, and its draft can go on with `draftToNew`. */
+  | (SaveError & { rev?: number });
+export interface LeftBehind {
+  attachments: number;
+  passkeys: number;
+  fields: number;
+}
+export type BgDraftResponse =
+  /** `left` after `draftToNew`, null when not known. Then only what was typed came along. */
+  | { ok: true; rev: number; value?: string; left?: LeftBehind | null }
+  | (SaveError & { rev?: number });
 export interface SaveFormStatus {
   form: SaveForm;
   hasDraft: boolean;
@@ -328,9 +364,10 @@ export interface SaveFormStatus {
   result: SaveResult | null;
 }
 export type BgSaveStatusResponse =
-  /** `draftLost` once, when a draft can't be opened because the user key changed. */
+  /** `draftLost`: a draft can't be opened because the user key changed. Stays until `draftLostSeen`. */
   | { ok: true; forms: SaveFormStatus[]; draftLost: boolean }
-  | SaveError;
+  /** `hasDraft` when locked: the only thing that is told then. */
+  | (SaveError & { hasDraft?: boolean });
 export type BgSaveResponse = BgOpenFormResponse | BgDraftResponse | SaveResult | BgSaveStatusResponse;
 
 export type BgResponse =

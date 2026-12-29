@@ -95,6 +95,11 @@ import { icon, type IconName } from './icons.js';
 import { hueStyle, plateEdge, tile } from './keycut.js';
 import { clearLocalFallback } from './reset-fallback.js';
 
+const _spikeTiming: Record<string, number | string | null> = {
+  moduleStart: +performance.now().toFixed(2),
+};
+(globalThis as Record<string, unknown>).__nkPopupTiming = _spikeTiming;
+
 const app = document.getElementById('app')!;
 
 type View =
@@ -4558,7 +4563,9 @@ async function loadInitialState(): Promise<void> {
   const busyTok = startBusy();
   if (ui.view === 'unreadable') render(null);
   try {
+    _spikeTiming.sendGetState = +performance.now().toFixed(2);
     const res = await send({ type: 'getState' });
+    _spikeTiming.gotGetState = +performance.now().toFixed(2);
     clearBusyForRender(busyTok);
     if (res.ok) {
       ui.error = '';
@@ -4566,7 +4573,10 @@ async function loadInitialState(): Promise<void> {
       ui.resetArmed = false;
       ui.resetFailed = false;
       applySnapshot(res.state);
+      _spikeTiming.applyDone = +performance.now().toFixed(2);
       render();
+      _spikeTiming.renderDone = +performance.now().toFixed(2);
+      _spikeTiming.screen = res.state.screen;
       if (res.state.screen === 'syncing') {
         void triggerInitialSync();
       }
@@ -4699,6 +4709,7 @@ async function handleStateChanged(): Promise<void> {
 }
 
 async function init(): Promise<void> {
+  _spikeTiming.initStart = +performance.now().toFixed(2);
   applyTheme(null);
   ext.tabs?.onActivated?.addListener(handleTabActivated);
   ext.tabs?.onUpdated?.addListener(handleTabUpdated);

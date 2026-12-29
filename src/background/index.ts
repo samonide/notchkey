@@ -49,6 +49,10 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!req || typeof req !== 'object' || typeof req.type !== 'string') {
     return false;
   }
+  if ((req as { type: string }).type === '__spikeTiming') {
+    sendResponse(controller.getLastGetStateTiming());
+    return false;
+  }
   // Always answer: the popup treats an empty reply as interrupted and checks the real state.
   const pending =
     req.type === 'queryCore'

@@ -250,6 +250,70 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  spike-early-typing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    needs: [check, screen-tools]
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox, firefox-140]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Downloaded screen tools
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: screen-tools
+          path: screen-tools/
+      - name: Virtual screen, window manager, real mouse and keyboard
+        timeout-minutes: 3
+        run: |
+          scripts/screen-tools.sh install screen-tools
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
+      - name: Older Firefox (140 ESR)
+        if: matrix.browser == 'firefox-140'
+        run: |
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
+          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/firefox/distribution"
+          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
+          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Spike replay (400ms getState hold, home and locked) and 60-open timing profile
+        env:
+          LABEL: ${{ matrix.browser }}
+        run: |
+          B="${LABEL%-140}"
+          echo "=== DELAY HOME ==="
+          scripts/test-toolbar-popup.sh --browser "$B" --label "$LABEL" --screen home --delay-get-state 400 --opens 3 || echo "DELAY_HOME_EXIT=$?"
+          echo "=== DELAY LOCKED ==="
+          scripts/test-toolbar-popup.sh --browser "$B" --label "$LABEL" --screen locked --delay-get-state 400 --opens 3 || echo "DELAY_LOCKED_EXIT=$?"
+          echo "=== PROFILE HOME 60 ==="
+          scripts/test-toolbar-popup.sh --browser "$B" --label "$LABEL" --screen home --opens 60 || echo "PROFILE_HOME_EXIT=$?"
+      - name: Upload spike results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spike-early-typing-${{ matrix.browser }}
+          path: out/toolbar-popup/
+          retention-days: 7
+
   browser-toolbar-popup:
     runs-on: ubuntu-24.04
     timeout-minutes: 6

@@ -259,6 +259,11 @@ export function createBackgroundController(
 ) {
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
   const nowFn = opts?.now ?? (() => Date.now());
+  const bgId = Math.random().toString(36).slice(2, 8);
+  const bgStartedAt = Date.now();
+  let getStateSeq = 0;
+  let lastGetStateTiming: Record<string, number | string | boolean | null> | null = null;
+  let curTiming: Record<string, number | string | boolean | null> | null = null;
   const repromptTtlMs = opts?.repromptTtlMs ?? 60_000;
   const repromptBackoffMs = opts?.repromptBackoffMs ?? [1000, 2000, 4000, 8000, 15_000];
   const healer = createStorageHealer(ext);
@@ -724,13 +729,18 @@ export function createBackgroundController(
     signingOut: boolean;
     signOutReason?: 'storage' | 'backup' | 'opfs';
   }> {
+    const tUnsaved0 = curTiming ? performance.now() : 0;
     const kept = await readUnsaved();
+    if (curTiming) curTiming.unsavedMs = +(performance.now() - tUnsaved0).toFixed(2);
     if (healer.enabled) {
+      const tPrep0 = curTiming ? performance.now() : 0;
       const backupState = await healer.prepareRead({ signingOut: kept?.signingOut === true });
+      if (curTiming) curTiming.prepareReadMs = +(performance.now() - tPrep0).toFixed(2);
       if (backupState === 'error') {
         throw new Error('Could not restore saved storage backup.');
       }
     }
+    const tGet0 = curTiming ? performance.now() : 0;
     const raw = await ext.storage.local.get([
       LOCAL_ACCOUNT,
       ...(opts?.skipSyncCache ? [] : [LOCAL_SYNC_CACHE]),
@@ -741,10 +751,13 @@ export function createBackgroundController(
       LOCAL_SIGNING_OUT,
       ...(healer.enabled ? [LOCAL_STORAGE_GEN] : []),
     ]);
+    if (curTiming) curTiming.localGetMs = +(performance.now() - tGet0).toFixed(2);
     if (healer.enabled) {
       const savedGen = typeof raw[LOCAL_STORAGE_GEN] === 'number' ? raw[LOCAL_STORAGE_GEN] : 0;
       storageGen = Math.max(storageGen, savedGen);
+      const tHeal0 = curTiming ? performance.now() : 0;
       await healer.checkNeedsHeal(storageGen);
+      if (curTiming) curTiming.checkHealMs = +(performance.now() - tHeal0).toFixed(2);
     }
 
     const signingOut =
@@ -1182,12 +1195,17 @@ export function createBackgroundController(
   async function buildSnapshotInQueue(opts?: {
     throwOnClearFail?: boolean;
   }): Promise<PopupStateSnapshot> {
+    const tBuild0 = curTiming ? performance.now() : 0;
+    const tSess0 = tBuild0;
     const session = await readSessionRaw();
+    if (curTiming) curTiming.sessionReadMs = +(performance.now() - tSess0).toFixed(2);
+    const tLoc0 = curTiming ? performance.now() : 0;
     const { account, syncCache, prefs, lockReason, signingOut, signOutReason } =
       await readLocalOrLockExpired(session).catch((err) => {
         if (err instanceof SessionClearError && !opts?.throwOnClearFail) throw new Error('Could not lock expired session.');
         throw err;
       });
+    if (curTiming) curTiming.localTotalMs = +(performance.now() - tLoc0).toFixed(2);
 
     const stayDuration = session.stayDuration ?? prefs.stayDuration;
     const resolved = resolveSessionStatus({
@@ -1214,14 +1232,23 @@ export function createBackgroundController(
       const sharedCiphers = allCiphers.filter(
         (c) => c && typeof c === 'object' && isSharedCipher(c),
       );
+      const tDec0 = curTiming ? performance.now() : 0;
       items = await decryptVaultItems(
         personalCiphers,
         session.userKey,
         session.userKey.version,
       );
+      if (curTiming) {
+        curTiming.decryptPersonalMs = +(performance.now() - tDec0).toFixed(2);
+        curTiming.personalCount = personalCiphers.length;
+        curTiming.sharedCount = sharedCiphers.length;
+        curTiming.orgCount = syncCache.profile?.organizations?.length ?? 0;
+      }
       if (sharedCiphers.length > 0 || (syncCache.profile?.organizations?.length ?? 0) > 0) {
         const expectedSyncSeq = syncStampSeq;
         const cacheKey = `${sessionGen}:${coreIndex.getLockWipeGen()}:${syncCache.syncedAt}:${expectedSyncSeq}`;
+        const tShOpen0 = curTiming ? performance.now() : 0;
+        if (curTiming) curTiming.sharedCacheHit = Boolean(sharedLogins && sharedCacheKey === cacheKey);
         const shared = await getOrOpenShared(
           syncCache.profile,
           session.userKey,
@@ -1230,6 +1257,7 @@ export function createBackgroundController(
           sessionGen,
           coreIndex.getLockWipeGen(),
         );
+        if (curTiming) curTiming.sharedOpenMs = +(performance.now() - tShOpen0).toFixed(2);
         if (shared && shared !== 'stale') {
           organizations = shared.organisations().map((o) =>
             o.problem === null
@@ -1242,8 +1270,10 @@ export function createBackgroundController(
                 },
           );
           let sharedRows: VaultCoreItem[] = [];
+          const tShList0 = curTiming ? performance.now() : 0;
           try {
             sharedRows = await shared.listForCore(sharedCiphers);
+            if (curTiming) curTiming.sharedListMs = +(performance.now() - tShList0).toFixed(2);
           } catch {
             sharedRows = [];
             const affectedOrgIds = new Set(
@@ -1396,6 +1426,7 @@ export function createBackgroundController(
         }
       }
       if (account) {
+        const tRec0 = curTiming ? performance.now() : 0;
         try {
           const rawRecent = (await ext.storage.local.get(LOCAL_RECENT))[LOCAL_RECENT];
           const decoded = await decryptRecentList(rawRecent, session.userKey, bindingFor(account));
@@ -1406,15 +1437,21 @@ export function createBackgroundController(
         } catch {
           recentIds = [];
         }
+        if (curTiming) curTiming.recentMs = +(performance.now() - tRec0).toFixed(2);
       }
     }
 
     // Kept in the session, so it outlives a stopped background part and goes away on lock.
+    const tNote0 = curTiming ? performance.now() : 0;
     const serverNote =
       resolved.state === 'unlocked'
         ? (((await ext.storage.session.get(SESSION_NOTE))[SESSION_NOTE] as ServerNote | undefined) ??
           null)
         : null;
+    if (curTiming) {
+      curTiming.noteMs = +(performance.now() - tNote0).toFixed(2);
+      curTiming.buildTotalMs = +(performance.now() - tBuild0).toFixed(2);
+    }
 
     const screen =
       signingOut && !account
@@ -2454,17 +2491,35 @@ export function createBackgroundController(
 
   async function handleMessage(req: BgRequest): Promise<BgResponse> {
     switch (req.type) {
-      case 'getState':
+      case 'getState': {
+        const tEnter = performance.now();
+        const tNow = Date.now();
+        const timing: Record<string, number | string | boolean | null> = {
+          bgId,
+          bgAgeMs: tNow - bgStartedAt,
+          reqNum: ++getStateSeq,
+          healerEnabled: healer.enabled,
+          syncInFlight,
+        };
         return enqueueWrite(async (): Promise<BgResponse> => {
+          timing.queueWaitMs = +(performance.now() - tEnter).toFixed(2);
+          curTiming = timing;
           try {
-            return { ok: true, state: await buildSnapshotInQueue({ throwOnClearFail: true }) };
+            const state = await buildSnapshotInQueue({ throwOnClearFail: true });
+            timing.totalMs = +(performance.now() - tEnter).toFixed(2);
+            timing.screen = state.screen;
+            lastGetStateTiming = timing;
+            return { ok: true, state };
           } catch (err) {
             if (err instanceof SessionClearError) {
               return { ok: false, error: SESSION_CLEAR_ERROR };
             }
             throw err;
+          } finally {
+            curTiming = null;
           }
         });
+      }
 
       case 'connect':
         return trackSignIn(req.signInId, () => handleConnect(req));
@@ -3413,6 +3468,7 @@ export function createBackgroundController(
     handleItemMessage,
     handleFillPort,
     handleAlarm,
+    getLastGetStateTiming: () => lastGetStateTiming,
     coreIndex,
   };
 }

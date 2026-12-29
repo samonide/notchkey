@@ -567,7 +567,7 @@ describe('save: drafts', () => {
   });
 });
 
-describe('save: review 35 regression tests', () => {
+describe('save: session switch, lock, date, and cleanup regressions', () => {
   const put = (app: App, form: string, rev: number, changes: Json, base: string | null = null) =>
     app.ask({ type: 'putDraft', form, rev, base, changes });
   const defer = () => {
@@ -794,7 +794,7 @@ describe('save: review 35 regression tests', () => {
     }
   }
 
-  it('P1-2: isNewer compares timestamps as instants and treats equal ms with different strings as not newer', () => {
+  it('isNewer compares timestamps as instants and treats equal ms with different strings as not newer', () => {
     const lay = (aheadRev: string, cachedRev: string) =>
       layOver(
         { syncedAt: 900, ciphers: [{ id: 'a', revisionDate: cachedRev }] },
@@ -814,7 +814,7 @@ describe('save: review 35 regression tests', () => {
     assert.equal(lay('2026-12-29T10:00:00Z', 'not-a-date').mark, undefined);
   });
 
-  it('P1-3: lock during settle (changedElsewhere, deleted, refusal) returns unsure and keeps the pending note', async () => {
+  it('lock during settle (changedElsewhere, deleted, refusal) returns unsure and keeps the pending note', async () => {
     for (const kind of ['changed', 'deleted', 'refusal'] as const) {
       const item = await makeItem(1);
       const app = await setup(1, [item]);
@@ -867,7 +867,7 @@ describe('save: review 35 regression tests', () => {
     }
   });
 
-  it('P1-4: lock removes non-save keys without clear, concurrent lock+signOut never resurrects saves, and fallback keeps saves', async () => {
+  it('lock removes non-save keys without clear, concurrent lock+signOut never resurrects saves, and fallback keeps saves', async () => {
     const item = await makeItem(1);
     const app = await setup(1, [item]);
     await put(app, item.id, 0, { password: 'draft secret' }, item.revisionDate);
@@ -940,7 +940,7 @@ describe('save: review 35 regression tests', () => {
     assert.deepEqual(left, ['saveAhead', 'saveDraftLost', 'saveDrafts', 'savePending'], `unexpected keys left after lock: ${left.join(', ')}`);
   });
 
-  it('P2-5: loadItem rejects empty or unparseable revisionDate before sending', async () => {
+  it('loadItem rejects empty or unparseable revisionDate before sending', async () => {
     for (const badDate of ['', 'not-a-date']) {
       const item = await makeItem(1);
       const app = await setup(1, [item]);
@@ -952,7 +952,7 @@ describe('save: review 35 regression tests', () => {
   });
 });
 
-describe('save: PR #40 dependent rows', () => {
+describe('save: in-flight sync and full-disk overlay', () => {
   const defer = () => {
     let resolve!: () => void;
     const promise = new Promise<void>((r) => (resolve = r));

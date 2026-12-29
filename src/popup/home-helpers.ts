@@ -249,9 +249,17 @@ export function getClosedOrganisations(
 ): string[] {
   if (!organizations || organizations.length === 0) return [];
   const names: string[] = [];
+  let hasFallback = false;
   for (const org of organizations) {
     if (org.state === 'closed') {
-      names.push(org.name.trim() || 'your organisation');
+      const trimmed = org.name.trim();
+      if (!trimmed) {
+        if (hasFallback) continue;
+        hasFallback = true;
+        names.push('your organisation');
+      } else {
+        names.push(trimmed);
+      }
     }
   }
   return names;

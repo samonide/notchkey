@@ -1042,6 +1042,18 @@ describe('V2 account: a new sign-in at unlock', () => {
     assert.deepEqual(t.account()!.v2, known);
   });
 
+  it('that is refused keeps its safety note when the disk is full too', async () => {
+    for (const [label, keys] of [...DOWNGRADES, BROKEN[0]!]) {
+      const t = await openV2();
+      const before = snapshot(t.local);
+      t.restart();
+      Object.assign(t.server, { refreshWorks: false, keys, ciphers: LOGINS.v2Next });
+      t.fail.localSet = true;
+      assertStopped(okState(await t.unlock()), label, /account’s keys on the server have changed|safety check/);
+      assert.deepEqual(snapshot(t.local), before, label);
+    }
+  });
+
   it('is not used when the first copy of its note can’t be written', async () => {
     const t = await openV2('chrome');
     dropNote(t);

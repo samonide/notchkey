@@ -2259,7 +2259,8 @@ export function createBackgroundController(
             if (healer.enabled) await healer.markDamaged();
           });
           await saveOrRemember({ epoch: nextEpoch });
-          serverNote = noteFor(err);
+          // Refused keys matter more than a full disk
+          if (serverNote?.kind !== 'account') serverNote = noteFor(err);
         }
         await ext.storage.session.set({
           [SESSION_NOTE]: serverNote,

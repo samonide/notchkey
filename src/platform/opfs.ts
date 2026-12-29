@@ -7,12 +7,13 @@ export const OPFS_GEN_FILE = 'nk-gen';
 export const OPFS_SIGNING_OUT_FILE = 'nk-signing-out';
 export const OPFS_BACKUP_TMP = 'nk-backup.tmp';
 export const OPFS_BACKUP_FILE = 'nk-backup.json';
-export const OPFS_BACKUP_FILES = [OPFS_BACKUP_TMP, OPFS_BACKUP_FILE] as const;
+/** Second copy of the V2 account note, which must outlive storage.local losing its last writes. */
+export const OPFS_V2_NOTE_FILE = 'nk-v2';
+export const OPFS_BACKUP_FILES = [OPFS_BACKUP_TMP, OPFS_BACKUP_FILE, OPFS_V2_NOTE_FILE] as const;
 export const OPFS_ALL_FILES = [
   OPFS_CLEAN_FILE,
   OPFS_GEN_FILE,
-  OPFS_BACKUP_TMP,
-  OPFS_BACKUP_FILE,
+  ...OPFS_BACKUP_FILES,
 ] as const;
 
 // Bounded waits for OPFS calls inside the extension write queue.

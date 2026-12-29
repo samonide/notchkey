@@ -150,6 +150,7 @@ export async function screens(t) {
     });
     same(now.leak, false, 'the popup got the password');
     same(now.wide, false, 'wider than the window');
+    if (now.message) same(now.foot.includes('Nothing was filled'), false, 'said twice');
     return now;
   };
   const open = async () => {

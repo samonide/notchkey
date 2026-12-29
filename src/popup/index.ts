@@ -1235,6 +1235,10 @@ function updateHomePlate(): void {
   })();
   const acctScroll = document.getElementById('site-accts')?.scrollTop ?? 0;
   siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${noSeeHintHtml}${fillMessageHtml(fillHere?.message ?? null, fillPlace(selItem))}${homeRepromptHtml}${warnHtml}`;
+  if (fillHere?.message && ui.statusMsg === NOTHING_FILLED) {
+    clearStatusBanner(); // The message has its place again, once is enough
+    updateHomeFooter();
+  }
   edgeSlot.innerHTML = plateEdge(siteState.host, 400);
   const nextAccts = document.getElementById('site-accts');
   if (nextAccts) {

@@ -323,6 +323,7 @@ export async function screens(t) {
       await open();
     } else {
       await until(async () => !(await see()).prompt, 'prompt dismissed');
+      await sleep(600); // Past the browser's double-click window on the same pixel
     }
     same((await see()).prompt, false, 'prompt gone');
     same(await values(tabId), ['', ''], 'after Esc');

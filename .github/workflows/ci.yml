@@ -135,6 +135,12 @@ jobs:
         with:
           name: dist-extensions
           path: dist/
+      - name: Install pinned Firefox 162.0.2
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
       - name: Make a small disk, to test running out of room
         run: |
           sudo mkdir -p /mnt/small
@@ -183,6 +189,13 @@ jobs:
         with:
           name: dist-extensions
           path: dist/
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
       - name: Run ${{ matrix.browser }} Step 2d2 copy and Recent tab tests and screenshots
         run: node scripts/test-popup-2d2.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2d2-${{ matrix.browser }}
       - name: Measure 1,000 shared logins in ${{ matrix.browser }}
@@ -219,6 +232,13 @@ jobs:
         with:
           name: dist-extensions
           path: dist/
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
       - name: Run ${{ matrix.browser }} Step 2e2 password generator tests and screenshots
         run: node scripts/test-popup-2e2.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2e2-${{ matrix.browser }}
       - name: Run ${{ matrix.browser }} dropped first focus tests
@@ -262,7 +282,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chrome, firefox, firefox-140]
+        browser: [chrome, firefox, firefox-esr]
         check: [cursor home, cursor locked, size normal, size small, shared normal]
         include:
           - { browser: chrome, check: size zoom }
@@ -294,23 +314,26 @@ jobs:
           scripts/screen-tools.sh install screen-tools
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
-      - name: Older Firefox (140 ESR)
-        if: matrix.browser == 'firefox-140'
-        run: |
-          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
-          # From https://archive.mozilla.org/pub/firefox/releases/140.0esr/SHA256SUMS
-          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
-          # Or it updates itself to a newer version between two starts
-          mkdir -p "$RUNNER_TEMP/firefox/distribution"
-          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
-          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
+      - name: Firefox 153.9.0 ESR
+        if: matrix.browser == 'firefox-esr'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 153.9.0esr
+          # From https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/SHA256SUMS
+          sha256: 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99
       - name: Open the real toolbar popup
         env:
           LABEL: ${{ matrix.browser }}
           CHECK: ${{ matrix.check }}
         run: |
-          set -- --browser "${LABEL%-140}" --label "$LABEL"
+          set -- --browser "${LABEL%-esr}" --label "$LABEL"
           case "$CHECK" in
             size*) scripts/test-toolbar-popup.sh "$@" --type size --case ${CHECK#size } ;;
             shared*) scripts/test-toolbar-popup.sh "$@" --type shared --case ${CHECK#shared } ;;
@@ -320,7 +343,7 @@ jobs:
         if: matrix.check == 'size normal'
         env:
           LABEL: ${{ matrix.browser }}
-        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-140}" --label "$LABEL" --type esc
+        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-esr}" --label "$LABEL" --type esc
       - name: Something else that takes the cursor first keeps it
         if: matrix.browser != 'chrome' && matrix.check == 'cursor locked' # home is often drawn too late to choose
         env:
@@ -331,7 +354,7 @@ jobs:
         env:
           LABEL: ${{ matrix.browser }}
           CHECK: ${{ matrix.check }}
-        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-140}" --label "$LABEL" --screen "${CHECK#cursor }" --delay-get-state 400 --opens 5
+        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-esr}" --label "$LABEL" --screen "${CHECK#cursor }" --delay-get-state 400 --opens 5
       - name: Upload toolbar popup results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -363,6 +386,13 @@ jobs:
         with:
           name: dist-extensions
           path: dist/
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
       - name: Run ${{ matrix.browser }} Step 2f shared logins popup tests and screenshots
         run: node scripts/test-popup-2f.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2f-${{ matrix.browser }}
       - name: Upload Step 2f ${{ matrix.browser }} screenshots
@@ -383,11 +413,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chrome, firefox, firefox-140]
+        browser: [chrome, firefox, firefox-esr]
         # popup: the real toolbar popup. screens: pressing its buttons, with pictures. mutants: every safety test must fail without its check.
         group: [cases, popup, screens, mutants]
         exclude:
-          - browser: firefox-140
+          - browser: firefox-esr
             group: mutants
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -425,20 +455,23 @@ jobs:
         run: sudo sysctl -q net.ipv4.ip_unprivileged_port_start=80
       - name: Allow the browser sandbox
         run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Older Firefox (140 ESR)
-        if: matrix.browser == 'firefox-140'
-        run: |
-          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
-          # From https://archive.mozilla.org/pub/firefox/releases/140.0esr/SHA256SUMS
-          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
-          # Or it updates itself to a newer version between two starts
-          mkdir -p "$RUNNER_TEMP/firefox/distribution"
-          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
-          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
+      - name: Firefox 153.9.0 ESR
+        if: matrix.browser == 'firefox-esr'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 153.9.0esr
+          # From https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/SHA256SUMS
+          sha256: 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99
       - name: Browser version
         run: |
-          case "${{ matrix.browser }}" in chrome) google-chrome --version ;; *) "${FIREFOX_BIN:-firefox}" --version ;; esac
+          if [ "${{ matrix.browser }}" = "chrome" ]; then google-chrome --version; fi
       - name: Safety tests of the background fail without their checks
         if: matrix.group == 'mutants' && matrix.browser == 'chrome'
         run: |
@@ -448,7 +481,7 @@ jobs:
       - name: Fill, ${{ matrix.group }}
         run: |
           b="${{ matrix.browser }}"
-          node scripts/test-fill.mjs --browser "${b%-140}" --label "$b" --group ${{ matrix.group }} --out fill-results
+          node scripts/test-fill.mjs --browser "${b%-esr}" --label "$b" --group ${{ matrix.group }} --out fill-results
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

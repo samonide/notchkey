@@ -2,11 +2,11 @@
 // The other popup tests open popup.html in a tab, where the browser never has to choose a size.
 // Clicks the toolbar icon with a real mouse in a headed browser on a virtual screen, then types on a real keyboard.
 // No debugger is attached to the popup. Needs Xvfb, openbox, xdotool and ImageMagick: use test-toolbar-popup.sh.
-// --browser chrome|firefox --screen home|locked --start warm|fresh --type shown|stream --opens 20 --out dir
+// --browser chrome|firefox --screen home|locked --start warm|fresh --type shown --opens 20 --out dir
 //   warm: one browser, opened again and again. fresh: a new browser and profile for every opening.
 //   --chosen (Firefox): drops the first focus every time, then something else takes the cursor as the popup opens.
 //     It must keep it. In Chrome the popup has the keyboard before anything is drawn, so this cannot happen there.
-//   shown: types a word once the popup is on screen. stream: types without a pause from the click on.
+//   shown: types a word once the popup is on screen.
 // --type size: opens every screen and reads the popup's height from the screen.
 //   --case zoom: Chrome at 200% page zoom (or --zoom 1.1), where the popup really is short. Firefox popups do not follow page zoom.
 //   --case small: a browser window of 420 px.
@@ -33,7 +33,6 @@ const DELAY_GET_STATE = Number(opt('delay-get-state', '0'));
 const OPENS = Number(opt('opens', '20'));
 const OUT = path.resolve(opt('out', 'out/toolbar-popup'));
 const FIELD = SCREEN === 'home' ? 'q' : 'mp';
-const STREAM = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'; // each key once, so a lost one has a name
 const WORD = 'atlas7';
 const EXT_ID = 'notchkey@notchkey.example';
 const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
@@ -328,9 +327,8 @@ async function openAndType(mode) {
   for (let clicks = 1; clicks <= 3; clicks++) {
     await aimAtIcon();
     const t0 = Date.now();
-    let typing = Promise.resolve(), shown = null;
-    if (mode === 'stream') typing = new Promise((r) => spawn('xdotool', ['click', '1', 'type', '--delay', '40', STREAM]).on('close', r));
-    else x('click', 1);
+    let shown = null;
+    x('click', 1);
     const maxShownWait = DELAY_GET_STATE > 0 ? Math.max(150, DELAY_GET_STATE - 200) : 6000;
     while (shown === null && Date.now() - t0 < maxShownWait) if (popupHeight()) shown = Date.now() - t0;
     const typedAt = Date.now() - t0;
@@ -338,8 +336,7 @@ async function openAndType(mode) {
     if (shown === null && DELAY_GET_STATE > 0) {
       while (shown === null && Date.now() - t0 < 6000) if (popupHeight()) shown = Date.now() - t0;
     }
-    await typing;
-    const sent = mode === 'stream' ? STREAM : WORD;
+    const sent = WORD;
     // Until every key is accounted for, so a late note is not taken for a lost letter
     await waitFor(() => events.filter((e) => e.at >= t0 && e.type === 'key').length >= sent.length, 'all keys', 3000).catch(() => {});
     if (DELAY_GET_STATE > 0) {
@@ -360,15 +357,14 @@ async function openAndType(mode) {
     if (CHOSEN) {
       const chose = popup.find((e) => e.type === 'chose')?.active, last = popup.findLast((e) => e.type === 'state')?.active;
       if (chose === 'BODY') continue; // The popup got the keyboard before it had anything to choose: open it again
-      return { mode, clicks, ok: Boolean(chose) && chose !== 'BODY' && chose !== FIELD && last === chose && value === '', chose, last, value, height, shown };
+      return { mode, clicks, ok: Boolean(chose) && chose !== 'BODY' && chose !== FIELD && last === chose && value === '' && keysInPage === '', chose, last, value, keysInPage, height, shown };
     }
     return {
       mode, clicks,
-      // Stream: whatever was typed before the popup existed went to the page; from the first key on, none may be lost
       // Delayed getState: keys are expected to arrive on BODY first and must all land in the first field once drawn.
       ok: DELAY_GET_STATE > 0
         ? value === sent && keysInPage === ''
-        : value.length > 0 && !missed.length && (mode === 'stream' ? sent.endsWith(value) : value === sent),
+        : value.length > 0 && !missed.length && keysInPage === '' && value === sent,
       popupStart: when(popup[0]), fieldDrawn: when(popup.find((e) => e.field)), shown, ...(DELAY_GET_STATE > 0 ? { typedAt, holdStart: when(popup.find((e) => e.type === 'holdStart')), holdEnd: when(popup.find((e) => e.type === 'holdEnd')) } : {}), height,
       cursorReady: when(popup.find((e) => e.type === 'state' && e.active === FIELD && e.hasFocus)),
       firstLetter: when(inputs[0]), value,
@@ -809,16 +805,19 @@ try {
   await server.close();
   fs.rmSync(EXT, { recursive: true, force: true });
 }
+const keysInPageAll = () => events.filter((e) => e.from === 'page' && e.type === 'key').map((e) => e.key).join('');
+const leakedToPage = keysInPageAll();
+if (leakedToPage) console.error(`KEYS REACHED PAGE in ${NAME}: ${JSON.stringify(leakedToPage)}`);
 if (TYPE === 'esc') {
-  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, escResults }, null, 2));
+  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, keysInPage: leakedToPage, escResults }, null, 2));
   const bad = escResults.filter((r) => !r.ok);
   console.log(`SUMMARY ${NAME} ${escResults.map((r) => `${r.screen}=${r.closedPopup ? 'CLOSED' : r.stayed ? 'OK' : 'WRONG'}`).join(', ')}`);
   for (const r of bad) console.error(`ESC FAIL ${r.screen}: closedPopup=${r.closedPopup} stayed=${r.stayed}${r.note ? ` (${r.note})` : ''}`);
   if (failure) console.error(failure);
-  process.exit(failure || bad.length ? 1 : 0);
+  process.exit(failure || leakedToPage || bad.length ? 1 : 0);
 }
 if (TYPE === 'size' || TYPE === 'shared') {
-  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, sizes }, null, 2));
+  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, keysInPage: leakedToPage, sizes }, null, 2));
   // 600 px, less the few that lie over the toolbar. At 200% Chrome stops at 570. A small window: down to its lower edge.
   // (On Linux, Chrome draws popups inside its window and cuts off the rest, also for a bare page. No CSS can see that.)
   const want = CASE === 'small' ? Math.min(590, HEIGHT - strip.top - 10) : CASE === 'zoom' ? 560 : 590;
@@ -826,7 +825,7 @@ if (TYPE === 'size' || TYPE === 'shared') {
   console.log(`SUMMARY ${NAME} ${sizes.map((m) => `${m.screen} ${m.height}`).join(', ')}`);
   for (const m of bad) console.error(`WRONG ${m.screen}: ${m.height} px, ${m.wrong.join('; ')}`);
   if (failure) console.error(failure);
-  process.exit(failure || bad.length ? 1 : 0);
+  process.exit(failure || leakedToPage || bad.length ? 1 : 0);
 }
 const spread = (list) => { const s = list.filter((n) => n !== null).sort((a, b) => a - b); return s.length ? { min: s[0], median: s[Math.floor(s.length / 2)], max: s.at(-1) } : null; };
 const summary = {
@@ -835,7 +834,7 @@ const summary = {
   cursorAfterShown: spread(opens.map((o) => (o.cursorReady == null ? null : o.cursorReady - o.shown))),
 };
 const version = execFileSync(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
-fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, version, summary, dropped, failure, opens }, null, 2));
+fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, version, summary, keysInPage: leakedToPage, dropped, failure, opens }, null, 2));
 console.log(`SUMMARY ${NAME} (${version}) ${JSON.stringify({ summary, dropped: dropped.length })}`);
 if (failure) console.error(failure);
-process.exit(failure || opens.some((o) => !o.ok) ? 1 : 0);
+process.exit(failure || leakedToPage || opens.some((o) => !o.ok) ? 1 : 0);

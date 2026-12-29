@@ -172,7 +172,10 @@ async function startBrowser() {
   const proc = spawn(
     FIREFOX_BIN,
     ['--headless', '--no-remote', '--remote-debugging-port=0', '-profile', profileDir, 'about:blank'],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
+    {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' },
+    },
   );
   const wsUrl = await new Promise((resolve, reject) => {
     let buf = '';

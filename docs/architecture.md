@@ -90,7 +90,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 ## What is not built yet
 
-- On-page autofill suggestions and filling (Step 3)
+- Suggestions on the page itself (Step 3). Filling starts only in the popup.
 - Save and update prompts (Step 4)
 - Writing or modifying items on the server (Step 1 is strictly read-only)
 - Non-authenticator two-step methods (WebAuthn/passkeys, email, Duo, YubiKey)
@@ -147,7 +147,7 @@ Redirects are never followed, not even on the same host. Following one could han
 
 ## Fill engine
 
-Fills one login into the current page after a press in the popup. The popup screens for it come later.
+Fills one login into the current page after a press in the popup.
 
 - **Permissions:** `activeTab` and `scripting`, no host access and no install warning. The script goes to the top page only, and always runs in the extension’s own script space.
 - **Parts:** `src/fill/page.ts` is the only code that runs in the page. `src/background/fill.ts` decides. The popup holds a `fill` connection and gets one typed `FillResult` per request (`src/types/messages.ts`), never a value.
@@ -155,5 +155,7 @@ Fills one login into the current page after a press in the popup. The popup scre
 - **Right before the write:** the background checks that the popup is still open, the tab is still in front at the same address, the vault is still unlocked and no sync changed the login. Then the page script checks its one-time mark, the full address, the same fields and the same destinations. It repeats that before the password, because writing the username runs page code.
 - **Hidden password field:** if the username field is visible and the form’s only password field is hidden or see-through, notchkey fills just the username, because many two-step logins look like that. Two hidden password fields, or one marked as a new password, count as sign-up, and a password field parked outside the page stops the fill: nothing is written.
 - **Mark, not document ID:** Chrome can run a script meant for an old document in the page that replaced it, so the document ID alone is not enough.
+- **In the popup:** `src/popup/fill-session.ts` holds the connection, sends one press at a time and remembers its answer. `src/popup/fill-view.ts` has the texts. Enter in the empty search box fills the chosen login of this site. Another choice, typing, Esc, a tab switch or a page load clears a warning or message. A press never repeats by itself. After a fill the popup closes by itself, and only the person sends the form.
+- **Visible and hidden password field in one form:** a visible field marked `current-password` is filled whatever is hidden. If it isn’t marked and a hidden field is marked `new-password`, the form counts as sign-up and nothing is written; any other hidden field is ignored. A hidden field never gets a value.
 - **Same site** always comes from the Blood core’s Public Suffix List. Without a live core nothing is filled.
-- **Tests:** `scripts/test-fill.mjs` runs every bad case (`scripts/fill/cases.mjs`) in real browsers, and the real toolbar popup. `scripts/fill/mutants.mjs` removes one check at a time and expects its test to fail.
+- **Tests:** `scripts/test-fill.mjs` runs every bad case (`scripts/fill/cases.mjs`) in real browsers, and the real toolbar popup. `--group screens` presses the popup’s own buttons with a real mouse and keyboard (`scripts/fill/screens.mjs`) and takes a picture of every Fill screen, in the CI files `fill-<browser>-screens`. `scripts/fill/mutants.mjs` removes one check at a time and expects its test to fail.

@@ -13,6 +13,7 @@ import {
 } from '../core/generator.js';
 import { ext } from '../platform/ext.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
+import { FILL_PORT } from '../types/messages.js';
 import type {
   BgCopyValueResponse,
   BgCoreRequest,
@@ -35,6 +36,19 @@ import {
   formatTotpCode,
   renderPasswordHtml,
 } from './detail-helpers.js';
+import { FillSession } from './fill-session.js';
+import {
+  FILL_DONE,
+  fillMessageHtml,
+  fillPromptHtml,
+  fillWord,
+  HALF_FILLED,
+  LOGIN_GONE,
+  NOT_KEPT,
+  NOTHING_FILLED,
+  promptHtml,
+  staysInBar,
+} from './fill-view.js';
 import { GeneratorSession } from './generator-session.js';
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import {
@@ -59,6 +73,7 @@ import {
   mayShowVaultItems,
   noSeeFieldText,
   noSeeText,
+  parseCurrentWebsite,
   PendingSearchEnter,
   queryCoreWithRetry,
   readActiveTab,
@@ -155,6 +170,9 @@ const ui = {
   currentPageUrl: null as string | null,
   siteCoreStatus: 'idle' as SiteCoreStatus,
   siteMatches: [] as CoreMatchResultItem[],
+  pageDomain: undefined as string | null | undefined,
+  /** A lock stopped a fill. The Locked screen says so once. */
+  fillStopped: false,
   drawnSiteCount: 0,
   searchCoreStatus: 'idle' as SiteCoreStatus,
   searchMatches: [] as CoreMatchResultItem[],
@@ -239,6 +257,7 @@ const detailState = {
     | 'failed',
   errorMsg: '',
   detail: null as LoginItemDetail | null,
+  domain: undefined as string | null | undefined,
   repromptGranted: false,
   shownPassword: null as string | null,
   passwordLoading: false,
@@ -481,6 +500,7 @@ async function copyGenerated(): Promise<void> {
 
 function clearHomeMemory(): void {
   genSession.close();
+  fill.onLock();
   clearDetailMemory({ notifyBackground: false });
   clearHomeReprompt();
   ui.copiedKey = null;
@@ -648,7 +668,7 @@ function renderFooter(st: PopupStateSnapshot): string {
     ? `<div class="msg ${ui.statusBad ? 'bad' : 'ok'}" role="${ui.statusBad ? 'alert' : 'status'}">${icon(ui.statusBad ? 'alert-triangle' : 'check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
     : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
 
-  return `<footer class="foot">${left}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('gen', 'dice', 'Password generator', false, ui.view === 'generator')}${ib('settings', 'settings', 'Settings')}</footer>`;
+  return `<footer class="foot">${left}${staysInBar(ui.statusMsg) ? ib('lock', 'lock-open', 'Lock now') : ''}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('gen', 'dice', 'Password generator', false, ui.view === 'generator')}${ib('settings', 'settings', 'Settings')}</footer>`;
 }
 
 function renderItemTile(item: VaultItemSummary): string {
@@ -819,7 +839,7 @@ function renderLocked(st: PopupStateSnapshot): string {
         : ''
     }
     <h1 style="margin-top:${st.email || st.serverHost ? '44px' : '16px'};display:flex;align-items:center;gap:11px">${icon('lock', 32)}${!st.email && st.signOutNote ? 'Sign-out unfinished' : 'Locked'}</h1>
-    <p class="soft" style="font-size:15px;padding-bottom:12px" id="lock-reason">${esc(reasonText)}</p>
+    <p class="soft" style="font-size:15px;padding-bottom:12px" id="lock-reason" role="status">${esc(reasonText)}${ui.fillStopped ? ` ${NOTHING_FILLED}` : ''}</p>
     ${plateEdge('', 400, { own: true })}
   </section>
   ${body}`;
@@ -1085,7 +1105,7 @@ function updateHomePlate(): void {
   }
 
   const hostClass = `site${siteState.host.length > 28 ? ' long' : ''}`;
-  const headingHtml = `<h1 class="${hostClass}" title="${esc(siteState.host)}">${hostEnd(siteState.host)}</h1>`;
+  const headingHtml = `<h1 class="${hostClass}" title="${esc(siteState.host)}">${hostEnd(siteState.host, ui.pageDomain)}</h1>`;
 
   if (siteState.kind === 'loading') {
     plate.className = 'plate hue';
@@ -1133,21 +1153,23 @@ function updateHomePlate(): void {
   // siteState.kind === 'matches'
   plate.className = 'plate hue';
   plate.setAttribute('style', hueStyle(siteState.host));
-  const warnHtml = siteState.hasHttpDowngrade
+  const selId = home.siteLogin();
+  const selItem = (visibleMatches.find((x) => x.item.id === selId) ?? visibleMatches[0]!).item;
+  const fillHere = fill.itemId === selItem.id ? fill : null;
+  const fillTalks = Boolean(fillHere?.message || fillHere?.asking);
+  const warnHtml = siteState.hasHttpDowngrade && !fillTalks
     ? `<div class="site-warn" role="status">${icon('alert-triangle', 15)}<span>This page isn’t secure. Check the address before you type your password.</span></div>`
     : '';
 
   // The warning below already covers every login; the tag only helps to tell them apart.
   const mixed = visibleMatches.some((x) => !x.match.httpDowngrade);
-  const selId = home.siteLogin();
-  const selItem = (visibleMatches.find((x) => x.item.id === selId) ?? visibleMatches[0]!).item;
   if (ui.homeRepromptOpen && ui.homeRepromptItemId !== selItem.id) {
     clearHomeReprompt();
   }
 
   const rowsHtml = visibleMatches
     .map(({ match, item }, i) => {
-      const isSelected = item === selItem;
+      if (item === selItem) return renderPick(item, i, match.httpDowngrade);
       const isCur = home.isAt('site', item.id);
       const primary = item.username || item.name;
       const secondary = item.username && item.name !== item.username ? item.name : '';
@@ -1155,9 +1177,7 @@ function updateHomePlate(): void {
         ? '<span class="http-tag">Not secure</span>'
         : '';
       const label = `${item.name}${item.username ? `, ${item.username}` : ''}${item.organisation ? `, shared from ${item.organisation}` : ''}${match.httpDowngrade ? ', page is not secure (HTTP)' : ''}`;
-      const act = visibleMatches.length > 1 && !isSelected ? 'selectSiteAcct' : 'open';
-      const xVal = item.id;
-      return `<button type="button" id="site-opt-${i}" class="acct${isSelected ? ' on' : ''}${isCur ? ' cur' : ''}" data-act="${act}" data-x="${esc(xVal)}" data-item-id="${esc(item.id)}" data-site-i="${i}" ${isSelected ? 'aria-current="true"' : ''} aria-label="${isSelected ? 'Open' : 'Choose'} ${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${orgTag(item, 12)}${icon('chevron-right', 15)}</span></button>`;
+      return `<button type="button" id="site-opt-${i}" class="acct${isCur ? ' cur' : ''}" data-act="selectSiteAcct" data-x="${esc(item.id)}" data-item-id="${esc(item.id)}" data-site-i="${i}" aria-label="Choose ${esc(label)}"><span class="trunc">${esc(primary)}</span><span class="meta">${downgradeTag}${secondary ? `<span class="sub">${esc(secondary)}</span>` : ''}${orgTag(item, 12)}</span></button>`;
     })
     .join('');
 
@@ -1172,28 +1192,26 @@ function updateHomePlate(): void {
   const thirdBtn = selItem.hasTotp
     ? cpHomeBtn('totp', '2FA code')
     : `<button type="button" class="btn tint" data-act="open" data-x="${esc(selItem.id)}">${icon('arrow-right', 16)}Details</button>`;
-  const trioHtml = `<div class="trio">${cpHomeBtn('username', 'Username')}${cpHomeBtn('password', 'Password')}${thirdBtn}</div>`;
+  const trioHtml = fillHere?.asking
+    ? ''
+    : `<div class="trio">${cpHomeBtn('username', 'Username')}${cpHomeBtn('password', 'Password')}${thirdBtn}</div>`;
   const noSeeHintHtml =
-    selItem.viewPassword === false && !(ui.homeRepromptOpen && ui.homeRepromptItemId === selItem.id)
+    selItem.viewPassword === false && !fillTalks && !(ui.homeRepromptOpen && ui.homeRepromptItemId === selItem.id)
       ? `<p class="plate-hint" id="nosee">${esc(noSeeText(selItem.organisation ?? ''))}</p>`
       : '';
 
-  const homeRepromptHtml =
-    ui.homeRepromptOpen && ui.homeRepromptItemId === selItem.id
-      ? `<form class="detail-reprompt home-reprompt" id="hrf">
-          <div>
-            <label class="lab" for="hrmp">Master password</label>
-            <div class="box ${ui.homeRepromptError ? 'bad' : ''}">
-              <input id="hrmp" type="${ui.homeRepromptReveal ? 'text' : 'password'}" autocomplete="off" ${ui.homeRepromptError ? 'aria-invalid="true" aria-describedby="hrmpe"' : ''} ${ui.homeRepromptBusy ? 'disabled' : ''}>
-              <button type="button" class="ib" data-act="toggleHomeRepromptReveal" aria-label="${ui.homeRepromptReveal ? 'Hide' : 'Show'}" title="${ui.homeRepromptReveal ? 'Hide' : 'Show'}">${icon(ui.homeRepromptReveal ? 'eye-off' : 'eye')}</button>
-            </div>
-            ${ui.homeRepromptError ? `<p class="hint bad" id="hrmpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.homeRepromptError)}</p>` : '<p class="hint">This login asks for it before copying anything secret.</p>'}
-          </div>
-          <div class="btns">
-            <button type="submit" class="btn solid" ${ui.homeRepromptBusy ? 'disabled' : ''}>${ui.homeRepromptBusy ? 'Checking…' : 'Continue'}</button>
-            <button type="button" class="btn bare" data-act="cancelHomeReprompt" ${ui.homeRepromptBusy ? 'disabled' : ''}>Cancel</button>
-          </div>
-        </form>`
+  const homeRepromptHtml = fillHere?.asking
+    ? fillPromptHtml(fillHere)
+    : ui.homeRepromptOpen && ui.homeRepromptItemId === selItem.id
+      ? promptHtml({
+          error: ui.homeRepromptError,
+          reveal: ui.homeRepromptReveal,
+          busy: ui.homeRepromptBusy,
+          hint: 'This login asks for it before copying anything secret.',
+          submit: 'Continue',
+          peekAct: 'toggleHomeRepromptReveal',
+          cancelAct: 'cancelHomeReprompt',
+        })
       : '';
 
   const prevHrmp = document.getElementById('hrmp') as HTMLInputElement | null;
@@ -1213,13 +1231,18 @@ function updateHomePlate(): void {
     if (active.dataset.act === 'copyHome') {
       return { kind: 'copyHome' as const, val: `${active.dataset.kind ?? ''}:${active.dataset.x ?? ''}` };
     }
-    if (active.dataset.act === 'open' || active.dataset.act === 'selectSiteAcct') {
+    if (active.dataset.act === 'open') return { kind: 'open' as const, val: active.dataset.x ?? '' };
+    if (active.dataset.act === 'fill' || active.dataset.act === 'selectSiteAcct') {
       return { kind: 'siteItem' as const, val: active.dataset.itemId ?? active.dataset.x ?? '' };
     }
     return null;
   })();
   const acctScroll = document.getElementById('site-accts')?.scrollTop ?? 0;
-  siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${noSeeHintHtml}${homeRepromptHtml}${warnHtml}`;
+  siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${noSeeHintHtml}${fillMessageHtml(fillHere?.message ?? null, fillPlace(selItem))}${homeRepromptHtml}${warnHtml}`;
+  if (fillHere?.message && staysInBar(ui.statusMsg)) {
+    clearStatusBanner(); // The message has its place again, once is enough
+    updateHomeFooter();
+  }
   edgeSlot.innerHTML = plateEdge(siteState.host, 400);
   const nextAccts = document.getElementById('site-accts');
   if (nextAccts) {
@@ -1248,6 +1271,10 @@ function updateHomePlate(): void {
       siteSlot
         .querySelector<HTMLElement>(`[data-act="copyHome"][data-kind="${CSS.escape(k ?? '')}"][data-x="${CSS.escape(x ?? '')}"]`)
         ?.focus({ preventScroll: true });
+    } else if (prevSiteFocus.kind === 'open') {
+      siteSlot
+        .querySelector<HTMLElement>(`[data-act="open"][data-x="${CSS.escape(prevSiteFocus.val)}"]`)
+        ?.focus({ preventScroll: true });
     } else if (prevSiteFocus.kind === 'siteItem') {
       siteSlot
         .querySelector<HTMLElement>(`#site-accts [data-item-id="${CSS.escape(prevSiteFocus.val)}"]`)
@@ -1263,6 +1290,133 @@ function updateHomePlate(): void {
       }
     }
   }
+}
+
+// --- Fill ---
+
+const FILL_CLOSES_MS = 1200;
+/** Buttons that leave the result of a fill on screen. */
+const FILL_STAYS = new Set(['tab', 'sync', 'lock', 'retryCore']);
+
+const fill = new FillSession({
+  connect: () => ext.runtime.connect!({ name: FILL_PORT }),
+  onChange: () => drawFill(),
+});
+
+function drawFill(): void {
+  if (ui.view === 'item') renderItemPreservingScroll(null);
+  else if (ui.view === 'unlocked' && ui.homeMounted) updateHomePlate();
+  else return;
+  if (document.activeElement === document.body) {
+    app.querySelector<HTMLElement>('[data-act=fill]')?.focus({ preventScroll: true });
+  }
+}
+
+function isSiteLogin(itemId: string | null): boolean {
+  return getVisibleSiteMatches().some((x) => x.item.id === itemId);
+}
+
+function fillPlace(item: VaultItemSummary) {
+  return {
+    host: parseCurrentWebsite(ui.currentPageUrl) ?? '',
+    pageUrl: ui.currentPageUrl,
+    canCopy: item.viewPassword !== false && !item.noPassword,
+  };
+}
+
+/** The chosen login: one bar with Fill, and at its end the way to its page. */
+function renderPick(item: VaultItemSummary, i: number, insecure: boolean): string {
+  const here = fill.itemId === item.id ? fill : null;
+  const prompt = here?.asking || ui.homeRepromptOpen;
+  const word = fillWord(here);
+  const name = `${item.name}${item.username ? `, ${item.username}` : ''}${item.organisation ? `, shared from ${item.organisation}` : ''}`;
+  const key = here?.done
+    ? ''
+    : `<span class="key${here?.busy || home.target?.section === 'list' ? ' off' : ''}">↵</span>`;
+  const go = prompt ? '' : `${here?.done ? icon('check', 17) : ''}${word}${key}`;
+  return `<div class="pick"><button type="button" class="fill on" id="site-opt-${i}" data-act="fill" data-x="${esc(item.id)}" data-item-id="${esc(item.id)}" data-site-i="${i}" aria-current="true" ${here?.message ? 'aria-describedby="fill-msg"' : ''} aria-label="${word}: ${esc(name)}${insecure ? ', page is not secure (HTTP)' : ''}"><span class="who"><span class="trunc">${esc(item.username || item.name)}</span><span class="sub2"><span class="trunc">${item.username ? esc(item.name) : 'No username'}</span>${orgTag(item, 12)}</span></span><span class="go">${go}</span></button><button type="button" class="more" data-act="open" data-x="${esc(item.id)}" aria-label="Open ${esc(name)}" title="Details">${icon('chevron-right', 17)}</button></div>`;
+}
+
+/** The same button, message and prompt on the login's own page. */
+function renderItemFill(item: VaultItemSummary): string {
+  if (!isSiteLogin(item.id)) return '';
+  const here = fill.itemId === item.id ? fill : null;
+  if (here?.message && staysInBar(ui.statusMsg)) clearStatusBanner(); // As on home. The bar is drawn after this
+  const key = here?.done || here?.asking ? '' : '<span class="key">↵</span>';
+  return `<button type="button" class="btn solid wide" style="height:44px" data-act="fill" data-x="${esc(item.id)}" ${here?.message ? 'aria-describedby="fill-msg"' : ''}>${here?.done ? icon('check', 17) : ''}${fillWord(here)}${key}</button>${here ? fillMessageHtml(here.message, fillPlace(item)) + fillPromptHtml(here) : ''}`;
+}
+
+async function pressFill(itemId: string, masterPassword?: string): Promise<void> {
+  if (ui.siteCoreStatus !== 'ready') return; // Which logins belong here isn't known yet
+  if (masterPassword === undefined && (fill.asking || ui.homeRepromptOpen)) {
+    document.getElementById('hrmp')?.focus({ preventScroll: true });
+    return;
+  }
+  if (detailState.repromptOpen) closeRepromptPrompt();
+  if (!fill.busy && !fill.done) {
+    clearStatusBanner();
+    ui.copiedKey = null;
+    ui.copySeq++;
+    updateFooterInPlace();
+  }
+  const result = await fill.press(itemId, { masterPassword });
+  if (!result) return;
+  if (result.kind === 'stop' && result.stop === 'locked') {
+    ui.fillStopped = true;
+    const reason = document.getElementById('lock-reason');
+    if (reason) reason.textContent += ` ${NOTHING_FILLED}`;
+    else if (ui.state?.screen === 'unlocked') void handleCoreLocked();
+    return;
+  }
+  if (ui.view !== 'unlocked' && ui.view !== 'item') return;
+  if (result.kind === 'done') {
+    recordRecentOptimistic(itemId);
+    void sendItemRequest({ type: 'recordRecent', itemId });
+    flashStatus(FILL_DONE[result.done]);
+    setTimeout(() => {
+      if (fill.done) window.close();
+    }, FILL_CLOSES_MS);
+  } else if (fill.asking) {
+    const input = document.getElementById('hrmp') as HTMLInputElement | null;
+    if (!input) return;
+    if (result.kind === 'warn' || (result.kind === 'password' && result.reason === 'wrong_password')) input.value = '';
+    input.focus({ preventScroll: true });
+    document.querySelector('#site-accts .pick')?.scrollIntoView({ block: 'nearest' });
+  } else {
+    sayIfNotOnScreen();
+  }
+}
+
+/** The login can leave the screen before or after the answer, for example with the page it belongs to. */
+function sayIfNotOnScreen(): void {
+  if (!document.getElementById('fill-msg') && !staysInBar(ui.statusMsg)) sayInBar();
+}
+
+/** In the bottom bar, for when the login left the screen and took the place of its message with it. */
+function sayInBar(): void {
+  const { message, itemId } = fill;
+  if (!itemId || (message?.kind !== 'stop' && !(message?.kind === 'error' && message.reason === 'not_found'))) return;
+  let text = ui.itemsById.has(itemId) ? NOTHING_FILLED : LOGIN_GONE;
+  if (message.kind === 'stop' && message.stop === 'half') text = HALF_FILLED;
+  if (message.kind === 'stop' && message.stop === 'gone') text = NOT_KEPT;
+  flashStatus(text, undefined, null);
+}
+
+/** The person did something else, so what came of the last fill can go. */
+function endFill(): void {
+  fill.cancel();
+  if (!staysInBar(ui.statusMsg)) return;
+  clearStatusBanner();
+  updateFooterInPlace();
+}
+
+async function handleFillSubmit(): Promise<void> {
+  if (!fill.itemId || fill.busy) return;
+  const masterPassword = (document.getElementById('hrmp') as HTMLInputElement | null)?.value;
+  if (masterPassword) return pressFill(fill.itemId, masterPassword);
+  fill.askError = 'Enter your master password.';
+  drawFill();
+  document.getElementById('hrmp')?.focus({ preventScroll: true });
 }
 
 function updateHomeNotes(): void {
@@ -1575,7 +1729,7 @@ function updateActiveDescendant(): void {
 
 function refreshSelectionVisuals(scrollToActive: boolean): void {
   const siteId = home.siteLogin();
-  const drawnId = document.querySelector<HTMLElement>('#site-accts .acct.on')?.dataset.itemId;
+  const drawnId = document.querySelector<HTMLElement>('#site-accts .on')?.dataset.itemId;
   if (drawnId && drawnId !== siteId) {
     ui.copySeq++;
     clearHomeReprompt();
@@ -1584,10 +1738,11 @@ function refreshSelectionVisuals(scrollToActive: boolean): void {
   document.querySelectorAll<HTMLElement>('#site-accts .acct').forEach((btn) => {
     const itemId = btn.dataset.itemId ?? '';
     const isCur = home.isAt('site', itemId);
-    btn.classList.toggle('on', itemId === siteId);
     btn.classList.toggle('cur', isCur);
-    if (scrollToActive && isCur) btn.scrollIntoView({ block: 'nearest' });
   });
+  const pick = document.querySelector('#site-accts .pick');
+  pick?.querySelector('.key')?.classList.toggle('off', home.target?.section === 'list');
+  if (scrollToActive && home.target?.section === 'site') pick?.scrollIntoView({ block: 'nearest' });
 
   if (scrollToActive && home.target?.section === 'list') {
     const siteCount = isSearching() ? 0 : getVisibleSiteMatches().length;
@@ -1827,7 +1982,7 @@ function renderItemPage(): string {
   const plateClass = item.error || isClosed ? 'plate hue blank' : 'plate hue';
   const styleAttr = item.error || isClosed ? '' : `style="${hueStyle(hueKey)}"`;
   const subHost = displayHost
-    ? `<div class="subhost soft" title="${esc(displayHost)}">${hostEnd(displayHost)}</div>`
+    ? `<div class="subhost soft" title="${esc(displayHost)}">${hostEnd(displayHost, detail ? detailState.domain : undefined)}</div>`
     : `<div class="subhost soft">${esc(itemTypeLabel(item.type))}</div>`;
   const sharedFromHtml =
     displayOrg && !isClosed
@@ -1872,6 +2027,7 @@ function renderItemPage(): string {
   return `<section class="${plateClass}" ${styleAttr}>
     <div class="dh">${ib('back', 'arrow-left', BACK_LABEL)}</div>
     <div class="ttl"><div style="min-width:0"><h1 dir="auto">${esc(displayName)}</h1>${subHost}${sharedFromHtml}</div></div>
+    ${renderItemFill(item)}
     ${plateEdge(hueKey, 400, { blank: Boolean(item.error || isClosed) })}
   </section>
   <div class="scroll under" id="detail-scroll">${bodyHtml}</div>
@@ -2139,6 +2295,7 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
       render(activeAct ? `[data-act=${CSS.escape(activeAct)}]` : (refocusSelector ?? null));
     }
   };
+  if (staysInBar(msg)) return;
   statusTimer = setTimeout(clearLater, ui.statusBad ? 5000 : 1800);
 }
 
@@ -2215,6 +2372,7 @@ async function send(req: BgRequest): Promise<BgResponse> {
 // --- Active tab reading (activeTab only, no URL override or test hook) ---
 
 function resetSelectionForSiteChange(): void {
+  fill.onPageChange();
   if (!isSearching() && home.target) {
     home.choose(null);
     if (ui.view === 'unlocked' && ui.homeMounted) {
@@ -2228,8 +2386,13 @@ function syncHomeAfterSiteChange(): void {
   const prevTarget = home.target;
   if (ui.state?.screen === 'unlocked') syncDefaultTabIfNeeded();
   home.reconcile();
+  if (ui.view === 'item' && Boolean(app.querySelector('[data-act=fill]')) !== isSiteLogin(ui.selectedItemId)) {
+    renderItemPreservingScroll(null);
+  }
+  if (ui.view === 'item') sayIfNotOnScreen();
   if (ui.view !== 'unlocked' || !ui.homeMounted || isSearching()) return;
   updateHomePlate();
+  sayIfNotOnScreen();
   if (ui.tab !== prevTab) {
     updateHomeTabs();
     updateHomeList({ resetScroll: true });
@@ -2281,6 +2444,7 @@ async function querySiteMatches(): Promise<void> {
     ui.siteCoreStatus = 'failed';
   } else {
     ui.siteMatches = result.matches;
+    ui.pageDomain = result.pageDomain;
     ui.siteCoreStatus = 'ready';
   }
 
@@ -2335,6 +2499,7 @@ async function refreshCurrentTab(): Promise<void> {
 // --- Search ---
 
 function handleSearchInput(raw: string): void {
+  endFill();
   const wasSearching = isSearching();
   ui.query = raw;
   const nowSearching = isSearching();
@@ -2441,7 +2606,7 @@ function clearSearch(): void {
 function renderItemPreservingScroll(focusSelector?: string | null): void {
   if (ui.view !== 'item') return;
   const sc = document.getElementById('detail-scroll')?.scrollTop ?? 0;
-  const rmpBefore = document.getElementById('rmp') as HTMLInputElement | null;
+  const rmpBefore = app.querySelector<HTMLInputElement>('#rmp,#hrmp');
   const rmpVal = rmpBefore ? rmpBefore.value : null;
   const rmpSelStart = rmpBefore ? rmpBefore.selectionStart : null;
   const rmpSelEnd = rmpBefore ? rmpBefore.selectionEnd : null;
@@ -2449,6 +2614,7 @@ function renderItemPreservingScroll(focusSelector?: string | null): void {
   const active = document.activeElement as HTMLElement | null;
   const activeInApp = Boolean(active && app.contains(active));
   const activeId = activeInApp ? (active?.id ?? '') : '';
+  const inFillPrompt = Boolean(active?.closest('#hrf'));
   const activeAct = activeInApp ? (active?.dataset?.act ?? '') : '';
   const activeX = activeInApp ? (active?.dataset?.x ?? '') : '';
 
@@ -2457,7 +2623,7 @@ function renderItemPreservingScroll(focusSelector?: string | null): void {
   const nextSc = document.getElementById('detail-scroll');
   if (nextSc) nextSc.scrollTop = sc;
 
-  const rmpAfter = document.getElementById('rmp') as HTMLInputElement | null;
+  const rmpAfter = app.querySelector<HTMLInputElement>('#rmp,#hrmp');
   if (rmpAfter && rmpVal !== null) {
     rmpAfter.value = rmpVal;
   }
@@ -2465,7 +2631,7 @@ function renderItemPreservingScroll(focusSelector?: string | null): void {
   let target: HTMLElement | null = null;
   if (typeof focusSelector === 'string' && focusSelector) {
     target = app.querySelector<HTMLElement>(`${focusSelector}:not(:disabled)`);
-  } else if (activeId === 'rmp' && rmpAfter && !rmpAfter.disabled) {
+  } else if (activeId && activeId === rmpAfter?.id && !rmpAfter.disabled) {
     target = rmpAfter;
   } else if (activeAct) {
     const sel =
@@ -2476,6 +2642,7 @@ function renderItemPreservingScroll(focusSelector?: string | null): void {
   } else if (activeId) {
     target = app.querySelector<HTMLElement>(`#${CSS.escape(activeId)}:not(:disabled)`);
   }
+  if (!target && inFillPrompt) target = app.querySelector<HTMLElement>('[data-act=fill]');
   if (!target) {
     target = app.querySelector<HTMLElement>('[data-act=back]:not(:disabled)') || app;
   }
@@ -2750,6 +2917,7 @@ async function loadLoginDetail(
     prevDetail !== null && JSON.stringify(prevDetail) === JSON.stringify(res.detail);
   detailState.status = 'ready';
   detailState.detail = res.detail;
+  detailState.domain = res.domain;
   detailState.repromptGranted = res.repromptGranted;
   if (!unchanged) {
     detailState.repromptOpen = false;
@@ -3080,7 +3248,7 @@ function openHomeReprompt(
   ui.homeRepromptError = '';
   updateHomePlate();
   updateHomeFooter();
-  document.querySelector('#site-accts .acct.on')?.scrollIntoView({ block: 'nearest' });
+  document.querySelector('#site-accts .pick')?.scrollIntoView({ block: 'nearest' });
   document.getElementById('hrmp')?.focus({ preventScroll: true });
 }
 
@@ -3311,13 +3479,14 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   clearStatusBanner();
   ui.view = 'item';
   if (item.type === 1 && !item.error && !isClosedSharedItem(item)) {
-    void loadLoginDetail(itemId, { focusSelector: '[data-act=back]' });
+    void loadLoginDetail(itemId, { focusSelector: isSiteLogin(itemId) ? '[data-act=fill]' : '[data-act=back]' });
   } else {
     render('[data-act=back]');
   }
 }
 
 function returnToHome(): void {
+  fill.cancel();
   clearDetailMemory({ notifyBackground: true });
   clearStatusBanner();
   ui.copiedKey = null;
@@ -3372,6 +3541,8 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
   if (ui.view !== 'generator') genSession.close();
   if (st.screen === 'unlocked' && !wasUnlocked) {
     syncDefaultTabIfNeeded();
+    ui.fillStopped = false;
+    fill.start();
     void refreshCurrentTab();
   }
 }
@@ -3382,6 +3553,7 @@ function applyVaultUpdate(st: PopupStateSnapshot): void {
   if (ui.searchCoreStatus !== 'loading') ui.searchKeptId = home.target?.itemId ?? '';
   applySnapshot(st, shouldKeepViewOnSync(ui.view, st.screen));
   if (st.screen !== 'unlocked') return;
+  fill.onSync();
   if (ui.view === 'unlocked' && ui.homeMounted) {
     // Keep query, focus, tab, and scroll intact while refreshing data.
     updateSearchInputChrome();
@@ -3394,6 +3566,7 @@ function applyVaultUpdate(st: PopupStateSnapshot): void {
   } else {
     updateFooterInPlace();
   }
+  if (fill.itemId && !ui.itemsById.has(fill.itemId)) sayInBar();
   void querySiteMatches();
   if (isSearching()) void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
 }
@@ -3686,13 +3859,30 @@ app.addEventListener('submit', (e) => {
   else if (form.id === 'uf') void handleUnlockSubmit();
   else if (form.id === 'tf') void handleTwoFactorSubmit();
   else if (form.id === 'rf') void handleRepromptSubmit();
-  else if (form.id === 'hrf') void handleHomeRepromptSubmit();
+  else if (form.id === 'hrf') void (fill.asking ? handleFillSubmit() : handleHomeRepromptSubmit());
 });
 
 app.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
   if (!btn) return;
   const act = btn.dataset.act;
+
+  if (act === 'fill') {
+    // The second half of a double click must not fill the login that the first half chose
+    if (e.detail < 2 && btn.dataset.x) void pressFill(btn.dataset.x);
+    return;
+  }
+  if (act === 'fillPeek') {
+    fill.reveal = !fill.reveal;
+    drawFill();
+    app.querySelector<HTMLElement>('[data-act=fillPeek]')?.focus({ preventScroll: true });
+    return;
+  }
+  if (act === 'fillCancel') {
+    fill.cancel();
+    return;
+  }
+  if (act && !FILL_STAYS.has(act)) endFill();
 
   if (act === 'clear') {
     clearSearch();
@@ -4189,13 +4379,21 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   if (
     e.key === 'Enter' &&
     e.repeat &&
-    (ui.view === 'weak' || ui.view === 'generator' || (ui.view === 'unreadable' && ui.resetArmed))
+    (ui.view === 'weak' ||
+      ui.view === 'generator' ||
+      (ui.view === 'unreadable' && ui.resetArmed) ||
+      document.activeElement?.matches('#q,#hrmp,#hrf [type=submit],[data-act=fill]'))
   ) {
     e.preventDefault();
     return;
   }
 
   if (e.key === 'Escape') {
+    if (fill.busy || fill.message || fill.asking || staysInBar(ui.statusMsg)) {
+      e.preventDefault();
+      endFill();
+      return;
+    }
     if (ui.view === 'weak') {
       e.preventDefault();
       goBackFromWeak();
@@ -4288,7 +4486,9 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
 
   if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && onNavArea && !ui.isComposing) {
     pendingSearchEnter.clear();
+    const before = home.target;
     if (!home.move(e.key === 'ArrowDown' ? 1 : -1)) return;
+    if (home.target?.itemId !== before?.itemId) endFill();
     if (ui.searchKeptId !== null) ui.searchKeptId = home.target?.itemId ?? '';
     e.preventDefault();
     refreshSelectionVisuals(true);
@@ -4307,7 +4507,8 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     const target = home.enterTarget();
     if (!target) return;
     e.preventDefault();
-    openItem(target.itemId, target.section === 'site' ? 'site' : 'row');
+    if (target.section === 'site') void pressFill(target.itemId);
+    else openItem(target.itemId, 'row');
   }
 });
 

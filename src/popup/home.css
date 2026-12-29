@@ -108,12 +108,12 @@
 
 /* Chromium draws arrow buttons on standard scrollbars, so it gets its own. Firefox keeps the thin one. */
 @supports selector(::-webkit-scrollbar){
-  .scroll,.scroll.vscroll,.site-accts{scrollbar-width:auto;scrollbar-color:auto;--thumb:var(--line-strong)}
+  #app,.scroll,.scroll.vscroll,.site-accts{scrollbar-width:auto;scrollbar-color:auto;--thumb:var(--line-strong)}
   .site-accts{--thumb:color-mix(in oklch,var(--plate-ink) 55%,transparent)}
-  .scroll::-webkit-scrollbar,.site-accts::-webkit-scrollbar{width:10px}
-  .scroll::-webkit-scrollbar-button,.site-accts::-webkit-scrollbar-button{display:none}
-  .scroll::-webkit-scrollbar-track,.site-accts::-webkit-scrollbar-track{background:transparent}
-  .scroll::-webkit-scrollbar-thumb,.site-accts::-webkit-scrollbar-thumb{min-height:32px;border:3px solid transparent;border-radius:5px;background:var(--thumb) content-box}
+  #app::-webkit-scrollbar,.scroll::-webkit-scrollbar,.site-accts::-webkit-scrollbar{width:10px}
+  #app::-webkit-scrollbar-button,.scroll::-webkit-scrollbar-button,.site-accts::-webkit-scrollbar-button{display:none}
+  #app::-webkit-scrollbar-track,.scroll::-webkit-scrollbar-track,.site-accts::-webkit-scrollbar-track{background:transparent}
+  #app::-webkit-scrollbar-thumb,.scroll::-webkit-scrollbar-thumb,.site-accts::-webkit-scrollbar-thumb{min-height:32px;border:3px solid transparent;border-radius:5px;background:var(--thumb) content-box}
 }
 
 .foot .msg.bad{color:var(--bad);font-weight:600}
@@ -134,8 +134,11 @@
 .org{display:inline-flex;align-items:center;gap:4px;min-width:0;font-size:var(--t-xs);line-height:17px;font-weight:400;white-space:nowrap}
 .org>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .row .org{flex:0 1 auto;max-width:124px;color:var(--ink-2)}
-.site-accts .acct .meta:has(.org){flex:0 0 auto;min-width:0;max-width:52%;justify-content:flex-end}
+.site-accts .acct .meta:has(.org){flex:0 0 auto;min-width:0;max-width:58%;justify-content:flex-end}
 .site-accts .acct .meta .sub{flex:0 1 auto;min-width:0;max-width:96px}
+.site-accts .acct .meta:not(:has(.org)) .sub{max-width:none}
+.site-accts .acct .meta:has(.http-tag):not(:has(.org)){display:contents}
+.site-accts .acct .meta:has(.http-tag):not(:has(.org)) .sub{flex:0 1000 auto}
 .site-accts .acct .org{flex:0 0 auto;max-width:124px;margin-left:4px}
 .site-accts .acct .org .i{visibility:visible}
 .shared-from{display:flex;align-items:flex-start;gap:6px;margin-top:5px!important;font-size:var(--t-sm);line-height:18px}
@@ -144,3 +147,46 @@
 .trio .btn[aria-disabled=true]{background:none;box-shadow:inset 0 0 0 1px color-mix(in oklch,var(--plate-ink) 26%,transparent);color:var(--plate-ink-2);cursor:default}
 .trio .btn[aria-disabled=true]:active{transform:none}
 .plate-hint{margin:8px 2px 0!important;font-size:var(--t-sm);line-height:1.38;color:var(--plate-ink-2);overflow-wrap:anywhere}
+
+/* Fill, from css/next.css of the design */
+/* The chosen login is one bar with two buttons: Fill, and open its page. */
+.pick{flex:none;display:flex;height:50px;border-radius:var(--r-md);background:var(--plate-ink);color:var(--on-plate-ink);--focus:var(--on-plate-ink)}
+.pick .fill{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:0 10px 0 13px;border-radius:var(--r-md) 0 0 var(--r-md);transition:background var(--fast)}
+.pick .fill:hover,.pick .more:hover{background:color-mix(in oklch,var(--on-plate-ink) 13%,transparent)}
+.pick .who{flex:1;min-width:0}
+.pick .who>.trunc{display:block;font-size:15px;font-weight:600;line-height:19px}
+.pick .who>.sub2{display:flex;align-items:center;gap:8px;min-width:0;font-size:var(--t-xs);line-height:16px;opacity:.86}
+.pick .sub2>.trunc{flex:0 1 auto}
+.pick .sub2 .org{flex:0 1 auto;max-width:70%}
+.pick .go{flex:none;display:flex;align-items:center;gap:7px;font-size:15px;font-weight:700}
+.pick .go .key{font-weight:600}
+.pick .more{flex:none;display:grid;place-items:center;width:38px;border-radius:0 var(--r-md) var(--r-md) 0;box-shadow:inset 1px 0 0 color-mix(in oklch,var(--on-plate-ink) 24%,transparent);transition:background var(--fast)}
+.pick :focus-visible{outline-offset:-4px}
+.pick .off{visibility:hidden}
+
+/* Heights that end inside a row's text, so it is clear there are more logins below. */
+.site-accts:has(.pick){max-height:156px}
+.site-accts:has(.pick):has(~ .home-reprompt){max-height:114px}
+
+/* What came of pressing Fill. Always in the plate, under the buttons, and it stays until the next action. */
+.fill-msg{display:flex;align-items:flex-start;gap:9px;margin-top:8px;padding:9px 12px 10px 11px;border-radius:var(--r-md);background:var(--warn-bg);color:var(--ink);font-size:var(--t-sm);line-height:1.4}
+.fill-msg .i{margin-top:1px}
+.fill-msg p{min-width:0;text-wrap:pretty;overflow-wrap:anywhere}
+.fill-msg b{display:block;font-weight:700}
+/* An address starts on a new line when it doesn't fit, and breaks only when it is longer than a line. Never cut. */
+.fill-msg .to{display:inline-block;max-width:100%;font-weight:700}
+.fill-msg ul{margin:3px 0 0;padding:0;list-style:none;display:grid;gap:3px}
+.fill-msg li{min-width:0;overflow-wrap:anywhere;padding-left:12px;position:relative}
+.fill-msg li::before{content:"";position:absolute;left:1px;top:8px;width:4px;height:4px;border-radius:50%;background:currentColor}
+.fill-msg.stop{background:var(--bad-bg)}.fill-msg.stop .i{color:var(--bad)}
+.fill-msg.calm{background:var(--bg)}
+/* Warning and master password together leave no room for a vault notice; it is back when the prompt closes. */
+#app:has(.home-reprompt) .notes-slot{display:none}
+/* The part of an address someone owns is never cut: a very long one wraps. */
+.he>span:last-child{white-space:normal!important;overflow:visible;overflow-wrap:anywhere}
+/* Warning plus master password: only the chosen login stays in the site list. If long addresses still need
+   more than the window has, the popup scrolls and the bottom bar stays, as it does at 200% zoom. */
+.site-accts:has(.pick):has(~ .fill-msg ~ .home-reprompt){max-height:50px;overflow:hidden}
+#app:has(.fill-msg ~ .home-reprompt){overflow:hidden auto}
+#app:has(.fill-msg ~ .home-reprompt) .foot{position:sticky;bottom:0;z-index:4;background:var(--bg)}
+#app:has(.fill-msg ~ .home-reprompt) #foot-slot{display:contents} /* so the bottom bar can stick to the popup, not to its own slot */

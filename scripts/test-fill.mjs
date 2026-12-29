@@ -1,6 +1,7 @@
-// Fill in real browsers. --browser chrome|firefox --group cases|popup|mutants [--only text]
+// Fill in real browsers. --browser chrome|firefox --group cases|popup|screens|mutants [--only text]
 // cases:   every bad case on a local page; popup.html sits in a tab and drives the shipped background
 // popup:   the REAL toolbar popup, opened by a real mouse click, with activeTab as the only access to the page
+// screens: the same popup, but every press goes through its own buttons. Pictures of each Fill screen. Needs ports 80 and 443.
 // mutants: takes a safety check out and expects its case to fail
 import * as esbuild from 'esbuild';
 import { execFileSync, spawn } from 'node:child_process';
@@ -11,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { cases, LOGIN } from './fill/cases.mjs';
 import { mutate, MUTANTS } from './fill/mutants.mjs';
+import { fillVault, SCREEN_HOSTS, screens } from './fill/screens.mjs';
 import { CHROME_BIN, FIREFOX_BIN, sleep } from './test-browsers.mjs';
 import { loadCryptoHelper, startMockServer } from './test-popup-2d2.mjs';
 
@@ -66,9 +68,10 @@ function servePage(req, res) {
 execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=site.test', '-addext', 'subjectAltName=DNS:*.site.test,DNS:*.evil.test,DNS:evil.test', '-keyout', path.join(TMP, 'k.pem'), '-out', path.join(TMP, 'c.pem')], { stdio: 'ignore' });
 const secure = https.createServer({ key: fs.readFileSync(path.join(TMP, 'k.pem')), cert: fs.readFileSync(path.join(TMP, 'c.pem')) }, servePage);
 const plain = http.createServer(servePage);
-const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
-const [securePort, plainPort] = [await listen(secure), await listen(plain)];
-const HOSTS = ['app.site.test', 'id.site.test', 'evil.test'];
+const listen = (s, port = 0) => new Promise((r, j) => s.once('error', j).listen(port, '127.0.0.1', () => r(s.address().port)));
+// Without a port in every address the screens look like they do for a person
+const [securePort, plainPort] = GROUP === 'screens' ? [await listen(secure, 443), await listen(plain, 80)] : [await listen(secure), await listen(plain)];
+const HOSTS = ['app.site.test', 'id.site.test', 'evil.test', ...SCREEN_HOSTS];
 const PLACES = {
   '{APP}': `https://app.site.test:${securePort}`,
   '{ID}': `https://id.site.test:${securePort}`,
@@ -78,7 +81,7 @@ const PLACES = {
 const put = (text) => text.replace(/\{[A-Z]+\}/g, (k) => PLACES[k] ?? k);
 
 // ---------- vault ----------
-await loadCryptoHelper();
+const cryptoHelper = await loadCryptoHelper();
 const vault = await startMockServer();
 const account = vault.accounts.get(EMAIL);
 async function login(id, { user = USER, pass = PASS, uri = PLACES['{APP}'] } = {}) {
@@ -96,6 +99,7 @@ account.ciphers = [
   await login('nopass', { pass: null }),
   await login('http', { uri: PLACES['{HTTP}'] }),
 ];
+if (GROUP === 'screens') await fillVault(account, cryptoHelper);
 const allLogins = account.ciphers;
 
 // ---------- orders for the test agent inside the extension ----------
@@ -197,7 +201,7 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
   fs.writeFileSync(path.join(ext, 'agent.js'), agent);
   fs.appendFileSync(path.join(ext, 'background.js'), `\n;${agent}`);
   const popupHtml = path.join(ext, 'popup.html');
-  fs.writeFileSync(popupHtml, fs.readFileSync(popupHtml, 'utf8').replace('</body>', '<script type="module" src="agent.js"></script></body>'));
+  fs.writeFileSync(popupHtml, fs.readFileSync(popupHtml, 'utf8').replace('<script', '<script type="module" src="agent.js"></script><script'));
   const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
   same(manifest.permissions, ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'], 'permissions');
   // The headed run gets no access to the test pages here: that has to come from the click on the button
@@ -214,7 +218,7 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
     args = [
       ...(headed ? [] : ['--headless=new']), '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run',
       '--no-default-browser-check', '--password-store=basic', '--remote-debugging-port=0', '--enable-unsafe-extension-debugging',
-      '--ignore-certificate-errors', '--host-resolver-rules=MAP *.test 127.0.0.1', '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable',
+      '--ignore-certificate-errors', '--host-resolver-rules=MAP *.test 127.0.0.1, MAP *.co.uk 127.0.0.1', '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable',
       `--user-data-dir=${profile}`, '--window-size=1100,800', '--window-position=0,0', 'about:blank',
     ];
   } else {
@@ -459,7 +463,8 @@ const groups = {
     await Promise.all([worker(), worker(), worker()]);
   },
 
-  popup,
+  popup: () => headed(popup),
+  screens: () => headed(screens),
 };
 
 /** The new page must never hold a value, whatever the timing. Back cache included. */
@@ -502,7 +507,7 @@ function findIcon() {
   return n > 40 ? [Math.round(sx / n), Math.round(sy / n)] : null;
 }
 
-async function popup() {
+async function headed(run) {
   const b = await launch({ headed: true });
   const { ask } = b;
   const inPage = (tabId, js) => ask('bg', 'page', { tabId, js });
@@ -532,7 +537,13 @@ async function popup() {
       }
       throw new Error('the popup did not open after 3 clicks');
     };
-    const closed = () => until(() => !b.isUp('popup'), 'popup closes');
+    // Between two orders the popup is silent for a moment too
+    const closed = () =>
+      until(async () => {
+        if (b.isUp('popup')) return false;
+        await sleep(200);
+        return !b.isUp('popup');
+      }, 'popup closes');
     const closePopup = async () => {
       if (b.isUp('popup')) await ask('popup', 'close', {}, 2000).catch(() => {});
       await closed();
@@ -565,107 +576,124 @@ async function popup() {
       spare.length = 0;
     };
     const spare = [];
-
-    await test('popup: a full fill, cursor in the password field, only the person sends it', async () => {
-      const tabId = await start(LOGIN);
-      await inPageRefused(tabId);
-      same(await openAndLook(), { kind: 'ready' }, 'open');
-      same(await press(), { kind: 'done', done: 'filled' }, 'press');
-      same(await values(tabId), [USER, PASS], 'fields');
-      same((await ask('popup', 'heard')).some((m) => JSON.stringify(m).includes(PASS)), false, 'popup heard the password');
-      await sleep(1200); // "Filled" shows this long
-      await closePopup();
-      x('type', 'x');
-      await sleep(250);
-      const [user, pass] = await values(tabId);
-      same([user, pass.length], [USER, PASS.length + 1], 'the next key lands in the password field');
-      same(hits, [], 'nothing sent before Enter');
-      x('key', 'Return');
-      await until(() => hits.includes('/sent'), 'Enter sends the form', 3000);
-    });
-
-    /** Proves that the access really comes from the click. */
-    async function inPageRefused(tabId) {
-      const early = await inPage(tabId, '1').catch((e) => e);
-      if (!(early instanceof Error)) throw new Mismatch('the page was open to notchkey before the click');
-    }
-
-    await test('popup: two logins, the one that was clicked is filled', async () => {
-      const second = LOGIN.replaceAll('id=u', 'id=u2').replaceAll('id=p', 'id=p2').replace('id=f', 'id=f2');
-      const tabId = await start(LOGIN + second);
-      await openAndLook();
-      same(brief(await press()), 'stop:several', 'nothing clicked');
-      const [px, py] = await inPage(tabId, `(() => { const r = p2.getBoundingClientRect(); return [(window.mozInnerScreenX ?? screenX) + r.x + 20, (window.mozInnerScreenY ?? screenY + outerHeight - innerHeight) + r.y + r.height / 2].map(Math.round); })()`);
-      await closePopup();
-      x('mousemove', px, py, 'click', 1);
-      await sleep(250);
-      await openAndLook();
-      same(brief(await press()), 'done:filled', 'press');
-      same(await values(tabId), ['', '', USER, PASS], 'fields');
-    });
-
-    await test('popup: http asks for a second press', async () => {
-      const tabId = await start(LOGIN, '{HTTP}');
-      await openAndLook();
-      same(brief(await press('http')), 'warn:http', 'first press');
-      same(brief(await press('http')), 'ignored', 'double click');
-      same(await values(tabId), ['', ''], 'fields');
-      await sleep(650);
-      same(brief(await press('http')), 'done:filled', 'second press');
-    });
-
-    for (const [name, close] of [
-      ['Esc', async () => void x('key', 'Escape')],
-      ['window.close', () => ask('popup', 'close')],
-    ]) {
-      await test(`popup: closed with ${name} just before the write, nothing is filled`, async () => {
-        const tabId = await start(LOGIN);
-        await openAndLook();
-        await ask('bg', 'hold', { at: 'tab' });
-        press().catch(() => {});
-        await ask('bg', 'reached');
-        await close();
-        await closed();
-        await ask('bg', 'release');
-        await sleep(500);
-        same(await values(tabId), ['', ''], 'fields');
-      });
-    }
-
-    await test('popup: page reloads while it is open', async () => {
-      const tabId = await start(LOGIN);
-      await openAndLook();
-      await b.call('tabs.reload', tabId);
-      await sleep(300);
-      await until(async () => (await b.call('tabs.get', tabId)).status === 'complete', 'reload');
-      if (!b.isUp('popup')) return { note: 'the browser closed the popup' };
-      same(brief(await press()), 'stop:changed', 'press');
-    });
-
-    await test('popup: another tab comes to the front', async () => {
-      const other = await start(LOGIN, '{APP}', '/other-tab');
-      await start(LOGIN);
-      await openAndLook();
-      await b.call('tabs.update', other, { active: true });
-      await sleep(300);
-      if (!b.isUp('popup')) return { note: 'the browser closed the popup' };
-      same(brief(await press()), 'stop:changed', 'press');
-    });
-
-    await test('popup: PDF', async () => {
-      await b.goto(`${PLACES['{APP}']}/doc.pdf`);
-      await sleep(700);
-      same(brief(await openAndLook()), 'stop:blocked', 'open');
-      same(brief(await press()), 'stop:blocked', 'press');
-    });
-    if (BROWSER === 'chrome') {
-      await test('popup: browser page', async () => {
-        await b.goto('chrome://version/');
-        same(brief(await openAndLook()), 'stop:blocked', 'open');
-      });
-    }
+    /** The popup as it is on the screen, light next to dark. */
+    const picture = async (name) => {
+      x('mousemove', 40, 760);
+      await sleep(150);
+      const parts = [];
+      for (const theme of ['light', 'dark']) {
+        const [left, top, width, height] = await ask('popup', 'theme', { theme });
+        await sleep(350); // Colours change slowly
+        parts.push(path.join(TMP, `${theme}.png`));
+        execFileSync('import', ['-window', 'root', '-crop', `${width}x${height}+${left}+${top}`, '+repage', parts.at(-1)]);
+      }
+      execFileSync('convert', [parts[0], '(', '-size', '24x1', 'xc:white', ')', parts[1], '-background', 'white', '+append', path.join(OUT, `${name}.png`)]);
+    };
+    await run({ b, ask, inPage, openPopup, closePopup, closed, send, press, start, openAndLook, values, test, same, until, sleep, x, hits, account, master: MASTER, picture, browser: BROWSER });
   } finally {
     await b.stop();
+  }
+}
+
+/** The engine through the popup's access, without the popup's buttons. */
+async function popup({ b, ask, inPage, closePopup, closed, send, press, start, openAndLook, values, test }) {
+  await test('popup: a full fill, cursor in the password field, only the person sends it', async () => {
+    const tabId = await start(LOGIN);
+    await inPageRefused(tabId);
+    same(await openAndLook(), { kind: 'ready' }, 'open');
+    same(await press(), { kind: 'done', done: 'filled' }, 'press');
+    same(await values(tabId), [USER, PASS], 'fields');
+    same((await ask('popup', 'heard')).some((m) => JSON.stringify(m).includes(PASS)), false, 'popup heard the password');
+    await sleep(1200); // "Filled" shows this long
+    await closePopup();
+    x('type', 'x');
+    await sleep(250);
+    const [user, pass] = await values(tabId);
+    same([user, pass.length], [USER, PASS.length + 1], 'the next key lands in the password field');
+    same(hits, [], 'nothing sent before Enter');
+    x('key', 'Return');
+    await until(() => hits.includes('/sent'), 'Enter sends the form', 3000);
+  });
+
+  /** Proves that the access really comes from the click. */
+  async function inPageRefused(tabId) {
+    const early = await inPage(tabId, '1').catch((e) => e);
+    if (!(early instanceof Error)) throw new Mismatch('the page was open to notchkey before the click');
+  }
+
+  await test('popup: two logins, the one that was clicked is filled', async () => {
+    const second = LOGIN.replaceAll('id=u', 'id=u2').replaceAll('id=p', 'id=p2').replace('id=f', 'id=f2');
+    const tabId = await start(LOGIN + second);
+    await openAndLook();
+    same(brief(await press()), 'stop:several', 'nothing clicked');
+    const [px, py] = await inPage(tabId, `(() => { const r = p2.getBoundingClientRect(); return [(window.mozInnerScreenX ?? screenX) + r.x + 20, (window.mozInnerScreenY ?? screenY + outerHeight - innerHeight) + r.y + r.height / 2].map(Math.round); })()`);
+    await closePopup();
+    x('mousemove', px, py, 'click', 1);
+    await sleep(250);
+    await openAndLook();
+    same(brief(await press()), 'done:filled', 'press');
+    same(await values(tabId), ['', '', USER, PASS], 'fields');
+  });
+
+  await test('popup: http asks for a second press', async () => {
+    const tabId = await start(LOGIN, '{HTTP}');
+    await openAndLook();
+    same(brief(await press('http')), 'warn:http', 'first press');
+    same(brief(await press('http')), 'ignored', 'double click');
+    same(await values(tabId), ['', ''], 'fields');
+    await sleep(650);
+    same(brief(await press('http')), 'done:filled', 'second press');
+  });
+
+  for (const [name, close] of [
+    ['Esc', async () => void x('key', 'Escape')],
+    ['window.close', () => ask('popup', 'close')],
+  ]) {
+    await test(`popup: closed with ${name} just before the write, nothing is filled`, async () => {
+      const tabId = await start(LOGIN);
+      await openAndLook();
+      await ask('bg', 'hold', { at: 'tab' });
+      press().catch(() => {});
+      await ask('bg', 'reached');
+      await close();
+      await closed();
+      await ask('bg', 'release');
+      await sleep(500);
+      same(await values(tabId), ['', ''], 'fields');
+    });
+  }
+
+  await test('popup: page reloads while it is open', async () => {
+    const tabId = await start(LOGIN);
+    await openAndLook();
+    await b.call('tabs.reload', tabId);
+    await sleep(300);
+    await until(async () => (await b.call('tabs.get', tabId)).status === 'complete', 'reload');
+    if (!b.isUp('popup')) return { note: 'the browser closed the popup' };
+    same(brief(await press()), 'stop:changed', 'press');
+  });
+
+  await test('popup: another tab comes to the front', async () => {
+    const other = await start(LOGIN, '{APP}', '/other-tab');
+    await start(LOGIN);
+    await openAndLook();
+    await b.call('tabs.update', other, { active: true });
+    await sleep(300);
+    if (!b.isUp('popup')) return { note: 'the browser closed the popup' };
+    same(brief(await press()), 'stop:changed', 'press');
+  });
+
+  await test('popup: PDF', async () => {
+    await b.goto(`${PLACES['{APP}']}/doc.pdf`);
+    await sleep(700);
+    same(brief(await openAndLook()), 'stop:blocked', 'open');
+    same(brief(await press()), 'stop:blocked', 'press');
+  });
+  if (BROWSER === 'chrome') {
+    await test('popup: browser page', async () => {
+      await b.goto('chrome://version/');
+      same(brief(await openAndLook()), 'stop:blocked', 'open');
+    });
   }
 }
 

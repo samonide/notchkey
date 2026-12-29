@@ -53,6 +53,7 @@ interface RuntimeApi {
       ) => boolean | Promise<unknown> | void,
     ): void;
   };
+  connect?(info: { name: string }): ExtPort;
   onConnect?: { addListener(cb: (port: ExtPort) => void): void };
   onStartup?: {
     addListener(cb: () => void): void;

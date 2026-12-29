@@ -1302,7 +1302,7 @@ async function runStageA(browserName, servers) {
       );
       await waitFor(
         pop.evalJs,
-        `document.querySelectorAll('#site-accts .acct').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('Stage A Localhost')`,
+        `document.querySelectorAll('#site-accts [data-item-id]').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('Stage A Localhost')`,
         'chrome Stage A toolbar popup shows localhost login',
       );
 
@@ -1318,7 +1318,7 @@ async function runStageA(browserName, servers) {
           navOutcome = 'popup-closed';
           break;
         }
-        const accts = await pop.evalJs(`document.querySelectorAll('#site-accts .acct').length`).catch(() => -1);
+        const accts = await pop.evalJs(`document.querySelectorAll('#site-accts [data-item-id]').length`).catch(() => -1);
         if (accts === -1) {
           navOutcome = 'popup-closed';
           break;
@@ -1428,7 +1428,7 @@ async function runStageA(browserName, servers) {
           );
           await waitFor(
             popEval,
-            `document.querySelectorAll('#site-accts .acct').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('Stage A Localhost')`,
+            `document.querySelectorAll('#site-accts [data-item-id]').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('Stage A Localhost')`,
             'firefox Stage A toolbar popup shows localhost login',
           );
           // Navigate active tab to another origin while popup is open.
@@ -1445,7 +1445,7 @@ async function runStageA(browserName, servers) {
               ffNav = 'popup-closed';
               break;
             }
-            const accts = await popEval(`document.querySelectorAll('#site-accts .acct').length`).catch(() => -1);
+            const accts = await popEval(`document.querySelectorAll('#site-accts [data-item-id]').length`).catch(() => -1);
             if (accts === -1) {
               ffNav = 'popup-closed';
               break;
@@ -1541,21 +1541,21 @@ async function runPopup2cSuite(browserName, servers) {
 
     // 1 login
     await popup.evalJs(`globalThis.__nk2c.setTab('https://one.example/login')`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('one.example')`, '1 login for one.example');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('one.example')`, '1 login for one.example');
     await shot(popup, 'site-1-login');
 
     // 2 logins + keyboard focus ring on a site login
     await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/')`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2 && (document.getElementById('site-slot')?.textContent || '').includes('two.example')`, '2 logins for two.example');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 2 && (document.getElementById('site-slot')?.textContent || '').includes('two.example')`, '2 logins for two.example');
     await shot(popup, 'site-2-logins');
     await popup.evalJs(`document.getElementById('q')?.focus()`);
     for (let i = 0; i < 5; i++) {
-      if (await popup.evalJs(`Boolean(document.activeElement?.matches('#site-accts .acct'))`)) break;
+      if (await popup.evalJs(`Boolean(document.activeElement?.matches('#site-accts [data-item-id]'))`)) break;
       await popup.key('Tab', 'Tab');
       await sleep(40);
     }
     assert(
-      await popup.evalJs(`Boolean(document.activeElement?.matches('#site-accts .acct'))`),
+      await popup.evalJs(`Boolean(document.activeElement?.matches('#site-accts [data-item-id]'))`),
       `${browserName}: expected Tab to focus a site login`,
     );
     await shot(popup, 'site-focus-ring');
@@ -1564,17 +1564,17 @@ async function runPopup2cSuite(browserName, servers) {
     // Hostile lookalike site -> 0 logins
     await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example.evil.test/')`);
     await waitFor(popup.evalJs, `document.querySelector('.site-none') && (document.getElementById('site-slot')?.textContent || '').includes('two.example.evil.test')`, 'lookalike site 0 logins');
-    assert((await popup.evalJs('document.querySelectorAll("#site-accts .acct").length')) === 0, `${browserName}: lookalike site matched!`);
+    assert((await popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length')) === 0, `${browserName}: lookalike site matched!`);
     console.log(`  [ok] ${browserName}: 0, 1, 2 logins + lookalike site rejected`);
 
     // 8 logins (scroll cap without pushing vault tabs off screen)
     await popup.evalJs(`globalThis.__nk2c.setTab('https://many.example/login')`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 8`, '8 logins for many.example');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 8`, '8 logins for many.example');
     const manyInfo = await popup.evalJs(`(() => {
       const box = document.getElementById('site-accts');
       const tabs = document.getElementById('tabs-slot')?.getBoundingClientRect();
       return {
-        count: box?.querySelectorAll('.acct').length || 0,
+        count: box?.querySelectorAll('[data-item-id]').length || 0,
         scrolls: (box?.scrollHeight || 0) > (box?.clientHeight || 0),
         tabsVisible: Boolean(tabs && tabs.bottom <= 560),
       };
@@ -1587,8 +1587,7 @@ async function runPopup2cSuite(browserName, servers) {
     await waitForSelector(popup.evalJs, '.site-warn');
     assert(/This page isn’t secure\. Check the address before you type your password\./.test(await popup.evalJs('document.querySelector(".site-warn").textContent')));
     const allInsecureRow = await popup.evalJs(`(() => {
-      const btn = document.querySelector('#site-accts .acct');
-      const user = btn?.querySelector(':scope > .trunc');
+      const user = document.querySelector('#site-accts .fill .who > .trunc');
       return {
         tagCount: document.querySelectorAll('#site-accts .http-tag').length,
         userFull: user ? user.scrollWidth <= user.clientWidth + 1 : false,
@@ -1601,7 +1600,7 @@ async function runPopup2cSuite(browserName, servers) {
     await shot(popup, 'site-http-downgrade');
 
     await popup.evalJs(`globalThis.__nk2c.setTab('http://mixed-http.example/login')`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, '2 logins for mixed-http.example');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 2`, '2 logins for mixed-http.example');
     await waitForSelector(popup.evalJs, '.site-warn');
     const mixedHttpRow = await popup.evalJs(`(() => {
       const tags = [...document.querySelectorAll('#site-accts .http-tag')];
@@ -1629,7 +1628,7 @@ async function runPopup2cSuite(browserName, servers) {
 
     // Long host
     await popup.evalJs(`globalThis.__nk2c.setTab('https://anmeldung.serviceportal.verwaltung.digital-staatsmodernisierung.example/auth')`);
-    await waitFor(popup.evalJs, `document.querySelector('#site-slot .site.long') && document.querySelectorAll('#site-accts .acct').length === 1`, 'long host match');
+    await waitFor(popup.evalJs, `document.querySelector('#site-slot .site.long') && document.querySelectorAll('#site-accts [data-item-id]').length === 1`, 'long host match');
     await shot(popup, 'long-host');
 
     // #4: Slow older tabs.query must NOT overwrite a newer site URL
@@ -1637,7 +1636,7 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`globalThis.__nk2c.emitCompleteWithoutUrl('https://two.example/')`);
     await waitFor(popup.evalJs, `globalThis.__nk2c.heldQueryCount() === 1`, 'older tabs.query held in flight');
     await popup.evalJs(`globalThis.__nk2c.setTab('https://one.example/login')`);
-    await waitFor(popup.evalJs, `(document.getElementById('site-slot')?.textContent || '').includes('one.example') && document.querySelectorAll('#site-accts .acct').length === 1`, 'one.example active');
+    await waitFor(popup.evalJs, `(document.getElementById('site-slot')?.textContent || '').includes('one.example') && document.querySelectorAll('#site-accts [data-item-id]').length === 1`, 'one.example active');
     await popup.evalJs(`globalThis.__nk2c.releaseHeldQueries()`);
     await sleep(120);
     const afterRace = await popup.evalJs(`document.getElementById('site-slot')?.textContent || ''`);
@@ -1646,16 +1645,16 @@ async function runPopup2cSuite(browserName, servers) {
 
     // Tab changes while popup is open (including URL suppressed during cross-origin loading)
     await popup.evalJs(`globalThis.__nk2c.emitLoadingWithoutUrl()`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 0`, 'old logins cleared on loading');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 0`, 'old logins cleared on loading');
     console.log(`  [ok] ${browserName}: 8-login scroll, HTTP warning, long host, live tab change clears old logins`);
 
     // Stale selection & wrong row on Enter after page change:
     // 2 -> 0, 2 -> non-website, 0 -> 2, and early returns (no URL, tabs error, tab removed).
     async function selectSecondListRowFromTwoSite(tabId = 101) {
       await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/', ${tabId})`);
-      await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, 'two.example 2 logins');
+      await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 2`, 'two.example 2 logins');
       await popup.evalJs(`document.getElementById('q')?.focus()`);
-      for (let i = 0; i < 4; i++) await popup.key('ArrowDown', 'ArrowDown');
+      for (let i = 0; i < 3; i++) await popup.key('ArrowDown', 'ArrowDown');
       await waitFor(
         popup.evalJs,
         `document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') === '3'`,
@@ -1667,7 +1666,7 @@ async function runPopup2cSuite(browserName, servers) {
       const snap = await popup.evalJs(`({
         firstNavI: document.querySelector('#list [data-nav-i]')?.getAttribute('data-nav-i') ?? null,
         hasCurRow: Boolean(document.querySelector('#list .row.cur')),
-        hasSiteCur: Boolean(document.querySelector('#site-accts .acct.cur')),
+        hasSiteCur: Boolean(document.querySelector('#site-accts .cur')),
       })`);
       assert(snap.firstNavI === '0', `${browserName}: ${label} left stale first data-nav-i=${snap.firstNavI}`);
       assert(!snap.hasCurRow && !snap.hasSiteCur, `${browserName}: ${label} left stale .cur selection: ${JSON.stringify(snap)}`);
@@ -1702,16 +1701,17 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.key('ArrowDown', 'ArrowDown');
     await waitFor(popup.evalJs, `document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') === '1'`, 'cur on list row 1 for 0-login site');
     await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/', 101)`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, '0->2 logins loaded');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 2`, '0->2 logins loaded');
     await waitFor(
       popup.evalJs,
-      `document.querySelector('#list [data-nav-i]')?.getAttribute('data-nav-i') === '2' && !document.querySelector('#site-accts .acct.cur') && !document.querySelector('#list .row.cur')`,
+      `document.querySelector('#list [data-nav-i]')?.getAttribute('data-nav-i') === '2' && !document.querySelector('#site-accts .cur') && !document.querySelector('#list .row.cur')`,
       '0->2 resets selection and shifts nav indices',
       1500,
     );
     await popup.evalJs(`document.getElementById('q')?.focus()`);
-    await popup.key('Enter', 'Enter');
-    await waitFor(popup.evalJs, `/^Two Site$/.test(document.querySelector('h1')?.textContent?.trim() || '')`, '0->2 Enter opens first site login');
+    assert((await popup.evalJs(`document.querySelector('#site-accts .fill').dataset.itemId`)) === 'two-1', `${browserName}: 0->2 Fill is for the first site login`);
+    await popup.evalJs(`document.querySelector('#site-accts .more').click()`);
+    await waitFor(popup.evalJs, `/^Two Site$/.test(document.querySelector('h1')?.textContent?.trim() || '')`, '0->2 the arrow opens the first site login');
     await popup.key('Escape', 'Escape');
     await waitForSelector(popup.evalJs, '#q');
 
@@ -1737,20 +1737,20 @@ async function runPopup2cSuite(browserName, servers) {
 
     // Sync on same page keeps selection and focus intact
     await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/', 103)`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, 'two.example restored');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 2`, 'two.example restored');
     await popup.evalJs(`document.getElementById('q')?.focus()`);
-    for (let i = 0; i < 4; i++) await popup.key('ArrowDown', 'ArrowDown');
+    for (let i = 0; i < 3; i++) await popup.key('ArrowDown', 'ArrowDown');
     await waitFor(popup.evalJs, `document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') === '3'`, 'cur=3 before same-page sync');
     await popup.evalJs(`window.__itemIdBeforeSamePageSync = document.querySelector('#list .row.cur')?.getAttribute('data-item-id') ?? null; document.getElementById('q')?.focus(); document.querySelector('[data-act="sync"]')?.click();`);
     await waitFor(
       popup.evalJs,
-      `/Up to date/.test(document.body.innerText) && document.querySelectorAll('#site-accts .acct').length === 2`,
+      `/Up to date/.test(document.body.innerText) && document.querySelectorAll('#site-accts [data-item-id]').length === 2`,
       'same-page sync finished and site logins reloaded',
     );
     const afterSamePageSync = await popup.evalJs(`({
       itemId: document.querySelector('#list .row.cur')?.getAttribute('data-item-id') ?? null,
       navI: document.querySelector('#list .row.cur')?.getAttribute('data-nav-i') ?? null,
-      siteCount: document.querySelectorAll('#site-accts .acct').length,
+      siteCount: document.querySelectorAll('#site-accts [data-item-id]').length,
       focusId: document.activeElement?.id ?? null,
     })`);
     assert(
@@ -1771,7 +1771,7 @@ async function runPopup2cSuite(browserName, servers) {
 
     // XSS check with HTML-like login name (wait for condition, never fixed sleep)
     await popup.evalJs(`globalThis.__nk2c.setTab('https://xss.example/login')`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('xss.example')`, 'xss.example login rendered');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('xss.example')`, 'xss.example login rendered');
     const xssRes = await popup.evalJs(`({
       xss: window.__xss ?? null,
       rawText: document.getElementById('site-slot')?.textContent || '',
@@ -1906,7 +1906,7 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `Boolean(document.querySelector('#site-slot [data-act="retryCore"]'))`, 'site failed Try again button');
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null)`);
     await popup.evalJs(`document.querySelector('#site-slot [data-act="retryCore"]').click()`);
-    await waitForSelector(popup.evalJs, '#site-accts .acct');
+    await waitForSelector(popup.evalJs, '#site-accts [data-item-id]');
     console.log(`  [ok] ${browserName}: #9 Try again works on failed site and search states`);
 
     // #8: Focusing a visible row in the list keeps focus across sync redraw
@@ -1927,14 +1927,14 @@ async function runPopup2cSuite(browserName, servers) {
     await sleep(300);
     await shot(popup, 'site-loading');
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null); globalThis.__nk2c.releaseCoreWaiters();`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 2`, 'two.example restored');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 2`, 'two.example restored');
 
-    // Keyboard-only flow: Down -> Enter opens item page -> #7 Sync stays on item page -> Escape returns
+    // Keyboard-only flow: Tab to the arrow -> Enter opens item page -> #7 Sync stays on item page -> Escape returns
     await popup.evalJs(`globalThis.__nk2c.setTab('https://one.example/login')`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('one.example')`, 'one.example ready for keyboard flow');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 1 && (document.getElementById('site-slot')?.textContent || '').includes('one.example')`, 'one.example ready for keyboard flow');
     await popup.evalJs(`document.getElementById('q').focus()`);
-    await popup.key('ArrowDown', 'ArrowDown');
-    await popup.key('Enter', 'Enter');
+    for (let i = 0; i < 5 && !(await popup.evalJs(`document.activeElement.matches('#site-accts .more')`)); i++) await popup.key('Tab', 'Tab');
+    await popup.key('Enter', 'Enter', '\r');
     await waitForSelector(popup.evalJs, '.ttl h1');
     const itemTitle = await popup.evalJs(`document.querySelector('.ttl h1')?.textContent || ''`);
     assert(itemTitle.includes('One Site'), `${browserName}: expected One Site item page, got ${itemTitle}`);
@@ -1980,11 +1980,11 @@ async function runPopup2cSuite(browserName, servers) {
     popup = await inst.openPopupAsTab();
     await waitForSelector(popup.evalJs, '#q');
     await popup.evalJs(`globalThis.__nk2c.setTab('https://one.example/login')`);
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1`, 'one.example ready before refused lock');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 1`, 'one.example ready before refused lock');
     await popup.evalJs(`globalThis.__nk2c.setLockFailOnce(true)`);
     await popup.evalJs(`document.querySelector('[data-act="lock"]').click()`);
     await waitFor(popup.evalJs, `/Could not lock/.test(document.body.innerText)`, 'refused lock error shown');
-    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts .acct').length === 1`, 'site plate restored after refused lock');
+    await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 1`, 'site plate restored after refused lock');
     await popup.evalJs(`document.querySelector('#list [data-item-id="long-1"] .open').click()`);
     await waitFor(popup.evalJs, `(document.querySelector('.ttl h1')?.textContent || '').includes('Digital Portal')`, 'list row opens after refused lock');
     await popup.key('Escape', 'Escape');
@@ -2303,7 +2303,7 @@ async function runPopupPerf(browserName, servers) {
 
       const tFirst0 = Date.now();
       await popup.evalJs(`globalThis.__nk2c.setTab(${JSON.stringify(targetUrl)})`);
-      await waitForSelector(popup.evalJs, '#site-accts .acct', 30000);
+      await waitForSelector(popup.evalJs, '#site-accts [data-item-id]', 30000);
       const firstResultMs = Date.now() - tFirst0;
       const firstProbe = await popup.evalJs(`(async () => {
         const api = globalThis.browser ?? globalThis.chrome;

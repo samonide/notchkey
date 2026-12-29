@@ -45,6 +45,7 @@ export async function loadCryptoHelper() {
     outfile: helperOut,
   });
   cryptoHelper = await import(helperOut);
+  return cryptoHelper;
 }
 
 function base32Encode(bytes) {
@@ -174,6 +175,7 @@ export async function startMockServer() {
       wrappedUserKey,
       ciphers,
       enc,
+      userKey: rawUserKey,
       syncCount: 0,
     });
   }
@@ -471,7 +473,7 @@ export async function startMockServer() {
         const acct = accounts.get(email);
         if (!acct) return json(401, { message: 'unauthorized' });
         acct.syncCount++;
-        return json(200, { ciphers: acct.ciphers });
+        return json(200, { ciphers: acct.ciphers, ...(acct.profile && { profile: acct.profile }) });
       }
       res.writeHead(404);
       res.end('not found');
@@ -1034,7 +1036,7 @@ async function runBrowserSuite(bname, server) {
 
     // Wait for site matches on atlas.example
     await waitFor(
-      () => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'),
+      () => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 2'),
       `${bname}: 2 site logins on atlas.example`,
     );
 
@@ -1098,10 +1100,9 @@ async function runBrowserSuite(bname, server) {
     await popup.realClick('[data-act="copyHome"][data-kind="username"]');
     await sleep(40);
     await popup.realKey('ArrowDown', '#q');
-    await popup.realKey('ArrowDown');
     await waitFor(
       () => popup.evalJs('document.getElementById("site-opt-1")?.classList.contains("on") && document.querySelector(\'[data-act="copyHome"][data-kind="password"]\')?.dataset.x === "atlas-2"'),
-      `${bname}: ArrowDown twice selects site-opt-1 and updates copy buttons to atlas-2`,
+      `${bname}: ArrowDown selects site-opt-1 and updates copy buttons to atlas-2`,
     );
     await sleep(320);
     assert(
@@ -1151,13 +1152,13 @@ async function runBrowserSuite(bname, server) {
     await popup.evalJs('window.__nkSetTabUrl("https://empty.example/")');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("No login found for this site.")'), `${bname}: switched to site with no logins`);
     await popup.evalJs('window.__nkSetTabUrl("https://atlas.example/login")');
-    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: switched back to atlas.example`);
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 2'), `${bname}: switched back to atlas.example`);
     assert(!(await popup.evalJs('Boolean(document.getElementById("hrmp"))')), `${bname}: home reprompt must be cleared after leaving site`);
 
     // 4+ logins on HTTP page with warning + reprompt open, and login with no username (disabled button)
     await popup.evalJs('window.__nkSetTabUrl("http://multi.example/login")');
     await waitFor(
-      () => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 5 && document.body.textContent.includes("This page isn’t secure.")'),
+      () => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 5 && document.body.textContent.includes("This page isn’t secure.")'),
       `${bname}: 5 logins + HTTP warning on http://multi.example/login`,
     );
     await shotBothThemes(popup, `${bname}-home-http-warn`);
@@ -1178,13 +1179,13 @@ async function runBrowserSuite(bname, server) {
 
     // Return to atlas.example and complete reprompt copy on atlas-2
     await popup.evalJs('window.__nkSetTabUrl("https://atlas.example/login")');
-    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: back on atlas.example`);
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 2'), `${bname}: back on atlas.example`);
 
     // 2a. Highlight tracking by ID across syncs (removed, added above, reordered, list row when site count changes, search sync)
     const v1SyncAcct = server.accounts.get('v1@example.test');
     const assertOneSiteHighlight = async (expectedId, label) => {
       const info = await popup.evalJs(`(() => {
-        const rows = Array.from(document.querySelectorAll('#site-accts .acct'));
+        const rows = Array.from(document.querySelectorAll('#site-accts [data-item-id]'));
         const hi = rows.filter((r) => r.classList.contains('on') || r.classList.contains('cur'));
         const on = rows.filter((r) => r.classList.contains('on'));
         return { hiIds: hi.map((r) => r.dataset.itemId), onIds: on.map((r) => r.dataset.itemId) };
@@ -1196,28 +1197,26 @@ async function runBrowserSuite(bname, server) {
     };
 
     await popup.evalJs('window.__nkSetTabUrl("https://syncsite.example/a")');
-    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 3'), `${bname}: 3 logins on syncsite.example`);
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 3'), `${bname}: 3 logins on syncsite.example`);
 
     // Case 1: 3 logins, 2nd chosen, sync removes it -> 1st is the sole highlight, Copy & Enter both use 1st
     await popup.realKey('ArrowDown', '#q');
-    await popup.realKey('ArrowDown');
-    await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts .acct.on\')?.dataset.itemId === "sync-b"'), `${bname}: sync-b chosen`);
+    await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts .on\')?.dataset.itemId === "sync-b"'), `${bname}: sync-b chosen`);
     v1SyncAcct.ciphers = v1SyncAcct.ciphers.filter((c) => c.id !== 'sync-b');
     await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: sync removed sync-b`);
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 2'), `${bname}: sync removed sync-b`);
     await assertOneSiteHighlight('sync-a', 'after removing chosen 2nd login');
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: copy sync-a after removal`);
     assert((await browser.readClipboard(popup)) === 'Pass-Sync-A!', `${bname}: Copy must use sync-a after sync-b removed`);
-    await popup.realKey('Enter', '#q');
-    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Alpha")'), `${bname}: Enter must open sync-a after sync-b removed`);
+    await popup.realClick('#site-accts .more');
+    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Alpha")'), `${bname}: its page must open sync-a after sync-b removed`);
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from sync-a`);
 
     // Case 2: Login added above chosen login -> highlight, Copy & Enter stay on chosen login (sync-c)
     await popup.realKey('ArrowDown', '#q');
-    await popup.realKey('ArrowDown');
-    await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts .acct.on\')?.dataset.itemId === "sync-c"'), `${bname}: sync-c chosen`);
+    await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts .on\')?.dataset.itemId === "sync-c"'), `${bname}: sync-c chosen`);
     v1SyncAcct.ciphers.unshift({
       id: 'sync-0',
       type: 1,
@@ -1229,19 +1228,19 @@ async function runBrowserSuite(bname, server) {
       },
     });
     await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 3'), `${bname}: sync added sync-0 above`);
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 3'), `${bname}: sync added sync-0 above`);
     await assertOneSiteHighlight('sync-c', 'after adding login above chosen');
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: copy sync-c after insert above`);
     assert((await browser.readClipboard(popup)) === 'Pass-Sync-C!', `${bname}: Copy must stay on sync-c after insert above`);
-    await popup.realKey('Enter', '#q');
-    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Gamma")'), `${bname}: Enter must stay on sync-c after insert above`);
+    await popup.realClick('#site-accts .more');
+    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Gamma")'), `${bname}: its page must stay on sync-c after insert above`);
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from sync-c`);
 
     // Case 3: Order changed by sync -> highlight, Copy & Enter follow sync-a to its new slot
     await popup.evalJs('document.querySelector(\'#site-accts [data-item-id="sync-a"]\').click()');
-    await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts .acct.on\')?.dataset.itemId === "sync-a"'), `${bname}: sync-a chosen before reorder`);
+    await waitFor(() => popup.evalJs('document.querySelector(\'#site-accts .on\')?.dataset.itemId === "sync-a"'), `${bname}: sync-a chosen before reorder`);
     const syncCCipher = v1SyncAcct.ciphers.find((c) => c.id === 'sync-c');
     syncCCipher.name = await v1SyncAcct.enc('Sync AAB');
     syncCCipher.login.username = await v1SyncAcct.enc('aab@syncsite.example');
@@ -1251,18 +1250,15 @@ async function runBrowserSuite(bname, server) {
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await waitFor(() => popup.evalJs('document.body.textContent.includes("Password copied")'), `${bname}: copy sync-a after reorder`);
     assert((await browser.readClipboard(popup)) === 'Pass-Sync-A!', `${bname}: Copy must follow sync-a after reorder`);
-    await popup.realKey('Enter', '#q');
-    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Alpha")'), `${bname}: Enter must follow sync-a after reorder`);
+    await popup.realClick('#site-accts .more');
+    await waitFor(() => popup.evalJs('document.querySelector(".ttl h1")?.textContent.includes("Sync Alpha")'), `${bname}: its page must follow sync-a after reorder`);
     await popup.realKey('Escape');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname}: back from sync-a reorder`);
 
     // Case 4: Highlighted list row below while site count changes -> Enter still opens same list item
     await popup.evalJs('document.getElementById("tab-logins").click()');
     const firstListRow = await popup.evalJs('document.querySelector("#list .row").dataset.itemId');
-    await popup.realKey('ArrowDown', '#q');
-    await popup.realKey('ArrowDown');
-    await popup.realKey('ArrowDown');
-    await popup.realKey('ArrowDown');
+    await popup.realKey('ArrowDown', '#q'); // From the chosen login, the last of three
     await waitFor(() => popup.evalJs(`document.querySelector("#list .row.cur")?.dataset.itemId === ${JSON.stringify(firstListRow)}`), `${bname}: first list row highlighted`);
     const listRowBefore = await popup.evalJs(`(() => {
       const r = document.querySelector('#list .row.cur [data-act="open"]');
@@ -1272,7 +1268,7 @@ async function runBrowserSuite(bname, server) {
     assert(Boolean(listRowBefore.id), `${bname}: captured highlighted list row id`);
     v1SyncAcct.ciphers = v1SyncAcct.ciphers.filter((c) => c.id !== 'sync-0');
     await popup.evalJs('document.querySelector(\'.foot [data-act="sync"]\').click()');
-    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: site count dropped from 3 to 2`);
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 2'), `${bname}: site count dropped from 3 to 2`);
     const listRowAfterId = await popup.evalJs('document.querySelector(\'#list .row.cur [data-act="open"]\')?.dataset.x || ""');
     assert(listRowAfterId === listRowBefore.id, `${bname}: list row highlight shifted (before=${listRowBefore.id}, after=${listRowAfterId})`);
     await popup.realKey('Enter', '#q');
@@ -1298,7 +1294,7 @@ async function runBrowserSuite(bname, server) {
 
     // Back to atlas.example for reprompt submit
     await popup.evalJs('window.__nkSetTabUrl("https://atlas.example/login")');
-    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts .acct").length === 2'), `${bname}: back on atlas.example after syncsite tests`);
+    await waitFor(() => popup.evalJs('document.querySelectorAll("#site-accts [data-item-id]").length === 2'), `${bname}: back on atlas.example after syncsite tests`);
     await popup.realClick('#site-opt-1');
     await waitFor(() => popup.evalJs('document.getElementById("site-opt-1")?.classList.contains("on")'), `${bname}: re-selected site-opt-1`);
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
@@ -1325,7 +1321,7 @@ async function runBrowserSuite(bname, server) {
       await popup.realClick('#site-opt-0');
       await waitFor(() => popup.evalJs('document.getElementById("site-opt-0")?.classList.contains("on")'), `${bname}: re-selected site-opt-0`);
     }
-    await popup.realClick('#site-opt-0');
+    await popup.realClick('#site-accts .more');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: detail page loaded`);
     await shotBothThemes(popup, `${bname}-detail-copy`);
 
@@ -1609,8 +1605,7 @@ async function runRealTabSwitch(bname, server) {
     const view = () =>
       popup.evalJs(`({
         signals: window.__tabs.signals,
-        cur: document.querySelector('#site-accts .acct.cur')?.dataset.itemId ?? null,
-        on: document.querySelector('#site-accts .acct.on')?.dataset.itemId ?? null,
+        on: document.querySelector('#site-accts .on')?.dataset.itemId ?? null,
         copy: document.querySelector('[data-act="copyHome"][data-kind="password"]')?.dataset.x ?? null,
       })`);
     const onSite = (id) =>
@@ -1618,19 +1613,18 @@ async function runRealTabSwitch(bname, server) {
         const v = await view();
         return v.on?.startsWith(`${id}-`) && v.copy === v.on;
       }, `${bname}: logins of site ${id} after a real tab switch`);
-    const check = async (id, highlighted, label) => {
+    const check = async (id, label) => {
       const v = await view();
       assert(v.on.startsWith(`${id}-`) && v.copy === v.on, `${bname} ${label}: selected login and Copy differ: ${JSON.stringify(v)}`);
-      assert(v.cur === (highlighted ? v.on : null), `${bname} ${label}: highlight differs: ${JSON.stringify(v)}`);
       await popup.evalJs('document.querySelector(\'[data-act="copyHome"][data-kind="password"]\').click()');
       await waitFor(() => popup.evalJs('window.__tabs.copied.length > 0'), `${bname} ${label}: copy request`);
       const copied = await popup.evalJs('window.__tabs.copied.splice(0)');
       assert(copied.length === 1 && copied[0] === v.on, `${bname} ${label}: Copy asked for ${copied}, shown ${v.on}`);
-      await popup.evalJs('window.__tabs.key("Enter")');
+      await popup.evalJs('document.querySelector("#site-accts .more").click()');
       const want = `Site ${id} login ${v.on.split('-')[1]}`;
       await waitFor(
         () => popup.evalJs(`document.querySelector('.ttl h1')?.textContent === ${JSON.stringify(want)}`),
-        `${bname} ${label}: Enter opens ${want}`,
+        `${bname} ${label}: its page opens ${want}`,
       );
       await popup.evalJs('document.querySelector(\'[data-act="back"]\').click()');
       await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} ${label}: back home`);
@@ -1639,25 +1633,23 @@ async function runRealTabSwitch(bname, server) {
     await popup.evalJs('window.__tabs.go(window.__tabs.one)');
     await onSite('one');
     await popup.evalJs('window.__tabs.key("ArrowDown")');
-    await popup.evalJs('window.__tabs.key("ArrowDown")');
     assert((await view()).on === 'one-2', `${bname}: arrow keys choose the second login`);
-    await check('one', true, 'highlighted, before the switch');
+    await check('one', 'highlighted, before the switch');
 
     const before = (await view()).signals;
     await popup.evalJs('window.__tabs.go(window.__tabs.two)');
     await onSite('two');
     assert((await view()).signals === before + 1, `${bname}: exactly one real tab signal`);
-    await check('two', false, 'after the switch');
+    await check('two', 'after the switch');
     await popup.evalJs('window.__tabs.key("ArrowDown")');
     await popup.evalJs('window.__tabs.key("ArrowDown")');
-    await popup.evalJs('window.__tabs.key("ArrowDown")');
-    await check('two', true, 'highlighted, after the switch');
+    await check('two', 'highlighted, after the switch');
 
     await popup.evalJs('(async () => { for (const id of ["one", "two", "one", "two", "one"]) await window.__tabs.go(window.__tabs[id]); })()');
     await onSite('one');
     await sleep(400);
-    await check('one', false, 'after quick switches');
-    console.log(`  [ok] ${bname}: highlight, Copy and Enter agree after real tab switches`);
+    await check('one', 'after quick switches');
+    console.log(`  [ok] ${bname}: the chosen login, Copy and its page agree after real tab switches`);
   } finally {
     await browser.close();
     await sleep(150);

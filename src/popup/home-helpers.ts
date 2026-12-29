@@ -21,9 +21,10 @@ export function esc(s: string): string {
     .replace(/'/g, '&#39;');
 }
 
-export function hostEnd(h: string): string {
+/** Shortens only in front of `domain`, the part someone owns. Null: keep it whole. Not known yet: the last two parts. */
+export function hostEnd(h: string, domain?: string | null): string {
   const p = h.split('.');
-  const t = p.splice(-2).join('.');
+  const t = p.splice(domain === undefined ? -2 : domain === null ? 0 : -domain.split('.').length).join('.');
   return `<span class="he"><span class="trunc">${esc(p.join('.'))}</span><span>${p.length ? '.' : ''}${esc(t)}</span></span>`;
 }
 
@@ -134,7 +135,12 @@ export class RequestTracker {
 }
 
 export type CoreQueryState =
-  | { status: 'ready'; totalMatched: number; matches: CoreMatchResultItem[] }
+  | {
+      status: 'ready';
+      totalMatched: number;
+      matches: CoreMatchResultItem[];
+      pageDomain?: string | null;
+    }
   | { status: 'locked' }
   | { status: 'stale' }
   | { status: 'failed' };
@@ -171,6 +177,7 @@ export async function queryCoreWithRetry(
         status: 'ready',
         totalMatched: res.totalMatched,
         matches: res.matches,
+        pageDomain: res.pageDomain,
       };
     }
 
@@ -293,8 +300,8 @@ export function closedOrgNoticeParts(
 }
 
 export function noSeeText(org: string): string {
-  const name = org.trim() || 'This organisation';
-  return `${name} doesn’t let you see or copy this password.`;
+  const name = org.trim() || 'this organisation';
+  return `You can fill this password, but ${name} doesn’t let you see or copy it.`;
 }
 
 export function noSeeFieldText(org: string): string {

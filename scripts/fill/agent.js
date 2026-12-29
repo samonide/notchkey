@@ -32,6 +32,36 @@
   const waiting = new Map();
   let nextId = 1;
 
+  // What the popup's own connection hears, and how often a held key repeats
+  const popupHeard = [];
+  let repeats = 0;
+  let siteHold = null;
+  let heldTabEvents = null;
+  if (who === 'popup') {
+    const realConnect = api.runtime.connect.bind(api.runtime);
+    api.runtime.connect = (...a) => {
+      const p = realConnect(...a);
+      p.onMessage.addListener((m) => void popupHeard.push(JSON.stringify(m)));
+      return p;
+    };
+    addEventListener('keydown', (e) => (repeats += Number(e.repeat)), true);
+    for (const event of [api.tabs.onActivated, api.tabs.onUpdated]) {
+      const add = event.addListener.bind(event);
+      event.addListener = (cb) => add((...a) => (heldTabEvents ? void heldTabEvents.push(() => cb(...a)) : cb(...a)));
+    }
+    const realSend = api.runtime.sendMessage.bind(api.runtime);
+    api.runtime.sendMessage = async (...a) => {
+      if (a[0]?.type === 'queryCore' && a[0].pageOnly && siteHold) {
+        siteHold.asked = true;
+        await siteHold.released;
+      }
+      return realSend(...a);
+    };
+  }
+  const realClose = globalThis.window?.close.bind(window);
+  const corner = () =>
+    'mozInnerScreenX' in window ? [mozInnerScreenX, mozInnerScreenY] : [screenX, screenY + outerHeight - innerHeight];
+
   const ops = {
     call: ({ path, args = [] }) => {
       const [ns, name] = path.split('.');
@@ -96,8 +126,70 @@
     unhold: () => {
       hold = null;
     },
+    // The popup's question which logins belong to this site stays without an answer
+    holdSite: () => {
+      siteHold = { asked: false };
+      siteHold.released = new Promise((r) => (siteHold.release = r));
+    },
+    siteHeld: () => Boolean(siteHold?.asked),
+    releaseSite: () => {
+      siteHold?.release();
+      siteHold = null;
+    },
+    // The popup hears about another tab or page only later
+    holdTabEvents: () => void (heldTabEvents = []),
+    tabEventsHeld: () => heldTabEvents.length,
+    releaseTabEvents: () => {
+      const late = heldTabEvents;
+      heldTabEvents = null;
+      for (const one of late) one();
+    },
+    // Whether the popup drops the repeats of a held Enter there
+    heldEnterDropped: ({ sel }) => {
+      const el = document.querySelector(sel);
+      el.focus();
+      return !el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }));
+    },
+    // For real clicks and pictures: the popup's place on the screen, and what it shows
+    spot: ({ sel }) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      el.scrollIntoView({ block: 'nearest' });
+      const r = el.getBoundingClientRect();
+      return corner().map((c, i) => Math.round(c + (i ? r.y + r.height / 2 : r.x + r.width / 2)));
+    },
+    see: ({ secret }) => ({
+      text: document.getElementById('app').innerText.replace(/\s+/g, ' '),
+      fill: document.querySelector('[data-act=fill]')?.getAttribute('aria-label') ?? document.querySelector('[data-act=fill]')?.textContent ?? null,
+      chosen: document.querySelector('#site-accts .fill')?.dataset.itemId ?? null,
+      message: document.getElementById('fill-msg')?.innerText.replace(/\s+/g, ' ') ?? null,
+      foot: document.querySelector('.foot .msg')?.textContent ?? '',
+      footCut: [...document.querySelectorAll('.foot .msg .trunc')].some((el) => el.scrollWidth > el.clientWidth),
+      locks: document.querySelectorAll('.foot .ib[data-act=lock]').length,
+      focus: document.activeElement?.id || document.activeElement?.dataset.act || document.activeElement?.tagName,
+      hasFocus: document.hasFocus(),
+      prompt: Boolean(document.getElementById('hrf')),
+      promptEmpty: !document.getElementById('hrmp')?.value,
+      wide: document.documentElement.scrollWidth > innerWidth,
+      heard: popupHeard.length,
+      leak: document.documentElement.outerHTML.includes(secret) || popupHeard.some((m) => m.includes(secret)),
+      repeats,
+    }),
+    // Each "Not secure" tag against the space between the username and the end of its row
+    tags: () =>
+      [...document.querySelectorAll('#site-accts .acct .http-tag')].map((tag) => {
+        const row = tag.closest('.acct');
+        const [t, r, name] = [tag, row, row.querySelector('.trunc')].map((el) => el.getBoundingClientRect());
+        return { id: row.dataset.itemId, inside: t.width > 0 && t.right <= r.right && t.left >= name.right, tag: [t.left, t.right], name: name.right, row: r.right };
+      }),
+    theme: async ({ theme }) => {
+      document.documentElement.dataset.theme = theme;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return [...corner(), innerWidth, innerHeight].map(Math.round);
+    },
+    stayOpen: () => void (window.close = () => {}), // `close` below still works
     self: () => ({ hasFocus: globalThis.document?.hasFocus() }),
-    close: () => void setTimeout(() => window.close(), 50),
+    close: () => void setTimeout(realClose, 50),
   };
 
   const answer = async (cmd) => {

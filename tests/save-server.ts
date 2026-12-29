@@ -253,7 +253,7 @@ export function makeBrowser() {
       return structuredClone(Object.fromEntries(names.filter((k) => map.has(k)).map((k) => [k, map.get(k)])));
     },
     async set(items: Json) {
-      hooks.set?.(items);
+      await hooks.set?.(items);
       for (const [k, v] of Object.entries(items)) map.set(k, structuredClone(v));
     },
     async remove(keys: string | string[]) {
@@ -264,7 +264,7 @@ export function makeBrowser() {
     },
   });
   const [local, session] = [new Map<string, any>(), new Map<string, any>()];
-  const hooks = { local: {} as { set?: (i: Json) => void }, session: {} as { set?: (i: Json) => void } };
+  const hooks = { local: {} as { set?: (i: Json) => void | Promise<void> }, session: {} as { set?: (i: Json) => void | Promise<void> } };
   const messages: unknown[] = [];
   const ext = {
     storage: { local: area(local, hooks.local), session: area(session, hooks.session) },

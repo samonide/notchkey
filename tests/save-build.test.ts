@@ -250,4 +250,18 @@ it('save: a failed check of the finished request is a refusal of its own', async
   assert.equal(await reasonOf(edit(1, item, { name: 'Other' })), 'self_check');
 });
 
-
+it('save: a sealed V2 item with an unknown version is refused as unknown_parts, not unreadable', async (t) => {
+  const real = crypto.subtle.encrypt.bind(crypto.subtle);
+  // Swap version "1" to "2" inside the sealed CBOR payload before GCM encrypts it.
+  t.mock.method(crypto.subtle, 'encrypt', (alg: AlgorithmIdentifier, key: CryptoKey, data: BufferSource) => {
+    const bytes = new Uint8Array(data as ArrayBuffer).slice();
+    const text = new TextDecoder('latin1').decode(bytes);
+    const at = text.indexOf('gversiona1');
+    if (at >= 0) bytes[at + 9] = 0x32;
+    return real(alg, key, bytes);
+  });
+  const item = await makeItem(2);
+  t.mock.restoreAll();
+  assert.equal(await reasonOf(readFormValues(asStored(item), accountOf(2))), 'unknown_parts');
+  assert.equal(await reasonOf(edit(2, item, { name: 'Other' })), 'unknown_parts');
+});

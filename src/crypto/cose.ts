@@ -447,7 +447,11 @@ export async function openV2Item(
   }
   const raw = unpadBytes(plain);
   const item = cborDecode(raw);
-  if (!(item instanceof Map) || item.get('version') !== '1') {
+  if (!(item instanceof Map)) {
+    throw new Error('Unsupported V2 vault item version');
+  }
+  if (item.get('version') !== '1') {
+    if (forEdit) throw new UnknownPartsError('Unsupported V2 vault item version');
     throw new Error('Unsupported V2 vault item version');
   }
   // The five headers and the nonce are what we write ourselves, and so are `version` and `content`.

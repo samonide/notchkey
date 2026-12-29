@@ -341,7 +341,7 @@ const plain = (v: unknown): string =>
 
 /** Reads back what is about to be sent. It must be the old item plus exactly these changes. */
 async function selfCheck(raw: StoredItem, before: Opened, body: SaveBody, change: LoginChanges, account: SaveAccount): Promise<void> {
-  const after = await openForEdit({ ...raw, ...body } as StoredItem, account);
+  const after = await openForEdit({ id: raw.id, ...body } as StoredItem, account);
   const want = {
     name: change.name ?? before.values.name,
     username: change.username ?? before.values.username,

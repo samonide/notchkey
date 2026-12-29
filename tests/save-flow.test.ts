@@ -567,3 +567,524 @@ describe('save: drafts', () => {
   });
 });
 
+describe('save: review 35 regression tests', () => {
+  const put = (app: App, form: string, rev: number, changes: Json, base: string | null = null) =>
+    app.ask({ type: 'putDraft', form, rev, base, changes });
+  const defer = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+
+  async function signInAsAccountB(app: App) {
+    const { deriveMasterKey, stretchMasterKey } = await import('../src/crypto/kdf.js');
+    const { encryptRefreshToken } = await import('../src/crypto/token.js');
+    const { RAW } = await import('./save-server.js');
+    const kdf = { kdf: 0 as const, iterations: 600_000 };
+    const binding = { serverUrl: 'https://vault.example.test', email: 'bob@example.test', deviceId: 'device-2' };
+    const stretchedB = await stretchMasterKey(await deriveMasterKey(PASSWORD, binding.email, kdf));
+    const userKeyB = { version: 1 as const, rawKey: RAW[1] };
+    const wrappedB = await encryptV1(userKeyB.rawKey, stretchedB);
+    await app.controller.handleMessage({ type: 'signOut' });
+    app.local.set('account', {
+      ...binding,
+      kdf,
+      wrappedUserKey: wrappedB,
+      encryptedRefreshToken: await encryptRefreshToken('refresh-b', userKeyB, binding),
+    });
+    app.local.set('syncCache', { syncedAt: Date.now() - 10_000, ciphers: [] });
+    app.local.set('stateEpoch', 1);
+    app.server.token = 'token-b';
+    app.server.profile = {
+      id: '22222222-3333-4444-8555-666666666666',
+      key: wrappedB,
+      privateKey: null,
+      organizations: [],
+    };
+    const prevItems = new Map(app.server.items);
+    app.server.items.clear();
+    const unlockRes = await app.unlock();
+    assert.equal(unlockRes.ok, true, `Account B unlock failed: ${JSON.stringify(unlockRes)}`);
+    return { prevItems, deviceId: binding.deviceId };
+  }
+
+  for (const mode of ['switch', 'lock-unlock'] as const) {
+    const points = [
+      'profile',
+      'fetch',
+      '401-token',
+      '401-sync',
+      '401-profile-retry',
+      'store-after-send',
+      'settle-draft',
+    ] as const;
+
+    for (const point of points) {
+      it(`${mode} during ${point}: no write to B, nothing sent after lock, no lost note or stranded draft`, async () => {
+        const item = await makeItem(1);
+        const app = await setup(1, [item]);
+                let hit = false;
+        let switched = false;
+        let writesAtSwitch = 0;
+        let pausedForToken = false;
+        let send401Once = point.startsWith('401-');
+        let draftWriteHits = 0;
+        let inSettle = false;
+        const origHook = async (c: Call, real: () => Response) => {
+          if (hit || switched) return real();
+          if (point === 'profile' && c.path === '/api/accounts/profile') {
+            hit = true;
+            const res = real();
+            if (mode === 'switch') {
+              app.server.hook = null;
+              await signInAsAccountB(app);
+              switched = true;
+              writesAtSwitch = app.server.writes().length;
+            } else {
+              await app.controller.handleMessage({ type: 'lock' });
+              await app.unlock();
+              switched = true;
+              writesAtSwitch = app.server.writes().length;
+            }
+            return res;
+          }
+          if (point === 'fetch' && c.method === 'GET' && c.path === `/api/ciphers/${item.id}`) {
+            hit = true;
+            const res = real();
+            app.server.hook = null;
+            if (mode === 'switch') await signInAsAccountB(app);
+            else {
+              await app.controller.handleMessage({ type: 'lock' });
+              await app.unlock();
+            }
+            switched = true;
+            writesAtSwitch = app.server.writes().length;
+            return res;
+          }
+          if (send401Once && c.path === '/api/accounts/profile') {
+            send401Once = point === '401-token';
+            return json(401, { message: 'expired' });
+          }
+          if (point === '401-token' && send401Once && c.path === '/api/sync') {
+            send401Once = false;
+            return json(401, { message: 'expired' });
+          }
+          if (point === '401-token' && c.path === '/identity/connect/token' && !pausedForToken) {
+            pausedForToken = true;
+            hit = true;
+            const res = real();
+            app.server.hook = null;
+            if (mode === 'switch') await signInAsAccountB(app);
+            else {
+              await app.controller.handleMessage({ type: 'lock' });
+              await app.unlock();
+            }
+            switched = true;
+            writesAtSwitch = app.server.writes().length;
+            return res;
+          }
+          if (point === '401-sync' && c.path === '/api/sync' && !switched) {
+            hit = true;
+            const res = real();
+            app.server.hook = null;
+            if (mode === 'switch') await signInAsAccountB(app);
+            else {
+              await app.controller.handleMessage({ type: 'lock' });
+              await app.unlock();
+            }
+            switched = true;
+            writesAtSwitch = app.server.writes().length;
+            return res;
+          }
+          if (point === '401-profile-retry' && c.path === '/api/accounts/profile' && !send401Once) {
+            hit = true;
+            const res = real();
+            app.server.hook = null;
+            if (mode === 'switch') await signInAsAccountB(app);
+            else {
+              await app.controller.handleMessage({ type: 'lock' });
+              await app.unlock();
+            }
+            switched = true;
+            writesAtSwitch = app.server.writes().length;
+            return res;
+          }
+          if (isWrite(c)) {
+            inSettle = true;
+          }
+          return real();
+        };
+        app.server.hook = origHook;
+
+        let pendingSwitch: Promise<void> | null = null;
+        const waitForSessionClear = async (start: () => Promise<void>) => {
+          const started = defer();
+          const origClear = app.ext.storage.session.clear.bind(app.ext.storage.session);
+          const origRemove = app.ext.storage.session.remove.bind(app.ext.storage.session);
+          app.ext.storage.session.clear = async () => {
+            started.resolve();
+            return origClear();
+          };
+          app.ext.storage.session.remove = async (keys) => {
+            started.resolve();
+            return origRemove(keys);
+          };
+          pendingSwitch = start();
+          await started.promise;
+          app.ext.storage.session.clear = origClear;
+          app.ext.storage.session.remove = origRemove;
+        };
+        if (point === 'store-after-send') {
+          app.hooks.local.set = async (items) => {
+            if (inSettle && 'syncCache' in items && !hit) {
+              hit = true;
+              app.hooks.local.set = undefined;
+              app.server.hook = null;
+              switched = true;
+              writesAtSwitch = app.server.writes().length;
+              await waitForSessionClear(() =>
+                mode === 'switch'
+                  ? signInAsAccountB(app).then(() => undefined)
+                  : app.controller.handleMessage({ type: 'lock' }).then(() => app.unlock()).then(() => undefined),
+              );
+            }
+          };
+        }
+        if (point === 'settle-draft') {
+          app.hooks.session.set = async (items) => {
+            if (inSettle && 'saveDrafts' in items && ++draftWriteHits === 1 && !hit) {
+              hit = true;
+              app.hooks.session.set = undefined;
+              app.server.hook = null;
+              switched = true;
+              writesAtSwitch = app.server.writes().length;
+              await waitForSessionClear(() =>
+                mode === 'switch'
+                  ? signInAsAccountB(app).then(() => undefined)
+                  : app.controller.handleMessage({ type: 'lock' }).then(() => app.unlock()).then(() => undefined),
+              );
+            }
+          };
+        }
+
+        const res = await app.save(item.id, { name: 'secret A', password: 'secret pw A' });
+        if (pendingSwitch) await pendingSwitch;
+        assert.equal(hit, true, `expected trigger point ${point} to be hit`);
+        assert.ok(res.kind !== 'saved', `must not claim saved across ${mode} at ${point}, got ${JSON.stringify(res)}`);
+        assert.equal(app.server.writes().length, writesAtSwitch, `no writes may happen after ${mode} at ${point}`);
+
+        if (mode === 'switch') {
+          assert.equal(app.local.get('account').deviceId, 'device-2');
+          assert.equal(app.local.get('syncCache').ciphers.length, 0, 'Account A item must not enter Account B cache');
+          assert.equal(app.server.items.size, 0, 'Account B server must stay empty');
+          assert.deepEqual(app.session.get('saveDrafts') ?? {}, {}, 'Account A draft must not survive signOut to B');
+          assert.deepEqual(app.session.get('savePending') ?? {}, {}, 'Account A pending note must not survive signOut to B');
+        } else if (point === 'store-after-send' || point === 'settle-draft') {
+          // After lock+unlock post-send, pending note must remain so resume can settle it cleanly.
+          assert.equal(pending(app).length, 1, `pending note must remain after lock at ${point}`);
+          await app.controller.resumeSaves();
+          const st = await statusOf(app, item.id);
+          assert.deepEqual([st.result.kind, st.hasDraft], ['saved', false]);
+        } else {
+          // Before send: nothing written to server, draft still intact under Account A.
+          assert.equal(app.server.writes().length, 0, 'nothing sent to server');
+          assert.equal((await app.ask({ type: 'openForm', itemId: item.id })).draft.changes.password, 'secret pw A');
+        }
+      });
+    }
+  }
+
+  it('P1-2: isNewer compares timestamps as instants and treats equal ms with different strings as not newer', () => {
+    const lay = (aheadRev: string, cachedRev: string) =>
+      layOver(
+        { syncedAt: 900, ciphers: [{ id: 'a', revisionDate: cachedRev }] },
+        { a: { deviceId: 'd', epoch: 3, savedAt: 1000, item: { id: 'a', type: 1, revisionDate: aheadRev, mark: 'ahead' } } },
+        { deviceId: 'd' },
+        3,
+      )!.ciphers[0] as Json;
+
+    // Fractional second is newer than exact second despite ASCII "Z" > "."
+    assert.equal(lay('2026-12-29T10:00:00Z', '2026-12-29T10:00:00.500Z').mark, undefined);
+    assert.equal(lay('2026-12-29T10:00:00.500Z', '2026-12-29T10:00:00Z').mark, 'ahead');
+    // Equal in milliseconds with different strings: neither is newer, keep cached
+    assert.equal(lay('2026-12-29T10:00:00Z', '2026-12-29T10:00:00.000Z').mark, undefined);
+    assert.equal(lay('2026-12-29T10:00:00.000Z', '2026-12-29T10:00:00Z').mark, undefined);
+    // Unparseable date: keep cached
+    assert.equal(lay('not-a-date', '2026-12-29T10:00:00Z').mark, undefined);
+    assert.equal(lay('2026-12-29T10:00:00Z', 'not-a-date').mark, undefined);
+  });
+
+  it('P1-3: lock during settle (changedElsewhere, deleted, refusal) returns unsure and keeps the pending note', async () => {
+    for (const kind of ['changed', 'deleted', 'refusal'] as const) {
+      const item = await makeItem(1);
+      const app = await setup(1, [item]);
+      let locked = false;
+      app.server.hook = async (c, real) => {
+        if (isWrite(c)) {
+          if (kind === 'changed') {
+            app.server.touch(item.id);
+            throw new TypeError('cut');
+          }
+          if (kind === 'deleted') {
+            app.server.items.delete(item.id);
+            throw new TypeError('cut');
+          }
+          return json(400, { message: 'folder failed' });
+        }
+        return real();
+      };
+      let pendingLock: Promise<unknown> | null = null;
+      if (kind === 'changed') {
+        app.hooks.local.set = (items) => {
+          if ('syncCache' in items && !locked) {
+            locked = true;
+            pendingLock = app.controller.handleMessage({ type: 'lock' });
+          }
+        };
+      } else {
+        // Lock right after the settle look returns, before dropPendingIn runs.
+        let sawWrite = false;
+        const origHook = app.server.hook!;
+        app.server.hook = async (c, real) => {
+          if (isWrite(c)) {
+            sawWrite = true;
+            return origHook(c, real);
+          }
+          const res = await origHook(c, real);
+          if (sawWrite && c.method === 'GET' && c.path === `/api/ciphers/${item.id}` && !locked) {
+            locked = true;
+            pendingLock = app.controller.handleMessage({ type: 'lock' });
+            await Promise.resolve();
+          }
+          return res;
+        };
+      }
+      const res = await app.save(item.id, { name: 'x' });
+      if (pendingLock) await pendingLock;
+      assert.equal(locked, true, `${kind}: expected lock to fire during settle`);
+      assert.equal(res.kind, 'unsure', `${kind}: must return unsure on lock during settle, got ${JSON.stringify(res)}`);
+      assert.equal(pending(app).length, 1, `${kind}: pending note must not be dropped after lock`);
+    }
+  });
+
+  it('P1-4: lock removes non-save keys without clear, concurrent lock+signOut never resurrects saves, and fallback keeps saves', async () => {
+    const item = await makeItem(1);
+    const app = await setup(1, [item]);
+    await put(app, item.id, 0, { password: 'draft secret' }, item.revisionDate);
+    // Seed every non-save session key to verify lock removes all of them
+    app.session.set('serverNote', { kind: 'ok' });
+    app.session.set('signInId', 'si-1');
+    app.session.set('unsaved', { epoch: 1 });
+    app.session.set('saveSeen', { [item.id]: item });
+
+    let clearCalled = 0;
+    let clearDuringLockOnly = 0;
+    let inSignOut = false;
+    const origClear = app.ext.storage.session.clear.bind(app.ext.storage.session);
+    const origRemove = app.ext.storage.session.remove.bind(app.ext.storage.session);
+    app.ext.storage.session.clear = async () => {
+      clearCalled++;
+      if (!inSignOut) clearDuringLockOnly++;
+      return origClear();
+    };
+    const lockEntered = defer();
+    const lockRelease = defer();
+    app.ext.storage.session.remove = async (keys) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      if (list.includes('userKeyB64')) {
+        lockEntered.resolve();
+        await lockRelease.promise;
+      }
+      return origRemove(keys);
+    };
+    const lockPromise = app.controller.handleMessage({ type: 'lock' });
+    await lockEntered.promise;
+    assert.equal(clearDuringLockOnly, 0, 'lock must not call session.clear');
+    inSignOut = true;
+    await app.controller.handleMessage({ type: 'signOut' });
+    lockRelease.resolve();
+    await lockPromise;
+    assert.ok(clearCalled >= 1, 'signOut should call session.clear');
+    assert.deepEqual([...app.session.keys()], [], 'signOut must leave zero session keys after concurrent lock');
+
+    // Fallback test: first remove fails on lock; second remove must NOT delete saveDrafts
+    const app2 = await setup(1, [item]);
+    await put(app2, item.id, 0, { password: 'draft secret' }, item.revisionDate);
+    let removeAttempt = 0;
+    const origRemove2 = app2.ext.storage.session.remove.bind(app2.ext.storage.session);
+    app2.ext.storage.session.clear = async () => {
+      throw new Error('lock must not call clear');
+    };
+    app2.ext.storage.session.remove = async (keys) => {
+      if (++removeAttempt === 1) throw new Error('transient remove failure');
+      return origRemove2(keys);
+    };
+    const lockRes = await app2.controller.handleMessage({ type: 'lock' });
+    assert.equal(lockRes.ok, true);
+    assert.equal(app2.session.has('userKeyB64'), false, 'user key must be gone after fallback remove');
+    assert.ok(app2.session.has('saveDrafts'), 'saveDrafts must survive lock fallback remove');
+
+    // Session key completeness: every SESSION_* constant in controller.ts and save key is handled by lock
+    const fsNode = await import('node:fs');
+    const ctrl = fsNode.readFileSync('src/background/controller.ts', 'utf8');
+    const constKeys = [...ctrl.matchAll(/^const SESSION_([A-Z_]+) = '([^']+)';/gm)].map((m) => m[2]!);
+    const app3 = await setup(1, [item]);
+    await put(app3, item.id, 0, { password: 'draft secret' }, item.revisionDate);
+    for (const k of constKeys) app3.session.set(k, 'dummy');
+    app3.session.set('saveSeen', { [item.id]: item });
+    app3.session.set('savePending', {});
+    app3.session.set('saveAhead', {});
+    app3.session.set('saveDraftLost', true);
+    await app3.controller.handleMessage({ type: 'lock' });
+    const left = [...app3.session.keys()].sort();
+    assert.deepEqual(left, ['saveAhead', 'saveDraftLost', 'saveDrafts', 'savePending'], `unexpected keys left after lock: ${left.join(', ')}`);
+  });
+
+  it('P2-5: loadItem rejects empty or unparseable revisionDate before sending', async () => {
+    for (const badDate of ['', 'not-a-date']) {
+      const item = await makeItem(1);
+      const app = await setup(1, [item]);
+      app.server.items.set(item.id, { ...item, revisionDate: badDate });
+      const res = await app.save(item.id, { name: 'x' });
+      assert.deepEqual([res.kind, res.reason], ['notSaved', 'server']);
+      assert.equal(app.server.writes().length, 0);
+    }
+  });
+});
+
+describe('save: PR #40 dependent rows', () => {
+  const defer = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => (resolve = r));
+    return { promise, resolve };
+  };
+
+  it('a sync started before a save cannot put the older copy back until the next sync (edit and create)', async () => {
+    const item = await makeItem(1);
+    const app = await setup(1, [item]);
+    const oldRev = item.revisionDate;
+
+    const syncEntered = defer();
+    const syncRelease = defer();
+    let holdSync = true;
+    app.server.hook = async (c, real) => {
+      if (holdSync && c.method === 'GET' && c.path === '/api/sync') {
+        const res = real(); // snapshot BEFORE the save
+        syncEntered.resolve();
+        await syncRelease.promise;
+        return res;
+      }
+      return real();
+    };
+
+    const syncPromise = app.controller.handleMessage({ type: 'sync' });
+    await syncEntered.promise;
+
+    const editRes = await app.save(item.id, { name: 'After edit', password: 'new pw' });
+    assert.deepEqual(editRes, { kind: 'saved', id: item.id, copy: 'ok' });
+    const createRes = await app.save(null, { name: 'Created during sync', password: 'c pw' });
+    assert.equal(createRes.kind, 'saved');
+    const createdId = createRes.id as string;
+
+    // Release the older in-flight sync.
+    holdSync = false;
+    syncRelease.resolve();
+    const syncOut = await syncPromise;
+    assert.equal(syncOut.ok, true);
+
+    // Neither the edited item's old revision nor the missing new item may revert.
+    assert.equal((await readItem(app.cached(item.id)!)).name, 'After edit');
+    assert.notEqual(app.cached(item.id)!.revisionDate, oldRev);
+    assert.equal((await readItem(app.cached(createdId)!)).name, 'Created during sync');
+
+    // A later sync started after the save reflects server truth (even an edit from another device).
+    app.server.touch(item.id, { name: undefined });
+    const editedElsewhere = await app.server.items.get(item.id)!;
+    const revElsewhere = new Date(Date.parse(editedElsewhere.revisionDate!) + 5_000).toISOString();
+    app.server.items.set(item.id, { ...editedElsewhere, revisionDate: revElsewhere });
+    app.server.items.delete(createdId);
+
+    const nextSync = await app.controller.handleMessage({ type: 'sync' });
+    assert.equal(nextSync.ok, true);
+    assert.equal(app.cached(item.id)!.revisionDate, revElsewhere);
+    assert.equal(app.cached(createdId), undefined);
+  });
+
+  it('on a full disk, a saved login is shown over the old copy (form, item, queryCore, and after lock+unlock)', async () => {
+    const item = await makeItem(1);
+    const app = await setup(1, [item]);
+    const oldName = (await readItem(app.cached(item.id)!)).name;
+
+    app.hooks.local.set = (items) => {
+      if ('syncCache' in items) throw new Error('QuotaExceededError');
+    };
+    const res = await app.save(item.id, { name: 'Saved on full disk' });
+    assert.deepEqual(res, { kind: 'saved', id: item.id, copy: 'behind' });
+    assert.ok(app.session.get('saveAhead')?.[item.id], 'ahead item must be stored in session');
+
+    // Disk still holds old copy.
+    assert.equal((await readItem(app.cached(item.id)!)).name, oldName);
+
+    // Every read path shows the saved copy on top of the old copy.
+    const form = await app.ask({ type: 'openForm', itemId: item.id });
+    assert.equal(form.ok, true);
+    assert.equal(form.values.name, 'Saved on full disk');
+
+    const query = await app.controller.handleCoreQuery({ type: 'queryCore', query: 'Saved on full disk' });
+    assert.equal(query.ok, true);
+    if (query.ok && query.coreAvailable) {
+      assert.ok(query.matches.some((m) => m.id === item.id));
+    }
+
+    // Survives lock + unlock while disk is still full.
+    await app.controller.handleMessage({ type: 'lock' });
+    await app.unlock();
+    const formAfter = await app.ask({ type: 'openForm', itemId: item.id });
+    assert.equal(formAfter.ok, true);
+    assert.equal(formAfter.values.name, 'Saved on full disk');
+
+    // Once disk accepts writes again, resumeSaves flushes ahead into syncCache and clears saveAhead.
+    app.hooks.local.set = undefined;
+    await app.controller.resumeSaves();
+    assert.equal((await readItem(app.cached(item.id)!)).name, 'Saved on full disk');
+    assert.equal(app.session.get('saveAhead')?.[item.id], undefined);
+  });
+
+  it('on a full disk, an older in-flight sync still does not hide the saved login via layOver', async () => {
+    const item = await makeItem(1);
+    const app = await setup(1, [item]);
+
+    const syncEntered = defer();
+    const syncRelease = defer();
+    let holdSync = true;
+    app.server.hook = async (c, real) => {
+      if (holdSync && c.method === 'GET' && c.path === '/api/sync') {
+        const res = real();
+        syncEntered.resolve();
+        await syncRelease.promise;
+        return res;
+      }
+      return real();
+    };
+
+    const syncPromise = app.controller.handleMessage({ type: 'sync' });
+    await syncEntered.promise;
+
+    app.hooks.local.set = (items) => {
+      if ('syncCache' in items) throw new Error('QuotaExceededError');
+    };
+    const res = await app.save(item.id, { name: 'Ahead over sync' });
+    assert.deepEqual(res, { kind: 'saved', id: item.id, copy: 'behind' });
+
+    // Disk clears before the older sync writes back the old copy.
+    app.hooks.local.set = undefined;
+    holdSync = false;
+    syncRelease.resolve();
+    const syncOut = await syncPromise;
+    assert.equal(syncOut.ok, true);
+
+    const form = await app.ask({ type: 'openForm', itemId: item.id });
+    assert.equal(form.ok, true);
+    assert.equal(form.values.name, 'Ahead over sync');
+  });
+});

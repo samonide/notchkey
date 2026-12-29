@@ -201,7 +201,12 @@ function beforeSending(err: unknown): NotSaved {
   return no('failed');
 }
 
-const isNewer = (a: string | null | undefined, b: string | null | undefined) => Boolean(a && b && a > b);
+const isNewer = (a: string | null | undefined, b: string | null | undefined) => {
+  if (!a || !b) return false;
+  const pa = Date.parse(a);
+  const pb = Date.parse(b);
+  return Number.isFinite(pa) && Number.isFinite(pb) && pa > pb;
+};
 
 /**
  * The local copy with logins on top that were saved after it was written. A sync that wrote the copy later
@@ -335,11 +340,19 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
 
   // --- Pending saves ---
 
+  const sameSession = (prev: S, next: S | null): next is S =>
+    Boolean(next && next.account.deviceId === prev.account.deviceId && next.stamp === prev.stamp && deps.isOpen(next));
+
   const pendingKey = (form: SaveForm, start: number) => (form === NEW_LOGIN ? `${form}:${start}` : form);
-  const dropPending = (p: Pending) =>
-    deps.queue(async () => {
-      const key = pendingKey(p.form, p.start);
-      if ((await read<Pending>(PENDING))[key]) await change<Pending>(PENDING, (all) => delete all[key]);
+  const deletePending = async (p: Pending) => {
+    const key = pendingKey(p.form, p.start);
+    if ((await read<Pending>(PENDING))[key]) await change<Pending>(PENDING, (all) => delete all[key]);
+  };
+  const dropPending = (p: Pending) => deps.queue(() => deletePending(p));
+  const dropPendingIn = (s: S, p: Pending) =>
+    deps.inSession(s, async () => {
+      await deletePending(p);
+      return true as const;
     });
 
   /** Runs with the session's token. When that ran out, once more after a sync. */
@@ -349,8 +362,10 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
       return await fn(ctx.s.accessToken);
     } catch (err) {
       if (!(err instanceof SessionEndedError)) throw err;
+      const prev = ctx.s;
       const next = await deps.renew();
-      if (!next?.accessToken) throw err;
+      if (!sameSession(prev, next)) throw deps.isOpen(prev) ? err : new Refused(no('locked'));
+      if (!next.accessToken) throw err;
       ctx.s = next;
       return fn(next.accessToken);
     }
@@ -359,7 +374,9 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
   const loadItem = (ctx: { s: S }, id: string) =>
     withToken(ctx, async (token) => {
       const item = await fetchCipher(ctx.s.account.serverUrl, token, id, deps.fetch);
-      if (item && (item.id !== id || typeof item.revisionDate !== 'string')) throw new ServerError('Not the item we asked for');
+      if (item && (item.id !== id || typeof item.revisionDate !== 'string' || !Number.isFinite(Date.parse(item.revisionDate)))) {
+        throw new ServerError('Not the item we asked for');
+      }
       return item as StoredItem | null;
     });
 
@@ -373,11 +390,14 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     return (ciphers as StoredItem[]).find((c) => c?.key === p.sent.key) ?? null;
   }
 
-  /** Someone else's version, now also in the local copy. */
-  async function changedElsewhere(ctx: { s: S }, item: StoredItem, seen: StoredItem | null): Promise<SaveResult> {
-    await deps.storeItem(ctx.s, item, deps.now());
+  /** Someone else's version, now also in the local copy. Null if the session ended meanwhile. */
+  async function changedElsewhere(ctx: { s: S }, item: StoredItem, seen: StoredItem | null): Promise<SaveResult | null> {
+    const copy = await deps.storeItem(ctx.s, item, deps.now());
+    if (!copy || !deps.isOpen(ctx.s)) return null;
     await noteSeen(ctx.s, item.id, item);
+    if (!deps.isOpen(ctx.s)) return null;
     const [changed, current] = [await compare(ctx.s, seen, item), await readFormValues(item, savedAccount(ctx.s)).catch(() => null)];
+    if (!deps.isOpen(ctx.s)) return null;
     return { kind: 'changed', id: item.id, revision: item.revisionDate!, changed, current };
   }
 
@@ -388,21 +408,20 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     return { ...rest, needsPassword: true };
   }
 
-  /** What was typed since the save goes on as an edit of the saved login. True when there is any. */
-  const settleDraft = (s: S, p: Pending, item: StoredItem, isSaved: boolean) =>
-    deps.inSession(s, async () => {
-      const draft = await readDraft(s, p.form);
-      const isOther = p.form === NEW_LOGIN && draft?.start !== p.start;
-      if (!draft || isOther) return false;
-      const isDone = isSaved && draft.rev === p.rev;
-      if (!isDone) {
-        const sent = await openBox<LoginChanges>(s, p.form, p.box);
-        const next = { start: draft.start, base: item.revisionDate!, changes: afterSave(draft.changes, sent), seen: item };
-        await writeDraft(s, item.id, next, draft.rev);
-      }
-      if (isDone || p.form !== item.id) await change<StoredDraft>(DRAFTS, (all) => delete all[p.form]);
-      return !isDone;
-    });
+  /** What was typed since the save goes on as an edit of the saved login. Only inside the write queue. */
+  async function settleDraftIn(s: S, p: Pending, item: StoredItem, isSaved: boolean): Promise<boolean> {
+    const draft = await readDraft(s, p.form);
+    const isOther = p.form === NEW_LOGIN && draft?.start !== p.start;
+    if (!draft || isOther) return false;
+    const isDone = isSaved && draft.rev === p.rev;
+    if (!isDone) {
+      const sent = await openBox<LoginChanges>(s, p.form, p.box);
+      const next = { start: draft.start, base: item.revisionDate!, changes: afterSave(draft.changes, sent), seen: item };
+      await writeDraft(s, item.id, next, draft.rev);
+    }
+    if (isDone || p.form !== item.id) await change<StoredDraft>(DRAFTS, (all) => delete all[p.form]);
+    return !isDone;
+  }
 
   /** Looks at the server and says how a save ended. `answer` is null when there was no clear one. */
   async function settle(
@@ -425,22 +444,33 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     if (item && isStored(p.sent, item)) {
       const copy = await deps.storeItem(ctx.s, item, deps.now());
       if (!copy) return { kind: 'unsure', checkAfter };
-      const draftLeft = await settleDraft(ctx.s, p, item, true).catch(() => null);
-      await dropPending(p).catch(() => {});
+      const draftLeft = await deps.inSession(ctx.s, async () => {
+        const left = await settleDraftIn(ctx.s, p, item, true);
+        if (!deps.isOpen(ctx.s)) return null;
+        await deletePending(p);
+        return left;
+      }).catch(() => null);
+      if (draftLeft === null) return { kind: 'unsure', checkAfter };
       return { kind: 'saved', id: item.id, copy, ...(draftLeft && { draftLeft: true as const }) };
     }
     if (p.itemId && (!item || item.deletedDate)) {
-      await dropPending(p);
+      if (!(await dropPendingIn(ctx.s, p))) return { kind: 'unsure', checkAfter };
       return no('deleted');
     }
     if (item && (!p.itemId || item.revisionDate !== p.base)) {
       const result = await changedElsewhere(ctx, item, p.before);
-      if (!p.itemId) await settleDraft(ctx.s, p, item, false);
-      await dropPending(p);
+      if (!result) return { kind: 'unsure', checkAfter };
+      const dropped = await deps.inSession(ctx.s, async () => {
+        if (!p.itemId) await settleDraftIn(ctx.s, p, item, false);
+        if (!deps.isOpen(ctx.s)) return null;
+        await deletePending(p);
+        return true as const;
+      });
+      if (!dropped) return { kind: 'unsure', checkAfter };
       return result;
     }
     if (answer) {
-      await dropPending(p);
+      if (!(await dropPendingIn(ctx.s, p))) return { kind: 'unsure', checkAfter };
       const why = answer.refusal ?? '';
       if (/restricted from saving items to your personal vault/i.test(why)) return no('policy');
       return no(/exceeds the maximum encrypted value length/i.test(why) ? 'too_big' : 'refused');
@@ -495,7 +525,7 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     if (!isNew) {
       raw = await loadItem(ctx, req.form);
       if (!raw || raw.deletedDate) return no('deleted');
-      if (raw.revisionDate !== draft.base) return changedElsewhere(ctx, raw, draft.seen);
+      if (raw.revisionDate !== draft.base) return (await changedElsewhere(ctx, raw, draft.seen)) ?? no('locked');
     }
     if ((raw ? raw.reprompt : draft.reprompt) && allowed.get(req.form) !== ctx.s.stamp) {
       const refusal = await checkPassword(ctx.s, req.form, req.masterPassword);
@@ -570,8 +600,10 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
       }
       const result = await sendOnce(ctx, req, draft);
       if (result) return result;
+      const prev = ctx.s;
       const next = await deps.renew();
-      if (!next) return no('session');
+      if (!sameSession(prev, next)) return no(deps.isOpen(prev) ? 'session' : 'locked');
+      if (!next.accessToken) return no('session');
       ctx.s = next;
       return (await sendOnce(ctx, req, draft)) ?? no('session');
     } catch (err) {

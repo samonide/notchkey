@@ -1385,6 +1385,7 @@ describe('clearSessionRaw lock-window refusal', () => {
     for (const p of allPaths) {
       const { ext, sessionData, controller, getAssetLoads } = await setupUnlockable();
       const origClear = ext.storage.session.clear.bind(ext.storage.session);
+      const origRemove = ext.storage.session.remove.bind(ext.storage.session);
       const entered = deferred();
       const release = deferred();
       let clearCalls = 0;
@@ -1394,6 +1395,14 @@ describe('clearSessionRaw lock-window refusal', () => {
           await release.promise;
         }
         await origClear();
+      };
+      ext.storage.session.remove = async (keys: string | string[]) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (list.includes('userKeyB64') && ++clearCalls === 1) {
+          entered.resolve();
+          await release.promise;
+        }
+        await origRemove(keys);
       };
 
       const lockPromise = triggerLockPath(p, controller, ext);
@@ -1493,13 +1502,16 @@ describe('clearSessionRaw lock-window refusal', () => {
           await loadRelease.promise;
         },
       });
-      const origClear = ext.storage.session.clear.bind(ext.storage.session);
+      const origRemove = ext.storage.session.remove.bind(ext.storage.session);
       const clearEntered = deferred();
       const clearRelease = deferred();
-      ext.storage.session.clear = async () => {
-        clearEntered.resolve();
-        await clearRelease.promise;
-        await origClear();
+      ext.storage.session.remove = async (keys: string | string[]) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (list.includes('userKeyB64')) {
+          clearEntered.resolve();
+          await clearRelease.promise;
+        }
+        await origRemove(keys);
       };
 
       const qPromise = controller.handleCoreQuery({
@@ -1536,12 +1548,15 @@ describe('clearSessionRaw lock-window refusal', () => {
         origWipe();
       };
       let throwOnce = true;
+      let removeCalls = 0;
       ext.storage.session.clear = async () => {
         if (throwOnce) throw new Error('clear failed');
         await origClear();
       };
       ext.storage.session.remove = (keys: string | string[]) => {
-        if (throwOnce) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (throwOnce && list.includes('userKeyB64')) {
+          if (++removeCalls === 1) return Promise.reject(new Error('first remove failed'));
           throwOnce = false;
           throw new Error('sync boom inside clearSessionRaw');
         }
@@ -1641,25 +1656,27 @@ describe('clearSessionRaw lock-window refusal', () => {
       // Overlapping locks: key still visible while lock #2 is paused in session.clear
     {
       const { ext, controller, password, userKey } = await setupUnlockable({ networkFetch: offlineFetch });
-      const origClear = ext.storage.session.clear.bind(ext.storage.session);
+      const origRemove = ext.storage.session.remove.bind(ext.storage.session);
       const enter1 = deferred();
       const enter2 = deferred();
       const release1 = deferred();
       const release2 = deferred();
       let calls = 0;
 
-      ext.storage.session.clear = async () => {
+      ext.storage.session.remove = async (keys: string | string[]) => {
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (!list.includes('userKeyB64')) return origRemove(keys);
         const n = ++calls;
         if (n === 1) {
           enter1.resolve();
           await release1.promise;
-          await origClear();
+          await origRemove(keys);
         } else if (n === 2) {
           enter2.resolve();
           await release2.promise;
-          await origClear();
+          await origRemove(keys);
         } else {
-          await origClear();
+          await origRemove(keys);
         }
       };
 

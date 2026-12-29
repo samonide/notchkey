@@ -9,7 +9,7 @@ import { deriveMasterKey, stretchMasterKey } from '../src/crypto/kdf.js';
 import { unwrapUserKey } from '../src/crypto/vault.js';
 import { cborEncode, encryptV2Text, type CborValue } from '../src/crypto/cose.js';
 import type { WebExtApi } from '../src/platform/ext.js';
-import type { BgRequest, BgResponse, PopupStateSnapshot } from '../src/types/messages.js';
+import type { BgItemRequest, BgRequest, BgResponse, PopupStateSnapshot } from '../src/types/messages.js';
 import { signedAccountKeys } from './v2-account-keys.js';
 
 type Json = Record<string, any>;
@@ -216,6 +216,7 @@ function setup(version: 1 | 2, kind: 'chrome' | 'firefox' = 'firefox') {
     server,
     ...browser,
     send,
+    item: (msg: BgItemRequest) => ctrl.handleItemMessage(msg),
     connect: (password = PASSWORD) =>
       send({ type: 'connect', serverUrl: SERVER, email: server.email, masterPassword: password, stayDuration: '4h' }),
     unlock: (password = PASSWORD) => send({ type: 'unlock', masterPassword: password, stayDuration: '4h' }),
@@ -346,8 +347,8 @@ describe('V2 account: sync', () => {
       const text = downgrade ? /don’t match the ones saved here/ : /safety check/;
       assertStopped(st, label, text);
       assert.deepEqual(snapshot(t.local), before, `${label}: nothing on disk may change`);
-      const copy = await t.send({ type: 'copyItemValue', itemId: 'login-1', target: { kind: 'password' } } as never);
-      assert.equal((copy as unknown as Json).value, 'password of Saved login', `${label}: still usable`);
+      const copy = await t.item({ type: 'copyItemValue', itemId: 'login-1', target: { kind: 'password' } });
+      assert.equal((copy as Json).value, 'password of Saved login', `${label}: still usable`);
     }
     t.server.keys = GOOD;
     const st = await t.sync();

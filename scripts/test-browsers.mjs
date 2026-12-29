@@ -31,6 +31,7 @@ async function loadCryptoHelper() {
         export * from './src/crypto/kdf.ts';
         export * from './src/crypto/enc-v1.ts';
         export * from './src/crypto/cose.ts';
+        export * from './tests/v2-account-keys.ts';
       `,
       resolveDir: ROOT,
       loader: 'ts',
@@ -43,6 +44,7 @@ async function loadCryptoHelper() {
     outfile: helperOut,
   });
   cryptoHelper = await import(helperOut);
+  V2_ACCOUNT_KEYS = cryptoHelper.signedAccountKeys();
 }
 
 function assert(cond, msg) {
@@ -106,18 +108,8 @@ function makeHeadlessExtCopy(srcDir, target) {
   return tmpDir;
 }
 
-// What the real server returns for an account marked as V2. The extension doesn't read these yet.
-const V2_ACCOUNT_KEYS = {
-  publicKeyEncryptionKeyPair: {
-    wrappedPrivateKey: '7.filler',
-    publicKey: 'filler',
-    signedPublicKey: 'filler',
-    object: 'publicKeyEncryptionKeyPair',
-  },
-  securityState: { securityState: 'filler', securityVersion: 2 },
-  signatureKeyPair: { wrappedSigningKey: '7.filler', verifyingKey: 'filler', object: 'signatureKeyPair' },
-  object: 'privateKeys',
-};
+// What the real server returns for an account marked as V2
+let V2_ACCOUNT_KEYS;
 
 const BIG_ITEMS = 4500;
 

@@ -65,7 +65,13 @@ async function runBrowserSuite(bname, server) {
       const shown = await text();
       await popup.realClick('[data-act="copyGen"]');
       await until(`document.querySelector('.foot .msg.ok')?.textContent === ${JSON.stringify(message)}`, `${label}: ${message}`);
-      assert(!/clear/i.test(await js('document.body.innerText')), `${bname}: nothing may promise that the clipboard is cleared`);
+      // Exclude the generated value itself so Diceware words like "clear" or "nuclear" never trip this check.
+      const uiText = await js(`(() => {
+        const body = document.body.cloneNode(true);
+        for (const el of body.querySelectorAll('#gout, #gen-sr')) el.remove();
+        return body.textContent;
+      })()`);
+      assert(!/clear/i.test(uiText), `${bname}: nothing may promise that the clipboard is cleared`);
       assert((await browser.readClipboard(popup)) === shown, `${bname} ${label}: copied text differs from the text on screen`);
       return shown;
     };

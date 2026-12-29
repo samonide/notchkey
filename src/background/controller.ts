@@ -28,12 +28,6 @@ import {
   encryptRefreshToken,
   type TokenBinding,
 } from '../crypto/token.js';
-import {
-  AccountSignatureError,
-  checkAccountKeys,
-  checkSameAccount,
-  type VerifiedV2Account,
-} from '../crypto/signature.js';
 import { computeTotp } from '../crypto/totp.js';
 import {
   closedOrganisationMessage,
@@ -135,9 +129,6 @@ const BACKUP_STILL_HERE =
 const OPFS_UNAVAILABLE =
   'Your account was cleared from this browser, but local recovery storage couldn’t be checked. Restart your browser, then sign out again.';
 
-const NEW_PASSWORD_REFUSED =
-  'The server took that password, but its keys for your account don’t match the ones saved here. Your saved vault still opens with your old master password. If you changed your keys, choose “Use another account or server” and connect again.';
-
 function signOutNoteFor(reason: 'storage' | 'backup' | 'opfs' | undefined, hasAccount: boolean): string {
   if (hasAccount || reason === 'storage') return STILL_HERE;
   return reason === 'opfs' ? OPFS_UNAVAILABLE : BACKUP_STILL_HERE;
@@ -157,15 +148,6 @@ class SaveError extends Error {
     // Chrome keeps refusing after the first failure, even with room again, until it restarts.
     super(
       'notchkey couldn’t save to this computer. Free up some disk space, then try again. If that doesn’t help, restart your browser.',
-    );
-  }
-}
-
-/** Chrome's second copy of the V2 note can't be read, so a missing note may be a lost one. */
-class NoteUnreadableError extends Error {
-  constructor() {
-    super(
-      'notchkey couldn’t read a safety note on this computer. Restart your browser, then try again. If that doesn’t help, sign out and connect again.',
     );
   }
 }
@@ -256,8 +238,7 @@ function mapSharedLoginError(
 
 function noteFor(err: unknown): ServerNote {
   if (err instanceof RefusedError) return { kind: 'refused', message: err.message };
-  if (err instanceof AccountSignatureError) return { kind: 'account', message: err.message };
-  if (err instanceof ServerError || err instanceof SaveError || err instanceof NoteUnreadableError) {
+  if (err instanceof ServerError || err instanceof SaveError) {
     return { kind: 'problem', message: err.message };
   }
   if (err instanceof NetworkError) return { kind: 'offline' };
@@ -850,7 +831,6 @@ export function createBackgroundController(
         wrappedUserKey: account.wrappedUserKey,
         deviceId: account.deviceId,
         encryptedRefreshToken,
-        ...(account.v2 && { v2: account.v2 }),
       };
       // If there is no room, the next read tries again. The popup must still open.
       await saveLocal({ [LOCAL_ACCOUNT]: cleaned }).catch(() => {});
@@ -1465,25 +1445,6 @@ export function createBackgroundController(
     };
   }
 
-  // Refuses an answer for a weaker or another account than the one saved here. Returns the V2 note
-  // this computer had. Must only be called inside enqueueWrite, with the account as it is on disk.
-  async function checkAgainstSaved(
-    account: StoredAccount,
-    found: VerifiedV2Account | null,
-    userKeyVersion: 1 | 2,
-  ): Promise<VerifiedV2Account | null> {
-    let known = account.v2 ?? null;
-    try {
-      const copy = await healer.readV2Note(account.deviceId);
-      if (copy && copy.securityVersion > (known?.securityVersion ?? 0)) known = copy;
-    } catch {
-      // Without any sign of V2 there is nothing to lose
-      if (!known && (found || userKeyVersion === 2)) throw new NoteUnreadableError();
-    }
-    checkSameAccount(found, userKeyVersion, known);
-    return known;
-  }
-
   async function performSync(
     account: StoredAccount,
     userKey: UnwrappedUserKey,
@@ -1572,8 +1533,6 @@ export function createBackgroundController(
         }
       }
 
-      const found = checkAccountKeys(syncData.profile?.accountKeys, syncData.profile?.privateKey);
-
       // R2: verify epoch and expiry INSIDE the write queue before writing syncCache.
       const saved = await enqueueWrite(async () => {
         const curSession = await readSessionRaw();
@@ -1598,11 +1557,6 @@ export function createBackgroundController(
           return false;
         }
 
-        const known = await checkAgainstSaved(cur.account, found, userKey.version);
-        const isNews = found !== null && found.securityVersion !== known?.securityVersion;
-        // The second copy goes first: a note that Chrome could lose unnoticed is not used at all.
-        if (isNews && !(await healer.saveV2Note(cur.account.deviceId, found))) throw new SaveError();
-
         // H7: never overwrite stored wrappedUserKey with an unverified profile.key.
         if (syncData.profile?.key && syncData.profile.key !== cur.account.wrappedUserKey) {
           keyRotationWarning = true;
@@ -1620,12 +1574,7 @@ export function createBackgroundController(
         };
         const nextSeq = syncStampSeq + 1;
         const stamp = `${syncedAt}:${nextSeq}`;
-        await saveLocal({
-          [LOCAL_SYNC_CACHE]: cache,
-          [LOCAL_SYNC_STAMP]: stamp,
-          // In one write with the vault, so neither is there without the other
-          ...(found && { [LOCAL_ACCOUNT]: { ...cur.account, v2: found } }),
-        });
+        await saveLocal({ [LOCAL_SYNC_CACHE]: cache, [LOCAL_SYNC_STAMP]: stamp });
         syncStampSeq = nextSeq;
         closeShared();
         coreIndex.invalidateIndex();
@@ -1762,8 +1711,6 @@ export function createBackgroundController(
       );
 
       const userKey = await unwrapUserKey(tokenRes.wrappedUserKey, stretchedKey);
-      const v2 = checkAccountKeys(tokenRes.accountKeys, tokenRes.privateKey);
-      if ((v2 !== null) !== (userKey.version === 2)) throw new AccountSignatureError('mixed');
       const encryptedRefreshToken = tokenRes.refreshToken
         ? await encryptRefreshToken(tokenRes.refreshToken, userKey, { serverUrl, email, deviceId })
         : null;
@@ -1790,7 +1737,6 @@ export function createBackgroundController(
           wrappedUserKey: tokenRes.wrappedUserKey,
           deviceId,
           encryptedRefreshToken,
-          ...(v2 && { v2 }),
         };
         const nextPrefs: StoredPrefs = { ...prefs, stayDuration: req.stayDuration };
         const lockAt = computeLockAt(req.stayDuration);
@@ -1845,9 +1791,6 @@ export function createBackgroundController(
             'This account uses a two-step method that is not supported yet. Only authenticator apps are supported right now.',
           errorCode: '2fa_unsupported',
         };
-      }
-      if (err instanceof AccountSignatureError) {
-        return { ok: false, error: `Sign-in stopped. ${err.message}` };
       }
       if (err instanceof AccountDisabledError) {
         return { ok: false, error: err.message };
@@ -2049,14 +1992,6 @@ export function createBackgroundController(
 
           // Accept the new key only if it unwraps cleanly!
           const serverUserKey = await unwrapUserKey(tokenRes.wrappedUserKey, serverStretched);
-          const found = checkAccountKeys(tokenRes.accountKeys, tokenRes.privateKey);
-          // Before the first note, the saved vault itself can tell that the account is V2
-          const savedPrivateKey = initial.loc.syncCache?.profile?.privateKey;
-          const wasV2 =
-            userKey?.version === 2 ||
-            (typeof savedPrivateKey === 'string' && savedPrivateKey.startsWith('7.'));
-          if (wasV2 && serverUserKey.version === 1) throw new AccountSignatureError('changed');
-          await enqueueWrite(() => checkAgainstSaved(account, found, serverUserKey.version));
           userKey = serverUserKey;
           updatedKdf = incomingKdf;
           updatedWrappedUserKey = tokenRes.wrappedUserKey;
@@ -2101,14 +2036,7 @@ export function createBackgroundController(
               errorCode: 'auth',
             };
           }
-          if (err instanceof AccountSignatureError || err instanceof NoteUnreadableError) {
-            // Nothing from this sign-in is used, so there is no sync either.
-            if (!localMatched || knownDisabled) {
-              return { ok: false, error: localMatched ? err.message : NEW_PASSWORD_REFUSED };
-            }
-            serverNote = noteFor(err);
-            lastSyncOffline = false;
-          } else if (err instanceof ServerError) {
+          if (err instanceof ServerError) {
             if (!localMatched || knownDisabled) {
               return { ok: false, error: err.message };
             }

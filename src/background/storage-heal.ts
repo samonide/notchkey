@@ -20,7 +20,6 @@
 // - All new state is written after the heal finishes, never before.
 // - Vault data and keys stay in their existing encrypted form; no new permissions are needed.
 
-import type { VerifiedV2Account } from '../crypto/signature.js';
 import type { WebExtApi } from '../platform/ext.js';
 import {
   clearOpfsFilesChecked,
@@ -35,7 +34,6 @@ import {
   OPFS_GEN_FILE,
   OPFS_SHORT_TIMEOUT_MS,
   OPFS_SIGNING_OUT_FILE,
-  OPFS_V2_NOTE_FILE,
   OpfsTimeoutError,
   opfsFileExists,
   parseSigningOutMark,
@@ -87,10 +85,6 @@ export interface StorageHealer {
    * Never clears storage.local unless the atomic OPFS backup succeeded.
    */
   healNow(meta: { gen: number; epoch: number; deviceId: string | null }): Promise<boolean>;
-  /** The second copy of this account's V2 note, or null without one. Throws if that can't be told. */
-  readV2Note(deviceId: string): Promise<VerifiedV2Account | null>;
-  /** False if the second copy could not be written. */
-  saveV2Note(deviceId: string, note: VerifiedV2Account): Promise<boolean>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -298,8 +292,6 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       hasPendingSigningOut: () => false,
       clearBackupsChecked: async () => 'ok',
       healNow: async () => true,
-      readV2Note: async () => null,
-      saveV2Note: async () => true,
     };
   }
 
@@ -913,28 +905,6 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     return true;
   }
 
-  async function readV2Note(deviceId: string): Promise<VerifiedV2Account | null> {
-    const read = await readText(await getRoot(), OPFS_V2_NOTE_FILE, OPFS_SHORT_TIMEOUT_MS, tripTimeout);
-    if (!read.ok) throw new Error('V2 note unreadable');
-    // A first write that failed leaves an empty file. That note was never used.
-    if (!read.text) return null;
-    const { deviceId: owner, verifyingKey, securityVersion } = JSON.parse(read.text);
-    if (typeof verifyingKey !== 'string' || typeof securityVersion !== 'number') {
-      throw new Error('V2 note unreadable');
-    }
-    return owner === deviceId ? { verifyingKey, securityVersion } : null;
-  }
-
-  async function saveV2Note(deviceId: string, note: VerifiedV2Account): Promise<boolean> {
-    try {
-      const text = JSON.stringify({ deviceId, ...note });
-      await writeTextBounded(await getRoot(), OPFS_V2_NOTE_FILE, text, OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   return {
     enabled,
     isDamaged: () => damaged,
@@ -949,7 +919,5 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     hasPendingSigningOut: () => pendingSigningOut,
     clearBackupsChecked,
     healNow,
-    readV2Note,
-    saveV2Note,
   };
 }

@@ -831,10 +831,9 @@ function renderServerNote(st: PopupStateSnapshot, vaultText: string): string {
   let title = 'The sync didn’t finish';
   if (refused) title = 'The server refused the sign-in';
   else if (note?.kind === 'problem') title = note.message;
-  else if (note?.kind === 'account') title = 'Sync stopped for your safety';
   else if (note) title = `Can’t reach ${st.serverHost || ''}`;
   // The message for an unknown refusal starts with the title
-  const reason = refused || note?.kind === 'account' ? note.message.replace(`${title}. `, '') : '';
+  const reason = refused ? note.message.replace(`${title}. `, '') : '';
   // Signing in again needs the master password, so it goes through the lock screen
   const button = st.needsSignIn
     ? '<button type="button" class="btn" data-act="lock">Sign in again</button>'

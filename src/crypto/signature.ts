@@ -11,17 +11,12 @@ export type AccountSignatureProblem =
   | 'content_type'
   | 'signature'
   | 'version'
-  | 'public_key'
-  | 'changed';
+  | 'public_key';
 
 export class AccountSignatureError extends Error {
   readonly problem: AccountSignatureProblem;
   constructor(problem: AccountSignatureProblem) {
-    super(
-      problem === 'changed'
-        ? 'The server’s keys for your account don’t match the ones saved here. If you changed them, sign out and connect again. If you didn’t, contact whoever runs your server.'
-        : 'The server’s keys for your account didn’t pass a safety check. Contact whoever runs your server.',
-    );
+    super('The server’s proof for this account isn’t valid.');
     this.name = 'AccountSignatureError';
     this.problem = problem;
   }
@@ -38,7 +33,6 @@ export interface AccountKeyFields {
   securityVersion?: unknown;
 }
 
-/** Also what this computer remembers about a V2 account. */
 export interface VerifiedV2Account {
   /** Standard Base64 of the verifying key, to recognise it next time. */
   verifyingKey: string;
@@ -179,41 +173,4 @@ export function verifyAccountKeys(fields: AccountKeyFields): VerifiedV2Account |
   );
 
   return { verifyingKey: bytesToBase64(verifyingKey), securityVersion: version };
-}
-
-const asRecord = (v: unknown): Record<string, unknown> =>
-  v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {};
-
-/** Checks a server's `accountKeys`, with the private key it sends next to them. Null for a V1 account. */
-export function checkAccountKeys(accountKeys: unknown, privateKey: unknown): VerifiedV2Account | null {
-  const keys = asRecord(accountKeys);
-  const pair = asRecord(keys.publicKeyEncryptionKeyPair);
-  const signing = asRecord(keys.signatureKeyPair);
-  const state = asRecord(keys.securityState);
-  return verifyAccountKeys({
-    wrappedPrivateKey: pair.wrappedPrivateKey ?? privateKey,
-    publicKey: pair.publicKey,
-    signedPublicKey: pair.signedPublicKey,
-    wrappedSigningKey: signing.wrappedSigningKey,
-    verifyingKey: signing.verifyingKey,
-    securityState: state.securityState,
-    securityVersion: state.securityVersion,
-  });
-}
-
-/**
- * Refuses an answer of another kind than the user key, with another verifying key, or with a lower
- * version than remembered. The master password opened the user key, so its version can't be made up.
- */
-export function checkSameAccount(
-  found: VerifiedV2Account | null,
-  userKeyVersion: 1 | 2,
-  known: VerifiedV2Account | null,
-): void {
-  check((found !== null) === (userKeyVersion === 2), 'changed');
-  if (!known) return;
-  check(
-    found?.verifyingKey === known.verifyingKey && found.securityVersion >= known.securityVersion,
-    'changed',
-  );
 }

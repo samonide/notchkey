@@ -10,7 +10,7 @@ const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 const HTTP: FillResult = { kind: 'warn', warn: [{ k: 'http' }], again: false, ask: false };
 
 function setup(opened: FillResult = { kind: 'ready' }) {
-  const ports: Array<{ sent: FillRequest[]; open: boolean; answer(result: FillResult): void; drop(): void }> = [];
+  const ports: Array<{ sent: FillRequest[]; open: boolean; armed: boolean; answer(result: FillResult, id?: number): void; drop(): void }> = [];
   const fill = new FillSession({
     connect: () => {
       let hear = (_: unknown) => {};
@@ -18,7 +18,11 @@ function setup(opened: FillResult = { kind: 'ready' }) {
       const port = {
         sent: [] as FillRequest[],
         open: true,
-        answer: (result: FillResult) => hear({ id: port.sent.at(-1)!.id, result }),
+        armed: false, // Like the background: a second press would be accepted
+        answer: (result: FillResult, id = port.sent.at(-1)!.id) => {
+          if (result.kind === 'warn') port.armed = true;
+          hear({ id, result });
+        },
         drop: () => gone(),
       };
       ports.push(port);
@@ -27,9 +31,10 @@ function setup(opened: FillResult = { kind: 'ready' }) {
         postMessage: (m: unknown) => {
           const req = m as FillRequest;
           port.sent.push(req);
+          if (req.type === 'reset') port.armed = false;
           if (req.type === 'open') queueMicrotask(() => hear({ id: req.id, result: opened }));
         },
-        disconnect: () => (port.open = false),
+        disconnect: () => (port.open = port.armed = false),
         onMessage: { addListener: (cb: typeof hear) => (hear = cb) },
         onDisconnect: { addListener: (cb: typeof gone) => (gone = cb) },
       } as unknown as ExtPort;
@@ -132,6 +137,66 @@ describe('Fill in the popup', () => {
     await press({ kind: 'ask' }, 'b');
     assert.deepEqual([fill.itemId, fill.message, fill.asking], ['b', null, true]);
     fill.cancel();
+  });
+
+  describe('the background accepts a second press only while its warning is on screen', () => {
+    type Setup = ReturnType<typeof setup>;
+    const pressId = ({ ports }: Setup) => ports[0]!.sent.filter((r) => r.type === 'press').at(-1)!.id;
+    const paths: Record<string, (s: Setup) => unknown> = {
+      cancel: ({ fill }) => fill.cancel(),
+      'a sync': ({ fill }) => fill.onSync(),
+      'another page': ({ fill }) => fill.onPageChange(),
+      'a lock': ({ fill }) => fill.onLock(),
+      'a new start': ({ fill }) => fill.start(),
+      'a press on another login': ({ press }) => press({ kind: 'error', reason: 'not_found', error: 'Gone' }, 'b'),
+      'a second press that is stopped': ({ press }) => press({ kind: 'stop', stop: 'changed' }),
+      'a second press that fails': ({ press }) => press({ kind: 'error', reason: 'failed', error: 'No' }),
+      'cancel during the second press': async ({ fill }) => {
+        void fill.press('a');
+        await settle();
+        fill.cancel();
+      },
+      'another page during the second press': async (s) => {
+        void s.fill.press('a');
+        await settle();
+        s.fill.onPageChange();
+        s.ports[0]!.answer({ kind: 'stop', stop: 'changed' }, pressId(s));
+      },
+    };
+    for (const ask of [false, true]) {
+      for (const [name, act] of Object.entries(paths)) {
+        it(`${name}${ask ? ', with the master password prompt open' : ''}`, async () => {
+          const s = setup();
+          await s.press({ ...HTTP, ask });
+          assert.deepEqual([s.fill.message?.kind, s.fill.asking, s.ports[0]!.armed], ['warn', ask, true]);
+          await act(s);
+          await settle();
+          assert.notEqual(s.fill.message?.kind, 'warn');
+          assert.equal(s.ports.some((p) => p.armed), false);
+          s.fill.cancel();
+        });
+      }
+    }
+
+    it('a warning that comes too late for the screen', async () => {
+      const s = setup();
+      void s.fill.press('a');
+      await settle();
+      s.fill.onLock();
+      s.fill.start();
+      s.ports[0]!.answer(HTTP, pressId(s));
+      await settle();
+      assert.deepEqual([s.fill.message, s.ports[0]!.armed], [null, false]);
+    });
+
+    it('a press that does not count and a wrong master password keep both', async () => {
+      const { fill, ports, press } = setup();
+      await press({ ...HTTP, ask: true });
+      await press({ kind: 'ignored' });
+      await press({ kind: 'password', reason: 'wrong_password', error: 'No match' }, 'a', 'typed');
+      assert.deepEqual([fill.message?.kind, ports[0]!.armed], ['warn', true]);
+      fill.cancel();
+    });
   });
 
   it('a lock clears the screen but still hears whether anything was filled', async () => {

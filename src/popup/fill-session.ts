@@ -14,12 +14,12 @@ const STAY_AWAKE_MS = 20_000;
 export class FillSession {
   itemId: string | null = null;
   busy = false;
-  message: FillMessage | null = null;
   asking = false;
   askError = '';
   reveal = false;
   done: FillDone | null = null;
 
+  private shown: FillMessage | null = null;
   private port: ExtPort | null = null;
   private nextId = 1;
   private readonly waiting = new Map<number, (result: FillResult | null) => void>();
@@ -29,6 +29,16 @@ export class FillSession {
   private timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly deps: { connect: () => ExtPort; onChange: () => void }) {}
+
+  get message(): FillMessage | null {
+    return this.shown;
+  }
+
+  /** Every change goes through here: without its warning on screen, a press may not count as the second one. */
+  private set message(next: FillMessage | null) {
+    if (this.shown?.kind === 'warn' && next?.kind !== 'warn') this.reset();
+    this.shown = next;
+  }
 
   /** For each time the popup shows an unlocked vault. */
   start(): void {
@@ -59,7 +69,10 @@ export class FillSession {
       repeat: opts.repeat ?? false,
       ...(opts.masterPassword !== undefined && { masterPassword: opts.masterPassword }),
     })) ?? { kind: 'error' as const, reason: 'failed' as const, error: 'notchkey didn’t answer. Try again.' };
-    if (run !== this.run) return null;
+    if (run !== this.run) {
+      if (result.kind === 'warn') this.reset(); // Too late for the screen
+      return null;
+    }
     // It worked when the popup opened, so this page isn't one that can never be filled
     if (result.kind === 'stop' && result.stop === 'blocked' && this.hadAccess) {
       result = { kind: 'stop', stop: 'changed' };
@@ -87,7 +100,6 @@ export class FillSession {
     if (!this.busy && !this.message && !this.asking && !this.done) return;
     this.run++;
     if (this.busy) this.disconnect();
-    else if (this.message?.kind === 'warn') void this.send({ type: 'reset' });
     this.wipe();
     this.deps.onChange();
   }
@@ -136,6 +148,11 @@ export class FillSession {
     this.opening = this.send({ type: 'open' }).then((result) => {
       if (result?.kind === 'ready') this.hadAccess = true;
     });
+  }
+
+  /** The background forgets the warning. A dropped connection already did that. */
+  private reset(): void {
+    if (this.port) void this.send({ type: 'reset' });
   }
 
   private stayAwake(): void {

@@ -493,6 +493,76 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  browser-v2-account:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox, firefox-esr]
+    services:
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports:
+          - 8080:80
+        env:
+          # The web vault makes accounts only over HTTPS; the test puts it in front of the server
+          DOMAIN: https://localhost:8443
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          DISABLE_ADMIN_TOKEN: "true"
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
+      - name: Firefox 153.9.0 ESR
+        if: matrix.browser == 'firefox-esr'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 153.9.0esr
+          # From https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/SHA256SUMS
+          sha256: 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99
+      - name: The last official web vault that makes V1 accounts
+        run: |
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/web-vault.tgz" https://github.com/dani-garcia/bw_web_builds/releases/download/v2026.10.1/bw_web_v2026.10.1.tar.gz
+          echo "354de9056c871e48db84975985e7d57c111ac6537bd4e4720488019e8638060f  $RUNNER_TEMP/web-vault.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/web-vault.tgz" -C "$RUNNER_TEMP"
+      - name: Real V1 and V2 accounts from official web vaults, and a server that downgrades the V2 one
+        env:
+          OLD_WEB_VAULT: ${{ runner.temp }}/web-vault
+        run: |
+          b="${{ matrix.browser }}"
+          node scripts/test-v2-account.mjs --browser "${b%-esr}" --screenshots "screenshots-v2-$b"
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v2-account-screenshots-${{ matrix.browser }}
+          path: screenshots-v2-${{ matrix.browser }}/
+          retention-days: 7
+          if-no-files-found: warn
+
   vaultwarden-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

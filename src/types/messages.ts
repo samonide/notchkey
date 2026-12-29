@@ -15,7 +15,7 @@ export type ScreenState = 'setup' | 'locked' | 'syncing' | 'unlocked';
 /** Why an open vault is not in sync. Messages are our own words, never text from the server. */
 export type ServerNote =
   | { kind: 'offline' }
-  | { kind: 'refused' | 'problem'; message: string };
+  | { kind: 'refused' | 'problem' | 'account'; message: string };
 
 export interface PopupStateSnapshot {
   screen: ScreenState;

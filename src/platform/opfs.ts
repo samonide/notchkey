@@ -7,12 +7,13 @@ export const OPFS_GEN_FILE = 'nk-gen';
 export const OPFS_SIGNING_OUT_FILE = 'nk-signing-out';
 export const OPFS_BACKUP_TMP = 'nk-backup.tmp';
 export const OPFS_BACKUP_FILE = 'nk-backup.json';
-export const OPFS_BACKUP_FILES = [OPFS_BACKUP_TMP, OPFS_BACKUP_FILE] as const;
+/** Second copy of the V2 account note, which must outlive storage.local losing its last writes. */
+export const OPFS_V2_NOTE_FILE = 'nk-v2';
+export const OPFS_BACKUP_FILES = [OPFS_BACKUP_TMP, OPFS_BACKUP_FILE, OPFS_V2_NOTE_FILE] as const;
 export const OPFS_ALL_FILES = [
   OPFS_CLEAN_FILE,
   OPFS_GEN_FILE,
-  OPFS_BACKUP_TMP,
-  OPFS_BACKUP_FILE,
+  ...OPFS_BACKUP_FILES,
 ] as const;
 
 // Bounded waits for OPFS calls inside the extension write queue.
@@ -142,7 +143,21 @@ export async function removeOpfsFileChecked(
   }
 }
 
-/** Removes all named OPFS files and reports whether all are confirmed gone, left behind, or OPFS was unavailable. */
+/** What a crash in the middle of a write leaves next to the named files. It holds the new, unfinished text. */
+async function listSwapFiles(root: FileSystemDirectoryHandle, names: readonly string[]): Promise<string[]> {
+  const found: string[] = [];
+  // Missing in TypeScript's own list of browser functions
+  const { keys } = root as unknown as { keys(): AsyncIterable<string> };
+  for await (const file of keys.call(root)) {
+    if (file.endsWith('.crswap') && names.some((name) => file.startsWith(`${name}.`))) found.push(file);
+  }
+  return found;
+}
+
+/**
+ * Removes all named OPFS files, with what a crash left of them, and reports whether all are confirmed gone,
+ * left behind, or OPFS was unavailable.
+ */
 export async function clearOpfsFilesChecked(
   names: readonly string[],
   opts?: { timeoutMs?: number; onTimeout?: () => void },
@@ -159,7 +174,17 @@ export async function clearOpfsFilesChecked(
   }
   let allGone = true;
   let timedOut = false;
-  for (const name of names) {
+  let swapFiles: string[] = [];
+  try {
+    swapFiles = await withOpfsTimeout(listSwapFiles(root, names), timeoutMs, 'keys');
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      opts?.onTimeout?.();
+      return 'unavailable';
+    }
+    allGone = false;
+  }
+  for (const name of [...names, ...swapFiles]) {
     const removed = await removeOpfsFileChecked(root, name, {
       timeoutMs,
       onTimeout: () => {

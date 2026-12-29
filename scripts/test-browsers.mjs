@@ -31,6 +31,7 @@ async function loadCryptoHelper() {
         export * from './src/crypto/kdf.ts';
         export * from './src/crypto/enc-v1.ts';
         export * from './src/crypto/cose.ts';
+        export * from './tests/v2-account-keys.ts';
       `,
       resolveDir: ROOT,
       loader: 'ts',
@@ -105,19 +106,6 @@ function makeHeadlessExtCopy(srcDir, target) {
   }
   return tmpDir;
 }
-
-// What the real server returns for an account marked as V2. The extension doesn't read these yet.
-const V2_ACCOUNT_KEYS = {
-  publicKeyEncryptionKeyPair: {
-    wrappedPrivateKey: '7.filler',
-    publicKey: 'filler',
-    signedPublicKey: 'filler',
-    object: 'publicKeyEncryptionKeyPair',
-  },
-  securityState: { securityState: 'filler', securityVersion: 2 },
-  signatureKeyPair: { wrappedSigningKey: '7.filler', verifyingKey: 'filler', object: 'signatureKeyPair' },
-  object: 'privateKeys',
-};
 
 const BIG_ITEMS = 4500;
 
@@ -227,6 +215,7 @@ async function startMockServer() {
       twoFactorProviders: ['0'],
       validTotp: '123456',
       v2: true,
+      accountKeys: await cryptoHelper.signedAccountKeys({ userKey: v2UserKey }),
     });
   }
 
@@ -568,8 +557,8 @@ async function startMockServer() {
         KdfParallelism: acct.kdf.parallelism ?? null,
       };
       if (acct.v2) {
-        resp.PrivateKey = V2_ACCOUNT_KEYS.publicKeyEncryptionKeyPair.wrappedPrivateKey;
-        resp.AccountKeys = V2_ACCOUNT_KEYS;
+        resp.PrivateKey = acct.accountKeys.publicKeyEncryptionKeyPair.wrappedPrivateKey;
+        resp.AccountKeys = acct.accountKeys;
         resp.UserDecryptionOptions = {
           masterPasswordUnlock: { masterKeyWrappedUserKey: acct.wrappedUserKey },
         };
@@ -593,7 +582,7 @@ async function startMockServer() {
         profile: {
           email: acct.email,
           key: acct.wrappedUserKey,
-          ...(acct.v2 && { accountKeys: V2_ACCOUNT_KEYS }),
+          ...(acct.v2 && { accountKeys: acct.accountKeys }),
         },
         ciphers: acct.ciphers,
         object: 'sync',

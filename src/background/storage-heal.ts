@@ -20,6 +20,7 @@
 // - All new state is written after the heal finishes, never before.
 // - Vault data and keys stay in their existing encrypted form; no new permissions are needed.
 
+import type { VerifiedV2Account } from '../crypto/signature.js';
 import type { WebExtApi } from '../platform/ext.js';
 import {
   clearOpfsFilesChecked,
@@ -34,6 +35,7 @@ import {
   OPFS_GEN_FILE,
   OPFS_SHORT_TIMEOUT_MS,
   OPFS_SIGNING_OUT_FILE,
+  OPFS_V2_NOTE_FILE,
   OpfsTimeoutError,
   opfsFileExists,
   parseSigningOutMark,
@@ -60,6 +62,14 @@ interface BackupEnvelope {
   data: Record<string, unknown>;
 }
 
+/**
+ * Chrome's second copy of the V2 note. 'none': no file, or one of another sign-in. 'empty': a first write
+ * that didn't finish. 'damaged': there is a file, but it says nothing. 'unreadable': can't tell.
+ */
+export type V2NoteRead =
+  | { status: 'found'; note: VerifiedV2Account }
+  | { status: 'none' | 'empty' | 'damaged' | 'unreadable' };
+
 export interface StorageHealer {
   readonly enabled: boolean;
   isDamaged(): boolean;
@@ -85,6 +95,9 @@ export interface StorageHealer {
    * Never clears storage.local unless the atomic OPFS backup succeeded.
    */
   healNow(meta: { gen: number; epoch: number; deviceId: string | null }): Promise<boolean>;
+  readV2Note(deviceId: string): Promise<V2NoteRead>;
+  /** False if the second copy could not be written. */
+  saveV2Note(deviceId: string, note: VerifiedV2Account): Promise<boolean>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -292,6 +305,8 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       hasPendingSigningOut: () => false,
       clearBackupsChecked: async () => 'ok',
       healNow: async () => true,
+      readV2Note: async () => ({ status: 'none' }),
+      saveV2Note: async () => true,
     };
   }
 
@@ -905,6 +920,50 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     return true;
   }
 
+  async function readV2Note(deviceId: string): Promise<V2NoteRead> {
+    let read: Awaited<ReturnType<typeof readText>>;
+    try {
+      read = await readText(await getRoot(), OPFS_V2_NOTE_FILE, OPFS_SHORT_TIMEOUT_MS, tripTimeout);
+    } catch {
+      return { status: 'unreadable' };
+    }
+    if (!read.ok) return { status: read.exists ? 'damaged' : 'unreadable' };
+    if (read.text === null) return { status: 'none' };
+    if (!read.text) return { status: 'empty' };
+    try {
+      const { deviceId: owner, verifyingKey, securityVersion } = JSON.parse(read.text);
+      if (
+        typeof owner !== 'string' ||
+        typeof verifyingKey !== 'string' ||
+        !Number.isSafeInteger(securityVersion) ||
+        securityVersion <= 0
+      ) {
+        return { status: 'damaged' };
+      }
+      if (owner !== deviceId) return { status: 'none' };
+      return { status: 'found', note: { verifyingKey, securityVersion } };
+    } catch {
+      return { status: 'damaged' };
+    }
+  }
+
+  async function saveV2Note(deviceId: string, note: VerifiedV2Account): Promise<boolean> {
+    // The browser replaces the file only when the write is complete, so a failed one keeps the old note
+    try {
+      const text = JSON.stringify({ deviceId, ...note });
+      await writeTextBounded(await getRoot(), OPFS_V2_NOTE_FILE, text, OPFS_SHORT_TIMEOUT_MS, undefined, tripTimeout);
+      return true;
+    } catch {
+      // A first write that failed leaves an empty file, which would look like a lost note
+      if ((await readV2Note(deviceId)).status === 'empty') {
+        await getRoot()
+          .then((root) => removeOpfsFileChecked(root, OPFS_V2_NOTE_FILE, { onTimeout: tripTimeout }))
+          .catch(() => {});
+      }
+      return false;
+    }
+  }
+
   return {
     enabled,
     isDamaged: () => damaged,
@@ -919,5 +978,7 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     hasPendingSigningOut: () => pendingSigningOut,
     clearBackupsChecked,
     healNow,
+    readV2Note,
+    saveV2Note,
   };
 }

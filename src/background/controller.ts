@@ -28,6 +28,13 @@ import {
   encryptRefreshToken,
   type TokenBinding,
 } from '../crypto/token.js';
+import {
+  AccountSignatureError,
+  checkAccountKeys,
+  checkSameAccount,
+  isV2Value,
+  type VerifiedV2Account,
+} from '../crypto/signature.js';
 import { computeTotp } from '../crypto/totp.js';
 import {
   closedOrganisationMessage,
@@ -130,6 +137,13 @@ const BACKUP_STILL_HERE =
 const OPFS_UNAVAILABLE =
   'Your account was cleared from this browser, but local recovery storage couldn’t be checked. Restart your browser, then sign out again.';
 
+const OLD_PASSWORD_WORKS = 'Your saved vault still opens with your old master password.';
+const NEW_PASSWORD_REFUSED =
+  `The server accepted that password, but your account’s keys there have changed. ${OLD_PASSWORD_WORKS} If you changed the keys or restored a server backup, choose “Use another account or server” and connect again. If not, check what changed there, or ask whoever runs it.`;
+/** The vault stays shut and the Locked screen has no sign-out button. */
+const CHANGED_WHILE_DISABLED =
+  'Your account’s keys on the server have changed. If you changed them or restored a server backup, choose “Use another account or server” and connect again. If not, check what changed there, or ask whoever runs it.';
+
 function signOutNoteFor(reason: 'storage' | 'backup' | 'opfs' | undefined, hasAccount: boolean): string {
   if (hasAccount || reason === 'storage') return STILL_HERE;
   return reason === 'opfs' ? OPFS_UNAVAILABLE : BACKUP_STILL_HERE;
@@ -149,6 +163,15 @@ class SaveError extends Error {
     // Chrome keeps refusing after the first failure, even with room again, until it restarts.
     super(
       'notchkey couldn’t save to this computer. Free up some disk space, then try again. If that doesn’t help, restart your browser.',
+    );
+  }
+}
+
+/** Chrome's second copy of the V2 note can't be read, so a missing note may be a lost one. */
+class NoteUnreadableError extends Error {
+  constructor() {
+    super(
+      'notchkey can’t read a file it needs to check the server’s keys. Restart your browser, then try again. If that doesn’t help and the server seems fine, sign out and connect again.',
     );
   }
 }
@@ -239,6 +262,9 @@ function mapSharedLoginError(
 
 function noteFor(err: unknown): ServerNote {
   if (err instanceof RefusedError) return { kind: 'refused', message: err.message };
+  if (err instanceof AccountSignatureError || err instanceof NoteUnreadableError) {
+    return { kind: 'account', message: err.message };
+  }
   if (err instanceof ServerError || err instanceof SaveError) {
     return { kind: 'problem', message: err.message };
   }
@@ -832,6 +858,7 @@ export function createBackgroundController(
         wrappedUserKey: account.wrappedUserKey,
         deviceId: account.deviceId,
         encryptedRefreshToken,
+        ...(account.v2 && { v2: account.v2 }),
       };
       // If there is no room, the next read tries again. The popup must still open.
       await saveLocal({ [LOCAL_ACCOUNT]: cleaned }).catch(() => {});
@@ -1447,6 +1474,45 @@ export function createBackgroundController(
     };
   }
 
+  // Refuses an answer for a weaker or another account than the one saved here, and brings Chrome's second
+  // copy of the V2 note up to date. The caller saves `found` in the account right after, in the same turn.
+  // Must only be called inside enqueueWrite, with the account and vault as they are on disk.
+  async function checkAgainstSaved(
+    account: StoredAccount,
+    syncCache: StoredSyncCache | null,
+    found: VerifiedV2Account | null,
+    answerKeyVersion: 1 | 2,
+    savedKeyVersion: 1 | 2 | undefined,
+  ): Promise<void> {
+    const saved = account.v2 ?? null;
+    const read = await healer.readV2Note(account.deviceId);
+    const copy = read.status === 'found' ? read.note : null;
+    const isUnreadable = !copy && read.status !== 'none';
+    // Before the first note, the saved vault itself can tell that the account is V2
+    const wasV2 = savedKeyVersion === 2 || isV2Value(syncCache?.profile?.privateKey);
+
+    if (!saved && isUnreadable) {
+      // A V1 account never has that file. Without any sign of V2 there is nothing to lose.
+      const isV2 = found || answerKeyVersion === 2 || wasV2 || read.status === 'damaged';
+      if (isV2) throw new NoteUnreadableError();
+    }
+    if (saved && copy && saved.verifyingKey !== copy.verifyingKey) {
+      throw new AccountSignatureError('changed');
+    }
+    const known = copy && copy.securityVersion > (saved?.securityVersion ?? 0) ? copy : saved;
+    checkSameAccount(found, answerKeyVersion, known);
+    if (!found) {
+      if (wasV2) throw new AccountSignatureError('changed');
+      return;
+    }
+
+    if (copy?.securityVersion === found.securityVersion) return;
+    // The second copy goes first: a first note that Chrome could lose unnoticed is not used at all.
+    // With a saved note that fits, the account goes on, or it would stop for good where OPFS doesn't work.
+    const written = await healer.saveV2Note(account.deviceId, found);
+    if (!written && !saved) throw new SaveError();
+  }
+
   async function performSync(
     account: StoredAccount,
     userKey: UnwrappedUserKey,
@@ -1535,6 +1601,14 @@ export function createBackgroundController(
         }
       }
 
+      const { profile: answer } = syncData;
+      const found = await checkAccountKeys(answer?.accountKeys, answer?.privateKey, userKey).catch((err) => {
+        // The user key was replaced elsewhere, so the open one can't open the new signing key
+        const isNewKey = typeof answer?.key === 'string' && answer.key !== account.wrappedUserKey;
+        const isReplaced = err instanceof AccountSignatureError && err.problem === 'signing_key' && isNewKey;
+        throw isReplaced ? new AccountSignatureError('changed') : err;
+      });
+
       // R2: verify epoch and expiry INSIDE the write queue before writing syncCache.
       const saved = await enqueueWrite(async () => {
         const curSession = await readSessionRaw();
@@ -1559,6 +1633,8 @@ export function createBackgroundController(
           return false;
         }
 
+        await checkAgainstSaved(cur.account, cur.syncCache, found, userKey.version, userKey.version);
+
         // H7: never overwrite stored wrappedUserKey with an unverified profile.key.
         if (syncData.profile?.key && syncData.profile.key !== cur.account.wrappedUserKey) {
           keyRotationWarning = true;
@@ -1576,7 +1652,12 @@ export function createBackgroundController(
         };
         const nextSeq = syncStampSeq + 1;
         const stamp = `${syncedAt}:${nextSeq}`;
-        await saveLocal({ [LOCAL_SYNC_CACHE]: cache, [LOCAL_SYNC_STAMP]: stamp });
+        await saveLocal({
+          [LOCAL_SYNC_CACHE]: cache,
+          [LOCAL_SYNC_STAMP]: stamp,
+          // In one write with the vault, so neither is there without the other
+          ...(found && { [LOCAL_ACCOUNT]: { ...cur.account, v2: found } }),
+        });
         syncStampSeq = nextSeq;
         closeShared();
         coreIndex.invalidateIndex();
@@ -1713,6 +1794,8 @@ export function createBackgroundController(
       );
 
       const userKey = await unwrapUserKey(tokenRes.wrappedUserKey, stretchedKey);
+      const v2 = await checkAccountKeys(tokenRes.accountKeys, tokenRes.privateKey, userKey);
+      if ((v2 !== null) !== (userKey.version === 2)) throw new AccountSignatureError('mixed');
       const encryptedRefreshToken = tokenRes.refreshToken
         ? await encryptRefreshToken(tokenRes.refreshToken, userKey, { serverUrl, email, deviceId })
         : null;
@@ -1731,6 +1814,8 @@ export function createBackgroundController(
             state: await buildSnapshotInQueue(),
           };
         }
+        // Without the second copy it goes on: there is no older note to protect yet, and every sync tries again
+        if (v2) await healer.saveV2Note(deviceId, v2);
         const { prefs } = cur;
         const account: StoredAccount = {
           serverUrl,
@@ -1739,6 +1824,7 @@ export function createBackgroundController(
           wrappedUserKey: tokenRes.wrappedUserKey,
           deviceId,
           encryptedRefreshToken,
+          ...(v2 && { v2 }),
         };
         const nextPrefs: StoredPrefs = { ...prefs, stayDuration: req.stayDuration };
         const lockAt = computeLockAt(req.stayDuration);
@@ -1794,6 +1880,9 @@ export function createBackgroundController(
           errorCode: '2fa_unsupported',
         };
       }
+      if (err instanceof AccountSignatureError) {
+        return { ok: false, error: `Sign-in stopped. ${err.message}` };
+      }
       if (err instanceof AccountDisabledError) {
         return { ok: false, error: err.message };
       }
@@ -1818,6 +1907,12 @@ export function createBackgroundController(
         error: err instanceof Error ? err.message : 'Could not connect to the server.',
       };
     }
+  }
+
+  function refusedSignIn(err: Error, oldPasswordTyped: boolean): BgResponse {
+    const isChanged = err instanceof AccountSignatureError && err.problem === 'changed';
+    if (oldPasswordTyped) return { ok: false, error: isChanged ? CHANGED_WHILE_DISABLED : err.message };
+    return { ok: false, error: isChanged ? NEW_PASSWORD_REFUSED : `${err.message} ${OLD_PASSWORD_WORKS}` };
   }
 
   async function handleUnlock(req: Extract<BgRequest, { type: 'unlock' }>): Promise<BgResponse> {
@@ -1858,6 +1953,15 @@ export function createBackgroundController(
       let accessToken: string | null = null;
       let freshEncryptedRefreshToken = account.encryptedRefreshToken;
       let serverNote: ServerNote | null = null;
+      // A new sign-in at the server. Used only once it fits the account on disk, below.
+      let signedIn: {
+        userKey: UnwrappedUserKey;
+        v2: VerifiedV2Account | null;
+        kdf: StoredAccount['kdf'];
+        wrappedUserKey: string;
+        accessToken: string;
+        encryptedRefreshToken: string | null;
+      } | null = null;
 
       const knownDisabled = lockReason?.kind === 'disabled';
 
@@ -1994,14 +2098,17 @@ export function createBackgroundController(
 
           // Accept the new key only if it unwraps cleanly!
           const serverUserKey = await unwrapUserKey(tokenRes.wrappedUserKey, serverStretched);
-          userKey = serverUserKey;
-          updatedKdf = incomingKdf;
-          updatedWrappedUserKey = tokenRes.wrappedUserKey;
-          accessToken = tokenRes.accessToken;
-          freshEncryptedRefreshToken = tokenRes.refreshToken
-            ? await encryptRefreshToken(tokenRes.refreshToken, serverUserKey, bindingFor(account))
-            : null;
-          keyRotationWarning = false;
+          const found = await checkAccountKeys(tokenRes.accountKeys, tokenRes.privateKey, serverUserKey);
+          signedIn = {
+            userKey: serverUserKey,
+            v2: found,
+            kdf: incomingKdf,
+            wrappedUserKey: tokenRes.wrappedUserKey,
+            accessToken: tokenRes.accessToken,
+            encryptedRefreshToken: tokenRes.refreshToken
+              ? await encryptRefreshToken(tokenRes.refreshToken, serverUserKey, bindingFor(account))
+              : null,
+          };
           lastSyncOffline = false;
         } catch (err) {
           if (err instanceof TwoFactorRequiredError) {
@@ -2038,7 +2145,12 @@ export function createBackgroundController(
               errorCode: 'auth',
             };
           }
-          if (err instanceof ServerError) {
+          if (err instanceof AccountSignatureError) {
+            // Nothing from this sign-in is used, so there is no sync either.
+            if (!localMatched || knownDisabled) return refusedSignIn(err, localMatched);
+            serverNote = noteFor(err);
+            lastSyncOffline = false;
+          } else if (err instanceof ServerError) {
             if (!localMatched || knownDisabled) {
               return { ok: false, error: err.message };
             }
@@ -2069,7 +2181,7 @@ export function createBackgroundController(
         }
       }
 
-      if (!userKey) {
+      if (!userKey && !signedIn) {
         return {
           ok: false,
           error: 'That password didn’t open the vault.',
@@ -2093,12 +2205,37 @@ export function createBackgroundController(
         ) {
           return { aborted: true as const, snapshot: await buildSnapshotInQueue() };
         }
+        let v2: VerifiedV2Account | null = null;
+        if (signedIn) {
+          try {
+            await checkAgainstSaved(cur.account, cur.syncCache, signedIn.v2, signedIn.userKey.version, userKey?.version);
+            v2 = signedIn.v2;
+            userKey = signedIn.userKey;
+            updatedKdf = signedIn.kdf;
+            updatedWrappedUserKey = signedIn.wrappedUserKey;
+            accessToken = signedIn.accessToken;
+            freshEncryptedRefreshToken = signedIn.encryptedRefreshToken;
+            keyRotationWarning = false;
+          } catch (err) {
+            const isRefusal =
+              err instanceof AccountSignatureError ||
+              err instanceof NoteUnreadableError ||
+              err instanceof SaveError;
+            if (!isRefusal) throw err;
+            // Nothing from this sign-in is used, so there is no sync either.
+            if (!localMatched || knownDisabled) {
+              return { aborted: true as const, refused: refusedSignIn(err, localMatched) };
+            }
+            serverNote = noteFor(err);
+          }
+        }
         const nextEpoch = cur.epoch + 1;
         const updatedAccount: StoredAccount = {
           ...cur.account,
           kdf: updatedKdf,
           wrappedUserKey: updatedWrappedUserKey,
           encryptedRefreshToken: freshEncryptedRefreshToken,
+          ...(v2 && { v2 }),
         };
         const nextPrefs: StoredPrefs = { ...cur.prefs, stayDuration: req.stayDuration };
         const lockAt = computeLockAt(req.stayDuration);
@@ -2122,7 +2259,8 @@ export function createBackgroundController(
             if (healer.enabled) await healer.markDamaged();
           });
           await saveOrRemember({ epoch: nextEpoch });
-          serverNote = noteFor(err);
+          // Refused keys matter more than a full disk
+          if (serverNote?.kind !== 'account') serverNote = noteFor(err);
         }
         await ext.storage.session.set({
           [SESSION_NOTE]: serverNote,
@@ -2137,7 +2275,7 @@ export function createBackgroundController(
       });
 
       if (committed.aborted) {
-        return { ok: true, state: committed.snapshot };
+        return committed.refused ?? { ok: true, state: committed.snapshot };
       }
 
       if (deferredRefresh) {
@@ -2231,7 +2369,7 @@ export function createBackgroundController(
       } else if (accessToken) {
         const syncStatus = await performSync(
           committed.updatedAccount,
-          userKey,
+          userKey!,
           accessToken,
           committed.nextEpoch,
         );

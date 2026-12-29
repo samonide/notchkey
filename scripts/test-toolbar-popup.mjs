@@ -327,20 +327,21 @@ async function openAndType(mode) {
     const inputs = popup.filter((e) => e.type === 'input' && e.id === FIELD);
     const value = inputs.at(-1)?.value ?? '';
     const missed = popup.filter((e) => e.type === 'key' && e.active !== FIELD);
+    const keysInPage = mine.filter((e) => e.from === 'page').map((e) => e.key).join('');
     if (CHOSEN) {
       const chose = popup.find((e) => e.type === 'chose')?.active, last = popup.findLast((e) => e.type === 'state')?.active;
       if (chose === 'BODY') continue; // The popup got the keyboard before it had anything to choose: open it again
-      return { mode, clicks, ok: Boolean(chose) && chose !== 'BODY' && chose !== FIELD && last === chose && value === '', chose, last, value, height, shown };
+      return { mode, clicks, ok: Boolean(chose) && chose !== 'BODY' && chose !== FIELD && last === chose && value === '' && keysInPage === '', chose, last, value, keysInPage, height, shown };
     }
     return {
       mode, clicks,
       // Stream: whatever was typed before the popup existed went to the page; from the first key on, none may be lost
-      ok: value.length > 0 && !missed.length && (mode === 'stream' ? sent.endsWith(value) : value === sent),
+      ok: value.length > 0 && !missed.length && keysInPage === '' && (mode === 'stream' ? sent.endsWith(value) : value === sent),
       popupStart: when(popup[0]), fieldDrawn: when(popup.find((e) => e.field)), shown, height,
       cursorReady: when(popup.find((e) => e.type === 'state' && e.active === FIELD && e.hasFocus)),
       firstLetter: when(inputs[0]), value,
       keysInPopupButNotInField: missed.map((e) => `${e.key}>${e.active}@${when(e)}`),
-      keysInPage: mine.filter((e) => e.from === 'page').map((e) => e.key).join(''),
+      keysInPage,
       states: popup.filter((e) => e.type === 'state').map((e) => `${when(e)}:${e.active}${e.hasFocus ? '' : ' (window not focused)'}${e.field ? '' : ' (no field yet)'}`),
     };
   }
@@ -776,16 +777,19 @@ try {
   await server.close();
   fs.rmSync(EXT, { recursive: true, force: true });
 }
+const keysInPageAll = () => events.filter((e) => e.from === 'page' && e.type === 'key').map((e) => e.key).join('');
+const leakedToPage = keysInPageAll();
+if (leakedToPage) console.error(`KEYS REACHED PAGE in ${NAME}: ${JSON.stringify(leakedToPage)}`);
 if (TYPE === 'esc') {
-  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, escResults }, null, 2));
+  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, keysInPage: leakedToPage, escResults }, null, 2));
   const bad = escResults.filter((r) => !r.ok);
   console.log(`SUMMARY ${NAME} ${escResults.map((r) => `${r.screen}=${r.closedPopup ? 'CLOSED' : r.stayed ? 'OK' : 'WRONG'}`).join(', ')}`);
   for (const r of bad) console.error(`ESC FAIL ${r.screen}: closedPopup=${r.closedPopup} stayed=${r.stayed}${r.note ? ` (${r.note})` : ''}`);
   if (failure) console.error(failure);
-  process.exit(failure || bad.length ? 1 : 0);
+  process.exit(failure || leakedToPage || bad.length ? 1 : 0);
 }
 if (TYPE === 'size' || TYPE === 'shared') {
-  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, sizes }, null, 2));
+  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, keysInPage: leakedToPage, sizes }, null, 2));
   // 600 px, less the few that lie over the toolbar. At 200% Chrome stops at 570. A small window: down to its lower edge.
   // (On Linux, Chrome draws popups inside its window and cuts off the rest, also for a bare page. No CSS can see that.)
   const want = CASE === 'small' ? Math.min(590, HEIGHT - strip.top - 10) : CASE === 'zoom' ? 560 : 590;
@@ -793,7 +797,7 @@ if (TYPE === 'size' || TYPE === 'shared') {
   console.log(`SUMMARY ${NAME} ${sizes.map((m) => `${m.screen} ${m.height}`).join(', ')}`);
   for (const m of bad) console.error(`WRONG ${m.screen}: ${m.height} px, ${m.wrong.join('; ')}`);
   if (failure) console.error(failure);
-  process.exit(failure || bad.length ? 1 : 0);
+  process.exit(failure || leakedToPage || bad.length ? 1 : 0);
 }
 const spread = (list) => { const s = list.filter((n) => n !== null).sort((a, b) => a - b); return s.length ? { min: s[0], median: s[Math.floor(s.length / 2)], max: s.at(-1) } : null; };
 const summary = {
@@ -802,7 +806,7 @@ const summary = {
   cursorAfterShown: spread(opens.map((o) => (o.cursorReady == null ? null : o.cursorReady - o.shown))),
 };
 const version = execFileSync(BROWSER === 'chrome' ? CHROME_BIN : FIREFOX_BIN, ['--version'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
-fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, version, summary, dropped, failure, opens }, null, 2));
+fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, version, summary, keysInPage: leakedToPage, dropped, failure, opens }, null, 2));
 console.log(`SUMMARY ${NAME} (${version}) ${JSON.stringify({ summary, dropped: dropped.length })}`);
 if (failure) console.error(failure);
-process.exit(failure || opens.some((o) => !o.ok) ? 1 : 0);
+process.exit(failure || leakedToPage || opens.some((o) => !o.ok) ? 1 : 0);

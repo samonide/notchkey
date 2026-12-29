@@ -1,0 +1,25 @@
+name: Install pinned Firefox
+description: Download, verify, extract, disable auto-updates, set FIREFOX_BIN, and print version.
+inputs:
+  version:
+    description: Release version on archive.mozilla.org (e.g. 162.0.2 or 153.9.0esr)
+    required: true
+  sha256:
+    description: Expected SHA-256 from archive.mozilla.org SHA256SUMS
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install Firefox ${{ inputs.version }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" "https://archive.mozilla.org/pub/firefox/releases/${{ inputs.version }}/linux-x86_64/en-US/firefox-${{ inputs.version }}.tar.xz"
+        echo "${{ inputs.sha256 }}  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+        rm -rf "$RUNNER_TEMP/firefox"
+        tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+        # Prevent self-updating between two starts
+        mkdir -p "$RUNNER_TEMP/firefox/distribution"
+        echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
+        echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+        "$RUNNER_TEMP/firefox/firefox" --version

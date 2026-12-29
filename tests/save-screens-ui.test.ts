@@ -1,0 +1,266 @@
+// Pure unit tests for the add/edit personal login screen helpers, copy, Enter guards, and bare lock flags.
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyDraftChanges,
+  buildConflicts,
+  buildLoginChanges,
+  canEnterSave,
+  hasChanges,
+  initialNewLoginValues,
+  isRemovedField,
+  keptSummary,
+  shouldAutoReturnToForm,
+  type SaveFormState,
+} from '../src/popup/save-session.js';
+import { SAVE_TXT, sayHtml } from '../src/popup/save-texts.js';
+import { renderDock, renderDoorNote, renderOtherRow, renderSignOutAsk } from '../src/popup/save-view.js';
+import { setup } from './save-server.js';
+
+function makeForm(overrides: Partial<SaveFormState> = {}): SaveFormState {
+  return {
+    form: 'new',
+    id: null,
+    baseRev: null,
+    rev: 1,
+    base0: '',
+    host: 'app.example.test',
+    base: { name: 'app.example.test', user: '', pw: '', uris: ['https://app.example.test'], notes: '' },
+    v: { name: 'app.example.test', user: '', pw: '', uris: ['https://app.example.test'], notes: '' },
+    uriRows: [{ was: null, uri: 'https://app.example.test' }],
+    baseUris: ['https://app.example.test'],
+    baseHasPw: false,
+    pwTouched: false,
+    reprompt: false,
+    keep: '',
+    phase: 'edit',
+    why: null,
+    lead: null,
+    gen: false,
+    open: false,
+    reveal: false,
+    copied: false,
+    noName: false,
+    asking: false,
+    slow: false,
+    sentAt: 0,
+    checkAfter: 0,
+    theirs: null,
+    updated: [],
+    showO: false,
+    conflictRev: null,
+    autoCheckPending: false,
+    dirtyAtOpen: false,
+    ...overrides,
+  };
+}
+
+describe('save screen helpers: initial values & quiet summary', () => {
+  it('strips www. for the name and keeps scheme/host/port without path', () => {
+    assert.deepEqual(initialNewLoginValues('https://www.Example.test:8443/login?next=/home#x'), {
+      name: 'example.test',
+      host: 'www.example.test',
+      uri: 'https://www.Example.test:8443'.replace('Example', 'example'),
+    });
+    assert.deepEqual(initialNewLoginValues('http://10.0.0.5:8080/admin'), {
+      name: '10.0.0.5',
+      host: '10.0.0.5',
+      uri: 'http://10.0.0.5:8080',
+    });
+    assert.deepEqual(initialNewLoginValues('about:blank'), { name: '', host: '', uri: '' });
+  });
+
+  it('formats keptSummary omitting zeros and handling singular/plural', () => {
+    assert.equal(keptSummary({ hasTotp: false, passkeys: 0, fields: 0, attachments: 0 }), '');
+    assert.equal(
+      keptSummary({ hasTotp: true, passkeys: 1, fields: 1, attachments: 1 }),
+      '2FA key, passkey, 1 custom field, 1 attachment',
+    );
+    assert.equal(
+      keptSummary({ hasTotp: true, passkeys: 2, fields: 3, attachments: 2 }),
+      '2FA key, 2 passkeys, 3 custom fields, 2 attachments',
+    );
+  });
+});
+
+describe('save screen helpers: change tracking and Enter guard', () => {
+  it('treats typing and typing back as untouched', () => {
+    const f = makeForm({
+      form: 'id-1',
+      id: 'id-1',
+      base0: 'GitHub',
+      base: { name: 'GitHub', user: 'alice', pw: '', uris: ['https://github.example'], notes: 'hi' },
+      v: { name: 'GitHub', user: 'alice', pw: '', uris: ['https://github.example'], notes: 'hi' },
+      uriRows: [{ was: 'https://github.example', uri: 'https://github.example' }],
+      baseUris: ['https://github.example'],
+      baseHasPw: true,
+    });
+    assert.equal(hasChanges(f), false);
+    assert.deepEqual(buildLoginChanges(f), {});
+    f.v.user = 'bob';
+    assert.deepEqual(buildLoginChanges(f), { username: 'bob' });
+    f.v.user = 'alice';
+    assert.equal(hasChanges(f), false);
+  });
+
+  it('Enter saves ONLY after a real change, never on lead=back (double-Enter on unlock)', () => {
+    const readyNew = makeForm({
+      v: { name: 'app.example.test', user: 'alice', pw: 'secret', uris: ['https://app.example.test'], notes: '' },
+      pwTouched: true,
+    });
+    assert.equal(canEnterSave(readyNew), true);
+    // Double-Enter right after unlock/reopen must NEVER save.
+    assert.equal(canEnterSave({ ...readyNew, lead: 'back' }), false);
+    assert.equal(renderDock({ ...readyNew, lead: 'back' }, 'vault.example', false).includes('key'), false);
+    assert.equal(renderDock(readyNew, 'vault.example', false).includes('↵'), true);
+
+    // New login without password cannot Enter-save.
+    assert.equal(
+      canEnterSave(makeForm({ v: { name: 'app.example.test', user: 'alice', pw: '', uris: ['https://app.example.test'], notes: '' } })),
+      false,
+    );
+    // Empty name cannot Enter-save.
+    assert.equal(canEnterSave({ ...readyNew, v: { ...readyNew.v, name: '   ' } }), false);
+    // Any non-edit phase blocks Enter-save.
+    for (const phase of ['saving', 'checking', 'unsure', 'failed', 'changed'] as const) {
+      assert.equal(canEnterSave({ ...readyNew, phase }), false);
+    }
+    // Emptying an existing field blocks Enter-save.
+    const edit = makeForm({
+      form: 'id-1',
+      id: 'id-1',
+      base0: 'GitHub',
+      base: { name: 'GitHub', user: 'alice', pw: '', uris: ['https://github.example'], notes: 'note' },
+      v: { name: 'GitHub', user: '', pw: '', uris: ['https://github.example'], notes: 'note' },
+      uriRows: [{ was: 'https://github.example', uri: 'https://github.example' }],
+      baseUris: ['https://github.example'],
+      baseHasPw: true,
+    });
+    assert.equal(isRemovedField(edit, 'user'), true);
+    assert.equal(canEnterSave(edit), false);
+  });
+
+  it('auto-returns to form on the same site or when saving, stays home on another site', () => {
+    assert.equal(shouldAutoReturnToForm('app.example.test', 'https://app.example.test/login', false), true);
+    assert.equal(shouldAutoReturnToForm('app.example.test', 'https://other.example.test/', false), false);
+    assert.equal(shouldAutoReturnToForm('app.example.test', 'https://other.example.test/', true), true);
+  });
+});
+
+describe('save screen helpers: conflicts, drafts, dock, doors, and sign-out copy', () => {
+  it('builds conflict rows without leaking server password values', () => {
+    const f = makeForm({
+      form: 'id-1',
+      id: 'id-1',
+      base0: 'GitHub',
+      base: { name: 'GitHub', user: 'old', pw: '', uris: ['https://github.example'], notes: 'old-note' },
+      v: { name: 'GitHub', user: 'mine', pw: 'new-pw', uris: ['https://github.example'], notes: 'old-note' },
+      uriRows: [{ was: 'https://github.example', uri: 'https://github.example' }],
+      baseUris: ['https://github.example'],
+      baseHasPw: true,
+      pwTouched: true,
+    });
+    const built = buildConflicts(
+      f,
+      {
+        name: 'GitHub',
+        username: 'theirs',
+        notes: 'server-note',
+        uris: ['https://github.example'],
+        hasPassword: true,
+        hasTotp: false,
+        reprompt: false,
+        attachments: 0,
+        passkeys: 0,
+        fields: 0,
+      },
+      ['username', 'notes', 'password'],
+    );
+    assert.deepEqual(built.theirs.user, { v: 'theirs' });
+    assert.deepEqual(built.theirs.pw, { v: '' });
+    assert.deepEqual(built.updated, ['notes']);
+    assert.equal(built.nextV.notes, 'server-note');
+
+    const conflictHtml = renderOtherRow({ ...f, theirs: built.theirs, updated: built.updated }, 'pw', null);
+    assert.ok(conflictHtml.includes(SAVE_TXT.theirsPw.t));
+    assert.ok(!conflictHtml.includes('new-pw'));
+  });
+
+  it('unsure dock omits Save button and renders 30s auto-recheck text', () => {
+    const html = renderDock(makeForm({ phase: 'unsure', why: 'unsureWait' }), 'vault.example', false);
+    assert.ok(html.includes(SAVE_TXT.unsureWait.t));
+    assert.ok(html.includes(SAVE_TXT.unsureWait.b));
+    assert.ok(html.includes('Check now'));
+    assert.ok(!html.includes('data-act="saveSubmit"'));
+  });
+
+  it('escapes untrusted values in door notes and texts', () => {
+    const door = renderDoorNote({
+      door: 'dUri',
+      org: '',
+      addresses: ['https://evil.example/<script>alert(1)</script>'],
+      serverHost: 'vault.example',
+    });
+    assert.ok(!door.includes('<script>'));
+    assert.ok(door.includes('&lt;script&gt;'));
+    assert.ok(sayHtml('dShared', { org: '<b>Org</b>' }).includes('&lt;b&gt;Org&lt;/b&gt;'));
+  });
+
+  it('sign-out confirmation hides draft name on Locked and shows syncStopped note', () => {
+    const locked = renderSignOutAsk({
+      locked: true,
+      syncStopped: true,
+      offline: false,
+      hasDraft: true,
+      draftName: 'TOP-SECRET-NAME',
+      busy: false,
+    });
+    assert.ok(locked.includes(SAVE_TXT.outLocked.t));
+    assert.ok(locked.includes(SAVE_TXT.outStop.t));
+    assert.ok(locked.includes(SAVE_TXT.outLockedDraft.t));
+    assert.ok(!locked.includes('TOP-SECRET-NAME'));
+
+    const settings = renderSignOutAsk({
+      locked: false,
+      syncStopped: false,
+      offline: true,
+      hasDraft: true,
+      draftName: 'Bank',
+      busy: false,
+    });
+    assert.ok(settings.includes(SAVE_TXT.outT.t));
+    assert.ok(settings.includes(SAVE_TXT.outOffline.t));
+    assert.ok(settings.includes('Bank'));
+  });
+
+  it('applies draft changes without losing untouched baseline fields', () => {
+    const applied = applyDraftChanges(
+      { name: 'GitHub', user: 'alice', pw: '', uris: ['https://github.example'], notes: 'n' },
+      ['https://github.example'],
+      { username: 'alice2' },
+    );
+    assert.equal(applied.v.name, 'GitHub');
+    assert.equal(applied.v.user, 'alice2');
+    assert.equal(applied.pwTouched, false);
+  });
+
+  it('keeps bare syncStopped flag across lock and clears it on sign-out', async () => {
+    const app = await setup(1);
+    app.session.set('serverNote', { kind: 'account', message: 'stopped' });
+    app.session.set('syncStopped', true);
+    await app.controller.handleMessage({ type: 'lock' });
+    const locked = await app.controller.handleMessage({ type: 'getState' });
+    assert.equal(locked.ok, true);
+    if (locked.ok) {
+      assert.equal(locked.state.screen, 'locked');
+      assert.equal(locked.state.syncStopped, true);
+      assert.equal(locked.state.serverNote, null);
+    }
+    await app.controller.handleMessage({ type: 'signOut' });
+    const signedOut = await app.controller.handleMessage({ type: 'getState' });
+    assert.equal(signedOut.ok, true);
+    if (signedOut.ok) {
+      assert.equal(signedOut.state.syncStopped, undefined);
+    }
+  });
+});

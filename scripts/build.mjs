@@ -182,6 +182,7 @@ function copyDesignAssets(outDir) {
     fs.copyFileSync(path.join(DESIGN, 'css', file), path.join(cssDir, file));
   }
   fs.copyFileSync(path.join(ROOT, 'src', 'popup', 'home.css'), path.join(cssDir, 'home.css'));
+  fs.copyFileSync(path.join(ROOT, 'src', 'popup', 'save.css'), path.join(cssDir, 'save.css'));
   for (const file of ['next.woff2', 'mono.woff2']) {
     fs.copyFileSync(path.join(DESIGN, 'fonts', file), path.join(fontsDir, file));
   }

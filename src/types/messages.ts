@@ -35,6 +35,8 @@ export interface PopupStateSnapshot {
   signOutNote?: string | null;
   syncing: boolean;
   keyRotationWarning?: boolean;
+  /** Bare fact kept across lock, only for the sign-out confirmation. */
+  syncStopped?: boolean;
   theme: ThemeMode | null;
   items: VaultItemSummary[];
   /** Newest-first IDs of recently used logins on this device (max 20); empty when locked. */

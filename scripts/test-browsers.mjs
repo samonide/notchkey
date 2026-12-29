@@ -1223,6 +1223,8 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     await popup.evalJs('document.querySelector("[data-act=settings]").click()');
     await waitForSelector(popup.evalJs, '[data-act=signOut]');
     await popup.evalJs('document.querySelector("[data-act=signOut]").click()');
+    await waitForSelector(popup.evalJs, '[data-act=out]');
+    await popup.evalJs('document.querySelector("[data-act=out]").click()');
     await waitForSelector(popup.evalJs, '#sf');
     console.log(`  [ok] ${browserName}: R6 weak protection screen (no token sent, held Enter ignored, Go back keeps fields, Continue anyway works)`);
 
@@ -1409,6 +1411,8 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
 
     // 10. Sign in with V1 + Argon2id account
     await popup.evalJs('document.querySelector("[data-act=switchAccount]").click()');
+    await waitForSelector(popup.evalJs, '[data-act=out]');
+    await popup.evalJs('document.querySelector("[data-act=out]").click()');
     await waitForSelector(popup.evalJs, '#sf');
     await popup.evalJs(`
       document.getElementById('srv').value = ${JSON.stringify(mock.url)};
@@ -1705,6 +1709,8 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       assert((await formState('mp')).value === '', 'the password survived closing the popup');
       await interrupt();
       await popup.evalJs('document.querySelector("[data-act=switchAccount]").click()');
+      await waitForSelector(popup.evalJs, '[data-act=out]');
+      await popup.evalJs('document.querySelector("[data-act=out]").click()');
       await waitForSelector(popup.evalJs, '#sf');
       assert((await formState('mp')).value === '', 'the password survived switching account');
     });
@@ -1943,6 +1949,8 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await submitUnlock('Changed-Elsewhere!');
       await waitHeld();
       await click('switchAccount');
+      await waitForSelector(popup.evalJs, '[data-act=out]');
+      await click('out');
       await expectUntouched('sf', 'setup');
     });
 
@@ -1967,6 +1975,8 @@ async function runInterruptionSuite(browserName, launchFn, extCopy, mock) {
       await submitUnlock('Correct-V2-Password!');
       await waitHeld();
       await click('switchAccount');
+      await waitForSelector(popup.evalJs, '[data-act=out]');
+      await click('out');
       await expectUntouched('sf', 'setup');
     });
 
@@ -2637,6 +2647,8 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     await t.click('settings');
     await t.see('#theme');
     await t.click('signOut');
+    await t.see('[data-act=out]');
+    await t.click('out');
     await sleep(1500);
     let left = '';
     let readFailed = false;
@@ -2710,6 +2722,8 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       };
     }`);
     await t.click('signOut');
+    await t.see('[data-act=out]');
+    await t.click('out');
     await t.see('[data-act=switchAccount]');
     assert((await t.js(`Boolean(document.getElementById('mp'))`)) === false, 'password field still shown');
     assert((await t.js(`Boolean(document.getElementById('uf'))`)) === false, 'unlock form still shown');
@@ -2951,10 +2965,14 @@ async function runSessionClearFailureSuite(browserName, launchFn, extCopy, mock)
     await waitForSelector(popup.evalJs, '[data-act="signOut"]');
     await injectFailOnce('signOut');
     await click('signOut');
+    await waitForSelector(popup.evalJs, '[data-act="out"]');
+    await click('out');
     await waitForSelector(popup.evalJs, '.note[role="alert"]');
     const soErr = await popup.evalJs(`document.querySelector('.note[role="alert"]')?.innerText || ''`);
     assert(soErr.includes(MSG), `${browserName}: missing signOut failure message: ${soErr}`);
     await click('signOut');
+    await waitForSelector(popup.evalJs, '[data-act="out"]');
+    await click('out');
     await waitForSelector(popup.evalJs, '#sf');
     assert(
       !(await popup.evalJs(`document.body.innerText`)).includes(MSG),

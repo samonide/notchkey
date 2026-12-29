@@ -6,6 +6,8 @@ import {
   STAY_LABELS,
 } from '../lock/state.js';
 import {
+  GEN_DEFAULT_LENGTH,
+  GEN_DEFAULT_WORDS,
   GEN_MAX_LENGTH,
   GEN_MAX_WORDS,
   GEN_MIN_LENGTH,
@@ -13,22 +15,29 @@ import {
 } from '../core/generator.js';
 import { ext } from '../platform/ext.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
-import { FILL_PORT } from '../types/messages.js';
+import { FILL_PORT, NEW_LOGIN } from '../types/messages.js';
 import type {
   BgCopyValueResponse,
   BgCoreRequest,
   BgCoreResponse,
+  BgDraftResponse,
   BgItemDetailResponse,
   BgItemRequest,
   BgItemResponse,
+  BgOpenFormResponse,
   BgRequest,
   BgResponse,
   BgRevealSecretResponse,
+  BgSaveRequest,
+  BgSaveResponse,
+  BgSaveStatusResponse,
   BgTotpResponse,
   BgVerifyRepromptResponse,
   CopyTarget,
   CoreMatchResultItem,
   PopupStateSnapshot,
+  SaveForm,
+  SaveResult,
 } from '../types/messages.js';
 import {
   computeTotpRemaining,
@@ -50,7 +59,42 @@ import {
   promptHtml,
   staysInBar,
 } from './fill-view.js';
-import { GeneratorSession } from './generator-session.js';
+import { GeneratorSession, type GeneratorChoices } from './generator-session.js';
+import {
+  applyDraftChanges,
+  blockedDoorForForm,
+  blockedDoorForState,
+  buildConflicts,
+  buildLoginChanges,
+  canEnterSave,
+  cleanUris,
+  hasChanges,
+  hasNewPassword,
+  hostOf,
+  initialNewLoginValues,
+  isReadOnly,
+  keptSummary,
+  mapProblemToDoor,
+  mapProblemToFailure,
+  shouldAutoReturnToForm,
+  type ConflictKey,
+  type DoorKey,
+  type FormValues,
+  type SaveFormState,
+  type SaveLead,
+} from './save-session.js';
+import { fillIn, SAVE_TXT } from './save-texts.js';
+import {
+  renderDock,
+  renderDoorNote,
+  renderFieldHint,
+  renderInlineGen,
+  renderOtherRow,
+  renderPwHint,
+  renderSaveFormShell,
+  renderSaveUris,
+  renderSignOutAsk,
+} from './save-view.js';
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
 import {
   activeLetterAt,
@@ -106,6 +150,7 @@ type View =
   | 'syncing'
   | 'unlocked'
   | 'item'
+  | 'form'
   | 'settings'
   | 'generator'
   | 'unreadable';
@@ -555,6 +600,10 @@ function openGenerator(): void {
   pendingSearchEnter.clear();
   clearDetailMemory({ notifyBackground: true });
   clearHomeReprompt();
+  saveUi.door = null;
+  saveUi.doorAddresses = [];
+  saveUi.doorItemId = null;
+  saveUi.editReprompt = null;
   clearStatusBanner();
   ui.saveError = '';
   ui.copiedKey = null;
@@ -634,10 +683,1103 @@ function clearHomeMemory(): void {
   ui.lastSrText = '';
   ui.renderedSliceKey = '';
   ui.homeMounted = false;
+  clearSaveMemory(false);
   if (scrollRaf) {
     cancelAnimationFrame(scrollRaf);
     scrollRaf = 0;
   }
+}
+
+// --- Add/edit personal login state (secrets live strictly in popup memory; drafts are encrypted in background). ---
+
+interface DraftInfo {
+  form: SaveForm;
+  name: string;
+  host: string;
+  phase: 'edit' | 'saving' | 'unsure';
+  checkAfter: number;
+  protected: boolean;
+}
+
+const saveUi = {
+  form: null as SaveFormState | null,
+  serverPwText: null as string | null,
+  editBusy: false,
+  door: null as DoorKey | null,
+  doorAddresses: [] as string[],
+  doorItemId: null as string | null,
+  staleSavedItemId: null as string | null,
+  draftInfo: null as DraftInfo | null,
+  draftLost: false,
+  lockedHasDraft: false,
+  askOut: false,
+  editReprompt: null as {
+    itemId: string;
+    mode: 'edit' | 'back';
+    lead: SaveLead;
+    error: string;
+    reveal: boolean;
+    busy: boolean;
+  } | null,
+  gen: {
+    kind: 'random',
+    length: GEN_DEFAULT_LENGTH,
+    words: GEN_DEFAULT_WORDS,
+    caps: true,
+    num: true,
+    sym: true,
+  } as GeneratorChoices,
+  lastSayText: '',
+  copiedKey: '' as '' | 'copynew',
+  draftSeq: 0,
+  draftFlushTimer: null as ReturnType<typeof setTimeout> | null,
+  draftPutChain: Promise.resolve(),
+  slowTimer: null as ReturnType<typeof setTimeout> | null,
+  autoCheckTimer: null as ReturnType<typeof setTimeout> | null,
+  copyTimer: null as ReturnType<typeof setTimeout> | null,
+};
+
+function stopSaveTimers(): void {
+  if (saveUi.slowTimer !== null) {
+    clearTimeout(saveUi.slowTimer);
+    saveUi.slowTimer = null;
+  }
+  if (saveUi.autoCheckTimer !== null) {
+    clearTimeout(saveUi.autoCheckTimer);
+    saveUi.autoCheckTimer = null;
+  }
+  if (saveUi.draftFlushTimer !== null) {
+    clearTimeout(saveUi.draftFlushTimer);
+    saveUi.draftFlushTimer = null;
+  }
+  if (saveUi.copyTimer !== null) {
+    clearTimeout(saveUi.copyTimer);
+    saveUi.copyTimer = null;
+  }
+}
+
+function clearSaveMemory(clearLockedFacts = true): void {
+  stopSaveTimers();
+  saveUi.form = null;
+  saveUi.serverPwText = null;
+  saveUi.editBusy = false;
+  saveUi.door = null;
+  saveUi.doorAddresses = [];
+  saveUi.doorItemId = null;
+  saveUi.draftInfo = null;
+  saveUi.editReprompt = null;
+  saveUi.lastSayText = '';
+  saveUi.copiedKey = '';
+  saveUi.askOut = false;
+  if (clearLockedFacts) {
+    saveUi.lockedHasDraft = false;
+    saveUi.draftLost = false;
+    saveUi.staleSavedItemId = null;
+  }
+}
+
+async function sendSave<T extends BgSaveResponse>(req: BgSaveRequest): Promise<T | null> {
+  try {
+    return ((await ext.runtime.sendMessage(req)) as T | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function saveServerHost(): string {
+  return ui.state?.serverHost || 'your server';
+}
+
+function syncDraftInfoFromForm(s: SaveFormState | null): void {
+  if (!s) return;
+  saveUi.draftInfo = {
+    form: s.form,
+    name: s.reprompt ? '' : s.v.name || SAVE_TXT.newT.t,
+    host: s.reprompt ? '' : s.host || hostOf(s.v.uris[0] || ''),
+    phase: s.phase === 'saving' || s.phase === 'checking' ? 'saving' : s.phase === 'unsure' ? 'unsure' : 'edit',
+    checkAfter: s.checkAfter,
+    protected: s.reprompt,
+  };
+}
+
+function focusSave(selector: string): void {
+  const el = app.querySelector<HTMLElement>(selector);
+  el?.focus({ preventScroll: window.innerHeight > 480 });
+}
+
+function armSlowTimer(): void {
+  if (saveUi.slowTimer !== null) clearTimeout(saveUi.slowTimer);
+  const f = saveUi.form;
+  if (!f || f.phase !== 'saving' || f.slow) return;
+  saveUi.slowTimer = setTimeout(() => {
+    saveUi.slowTimer = null;
+    if (saveUi.form === f && f.phase === 'saving') {
+      f.slow = true;
+      aroundSaveForm();
+    }
+  }, 3000);
+}
+
+function armAutoCheckTimer(): void {
+  if (saveUi.autoCheckTimer !== null) {
+    clearTimeout(saveUi.autoCheckTimer);
+    saveUi.autoCheckTimer = null;
+  }
+  const f = saveUi.form;
+  if (!f || f.phase !== 'unsure' || f.why !== 'unsureWait') return;
+  const waitMs = Math.max(0, f.checkAfter - Date.now());
+  saveUi.autoCheckTimer = setTimeout(() => {
+    saveUi.autoCheckTimer = null;
+    if (saveUi.form === f && ui.view === 'form' && f.phase === 'unsure') {
+      void checkSaveNow(true);
+    }
+  }, waitMs);
+}
+
+function drawSaveUris(): void {
+  const f = saveUi.form;
+  const wrap = document.getElementById('uris');
+  if (!f || !wrap) return;
+  wrap.innerHTML = renderSaveUris(f);
+  f.v.uris.forEach((u, i) => {
+    const input = document.getElementById(`e-uri${i}`) as HTMLInputElement | null;
+    if (input) input.value = u;
+  });
+}
+
+function aroundSaveForm(): void {
+  const f = saveUi.form;
+  if (ui.view !== 'form' || !f) return;
+  const active = document.activeElement as HTMLElement | null;
+  const keepSel =
+    active && active !== document.body && !active.id?.startsWith('e-') && active.dataset?.act
+      ? `[data-act="${CSS.escape(active.dataset.act)}"]${active.dataset.x ? `[data-x="${CSS.escape(active.dataset.x)}"]` : ''}`
+      : active?.id === 's-len'
+        ? '#s-len'
+        : active?.dataset?.sg
+          ? `[data-sg="${CSS.escape(active.dataset.sg)}"]`
+          : null;
+
+  const h = hostOf(f.v.uris[0] || '');
+  const eh = document.getElementById('eh');
+  if (eh) {
+    const colored = Boolean(f.id && h);
+    eh.className = `plate hue${colored ? '' : ' blank'}`;
+    if (colored) eh.setAttribute('style', hueStyle(h));
+    else eh.removeAttribute('style');
+    const title = f.id ? esc(fillIn(SAVE_TXT.editT.t, { name: f.base0 })) : SAVE_TXT.newT.t;
+    const ro = isReadOnly(f.phase);
+    const backOff = ro && f.phase !== 'unsure' ? 'disabled' : '';
+    eh.innerHTML = `<div class="eh"><button type="button" class="ib" data-act="saveLeave" aria-label="${BACK_LABEL}" title="${BACK_LABEL}" ${backOff}>${icon('arrow-left')}</button><h1 class="trunc" dir="auto">${title}</h1></div>${plateEdge(h, 400, { blank: !colored })}`;
+  }
+
+  const ro = isReadOnly(f.phase);
+  for (const [k, val] of [
+    ['name', f.v.name],
+    ['user', f.v.user],
+    ['pw', f.v.pw],
+    ['notes', f.v.notes],
+  ] as const) {
+    const el = document.getElementById(`e-${k}`) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (!el) continue;
+    if (el.value !== val) el.value = val;
+    el.readOnly = ro;
+  }
+  app.querySelectorAll<HTMLInputElement>('[data-u]').forEach((el) => {
+    el.readOnly = ro;
+  });
+  const pwInput = document.getElementById('e-pw') as HTMLInputElement | null;
+  if (pwInput) pwInput.type = f.reveal ? 'text' : 'password';
+
+  const pwb = document.getElementById('pwb');
+  if (pwb) {
+    const eye = f.v.pw
+      ? `<button type="button" class="ib" data-act="saveReveal" aria-label="${f.reveal ? 'Hide password' : 'Show password'}" title="${f.reveal ? 'Hide password' : 'Show password'}">${icon(f.reveal ? 'eye-off' : 'eye')}</button>`
+      : '';
+    const cp =
+      f.gen && hasNewPassword(f)
+        ? `<button type="button" class="ib${saveUi.copiedKey === 'copynew' ? ' ok' : ''}" data-act="saveCopyNew" aria-label="Copy password" title="Copy password">${icon(saveUi.copiedKey === 'copynew' ? 'check' : 'copy')}</button>`
+        : '';
+    const dice = ro
+      ? ''
+      : `<button type="button" class="ib" data-act="saveDice" aria-label="${SAVE_TXT.gen.t}" title="${SAVE_TXT.gen.t}" aria-expanded="${f.open}">${icon('dice')}</button>`;
+    pwb.innerHTML = eye + cp + dice;
+  }
+
+  const ginSlot = document.getElementById('gin');
+  if (ginSlot) {
+    const ginKey = JSON.stringify([f.open, saveUi.gen.kind, ro]);
+    if (ginSlot.dataset.k !== ginKey) {
+      ginSlot.innerHTML = renderInlineGen(f, saveUi.gen);
+      ginSlot.dataset.k = ginKey;
+    }
+  }
+
+  const bName = document.getElementById('b-name');
+  if (bName) bName.classList.toggle('bad', f.noName);
+  const hName = document.getElementById('h-name');
+  if (hName) {
+    hName.innerHTML = f.noName
+      ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${SAVE_TXT.needName.t}</p>`
+      : renderOtherRow(f, 'name', saveUi.serverPwText);
+  }
+  const hUser = document.getElementById('h-user');
+  if (hUser) hUser.innerHTML = renderFieldHint(f, 'user', saveUi.serverPwText);
+  const hNotes = document.getElementById('h-notes');
+  if (hNotes) hNotes.innerHTML = renderFieldHint(f, 'notes', saveUi.serverPwText);
+  const hUris = document.getElementById('h-uris');
+  if (hUris) hUris.innerHTML = renderOtherRow(f, 'uris', saveUi.serverPwText);
+  const hPw = document.getElementById('h-pw');
+  if (hPw) hPw.innerHTML = renderPwHint(f, saveUi.serverPwText);
+
+  const dock = document.getElementById('dock');
+  if (dock) {
+    dock.innerHTML = renderDock(f, saveServerHost(), document.activeElement?.id === 'e-notes');
+  }
+
+  const sayText = document.getElementById('say')?.textContent ?? '';
+  if (sayText && sayText !== saveUi.lastSayText && window.innerHeight <= 480) {
+    requestAnimationFrame(() => document.getElementById('say')?.scrollIntoView({ block: 'nearest' }));
+  }
+  saveUi.lastSayText = sayText;
+
+  if (keepSel) app.querySelector<HTMLElement>(keepSel)?.focus({ preventScroll: true });
+}
+
+function settleSaveEditState(f: SaveFormState): void {
+  if (f.phase === 'failed' && f.why !== 'nsKeys' && f.why !== 'deleted') {
+    f.phase = 'edit';
+    f.why = null;
+  }
+  f.lead = null;
+  f.noName = false;
+}
+
+function flushDraftNow(): Promise<void> {
+  if (saveUi.draftFlushTimer !== null) {
+    clearTimeout(saveUi.draftFlushTimer);
+    saveUi.draftFlushTimer = null;
+  }
+  const f = saveUi.form;
+  if (!f || isReadOnly(f.phase)) return Promise.resolve();
+  const snapshot = {
+    form: f.form,
+    base: f.conflictRev ?? f.baseRev,
+    changes: buildLoginChanges(f),
+  };
+  saveUi.draftPutChain = saveUi.draftPutChain.then(async () => {
+    if (!saveUi.form || saveUi.form !== f || isReadOnly(f.phase)) return;
+    const res = await sendSave<BgDraftResponse>({
+      type: 'putDraft',
+      form: snapshot.form,
+      rev: f.rev,
+      base: snapshot.base,
+      changes: snapshot.changes,
+    });
+    if (!res) return;
+    if (!res.ok) {
+      if (res.reason === 'locked') {
+        void handleStateChanged();
+        return;
+      }
+      if (res.reason === 'behind' && typeof res.rev === 'number') {
+        f.rev = res.rev;
+      }
+      return;
+    }
+    if (saveUi.form === f) {
+      f.rev = res.rev;
+      syncDraftInfoFromForm(f);
+    }
+  });
+  return saveUi.draftPutChain;
+}
+
+function scheduleDraftPut(): void {
+  if (saveUi.draftFlushTimer !== null) clearTimeout(saveUi.draftFlushTimer);
+  saveUi.draftFlushTimer = setTimeout(() => {
+    saveUi.draftFlushTimer = null;
+    void flushDraftNow();
+  }, 120);
+}
+
+function mountSaveForm(state: SaveFormState, focusSelector: string): void {
+  endPointer(false);
+  fill.cancel();
+  clearDetailMemory({ notifyBackground: false });
+  clearHomeReprompt();
+  clearStatusBanner();
+  saveUi.serverPwText = null;
+  saveUi.door = null;
+  saveUi.doorAddresses = [];
+  saveUi.doorItemId = null;
+  saveUi.editReprompt = null;
+  saveUi.form = state;
+  saveUi.lastSayText = '';
+  syncDraftInfoFromForm(state);
+  ui.view = 'form';
+  render(focusSelector);
+  armSlowTimer();
+  armAutoCheckTimer();
+}
+
+function buildStateFromOpen(
+  res: Extract<BgOpenFormResponse, { ok: true }>,
+  opts: { lead: SaveLead; status?: { saving: boolean; result: SaveResult | null } },
+): SaveFormState {
+  const isNew = res.values === null;
+  const initNew = initialNewLoginValues(ui.currentPageUrl);
+  const base: FormValues = isNew
+    ? { name: initNew.name, user: '', pw: '', uris: [initNew.uri], notes: '' }
+    : {
+        name: res.values!.name,
+        user: res.values!.username,
+        pw: '',
+        uris: res.values!.uris.length > 0 ? [...res.values!.uris] : [''],
+        notes: res.values!.notes,
+      };
+  const baseUris = isNew ? [initNew.uri].filter(Boolean) : [...res.values!.uris];
+  const applied = res.draft
+    ? applyDraftChanges(base, baseUris, res.draft.changes)
+    : {
+        v: { ...base, uris: [...base.uris] },
+        uriRows: base.uris.map((u) => ({ was: isNew ? null : u, uri: u })),
+        pwTouched: false,
+      };
+  const host = isNew
+    ? hostOf(applied.v.uris[0] || '') || initNew.host
+    : hostOf(applied.v.uris[0] || '') || hostOf(res.values!.uris[0] || '');
+
+  const formState: SaveFormState = {
+    form: res.form,
+    id: isNew ? null : res.form,
+    baseRev: res.draft ? res.draft.base : res.revision,
+    rev: res.rev,
+    base0: isNew ? '' : res.values!.name,
+    host,
+    base,
+    v: applied.v,
+    uriRows: applied.uriRows,
+    baseUris,
+    baseHasPw: !isNew && res.values!.hasPassword,
+    pwTouched: applied.pwTouched,
+    reprompt: Boolean(res.values?.reprompt),
+    keep: isNew ? '' : keptSummary(res.values!),
+    phase: 'edit',
+    why: null,
+    lead: opts.lead,
+    gen: false,
+    open: false,
+    reveal: false,
+    copied: false,
+    noName: false,
+    asking: false,
+    slow: false,
+    sentAt: 0,
+    checkAfter: 0,
+    theirs: null,
+    updated: [],
+    showO: false,
+    conflictRev: null,
+    autoCheckPending: false,
+    dirtyAtOpen: Boolean(res.draft && Object.keys(res.draft.changes).length > 0),
+  };
+
+  if (opts.status?.saving) {
+    formState.phase = 'saving';
+    formState.slow = true;
+    formState.lead = null;
+  } else if (opts.status?.result) {
+    const r = opts.status.result;
+    if (r.kind === 'unsure') {
+      formState.phase = 'unsure';
+      formState.why = r.notThereYet ? 'unsureWait' : 'unsure';
+      formState.checkAfter = r.checkAfter;
+      formState.lead = null;
+    } else if (r.kind === 'changed' && r.current && !r.needsPassword) {
+      applyChangedResultToState(formState, r);
+      formState.lead = null;
+    } else if (r.kind === 'notSaved') {
+      formState.phase = 'failed';
+      formState.why = mapProblemToFailure(r.reason);
+      formState.lead = null;
+    }
+  } else if (res.draft && !isNew && res.draft.base !== res.revision) {
+    const built = buildConflicts(formState, res.values!, res.draft.changed);
+    if (Object.keys(built.theirs).length > 0 || built.updated.length > 0) {
+      formState.phase = 'changed';
+      formState.theirs = built.theirs;
+      formState.updated = built.updated;
+      formState.base = built.nextBase;
+      formState.baseUris = built.nextBaseUris;
+      formState.baseHasPw = built.nextBaseHasPw;
+      formState.v = built.nextV;
+      formState.uriRows = built.nextUriRows;
+      formState.conflictRev = res.revision;
+      formState.lead = null;
+    }
+  }
+
+  // Never let a generated password stay visible after reopening.
+  formState.reveal = false;
+  return formState;
+}
+
+function applyChangedResultToState(
+  f: SaveFormState,
+  r: Extract<SaveResult, { kind: 'changed' }>,
+): void {
+  if (!r.current) {
+    f.phase = 'failed';
+    f.why = 'nsRefused';
+    return;
+  }
+  const built = buildConflicts(f, r.current, r.changed);
+  f.phase = 'changed';
+  f.theirs = built.theirs;
+  f.updated = built.updated;
+  f.base = built.nextBase;
+  f.baseUris = built.nextBaseUris;
+  f.baseHasPw = built.nextBaseHasPw;
+  f.v = built.nextV;
+  f.uriRows = built.nextUriRows;
+  f.conflictRev = r.revision;
+  f.gen = f.gen && hasNewPassword(f);
+  f.open = false;
+  f.asking = false;
+}
+
+function applySaveResult(result: SaveResult, auto = false): void {
+  const f = saveUi.form;
+  if (!f) return;
+  stopSaveTimers();
+  if (result.kind === 'saved') {
+    const savedId = result.id;
+    const isBehind = result.copy === 'behind';
+    saveUi.form = null;
+    saveUi.draftInfo = null;
+    saveUi.serverPwText = null;
+    saveUi.staleSavedItemId = isBehind ? savedId : null;
+    ui.selectedItemId = savedId;
+    clearDetailMemory({ notifyBackground: false });
+    ui.view = 'item';
+    if (!isBehind) {
+      flashStatus(SAVE_TXT.saved.t, undefined, null);
+    }
+    void send({ type: 'getState' }).then((res) => {
+      if (res.ok) {
+        applySnapshot(res.state, true);
+        if (ui.view === 'item' && ui.selectedItemId === savedId) {
+          void loadLoginDetail(savedId, { focusSelector: auto ? '[data-act=back]' : isSiteLogin(savedId) ? '[data-act=fill]' : '[data-act=back]' });
+        }
+      }
+    });
+    render(auto ? '[data-act=back]' : '[data-act=back]');
+    return;
+  }
+
+  if (result.kind === 'unsure') {
+    f.phase = 'unsure';
+    f.checkAfter = result.checkAfter;
+    const early = Date.now() < result.checkAfter;
+    f.why = result.notThereYet ? (early ? 'unsureWait' : 'unsure') : f.why === 'unsure' || f.why === 'unsureWait' || f.why === 'unsure2' ? 'unsure2' : 'unsure';
+    syncDraftInfoFromForm(f);
+    drawSaveUris();
+    aroundSaveForm();
+    armAutoCheckTimer();
+    focusSave(auto ? '#say' : '[data-act=saveCheck]');
+    return;
+  }
+
+  if (result.kind === 'changed') {
+    if (result.needsPassword) {
+      // Never reveal values of a reprompt-protected login before verification.
+      const itemId = result.id;
+      saveUi.form = null;
+      saveUi.draftInfo = {
+        form: itemId,
+        name: '',
+        host: '',
+        phase: 'edit',
+        checkAfter: 0,
+        protected: true,
+      };
+      openEditReprompt(itemId, 'back', null);
+      return;
+    }
+    applyChangedResultToState(f, result);
+    saveUi.serverPwText = null;
+    syncDraftInfoFromForm(f);
+    drawSaveUris();
+    aroundSaveForm();
+    const firstKey = Object.keys(f.theirs ?? {})[0] as ConflictKey | undefined;
+    const targetKey = firstKey ?? f.updated[0];
+    const focusSel =
+      targetKey === 'uris'
+        ? '#e-uri0'
+        : targetKey
+          ? `#e-${targetKey}`
+          : '.bar .solid';
+    focusSave(auto ? '#say' : focusSel);
+    return;
+  }
+
+  // notSaved
+  if (result.reason === 'locked') {
+    void handleStateChanged();
+    return;
+  }
+  f.phase = 'failed';
+  f.why = mapProblemToFailure(result.reason);
+  f.asking = false;
+  syncDraftInfoFromForm(f);
+  drawSaveUris();
+  aroundSaveForm();
+  focusSave(auto ? '#say' : '.bar .solid');
+}
+
+async function submitSaveForm(): Promise<void> {
+  const f = saveUi.form;
+  if (!f || !['edit', 'failed', 'changed'].includes(f.phase) || f.asking) return;
+  if (!hasChanges(f) && f.why !== 'deleted') return;
+  if (!f.v.name.trim()) {
+    f.noName = true;
+    aroundSaveForm();
+    focusSave('#e-name');
+    return;
+  }
+  await flushDraftNow();
+  if (saveUi.form !== f) return;
+  const changes = buildLoginChanges(f);
+  const base = f.conflictRev ?? f.baseRev;
+  f.phase = 'saving';
+  f.sentAt = Date.now();
+  f.why = null;
+  f.open = false;
+  f.lead = null;
+  f.theirs = null;
+  f.updated = [];
+  f.slow = false;
+  syncDraftInfoFromForm(f);
+  drawSaveUris();
+  aroundSaveForm();
+  armSlowTimer();
+
+  const res = await sendSave<SaveResult>({
+    type: 'save',
+    form: f.form,
+    rev: f.rev,
+    base,
+    changes,
+  });
+  if (saveUi.form !== f) return;
+  if (!res) {
+    applySaveResult({ kind: 'unsure', checkAfter: f.sentAt + 30_000 });
+    return;
+  }
+  applySaveResult(res);
+}
+
+async function checkSaveNow(auto = false): Promise<void> {
+  const f = saveUi.form;
+  if (!f) return;
+  if (saveUi.autoCheckTimer !== null) {
+    clearTimeout(saveUi.autoCheckTimer);
+    saveUi.autoCheckTimer = null;
+  }
+  f.phase = 'checking';
+  aroundSaveForm();
+  const res = await sendSave<SaveResult>({ type: 'checkSave', form: f.form });
+  if (saveUi.form !== f) return;
+  if (!res) {
+    applySaveResult({ kind: 'unsure', checkAfter: f.checkAfter || Date.now() + 30_000 }, auto);
+    return;
+  }
+  applySaveResult(res, auto);
+}
+
+async function generateIntoSaveForm(): Promise<void> {
+  const f = saveUi.form;
+  if (!f || isReadOnly(f.phase)) return;
+  await flushDraftNow();
+  if (saveUi.form !== f) return;
+  const { kind, length, words, caps, num, sym } = saveUi.gen;
+  const options = kind === 'random' ? { kind, length, caps, num, sym } : { kind, words, caps, num };
+  const changes = buildLoginChanges(f);
+  const res = await sendSave<BgDraftResponse>({
+    type: 'generateIntoDraft',
+    form: f.form,
+    rev: f.rev,
+    base: f.conflictRev ?? f.baseRev,
+    changes,
+    options,
+  });
+  if (!res || saveUi.form !== f) return;
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleStateChanged();
+      return;
+    }
+    if (res.reason === 'behind' && typeof res.rev === 'number') {
+      f.rev = res.rev;
+    }
+    return;
+  }
+  if (!res.value) return;
+  // Password is already written to the encrypted draft before we show it or allow Copy.
+  f.rev = res.rev;
+  f.v.pw = res.value;
+  f.pwTouched = true;
+  f.gen = true;
+  f.reveal = true;
+  f.copied = false;
+  settleSaveEditState(f);
+  syncDraftInfoFromForm(f);
+  aroundSaveForm();
+}
+
+function leaveSaveForm(): void {
+  const f = saveUi.form;
+  if (!f || f.phase === 'saving' || f.phase === 'checking') return;
+  if (f.phase === 'unsure') {
+    syncDraftInfoFromForm(f);
+    saveUi.form = null;
+    stopSaveTimers();
+    returnToHome();
+    return;
+  }
+  if (hasChanges(f) && !f.asking) {
+    f.asking = true;
+    aroundSaveForm();
+    focusSave('[data-act=saveStay]');
+    return;
+  }
+  if (f.asking) {
+    f.asking = false;
+    aroundSaveForm();
+    focusSave(f.phase === 'edit' || f.phase === 'changed' ? '#e-name' : '.bar .solid');
+    return;
+  }
+  void dropSaveForm();
+}
+
+async function dropSaveForm(): Promise<void> {
+  const f = saveUi.form;
+  if (!f) return;
+  stopSaveTimers();
+  const id = f.id;
+  await flushDraftNow();
+  await sendSave<BgDraftResponse>({ type: 'discardForm', form: f.form, rev: f.rev });
+  saveUi.form = null;
+  saveUi.draftInfo = null;
+  saveUi.serverPwText = null;
+  if (id) {
+    ui.selectedItemId = id;
+    ui.view = 'item';
+    void loadLoginDetail(id, { focusSelector: '[data-act=editItem]' });
+  } else {
+    returnToHome();
+  }
+}
+
+async function saveDeletedAsNew(): Promise<void> {
+  const f = saveUi.form;
+  if (!f || !f.id) return;
+  await flushDraftNow();
+  const res = await sendSave<BgDraftResponse>({ type: 'draftToNew', form: f.form, rev: f.rev });
+  if (!res || !res.ok) {
+    if (res && res.reason === 'reprompt_required') {
+      openEditReprompt(f.id, 'back', null);
+    } else {
+      f.phase = 'failed';
+      f.why = 'nsRefused';
+      aroundSaveForm();
+    }
+    return;
+  }
+  const opened = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId: null });
+  if (!opened || !opened.ok) {
+    if (opened?.reason === 'reprompt_required') {
+      openEditReprompt(f.id, 'back', null);
+    }
+    return;
+  }
+  const next = buildStateFromOpen(opened, { lead: null });
+  mountSaveForm(next, '#e-name');
+  void submitSaveForm();
+}
+
+function openEditReprompt(itemId: string, mode: 'edit' | 'back', lead: SaveLead): void {
+  clearDetailMemory({ notifyBackground: false });
+  saveUi.door = null;
+  saveUi.doorAddresses = [];
+  saveUi.doorItemId = null;
+  saveUi.editReprompt = {
+    itemId,
+    mode,
+    lead,
+    error: '',
+    reveal: false,
+    busy: false,
+  };
+  ui.selectedItemId = itemId;
+  ui.view = 'item';
+  render('#rmp');
+  document.getElementById('erf')?.scrollIntoView({ block: 'nearest' });
+}
+
+function closeEditReprompt(): void {
+  const input = document.getElementById('rmp') as HTMLInputElement | null;
+  if (input) input.value = '';
+  const wasItem = saveUi.editReprompt?.itemId ?? ui.selectedItemId;
+  saveUi.editReprompt = null;
+  if (wasItem && ui.itemsById.has(wasItem)) {
+    ui.selectedItemId = wasItem;
+    ui.view = 'item';
+    void loadLoginDetail(wasItem, { focusSelector: '[data-act=editItem]' });
+  } else {
+    returnToHome();
+  }
+}
+
+async function handleEditRepromptSubmit(): Promise<void> {
+  const er = saveUi.editReprompt;
+  if (!er || er.busy) return;
+  const input = document.getElementById('rmp') as HTMLInputElement | null;
+  const masterPassword = input?.value ?? '';
+  if (!masterPassword) {
+    er.error = 'Enter your master password.';
+    render('#rmp');
+    return;
+  }
+  er.busy = true;
+  er.error = '';
+  render(null);
+  const res = await sendSave<BgOpenFormResponse>({
+    type: 'openForm',
+    itemId: er.itemId,
+    masterPassword,
+  });
+  if (saveUi.editReprompt !== er) return;
+  er.busy = false;
+  if (!res) {
+    er.error = 'notchkey didn’t answer. Try again.';
+    render('#rmp');
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleStateChanged();
+      return;
+    }
+    er.error = res.error;
+    render('#rmp');
+    if (res.reason === 'wrong_password') {
+      const next = document.getElementById('rmp') as HTMLInputElement | null;
+      if (next) next.value = '';
+    }
+    return;
+  }
+  saveUi.editReprompt = null;
+  const formState = buildStateFromOpen(res, {
+    lead: er.mode === 'back' ? er.lead : null,
+  });
+  mountSaveForm(formState, er.mode === 'back' && formState.phase === 'edit' ? '#e-user' : '#e-name');
+}
+
+async function startAddLogin(): Promise<void> {
+  if (saveUi.draftInfo) {
+    await continueExistingDraft('oneFirst');
+    return;
+  }
+  const block = blockedDoorForState(ui.state);
+  if (block) {
+    flashStatus(block === 'dOffline' ? SAVE_TXT.addOffline.t : SAVE_TXT.addStop.t, '[data-act=add]', null);
+    ui.statusBad = true;
+    updateHomeFooter();
+    return;
+  }
+  const res = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId: null });
+  if (!res) {
+    flashStatus('notchkey didn’t answer. Try again.', '[data-act=add]', null);
+    ui.statusBad = true;
+    updateHomeFooter();
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleStateChanged();
+      return;
+    }
+    const door = mapProblemToDoor(res.reason);
+    flashStatus(door === 'dOffline' ? SAVE_TXT.addOffline.t : SAVE_TXT.addStop.t, '[data-act=add]', null);
+    ui.statusBad = true;
+    updateHomeFooter();
+    return;
+  }
+  const blockForm = blockedDoorForForm(res.blocked);
+  if (blockForm) {
+    flashStatus(SAVE_TXT.addStop.t, '[data-act=add]', null);
+    ui.statusBad = true;
+    updateHomeFooter();
+    return;
+  }
+  const next = buildStateFromOpen(res, { lead: null });
+  mountSaveForm(next, next.host ? '#e-user' : '#e-name');
+}
+
+async function startEditLogin(itemId: string): Promise<void> {
+  if (saveUi.draftInfo) {
+    if (saveUi.draftInfo.form === itemId) {
+      await continueExistingDraft(null);
+      return;
+    }
+    await continueExistingDraft('oneFirst');
+    return;
+  }
+  const item = ui.itemsById.get(itemId);
+  if (item?.shared) {
+    saveUi.door = 'dShared';
+    saveUi.doorAddresses = [];
+    saveUi.doorItemId = itemId;
+    renderItemPreservingScroll('[data-act=editItem]');
+    document.getElementById('door')?.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  const block = blockedDoorForState(ui.state);
+  saveUi.editBusy = true;
+  saveUi.door = null;
+  saveUi.doorAddresses = [];
+  saveUi.doorItemId = null;
+  updateFooterInPlace();
+  const res = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId });
+  saveUi.editBusy = false;
+  if (!res) {
+    updateFooterInPlace();
+    flashStatus('notchkey didn’t answer. Try again.', '[data-act=editItem]', null);
+    return;
+  }
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleStateChanged();
+      return;
+    }
+    if (res.reason === 'reprompt_required') {
+      openEditReprompt(itemId, 'edit', null);
+      return;
+    }
+    const door = mapProblemToDoor(res.reason) ?? block ?? 'dParts';
+    saveUi.door = door;
+    saveUi.doorAddresses = res.addresses ?? [];
+    saveUi.doorItemId = itemId;
+    renderItemPreservingScroll('[data-act=editItem]');
+    document.getElementById('door')?.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  const blockForm = block ?? blockedDoorForForm(res.blocked);
+  if (blockForm) {
+    saveUi.door = blockForm;
+    saveUi.doorAddresses = [];
+    saveUi.doorItemId = itemId;
+    renderItemPreservingScroll('[data-act=editItem]');
+    document.getElementById('door')?.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  const next = buildStateFromOpen(res, { lead: null });
+  mountSaveForm(next, '#e-name');
+}
+
+async function continueExistingDraft(lead: SaveLead): Promise<void> {
+  const info = saveUi.draftInfo;
+  if (!info) return;
+  const itemId = info.form === NEW_LOGIN ? null : info.form;
+  if (info.protected && itemId) {
+    openEditReprompt(itemId, 'back', lead);
+    return;
+  }
+  const res = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId });
+  if (!res) return;
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      void handleStateChanged();
+      return;
+    }
+    if (res.reason === 'reprompt_required' && itemId) {
+      info.protected = true;
+      info.name = '';
+      info.host = '';
+      openEditReprompt(itemId, 'back', lead);
+      return;
+    }
+    if (res.reason === 'deleted' && itemId) {
+      const dummy: SaveFormState = {
+        form: itemId,
+        id: itemId,
+        baseRev: null,
+        rev: res.rev ?? 0,
+        base0: '',
+        host: '',
+        base: { name: '', user: '', pw: '', uris: [''], notes: '' },
+        v: { name: '', user: '', pw: '', uris: [''], notes: '' },
+        uriRows: [{ was: null, uri: '' }],
+        baseUris: [],
+        baseHasPw: false,
+        pwTouched: false,
+        reprompt: false,
+        keep: '',
+        phase: 'failed',
+        why: 'deleted',
+        lead: null,
+        gen: false,
+        open: false,
+        reveal: false,
+        copied: false,
+        noName: false,
+        asking: false,
+        slow: false,
+        sentAt: 0,
+        checkAfter: 0,
+        theirs: null,
+        updated: [],
+        showO: false,
+        conflictRev: null,
+        autoCheckPending: false,
+        dirtyAtOpen: true,
+      };
+      mountSaveForm(dummy, '.bar .solid');
+    }
+    return;
+  }
+  const statusRes = await sendSave<BgSaveStatusResponse>({ type: 'saveStatus' });
+  const entry = statusRes?.ok ? statusRes.forms.find((x) => x.form === res.form) : undefined;
+  const next = buildStateFromOpen(res, {
+    lead: entry?.result?.kind === 'unsure' || entry?.saving ? null : lead,
+    status: entry ? { saving: entry.saving, result: entry.result } : undefined,
+  });
+  const focusSel =
+    next.phase === 'unsure'
+      ? '[data-act=saveCheck]'
+      : next.phase === 'failed'
+        ? '.bar .solid'
+        : lead === 'back' && next.phase === 'edit'
+          ? '#e-user'
+          : '#e-name';
+  mountSaveForm(next, focusSel);
+  if (next.phase === 'unsure' && next.why === 'unsureWait' && next.checkAfter <= Date.now()) {
+    void checkSaveNow(true);
+  }
+}
+
+async function syncSaveStatusOnOpen(opts: { fromUnlock: boolean }): Promise<void> {
+  const res = await sendSave<BgSaveStatusResponse>({ type: 'saveStatus' });
+  if (!res) return;
+  if (!res.ok) {
+    if (res.reason === 'locked') {
+      saveUi.lockedHasDraft = Boolean(res.hasDraft);
+      if (saveUi.askOut && ui.view === 'locked') render('[data-act=nout]');
+    }
+    return;
+  }
+  saveUi.draftLost = res.draftLost;
+  const entry =
+    res.forms.find((x) => x.saving) ??
+    res.forms.find((x) => x.result?.kind === 'unsure') ??
+    res.forms.find((x) => x.hasDraft) ??
+    null;
+
+  if (!entry) {
+    saveUi.draftInfo = null;
+    if (ui.view === 'unlocked' && ui.homeMounted) updateHomeNotes();
+    return;
+  }
+
+  const itemId = entry.form === NEW_LOGIN ? null : entry.form;
+  const opened = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId });
+  if (!opened) return;
+  if (!opened.ok) {
+    if (opened.reason === 'reprompt_required') {
+      saveUi.draftInfo = {
+        form: entry.form,
+        name: '',
+        host: '',
+        phase: entry.result?.kind === 'unsure' ? 'unsure' : entry.saving ? 'saving' : 'edit',
+        checkAfter: entry.result?.kind === 'unsure' ? entry.result.checkAfter : 0,
+        protected: true,
+      };
+      if (ui.view === 'unlocked' && ui.homeMounted) updateHomeNotes();
+    }
+    return;
+  }
+
+  const draftState = buildStateFromOpen(opened, {
+    lead: null,
+    status: { saving: entry.saving, result: entry.result },
+  });
+  syncDraftInfoFromForm(draftState);
+
+  const shouldOpen =
+    ui.view === 'unlocked' &&
+    shouldAutoReturnToForm(draftState.host, ui.currentPageUrl, entry.saving);
+  if (shouldOpen) {
+    if (draftState.phase === 'edit' || draftState.phase === 'failed') {
+      draftState.lead = opts.fromUnlock || ui.view === 'unlocked' ? 'back' : null;
+    }
+    const focusSel =
+      draftState.phase === 'unsure'
+        ? '[data-act=saveCheck]'
+        : draftState.phase === 'failed'
+          ? '.bar .solid'
+          : draftState.lead === 'back' && draftState.phase === 'edit'
+            ? '#e-user'
+            : '#e-name';
+    mountSaveForm(draftState, focusSel);
+    if (draftState.phase === 'unsure' && draftState.why === 'unsureWait' && draftState.checkAfter <= Date.now()) {
+      void checkSaveNow(true);
+    }
+  } else if (ui.view === 'unlocked' && ui.homeMounted) {
+    updateHomeNotes();
+  }
+}
+
+async function pollRunningSave(): Promise<void> {
+  const f = saveUi.form;
+  if (!f || f.phase !== 'saving') return;
+  const res = await sendSave<BgSaveStatusResponse>({ type: 'saveStatus' });
+  if (!res?.ok || saveUi.form !== f) return;
+  const entry = res.forms.find((x) => x.form === f.form);
+  if (!entry) return;
+  if (!entry.saving && entry.result) {
+    applySaveResult(entry.result, true);
+  }
+}
+
+async function toggleOtherPw(): Promise<void> {
+  const f = saveUi.form;
+  if (!f || !f.theirs?.pw) return;
+  if (f.showO) {
+    f.showO = false;
+    aroundSaveForm();
+    return;
+  }
+  if (f.theirs.pw.swapped) {
+    f.showO = true;
+    aroundSaveForm();
+    return;
+  }
+  if (!f.id) return;
+  const res = await sendItemRequest<BgRevealSecretResponse>({
+    type: 'revealItemSecret',
+    itemId: f.id,
+    target: { kind: 'password' },
+  });
+  if (saveUi.form !== f) return;
+  if (!res?.ok) {
+    if (res?.reason === 'locked') void handleStateChanged();
+    return;
+  }
+  saveUi.serverPwText = res.value;
+  f.showO = true;
+  aroundSaveForm();
 }
 
 function indexItemsById(items: VaultItemSummary[]): void {
@@ -759,7 +1901,9 @@ function renderFooter(st: PopupStateSnapshot): string {
 
   const left = ui.statusMsg
     ? `<div class="msg ${ui.statusBad ? 'bad' : 'ok'}" role="${ui.statusBad ? 'alert' : 'status'}">${icon(ui.statusBad ? 'alert-triangle' : 'check', 16)}<span class="trunc">${esc(ui.statusMsg)}</span></div>`
-    : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
+    : saveUi.editBusy
+      ? `<div class="msg" role="status"><span class="spin">${icon('refresh', 16)}</span><span class="trunc">${SAVE_TXT.fresh.t}</span></div>`
+      : `<button type="button" class="msg" data-act="lock" title="Lock now">${icon('lock-open', 16)}<span class="trunc">Unlocked until ${esc(until)}</span></button>`;
 
   return `<footer class="foot">${left}${staysInBar(ui.statusMsg) ? ib('lock', 'lock-open', 'Lock now') : ''}${st.needsSignIn ? '' : `<span class="${st.syncing ? 'spin' : ''}">${ib('sync', st.offline ? 'cloud-off' : 'refresh', syncLabel, st.syncing)}</span>`}${ib('gen', 'dice', 'Password generator', false, ui.view === 'generator')}${ib('settings', 'settings', 'Settings')}</footer>`;
 }
@@ -895,7 +2039,16 @@ function renderLocked(st: PopupStateSnapshot): string {
     <p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error || st.signOutNote)}</p>
     <button class="btn solid wide" type="button" data-act="switchAccount" ${ui.busy ? 'disabled' : ''}>Sign out again</button>
   </div>`
-    : `<form class="gform" id="uf" novalidate>
+    : saveUi.askOut
+      ? `<div class="gform">${renderSignOutAsk({
+          locked: true,
+          syncStopped: Boolean(st.syncStopped),
+          offline: st.offline,
+          hasDraft: saveUi.lockedHasDraft,
+          draftName: '',
+          busy: ui.busy,
+        })}</div>`
+      : `<form class="gform" id="uf" novalidate>
     <div>
       <label class="lab" for="mp">Master password</label>
       <div class="box ${badMp ? 'bad' : ''}">
@@ -1093,6 +2246,7 @@ function mountHomeShell(): void {
         <input id="q" type="text" placeholder="${esc(searchPlaceholder(getVisibleItemCount()))}" aria-label="Search the vault" aria-describedby="sr-status" autocomplete="off" spellcheck="false">
         <button type="button" class="ib" id="q-clear" data-act="clear" aria-label="Clear search" title="Clear search" hidden>${icon('x')}</button>
       </label>
+      ${ib('add', 'plus', SAVE_TXT.plus.t)}
     </div>
     <div id="site-slot"></div>
     <div id="edge-slot"></div>
@@ -1239,11 +2393,11 @@ function updateHomePlate(): void {
     const hadGenFocus = Boolean(siteSlot.querySelector('[data-act=gen]:focus'));
     const closedOrgs = getClosedOrganisations(ui.state.organizations);
     const emptyText =
-      closedOrgs.length > 0 ? 'No login found for this site.' : 'No login for this site yet.';
+      closedOrgs.length > 0 ? 'No login found for this site.' : SAVE_TXT.none.t;
     plate.className = 'plate hue blank';
     plate.removeAttribute('style');
-    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">${emptyText}</p><div class="trio" style="grid-template-columns:1fr;margin-top:12px"><button type="button" class="btn tint" data-act="gen">${icon('dice', 16)}New password</button></div></div>`;
-    if (hadGenFocus) siteSlot.querySelector<HTMLElement>('[data-act=gen]')?.focus({ preventScroll: true });
+    siteSlot.innerHTML = `${headingHtml}<div class="site-body"><p class="site-none">${emptyText}</p><div class="trio" style="grid-template-columns:1fr;margin-top:12px"><button type="button" class="btn solid" data-act="add" id="add1">${icon('plus', 16)}${SAVE_TXT.none.a[0]}</button></div></div>`;
+    if (hadGenFocus) siteSlot.querySelector<HTMLElement>('[data-act=add]')?.focus({ preventScroll: true });
     edgeSlot.innerHTML = plateEdge(siteState.host, 400, { blank: true });
     return;
   }
@@ -1524,6 +2678,24 @@ function updateHomeNotes(): void {
   if (!notesSlot || !st) return;
 
   const parts: string[] = [];
+  if (saveUi.draftInfo) {
+    const d = saveUi.draftInfo;
+    const label = d.protected ? 'This login' : d.name || SAVE_TXT.newT.t;
+    if (d.phase === 'unsure') {
+      parts.push(
+        `<div class="note" role="status">${icon('alert-triangle')}<p><b>${esc(fillIn(SAVE_TXT.waitsUnsure.t, { name: label }))}</b>${SAVE_TXT.waitsUnsure.b}</p><button type="button" class="btn" data-act="saveContinue">${SAVE_TXT.waitsUnsure.a[0]}</button></div>`,
+      );
+    } else {
+      parts.push(
+        `<div class="note" role="status">${icon('pencil')}<p><b>${esc(fillIn(SAVE_TXT.waits.t, { name: label }))}</b>${SAVE_TXT.waits.b}</p><button type="button" class="btn" data-act="saveContinue">${SAVE_TXT.waits.a[0]}</button></div>`,
+      );
+    }
+  }
+  if (saveUi.draftLost) {
+    parts.push(
+      `<div class="note" role="status">${icon('alert-triangle')}<p><b>${SAVE_TXT.draftLost.t}</b>${SAVE_TXT.draftLost.b}</p><button type="button" class="btn" data-act="lostOk">${SAVE_TXT.draftLost.a[0]}</button></div>`,
+    );
+  }
   if (ui.saveError) parts.push(renderSaveError(st));
   if (st.serverNote) {
     parts.push(
@@ -2140,13 +3312,37 @@ function renderItemPage(): string {
     bodyHtml = renderLoginDetailBody(detail);
   }
 
+  const editBtnHtml =
+    item.type === 1 && !item.error && !isClosed
+      ? `<span class="sp"></span>${ib('editItem', 'pencil', SAVE_TXT.pencil.t)}`
+      : '';
+  const staleHtml =
+    saveUi.staleSavedItemId === item.id
+      ? `<div class="note tall door" role="status">${icon('check')}<p><b>${SAVE_TXT.onlyServer.t}</b>${SAVE_TXT.onlyServer.b}</p><button type="button" class="btn" data-act="sync">${SAVE_TXT.onlyServer.a[0]}</button></div>`
+      : '';
+  const doorHtml =
+    saveUi.door && saveUi.doorItemId === item.id
+      ? renderDoorNote({
+          door: saveUi.door,
+          org: displayOrg,
+          addresses: saveUi.doorAddresses,
+          serverHost: saveServerHost(),
+        })
+      : '';
+  const er = saveUi.editReprompt && saveUi.editReprompt.itemId === item.id ? saveUi.editReprompt : null;
+  const erHtml = er
+    ? `<form class="detail-reprompt" id="erf"><div><label class="lab" for="rmp">Master password</label><div class="box ${er.error ? 'bad' : ''}"><input id="rmp" type="${er.reveal ? 'text' : 'password'}" autocomplete="off" ${er.error ? 'aria-invalid="true" aria-describedby="rmpe"' : ''} ${er.busy ? 'disabled' : ''}><button type="button" class="ib" data-act="editRepromptPeek" aria-label="${er.reveal ? 'Hide' : 'Show'}" title="${er.reveal ? 'Hide' : 'Show'}">${icon(er.reveal ? 'eye-off' : 'eye')}</button></div><p class="hint ${er.error ? 'bad' : ''}" id="rmpe" ${er.error ? 'role="alert"' : ''}>${er.error ? `${icon('alert-triangle', 15)}${esc(er.error)}` : er.mode === 'back' ? SAVE_TXT.dAskBack.t : SAVE_TXT.dAsk.t}</p></div><div class="btns"><button type="submit" class="btn solid" ${er.busy ? 'disabled' : ''}>${er.busy ? 'Checking…' : SAVE_TXT.dAsk.a[0]}</button><button type="button" class="btn bare" data-act="editRepromptCancel" ${er.busy ? 'disabled' : ''}>${SAVE_TXT.dAsk.a[1]}</button></div></form>`
+    : '';
+  // Reprompt-protected edit/return: reveal zero values before master password verification.
+  const shownBodyHtml = er?.mode === 'back' ? '' : bodyHtml;
+
   return `<section class="${plateClass}" ${styleAttr}>
-    <div class="dh">${ib('back', 'arrow-left', BACK_LABEL)}</div>
+    <div class="dh">${ib('back', 'arrow-left', BACK_LABEL)}${editBtnHtml}</div>
     <div class="ttl"><div style="min-width:0"><h1 dir="auto">${esc(displayName)}</h1>${subHost}${sharedFromHtml}</div></div>
     ${renderItemFill(item)}
     ${plateEdge(hueKey, 400, { blank: Boolean(item.error || isClosed) })}
   </section>
-  <div class="scroll under" id="detail-scroll">${bodyHtml}</div>
+  <div class="scroll under" id="detail-scroll">${staleHtml}${doorHtml}${erHtml}${shownBodyHtml}</div>
   ${renderFooter(st)}`;
 }
 
@@ -2177,9 +3373,19 @@ function renderSettings(st: PopupStateSnapshot): string {
           ${icon('chevron-down', 15)}
         </span>
       </div>
-      <div class="opt" style="min-height:56px">
-        <span class="g trunc">${esc(st.email || '')}<small>${esc(st.serverHost || '')}</small></span>
-        <button type="button" class="btn bare danger" data-act="signOut">Sign out</button>
+      <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
+        ${
+          saveUi.askOut
+            ? renderSignOutAsk({
+                locked: false,
+                syncStopped: Boolean(st.syncStopped || st.serverNote?.kind === 'account'),
+                offline: st.offline,
+                hasDraft: Boolean(saveUi.draftInfo),
+                draftName: saveUi.draftInfo?.protected ? 'This login' : (saveUi.draftInfo?.name ?? ''),
+                busy: ui.busy,
+              })
+            : `<span class="g trunc">${esc(st.email || '')}<small>${esc(st.serverHost || '')}</small></span><button type="button" class="btn bare danger" data-act="signOut">Sign out</button>`
+        }
       </div>
     </div>
   </div>
@@ -2334,11 +3540,16 @@ function render(focusSelector?: string | null): void {
   else if (ui.view === 'locked') html = renderLocked(st!);
   else if (ui.view === 'syncing') html = renderSyncing(st!);
   else if (ui.view === 'item') html = renderItemPage();
+  else if (ui.view === 'form' && saveUi.form) html = renderSaveFormShell(saveUi.form);
   else if (ui.view === 'settings') html = renderSettings(st!);
   else if (ui.view === 'generator') html = renderGenerator(st!);
 
   clearAfterPointerUp();
   app.innerHTML = html;
+  if (ui.view === 'form' && saveUi.form) {
+    drawSaveUris();
+    aroundSaveForm();
+  }
   updateGenerator();
 
   if (focusSelector === null) return;
@@ -2346,15 +3557,20 @@ function render(focusSelector?: string | null): void {
     setup: '#srv',
     weak: '[data-act=weakback]',
     '2fa': '#totp',
-    locked: st?.signOutNote ? '[data-act=switchAccount]' : '#mp',
+    locked: st?.signOutNote ? '[data-act=switchAccount]' : saveUi.askOut ? '[data-act=nout]' : '#mp',
     syncing: '.empty .btn',
     unlocked: '#q',
     item: '[data-act=back]',
-    settings: '[data-act=back]',
+    form: '#e-name',
+    settings: saveUi.askOut ? '[data-act=nout]' : '[data-act=back]',
     generator: '[data-act=copyGen]',
     unreadable: '[data-act=retryInit]',
   };
-  focusScreen(focusSelector || defaultFocus[ui.view]);
+  if (ui.view === 'form') {
+    focusSave(focusSelector || defaultFocus.form);
+  } else {
+    focusScreen(focusSelector || defaultFocus[ui.view]);
+  }
 }
 
 function updateFooterInPlace(): void {
@@ -3654,6 +4870,10 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   pendingSearchEnter.clear();
   clearDetailMemory({ notifyBackground: true });
   clearHomeReprompt();
+  saveUi.door = null;
+  saveUi.doorAddresses = [];
+  saveUi.doorItemId = null;
+  saveUi.editReprompt = null;
   ui.copiedKey = null;
   ui.copySeq++;
   if (ui.view === 'unlocked' && !isSearching()) {
@@ -3675,6 +4895,11 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
 function returnToHome(): void {
   fill.cancel();
   clearDetailMemory({ notifyBackground: true });
+  saveUi.door = null;
+  saveUi.doorAddresses = [];
+  saveUi.doorItemId = null;
+  saveUi.editReprompt = null;
+  saveUi.askOut = false;
   clearStatusBanner();
   ui.copiedKey = null;
   ui.copySeq++;
@@ -3750,7 +4975,12 @@ function applyVaultUpdate(st: PopupStateSnapshot): void {
     updateHomeFooter();
     if (!isSearching()) updateHomeList();
   } else if (ui.view === 'item') {
+    if (saveUi.staleSavedItemId && !st.serverNote) {
+      saveUi.staleSavedItemId = null;
+    }
     refreshOpenItemAfterSync();
+  } else if (ui.view === 'form') {
+    void pollRunningSave();
   } else {
     updateFooterInPlace();
   }
@@ -3843,10 +5073,13 @@ async function handleSetupSubmit(): Promise<void> {
       ui.pending2fa = null;
       ui.pendingWeak = null;
       ui.reveal = false;
+      saveUi.askOut = false;
       applySnapshot(res.state);
       render();
       if (res.state.screen === 'syncing') {
         void triggerInitialSync();
+      } else if (res.state.screen === 'unlocked') {
+        void refreshCurrentTab().then(() => syncSaveStatusOnOpen({ fromUnlock: true }));
       }
       return;
     }
@@ -3922,10 +5155,13 @@ async function handleUnlockSubmit(): Promise<void> {
     if (res.ok) {
       ui.pending2fa = null;
       ui.reveal = false;
+      saveUi.askOut = false;
       applySnapshot(res.state);
       render();
       if (res.state.screen === 'syncing') {
         void triggerInitialSync();
+      } else if (res.state.screen === 'unlocked') {
+        void refreshCurrentTab().then(() => syncSaveStatusOnOpen({ fromUnlock: true }));
       }
       return;
     }
@@ -4007,10 +5243,13 @@ async function handleTwoFactorSubmit(): Promise<void> {
       ui.pending2fa = null;
       ui.pendingWeak = null;
       ui.reveal = false;
+      saveUi.askOut = false;
       applySnapshot(res.state);
       render();
       if (res.state.screen === 'syncing') {
         void triggerInitialSync();
+      } else if (res.state.screen === 'unlocked') {
+        void refreshCurrentTab().then(() => syncSaveStatusOnOpen({ fromUnlock: true }));
       }
       return;
     }
@@ -4047,6 +5286,7 @@ app.addEventListener('submit', (e) => {
   else if (form.id === 'uf') void handleUnlockSubmit();
   else if (form.id === 'tf') void handleTwoFactorSubmit();
   else if (form.id === 'rf') void handleRepromptSubmit();
+  else if (form.id === 'erf') void handleEditRepromptSubmit();
   else if (form.id === 'hrf') void (fill.asking ? handleFillSubmit() : handleHomeRepromptSubmit());
 });
 
@@ -4075,6 +5315,233 @@ app.addEventListener('click', (e) => {
 
   if (act === 'clear') {
     clearSearch();
+    return;
+  }
+
+  if (act === 'add') {
+    void startAddLogin();
+    return;
+  }
+
+  if (act === 'editItem') {
+    if (ui.selectedItemId) void startEditLogin(ui.selectedItemId);
+    return;
+  }
+
+  if (act === 'saveContinue') {
+    void continueExistingDraft(null);
+    return;
+  }
+
+  if (act === 'lostOk') {
+    void sendSave({ type: 'draftLostSeen' }).then(() => {
+      saveUi.draftLost = false;
+      updateHomeNotes();
+    });
+    return;
+  }
+
+  if (act === 'saveNop') {
+    return;
+  }
+
+  if (act === 'saveLeave') {
+    leaveSaveForm();
+    return;
+  }
+
+  if (act === 'saveStay') {
+    const f = saveUi.form;
+    if (!f) return;
+    f.asking = false;
+    aroundSaveForm();
+    focusSave(f.phase === 'edit' || f.phase === 'changed' ? '#e-name' : '.bar .solid');
+    return;
+  }
+
+  if (act === 'saveDrop') {
+    void dropSaveForm();
+    return;
+  }
+
+  if (act === 'saveSubmit') {
+    if (btn.getAttribute('aria-disabled') === 'true') return;
+    void submitSaveForm();
+    return;
+  }
+
+  if (act === 'saveAsNew') {
+    void saveDeletedAsNew();
+    return;
+  }
+
+  if (act === 'saveCheck') {
+    void checkSaveNow(false);
+    return;
+  }
+
+  if (act === 'saveReveal') {
+    const f = saveUi.form;
+    if (!f) return;
+    f.reveal = !f.reveal;
+    aroundSaveForm();
+    return;
+  }
+
+  if (act === 'saveShowOtherPw') {
+    void toggleOtherPw();
+    return;
+  }
+
+  if (act === 'saveCopyNew') {
+    const f = saveUi.form;
+    if (!f || !f.gen || !hasNewPassword(f)) return;
+    void (async () => {
+      try {
+        await navigator.clipboard?.writeText(f.v.pw);
+      } catch {
+        return;
+      }
+      if (saveUi.form !== f) return;
+      f.copied = true;
+      saveUi.copiedKey = 'copynew';
+      aroundSaveForm();
+      if (saveUi.copyTimer !== null) clearTimeout(saveUi.copyTimer);
+      saveUi.copyTimer = setTimeout(() => {
+        saveUi.copyTimer = null;
+        if (saveUi.copiedKey === 'copynew') {
+          saveUi.copiedKey = '';
+          aroundSaveForm();
+        }
+      }, 1800);
+    })();
+    return;
+  }
+
+  if (act === 'saveDice') {
+    const f = saveUi.form;
+    if (!f || isReadOnly(f.phase)) return;
+    f.open = !f.open;
+    if (f.open && !f.gen) void generateIntoSaveForm();
+    else aroundSaveForm();
+    return;
+  }
+
+  if (act === 'saveGenAgain') {
+    void generateIntoSaveForm();
+    return;
+  }
+
+  if (act === 'saveGenKind') {
+    const kind = btn.dataset.x === 'words' ? 'words' : 'random';
+    saveUi.gen.kind = kind;
+    void generateIntoSaveForm().then(() => focusSave('[aria-checked=true]'));
+    return;
+  }
+
+  if (act === 'saveOldPw') {
+    const f = saveUi.form;
+    if (!f || !f.id) return;
+    f.v.pw = '';
+    f.pwTouched = false;
+    f.gen = false;
+    f.open = false;
+    f.reveal = false;
+    f.copied = false;
+    settleSaveEditState(f);
+    scheduleDraftPut();
+    aroundSaveForm();
+    focusSave('#e-pw');
+    return;
+  }
+
+  if (act === 'saveSwap') {
+    const f = saveUi.form;
+    const k = btn.dataset.x as ConflictKey | undefined;
+    if (!f || !k || !f.theirs?.[k]) return;
+    const o = f.theirs[k]!;
+    if (k === 'pw') {
+      if (!o.swapped) {
+        o.v = f.v.pw;
+        o.swapped = true;
+        f.v.pw = '';
+        f.pwTouched = false;
+        f.gen = false;
+        f.copied = false;
+        f.showO = false;
+      } else {
+        f.v.pw = o.v;
+        o.v = '';
+        o.swapped = false;
+        f.pwTouched = true;
+        f.showO = false;
+      }
+    } else if (k === 'uris') {
+      const prev = cleanUris(f.v.uris).join('\n');
+      const nextList = o.v ? o.v.split('\n') : [''];
+      f.v.uris = nextList.length > 0 ? nextList : [''];
+      f.uriRows = f.v.uris.map((u) => ({ was: f.baseUris.includes(u) ? u : null, uri: u }));
+      o.v = prev;
+      o.swapped = !o.swapped;
+      drawSaveUris();
+    } else {
+      const tmp = f.v[k];
+      f.v[k] = o.v;
+      o.v = tmp;
+      o.swapped = !o.swapped;
+    }
+    scheduleDraftPut();
+    aroundSaveForm();
+    return;
+  }
+
+  if (act === 'saveAddUri') {
+    const f = saveUi.form;
+    if (!f || isReadOnly(f.phase)) return;
+    f.v.uris.push('');
+    f.uriRows.push({ was: null, uri: '' });
+    settleSaveEditState(f);
+    drawSaveUris();
+    aroundSaveForm();
+    focusSave(`#e-uri${f.v.uris.length - 1}`);
+    return;
+  }
+
+  if (act === 'saveRmUri') {
+    const f = saveUi.form;
+    const idx = Number(btn.dataset.x);
+    if (!f || isReadOnly(f.phase) || !Number.isInteger(idx) || idx < 0 || idx >= f.v.uris.length) return;
+    f.v.uris.splice(idx, 1);
+    f.uriRows.splice(idx, 1);
+    settleSaveEditState(f);
+    scheduleDraftPut();
+    drawSaveUris();
+    aroundSaveForm();
+    focusSave(`#e-uri${Math.max(0, idx - 1)}`);
+    return;
+  }
+
+  if (act === 'editRepromptPeek') {
+    const er = saveUi.editReprompt;
+    if (!er) return;
+    const input = document.getElementById('rmp') as HTMLInputElement | null;
+    const val = input?.value ?? '';
+    er.reveal = !er.reveal;
+    render('#rmp');
+    const next = document.getElementById('rmp') as HTMLInputElement | null;
+    if (next) next.value = val;
+    return;
+  }
+
+  if (act === 'editRepromptCancel') {
+    closeEditReprompt();
+    return;
+  }
+
+  if (act === 'nout') {
+    const backSel = ui.view === 'locked' ? '[data-act=switchAccount]' : '[data-act=signOut]';
+    saveUi.askOut = false;
+    render(backSel);
     return;
   }
 
@@ -4319,7 +5786,10 @@ app.addEventListener('click', (e) => {
     void send({ type: 'sync', syncOriginId: POPUP_ORIGIN_ID }).then((res) => {
       if (started !== visit) return;
       if (res.ok) {
-        if (!res.state.serverNote) ui.syncedAfterClosed = getClosedOrganisations(res.state.organizations).length > 0;
+        if (!res.state.serverNote) {
+          ui.syncedAfterClosed = getClosedOrganisations(res.state.organizations).length > 0;
+          saveUi.staleSavedItemId = null;
+        }
         applyVaultUpdate(res.state);
         const inPlace =
           ui.view === 'item' || ui.view === 'generator' || (ui.view === 'unlocked' && ui.homeMounted);
@@ -4406,35 +5876,65 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'switchAccount' || act === 'signOut') {
-    leaveScreen();
-    clearHomeMemory();
-    void send({ type: 'signOut' }).then((res) => {
-      if (!res.ok) {
-        if (res.state) {
-          // The data could not be removed. The Locked screen says so.
-          ui.error = '';
-          ui.saveError = '';
-          applySnapshot(res.state);
-          render('[data-act=switchAccount]');
-        } else {
-          ui.error = res.error;
-          ui.saveError = res.error;
-          render(act === 'signOut' ? '[data-act=signOut]' : '[data-act=switchAccount]');
-        }
-      } else {
-        ui.pending2fa = null;
-        ui.pendingWeak = null;
-        ui.error = '';
-        ui.errorField = '';
-        ui.saveError = '';
-        ui.reveal = false;
-        ui.setupDraft = { serverUrl: '', email: '', stayDuration: '12h' };
-        applySnapshot(res.state);
-        render();
+    // Unfinished sign-out ("Sign out again") skips asking because it was decided already.
+    if (!ui.state?.signOutNote && (ui.state?.email || ui.state?.serverHost)) {
+      saveUi.askOut = true;
+      if (ui.view === 'locked') {
+        void sendSave<BgSaveStatusResponse>({ type: 'saveStatus' }).then((res) => {
+          if (res && !res.ok && res.reason === 'locked') {
+            saveUi.lockedHasDraft = Boolean(res.hasDraft);
+            if (saveUi.askOut && ui.view === 'locked') {
+              render('[data-act=nout]');
+              app.querySelector<HTMLElement>('.ask')?.scrollIntoView({ block: 'nearest' });
+            }
+          }
+        });
       }
-    });
+      render('[data-act=nout]');
+      app.querySelector<HTMLElement>('.ask')?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    actSignOutConfirmed(act);
+    return;
+  }
+
+  if (act === 'out') {
+    actSignOutConfirmed(ui.view === 'locked' ? 'switchAccount' : 'signOut');
+    return;
   }
 });
+
+function actSignOutConfirmed(act: 'switchAccount' | 'signOut'): void {
+  saveUi.askOut = false;
+  leaveScreen();
+  clearHomeMemory();
+  clearSaveMemory(true);
+  void send({ type: 'signOut' }).then((res) => {
+    if (!res.ok) {
+      if (res.state) {
+        // The data could not be removed. The Locked screen says so.
+        ui.error = '';
+        ui.saveError = '';
+        applySnapshot(res.state);
+        render('[data-act=switchAccount]');
+      } else {
+        ui.error = res.error;
+        ui.saveError = res.error;
+        render(act === 'signOut' ? '[data-act=signOut]' : '[data-act=switchAccount]');
+      }
+    } else {
+      ui.pending2fa = null;
+      ui.pendingWeak = null;
+      ui.error = '';
+      ui.errorField = '';
+      ui.saveError = '';
+      ui.reveal = false;
+      ui.setupDraft = { serverUrl: '', email: '', stayDuration: '12h' };
+      applySnapshot(res.state);
+      render();
+    }
+  });
+}
 
 function goBackFromTwoFactor(): void {
   const mode = ui.pending2fa?.mode ?? 'connect';
@@ -4533,13 +6033,68 @@ async function continueFromWeak(): Promise<void> {
 }
 
 app.addEventListener('input', (e) => {
+  const el = e.target as HTMLInputElement | HTMLTextAreaElement;
+  if (ui.view === 'form' && saveUi.form) {
+    const f = saveUi.form;
+    if (el.id === 's-len') {
+      const n = Number(el.value);
+      const min = Number(el.getAttribute('min'));
+      const max = Number(el.getAttribute('max'));
+      if (saveUi.gen.kind === 'words') saveUi.gen.words = n;
+      else saveUi.gen.length = n;
+      el.style.setProperty('--p', `${((n - min) / (max - min)) * 100}%`);
+      const out = document.getElementById('s-lenv');
+      if (out) out.textContent = String(n);
+      void generateIntoSaveForm();
+      return;
+    }
+    if ((el as HTMLInputElement).dataset?.sg) {
+      const key = (el as HTMLInputElement).dataset.sg as 'caps' | 'num' | 'sym';
+      saveUi.gen[key] = (el as HTMLInputElement).checked;
+      void generateIntoSaveForm();
+      return;
+    }
+    if (isReadOnly(f.phase)) return;
+    if (el.dataset?.u !== undefined) {
+      const idx = Number(el.dataset.u);
+      f.v.uris[idx] = el.value;
+      if (f.uriRows[idx]) f.uriRows[idx]!.uri = el.value;
+      else f.uriRows[idx] = { was: null, uri: el.value };
+      if (f.updated.includes('uris')) f.updated = f.updated.filter((x) => x !== 'uris');
+    } else if (el.id === 'e-name' || el.id === 'e-user' || el.id === 'e-pw' || el.id === 'e-notes') {
+      const k = el.id.slice(2) as 'name' | 'user' | 'pw' | 'notes';
+      f.v[k] = el.value;
+      if (k === 'pw') {
+        f.pwTouched = true;
+        f.gen = false;
+        f.copied = false;
+      }
+      if (f.updated.includes(k)) f.updated = f.updated.filter((x) => x !== k);
+    } else {
+      return;
+    }
+    settleSaveEditState(f);
+    scheduleDraftPut();
+    aroundSaveForm();
+    return;
+  }
   if (ui.view !== 'generator') return;
-  const el = e.target as HTMLInputElement;
   if (el.id === 'len') {
     const n = Number(el.value);
     void genSession.choose(genSession.choices.kind === 'words' ? { words: n } : { length: n });
   } else if (el.dataset.g) {
-    void genSession.choose({ [el.dataset.g]: el.checked });
+    void genSession.choose({ [el.dataset.g]: (el as HTMLInputElement).checked });
+  }
+});
+
+app.addEventListener('focusin', (e) => {
+  const target = e.target as HTMLElement | null;
+  if (window.innerHeight <= 480 && target?.tagName === 'TEXTAREA') {
+    requestAnimationFrame(() => target.scrollIntoView({ block: 'nearest' }));
+  }
+  if (ui.view === 'form' && saveUi.form && target?.id?.startsWith('e-') && saveUi.form.phase === 'edit' && !saveUi.form.asking) {
+    const dock = document.getElementById('dock');
+    if (dock) dock.innerHTML = renderDock(saveUi.form, saveServerHost(), target.id === 'e-notes');
   }
 });
 
@@ -4564,12 +6119,13 @@ app.addEventListener('change', (e) => {
 });
 
 window.addEventListener('keydown', (e: KeyboardEvent) => {
-  // A held Enter from the screen before must not press "Go back" or Copy on arrival, or confirm a local reset.
+  // A held Enter from the screen before must not press "Go back" or Copy on arrival, confirm a local reset, or save.
   if (
     e.key === 'Enter' &&
     e.repeat &&
     (ui.view === 'weak' ||
       ui.view === 'generator' ||
+      ui.view === 'form' ||
       (ui.view === 'unreadable' && ui.resetArmed) ||
       document.activeElement?.matches('#q,#hrmp,#hrf [type=submit],[data-act=fill]'))
   ) {
@@ -4578,6 +6134,31 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 
   if (e.key === 'Escape') {
+    if (ui.view === 'form') {
+      e.preventDefault();
+      leaveSaveForm();
+      return;
+    }
+    if (saveUi.askOut) {
+      e.preventDefault();
+      const backSel = ui.view === 'locked' ? '[data-act=switchAccount]' : '[data-act=signOut]';
+      saveUi.askOut = false;
+      render(backSel);
+      return;
+    }
+    if (saveUi.editReprompt) {
+      e.preventDefault();
+      closeEditReprompt();
+      return;
+    }
+    if (saveUi.door) {
+      e.preventDefault();
+      saveUi.door = null;
+      saveUi.doorAddresses = [];
+      saveUi.doorItemId = null;
+      renderItemPreservingScroll('[data-act=editItem]');
+      return;
+    }
     if (fill.busy || fill.message || fill.asking || staysInBar(ui.statusMsg)) {
       e.preventDefault();
       endFill();
@@ -4627,12 +6208,43 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 
   if (
-    ui.view === 'generator' &&
+    (ui.view === 'generator' || ui.view === 'form') &&
     e.key.startsWith('Arrow') &&
     document.activeElement?.getAttribute('role') === 'radio'
   ) {
     e.preventDefault();
     app.querySelector<HTMLElement>('[role=radio][aria-checked=false]')?.click();
+    return;
+  }
+
+  if (ui.view === 'form' && saveUi.form && e.key === 'Enter' && !e.isComposing) {
+    const f = saveUi.form;
+    const active = document.activeElement as HTMLElement | null;
+    const isSingleLineText = Boolean(
+      active?.matches('input:not([type=range]):not([type=checkbox])'),
+    );
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl && f.phase === 'edit' && f.lead !== 'back' && !f.asking) {
+      e.preventDefault();
+      void submitSaveForm();
+      return;
+    }
+    if (!isSingleLineText) return;
+    e.preventDefault();
+    if (f.asking) return;
+    if (canEnterSave(f)) {
+      void submitSaveForm();
+      return;
+    }
+    if (f.phase === 'edit' && f.lead !== 'back' && !f.id) {
+      for (const id of ['e-name', 'e-user', 'e-pw']) {
+        const input = document.getElementById(id) as HTMLInputElement | null;
+        if (input && !input.value && id !== active?.id) {
+          focusSave(`#${id}`);
+          break;
+        }
+      }
+    }
     return;
   }
 
@@ -4758,6 +6370,10 @@ async function loadInitialState(): Promise<void> {
       render();
       if (res.state.screen === 'syncing') {
         void triggerInitialSync();
+      } else if (res.state.screen === 'unlocked') {
+        void refreshCurrentTab().then(() => syncSaveStatusOnOpen({ fromUnlock: false }));
+      } else if (res.state.screen === 'locked') {
+        void syncSaveStatusOnOpen({ fromUnlock: false });
       }
     } else {
       ui.error = res.errorCode === 'interrupted' ? '' : res.error;
@@ -4911,6 +6527,7 @@ function wipeOnClose(): void {
   genSession.close();
   clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });
+  clearSaveMemory(true);
   app.textContent = '';
 }
 window.addEventListener('pagehide', wipeOnClose);

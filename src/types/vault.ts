@@ -1,3 +1,5 @@
+import type { VerifiedV2Account } from '../crypto/signature.js';
+
 export type KdfParams =
   | { kdf: 0; iterations: number }
   | { kdf: 1; iterations: number; memory: number; parallelism: number };
@@ -47,6 +49,8 @@ export interface StoredAccount {
   wrappedUserKey: string;
   deviceId: string;
   encryptedRefreshToken: string | null;
+  /** Only for a V2 account whose signatures were checked. A later answer must match it. */
+  v2?: VerifiedV2Account;
   /** Legacy plaintext field, migrated or dropped automatically. */
   refreshToken?: string | null;
 }

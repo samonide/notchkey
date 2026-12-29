@@ -74,6 +74,9 @@ export interface TokenResult {
   accessToken: string;
   refreshToken: string | null;
   wrappedUserKey: string;
+  /** Not checked yet: see `checkAccountKeys`. */
+  accountKeys: unknown;
+  privateKey: unknown;
 }
 
 export interface SyncResponse {
@@ -81,6 +84,7 @@ export interface SyncResponse {
     key?: string;
     email?: string;
     privateKey?: unknown;
+    accountKeys?: unknown;
     organizations?: unknown[];
   };
   ciphers: unknown[];
@@ -365,6 +369,8 @@ export async function requestPasswordToken(
     accessToken,
     refreshToken,
     wrappedUserKey,
+    accountKeys: data.AccountKeys ?? data.accountKeys,
+    privateKey: data.PrivateKey ?? data.privateKey,
   };
 }
 

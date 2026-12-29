@@ -110,7 +110,8 @@ jobs:
           echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
       - name: Browser version
-        run: "${FIREFOX_BIN:-firefox}" --version
+        run: |
+          "${FIREFOX_BIN:-firefox}" --version
       - name: Run ${{ matrix.mode }} shard ${{ matrix.shard }}
         run: |
           extra=""

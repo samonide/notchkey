@@ -155,10 +155,14 @@ export async function screens(t) {
   };
   const open = async () => {
     await openPopup();
+    let last = null;
     await until(async () => {
-      const now = await see();
-      return now.chosen && now.hasFocus && now.focus === 'q';
-    }, 'the logins for this site');
+      const { chosen, hasFocus, focus } = await see();
+      last = { chosen, hasFocus, focus };
+      return chosen && hasFocus && focus === 'q';
+    }, 'the logins for this site').catch((e) => {
+      throw new Error(`${e.message}, last seen: ${JSON.stringify(last)}`);
+    });
   };
   const press = (by) => (by === 'key' ? void x('key', 'Return') : click('[data-act=fill]'));
   const choose = async (by, id) => {
@@ -474,6 +478,68 @@ export async function screens(t) {
         await undoChange();
       }
     });
+  }
+
+  const CHANGED = 'Nothing filled. The page changed.';
+  for (const change of ['reload', 'tab switch']) {
+    for (const [where, id] of [['home', 'code'], ['home', 'deploys'], ['page', 'code']]) {
+      for (const late of [false, true]) {
+        await test(`interrupted: ${change}, ${id} on ${where}, ${late ? 'answer before the tab event' : 'tab event before the answer'}`, async () => {
+          const file = `/cut-${change.length}-${where}-${id}-${late}`;
+          // The page itself reports a fill: after a reload Firefox lets nobody look
+          const html = LOGIN + script(`addEventListener('input', () => fetch('/leak'))`);
+          const other = change === 'reload' ? null : await start(html, code, `${file}-other`);
+          const tabId = await start(html, code, file);
+          await open();
+          if (id !== 'code') await choose('mouse', id);
+          if (where === 'page') {
+            await click('#site-accts .more');
+            await until(async () => (await see()).focus === 'fill', 'the page of the login');
+          }
+          await ask('bg', 'hold', { at: 'tab' });
+          if (late) await ask('popup', 'holdTabEvents');
+          await press('mouse');
+          await ask('bg', 'reached');
+          if (other === null) await b.call('tabs.reload', tabId);
+          else await b.call('tabs.update', other, { active: true });
+          await sleep(700);
+          if (!(await ask('popup', 'self', {}, 1500).catch(() => null))) {
+            await ask('bg', 'release');
+            await sleep(500);
+            same(hits, [], 'filled');
+            return { note: 'the browser closed the popup' };
+          }
+          if (late) same((await ask('popup', 'tabEventsHeld')) > 0, true, 'a tab event is waiting');
+          await ask('bg', 'release');
+          if (late) {
+            await shows(CHANGED);
+            await ask('popup', 'releaseTabEvents');
+          }
+          await sleep(700);
+          /** In the card of that login, or in the bar without it. Never in both. */
+          const told = async (when) => {
+            const now = await see();
+            const card = where === 'page' ? now.fill !== null : now.chosen === id;
+            const got = [now.message?.startsWith(CHANGED) ?? false, now.foot === 'Nothing was filled.'];
+            same(got, [card, !card], `[in the card, in the bar] ${when}, card ${card ? 'there' : 'gone'}`);
+            return card ? 'card' : 'bar';
+          };
+          const place = await told('at first');
+          if (late) {
+            await sleep(5600); // Other messages leave after 5 s
+            await told('after more than 5 s');
+          }
+          same(hits, [], 'filled');
+          await click(where === 'page' ? '[data-act=back]' : '#q');
+          if (where === 'home') x('type', 'c');
+          await until(async () => {
+            const now = await see();
+            return !now.message && now.foot.startsWith('Unlocked until');
+          }, 'the text leaves after the next action', 3000);
+          return { place };
+        });
+      }
+    }
   }
 
   for (const [i, s] of PICTURES.entries()) {

@@ -36,6 +36,7 @@ import {
   formatTotpCode,
   renderPasswordHtml,
 } from './detail-helpers.js';
+import { EarlyTyping } from './early-typing.js';
 import { FillSession } from './fill-session.js';
 import {
   FILL_DONE,
@@ -202,14 +203,67 @@ let statusTimer: ReturnType<typeof setTimeout> | null = null;
 let scrollRaf = 0;
 // Hold non-security redraws between pointerdown and pointerup so the browser never drops a click.
 let pointerIsDown = false;
+const earlyTyping = new EarlyTyping();
+let firstScreenPending = true;
 const afterPointerUp = new Map<string, () => void>();
 let pointerFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingListOpts: { resetScroll?: boolean; restoreScroll?: number } | undefined;
 let pendingItemFocus: string | null = null;
+let fillContextRev = 0;
+let pressedFill: {
+  itemId: string;
+  tabId: number | null;
+  pageUrl: string | null;
+  siteStatus: SiteCoreStatus;
+  siteIds: string;
+  itemsRef: VaultItemSummary[] | null;
+  fillMsg: typeof fill.message;
+  fillAsking: boolean;
+  fillItemId: string | null;
+  rev: number;
+} | null = null;
+
+function currentFillSiteIds(): string {
+  return getVisibleSiteMatches().map((m) => m.item.id).join('\0');
+}
+
+function snapshotPressedFill(btn: HTMLElement): void {
+  pressedFill = {
+    itemId: btn.dataset.x ?? '',
+    tabId: ui.activeTabId,
+    pageUrl: ui.currentPageUrl,
+    siteStatus: ui.siteCoreStatus,
+    siteIds: currentFillSiteIds(),
+    itemsRef: ui.state?.items ?? null,
+    fillMsg: fill.message,
+    fillAsking: fill.asking,
+    fillItemId: fill.itemId,
+    rev: fillContextRev,
+  };
+}
+
+function pressedFillMatches(btn: HTMLElement): boolean {
+  if (!pressedFill) return true;
+  const snap = pressedFill;
+  pressedFill = null;
+  return (
+    snap.itemId === (btn.dataset.x ?? '') &&
+    snap.tabId === ui.activeTabId &&
+    snap.pageUrl === ui.currentPageUrl &&
+    snap.siteStatus === ui.siteCoreStatus &&
+    snap.siteIds === currentFillSiteIds() &&
+    snap.itemsRef === (ui.state?.items ?? null) &&
+    snap.fillMsg === fill.message &&
+    snap.fillAsking === fill.asking &&
+    snap.fillItemId === fill.itemId &&
+    snap.rev === fillContextRev
+  );
+}
 
 function flushAfterPointerUp(): void {
   pointerFlushTimer = null;
   if (pointerIsDown) return;
+  pressedFill = null;
   const fns = [...afterPointerUp.values()];
   afterPointerUp.clear();
   for (const fn of fns) fn();
@@ -233,7 +287,13 @@ function whenPointerUp(key: string, fn: () => void): boolean {
 
 function endPointer(deferFlush: boolean): void {
   pointerIsDown = false;
-  if (afterPointerUp.size === 0) return;
+  if (!deferFlush) pressedFill = null;
+  if (afterPointerUp.size === 0) {
+    if (deferFlush && pressedFill && pointerFlushTimer === null) {
+      pointerFlushTimer = setTimeout(flushAfterPointerUp, 0);
+    }
+    return;
+  }
   if (deferFlush) {
     if (pointerFlushTimer === null) pointerFlushTimer = setTimeout(flushAfterPointerUp, 0);
     return;
@@ -245,14 +305,37 @@ function endPointer(deferFlush: boolean): void {
   flushAfterPointerUp();
 }
 
+function releaseIfNoButtonHeld(e: PointerEvent): void {
+  if (pointerIsDown && e.buttons === 0) endPointer(false);
+}
+
 window.addEventListener('pointerdown', (e: PointerEvent) => {
-  if (e.isPrimary && e.button === 0) pointerIsDown = true;
+  earlyTyping.drop();
+  if (!firstScreenPending && e.isPrimary && e.button === 0) {
+    pointerIsDown = true;
+    const fillBtn = e.target instanceof Element ? e.target.closest<HTMLElement>('[data-act=fill]') : null;
+    if (fillBtn) snapshotPressedFill(fillBtn);
+    else pressedFill = null;
+  }
 }, true);
 // Flush on the next task so click runs synchronously on the original element before queued redraws apply.
 window.addEventListener('pointerup', () => { endPointer(true); }, true);
 window.addEventListener('pointercancel', () => { endPointer(false); }, true);
+window.addEventListener('pointermove', releaseIfNoButtonHeld, true);
+window.addEventListener('pointerover', releaseIfNoButtonHeld, true);
 window.addEventListener('contextmenu', () => { endPointer(false); }, true);
 window.addEventListener('blur', () => { endPointer(false); });
+window.addEventListener('keydown', (e: KeyboardEvent) => {
+  if (pointerIsDown) endPointer(false);
+  if (!earlyTyping.isActive) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== app) {
+    earlyTyping.drop();
+    return;
+  }
+  earlyTyping.onKey(e);
+}, true);
+window.addEventListener('compositionstart', () => { earlyTyping.drop(); }, true);
 
 // Goes up whenever the user leaves a screen or state moves between open and locked.
 let visit = 0;
@@ -2223,23 +2306,57 @@ let focusWish: { view: View; selector: string } | null = null;
 
 const findEnabled = (selector: string) => app.querySelector<HTMLElement>(`${selector}:not(:disabled)`);
 
+function applyEarlyTyping(target: HTMLElement): void {
+  if (!earlyTyping.isActive) return;
+  const text = earlyTyping.drain(ui.view, target.id);
+  if (!text || !(target instanceof HTMLInputElement)) return;
+  target.value = text;
+  target.setSelectionRange(text.length, text.length);
+  if (ui.view === 'unlocked' && target.id === 'q') {
+    handleSearchInput(text);
+  }
+}
+
 window.addEventListener('focus', () => {
   const wish = focusWish;
   focusWish = null;
-  if (wish?.view !== ui.view || document.activeElement !== document.body) return;
-  findEnabled(wish.selector)?.focus({ preventScroll: true });
+  if (!wish) return;
+  if (wish.view !== ui.view || document.activeElement !== document.body) {
+    earlyTyping.drop();
+    return;
+  }
+  const target = findEnabled(wish.selector);
+  target?.focus({ preventScroll: true });
+  if (target && document.activeElement === target) applyEarlyTyping(target);
+  else earlyTyping.drop();
 });
 
 function focusScreen(selector: string): HTMLElement {
   const target = findEnabled(selector) || app;
   target.focus({ preventScroll: true });
   focusWish = document.activeElement === target ? null : { view: ui.view, selector };
+  if (document.activeElement === target) {
+    applyEarlyTyping(target);
+  } else if (
+    !(ui.view === 'unlocked' && target.id === 'q') &&
+    !(ui.view === 'locked' && target.id === 'mp')
+  ) {
+    earlyTyping.drop();
+  }
   return target;
 }
 
 function render(focusSelector?: string | null): void {
   const st = ui.state;
   if (!st && ui.view !== 'unreadable') return;
+  if (!firstScreenPending) {
+    earlyTyping.drop();
+  } else {
+    firstScreenPending = false;
+    pointerIsDown = false;
+    clearAfterPointerUp();
+    if (focusSelector === null) earlyTyping.drop();
+  }
   if (focusWish?.view !== ui.view) focusWish = null;
 
   if (ui.view === 'unlocked') {
@@ -2455,6 +2572,7 @@ async function send(req: BgRequest): Promise<BgResponse> {
 // --- Active tab reading (activeTab only, no URL override or test hook) ---
 
 function resetSelectionForSiteChange(): void {
+  fillContextRev++;
   fill.onPageChange();
   if (!isSearching() && home.target) {
     home.choose(null);
@@ -2526,6 +2644,7 @@ async function querySiteMatches(): Promise<void> {
     ui.siteMatches = [];
     ui.siteCoreStatus = 'failed';
   } else {
+    fillContextRev++;
     ui.siteMatches = result.matches;
     ui.pageDomain = result.pageDomain;
     ui.siteCoreStatus = 'ready';
@@ -3657,6 +3776,7 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
 
 /** Every new vault state that arrives while the vault is open, whichever screen is on top of home. */
 function applyVaultUpdate(st: PopupStateSnapshot): void {
+  fillContextRev++;
   // Before the new items move the highlight. A search still loading keeps what it had: a login, or null when new.
   if (ui.searchCoreStatus !== 'loading') ui.searchKeptId = home.target?.itemId ?? '';
   applySnapshot(st, shouldKeepViewOnSync(ui.view, st.screen));
@@ -3977,7 +4097,7 @@ app.addEventListener('click', (e) => {
 
   if (act === 'fill') {
     // The second half of a double click must not fill the login that the first half chose
-    if (e.detail < 2 && btn.dataset.x) void pressFill(btn.dataset.x);
+    if (e.detail < 2 && btn.dataset.x && pressedFillMatches(btn)) void pressFill(btn.dataset.x);
     return;
   }
   if (act === 'fillPeek') {
@@ -4826,6 +4946,7 @@ async function init(): Promise<void> {
 
 function wipeOnClose(): void {
   clearAfterPointerUp();
+  earlyTyping.drop();
   genSession.close();
   clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });

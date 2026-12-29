@@ -86,6 +86,10 @@ async function makeFixture(c) {
     'org-lab', orgLab, 's-gh', 'GitHub deploys', 'holt-deploy', SHARED_PASS,
     `https://${HOST}/login`, { totp: 'JBSWY3DPEHPK3PXP' },
   );
+  const sharedGh2 = await makeSharedLogin(
+    'org-lab', orgLab, 's-gh-2', 'GitHub alt', 'alt-deploy', SHARED_PASS,
+    `https://${HOST}/login`,
+  );
   const sharedGrafana = await makeSharedLogin(
     'org-lab', orgLab, 's-grafana', 'Grafana', 'ops@holt.example', SHARED_PASS,
     'https://grafana.holt.internal',
@@ -94,6 +98,7 @@ async function makeFixture(c) {
   return {
     wrappedUserKey,
     syncOpen: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGh, sharedGrafana] },
+    syncAddedSite: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGh, sharedGh2, sharedGrafana] },
     syncRemoved: { profile: { privateKey: wrappedPrivateKey, organizations: orgs }, ciphers: [sharedGrafana] },
   };
 }
@@ -103,7 +108,7 @@ function startMockServer(fixture) {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const url = (req.url || '').split('?')[0];
-      if (url === '/paste-probe') {
+      if (url === '/paste-probe' || url === '/other') {
         res.writeHead(200, { 'Content-Type': 'text/html' });
         res.end('<!doctype html><input id="clip" autofocus>');
         return;
@@ -144,8 +149,41 @@ const INSTALL_HOLD_HOOK = `(() => {
   if (window.__lcHooks) return;
   const api = globalThis.browser || globalThis.chrome;
   const origSend = api.runtime.sendMessage.bind(api.runtime);
+  const origConnect = api.runtime.connect?.bind(api.runtime);
   window.__lcHold = null;
   window.__lcClicks = 0;
+  window.__lcFillPresses = [];
+  window.__lcFillMode = 'pass'; // 'pass' | 'warn'
+
+  if (origConnect) {
+    api.runtime.connect = (info) => {
+      const port = origConnect(info);
+      if (info?.name === 'fill') {
+        const listeners = [];
+        const origPost = port.postMessage.bind(port);
+        const origAdd = port.onMessage.addListener.bind(port.onMessage);
+        port.onMessage.addListener = (fn) => {
+          listeners.push(fn);
+          return origAdd(fn);
+        };
+        port.postMessage = (msg) => {
+          if (msg?.type === 'press') {
+            window.__lcFillPresses.push({ itemId: msg.itemId, repeat: msg.repeat });
+            if (window.__lcFillMode === 'warn') {
+              setTimeout(() => {
+                for (const fn of listeners) {
+                  fn({ id: msg.id, result: { kind: 'warn', warn: [{ k: 'http' }], again: false, ask: false } });
+                }
+              }, 0);
+              return;
+            }
+          }
+          return origPost(msg);
+        };
+      }
+      return port;
+    };
+  }
 
   window.addEventListener('pointerdown', (e) => {
     const h = window.__lcHold;
@@ -191,10 +229,24 @@ const INSTALL_HOLD_HOOK = `(() => {
   window.__lcHooks = true;
 })()`;
 
+function injectBeforePopup(extDir, script) {
+  const hookPath = path.join(extDir, 'lost-click-hook.js');
+  fs.writeFileSync(hookPath, script);
+  const htmlPath = path.join(extDir, 'popup.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  if (!html.includes('lost-click-hook.js')) {
+    fs.writeFileSync(
+      htmlPath,
+      html.replace('<script type="module"', '<script src="lost-click-hook.js"></script>\n  <script type="module"'),
+    );
+  }
+}
+
 async function runSuite(bname, server, fixture) {
   console.log(`\n=== Popup lost-click regression tests (${bname}) ===`);
   const distDir = bname === 'chrome' ? DIST_CHROME : DIST_FIREFOX;
   const extDir = makeTestExtCopy(distDir, `https://${HOST}/login`);
+  injectBeforePopup(extDir, INSTALL_HOLD_HOOK);
   const profDir = fs.mkdtempSync(path.join(os.tmpdir(), `nk-lc-prof-${bname}-`));
   const launch = bname === 'chrome' ? launchChrome : launchFirefox;
   const browser = await launch(extDir, profDir, `${server.url}/paste-probe`);
@@ -202,12 +254,11 @@ async function runSuite(bname, server, fixture) {
   try {
     const popup = await browser.openPopup();
     const js = (e) => popup.evalJs(e);
-    const until = (e, label) => waitFor(() => js(e), `${bname}: ${label}`);
+    const until = (e, label, ms = 10000) => waitFor(() => js(e), `${bname}: ${label}`, ms);
     const ok = (label) => console.log(`  [ok] ${bname}: ${label}`);
 
     await connectInPopup(popup, server.url, EMAIL, PASSWORD);
     await until('document.querySelectorAll("#site-accts [data-item-id]").length === 1', 'site login loaded');
-    await js(INSTALL_HOLD_HOOK);
 
     // 1. Back button while getItemDetail redraws between pointerdown and pointerup
     server.setSync(fixture.syncOpen);
@@ -308,7 +359,73 @@ async function runSuite(bname, server, fixture) {
     assert(await js('Boolean(document.querySelector("[data-act=back]"))'), 'Back button stays present while pointer held');
     await js('window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, isPrimary: true, button: 0 }))');
     await until('document.body.textContent.includes("Item not available")', 'removed screen applied after pointerup');
+    server.setSync(fixture.syncOpen);
+    await popup.realClick('[data-act="back"]');
+    await until('Boolean(document.getElementById("q"))', 'back home for safety-net tests');
+    await popup.realClick('.foot [data-act="sync"]');
+    await until('Boolean(document.querySelector("#site-accts [data-act=fill]"))', 'fill button restored');
     ok('removed item masks revealed password immediately even while pointer is held');
+
+    // 8. Safety net (1b): swallowed pointerup must unstick on pointermove(buttons=0), pointerover(buttons=0), and keydown
+    for (const [label, evtJs] of [
+      ['pointermove (buttons=0)', 'window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 0 }))'],
+      ['pointerover (buttons=0)', 'window.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, buttons: 0 }))'],
+      ['keydown', 'window.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }))'],
+    ]) {
+      await js('window.__oldFoot = document.querySelector("footer.foot"); window.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));');
+      await js('document.querySelector(".foot [data-act=sync]").click()');
+      await new Promise((r) => setTimeout(r, 150));
+      const stuckBefore = await js('document.querySelector("footer.foot") === window.__oldFoot');
+      assert(stuckBefore, `${label}: footer should still be held before safety-net event`);
+      await js(evtJs);
+      await until('document.querySelector("footer.foot") !== window.__oldFoot', `footer flushed after ${label}`, 3000);
+      ok(`swallowed pointerup unsticks on ${label}`);
+    }
+
+    // 9a. Held press on Fill while site's logins change (sync adds a second login) -> click must do nothing
+    await js('window.__lcFillPresses = []; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }');
+    server.setSync(fixture.syncAddedSite);
+    await popup.realClick('.foot [data-act="sync"]');
+    await until('window.__lcHold.held === true', 'sync held for Fill login-change check');
+    await popup.realClickHold('[data-act="fill"]', 250);
+    await until('document.querySelectorAll("#site-accts [data-item-id]").length === 2', 'site logins updated after release');
+    assert((await js('window.__lcFillPresses.length')) === 0, 'Fill must not fire when site logins changed during held press');
+    await js('window.__lcHold = null');
+    ok('held press on Fill does nothing when site logins change during press');
+
+    // 9b. Held press on "Fill anyway" while warning clears on sync -> never counts as second press
+    const popup2 = await browser.openPopup();
+    await waitFor(() => popup2.evalJs('Boolean(document.querySelector("#site-accts [data-act=fill]"))'), `${bname}: popup2 fill ready`);
+    await popup2.evalJs('window.__lcFillMode = "warn"; window.__lcFillPresses = [];');
+    await popup2.realClick('#site-accts [data-act="fill"]');
+    await waitFor(() => popup2.evalJs('document.querySelector("[data-act=fill]")?.textContent.includes("Fill anyway")'), `${bname}: Fill anyway warning shown`);
+    assert((await popup2.evalJs('window.__lcFillPresses.length')) === 1, 'initial Fill press recorded');
+    await popup2.evalJs('window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }');
+    server.setSync(fixture.syncOpen);
+    await popup2.realClick('.foot [data-act="sync"]');
+    await waitFor(() => popup2.evalJs('window.__lcHold.held === true'), `${bname}: sync held for warning check`);
+    await popup2.realClickHold('#site-accts [data-act="fill"]', 250);
+    await waitFor(() => popup2.evalJs('!document.querySelector("[data-act=fill]")?.textContent.includes("Fill anyway")'), `${bname}: warning cleared after release`);
+    assert((await popup2.evalJs('window.__lcFillPresses.length')) === 1, 'held click on stale Fill anyway must not send a second press');
+    await popup2.evalJs('window.__lcHold = null');
+    ok('held press on Fill anyway never counts as a second press after sync clears warning');
+
+    // 9c. Held press on Fill while active tab changes -> must do nothing
+    await popup2.evalJs('window.__lcFillMode = "pass"; window.__lcFillPresses = [];');
+    await popup2.evalJs(`(() => {
+      window.__lcTabSwitch = false;
+      window.addEventListener('pointerdown', (e) => {
+        if (!window.__lcTabSwitch && e.target?.closest?.('[data-act=fill]')) {
+          window.__lcTabSwitch = true;
+          const api = globalThis.browser || globalThis.chrome;
+          void api.tabs.create({ url: ${JSON.stringify(server.url + '/other')}, active: true });
+        }
+      }, true);
+    })()`);
+    await popup2.realClickHold('#site-accts [data-act="fill"]', 300);
+    await new Promise((r) => setTimeout(r, 200));
+    assert((await popup2.evalJs('window.__lcFillPresses.length')) === 0, 'held click on Fill must not fire after active tab changed');
+    ok('held press on Fill does nothing when active tab changes during press');
   } finally {
     await browser.close();
     try { fs.rmSync(profDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}

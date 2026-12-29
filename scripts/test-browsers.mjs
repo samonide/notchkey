@@ -2742,9 +2742,11 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
     await t.open();
     await t.click('lock');
     await t.see('#uf');
+    const beforeEpoch = await t.js(`(globalThis.browser ?? globalThis.chrome).storage.local.get('stateEpoch').then((r) => r.stateEpoch ?? 0)`);
     await t.fill();
     await t.unlock();
     await t.see(item);
+    await t.refused('.note', `(await l.get('stateEpoch')).stateEpoch > ${beforeEpoch}`);
     assert((await t.text('.note b')) === NO_ROOM, `note: ${await t.text('.note')}`);
     await t.shot('21-disk-full-unlock');
     free();

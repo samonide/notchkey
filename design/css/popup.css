@@ -99,7 +99,10 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 /* note with a longer reason: button goes under the text */
 .note.tall{flex-wrap:wrap;align-items:flex-start;gap:4px 10px;padding:11px 12px 6px}
 .note.tall p{flex:1 1 calc(100% - 28px);min-width:0;overflow-wrap:anywhere}
-.note.tall .btn{margin-left:14px}.note .btn:focus-visible{outline-offset:-2px}
+.note.tall .btn{margin-left:14px}
+.note.tall .keep{flex:1 1 0;margin-left:28px;align-self:center}
+.note.tall .keep+.btn{margin-left:0}
+.note .btn:focus-visible{outline-offset:-2px}
 
 /* empty */
 .empty{padding:34px 26px 10px;display:grid;gap:10px;justify-items:start}

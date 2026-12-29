@@ -21,8 +21,8 @@ export class AccountSignatureError extends Error {
   constructor(problem: AccountSignatureProblem) {
     super(
       problem === 'changed'
-        ? 'The server’s keys for your account don’t match the ones saved here. If you changed them, sign out and connect again. If you didn’t, contact whoever runs your server.'
-        : 'The server’s keys for your account didn’t pass a safety check. Contact whoever runs your server.',
+        ? 'Your account’s keys on the server have changed. If you changed them or restored a server backup, sign out and connect again. If not, don’t sign out yet: check what changed there, or ask whoever runs it.'
+        : 'The server’s keys for your account didn’t pass a safety check, so they weren’t used. Check the server for problems, or ask whoever runs it.',
     );
     this.name = 'AccountSignatureError';
     this.problem = problem;

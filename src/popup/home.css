@@ -108,12 +108,12 @@
 
 /* Chromium draws arrow buttons on standard scrollbars, so it gets its own. Firefox keeps the thin one. */
 @supports selector(::-webkit-scrollbar){
-  .scroll,.scroll.vscroll,.site-accts{scrollbar-width:auto;scrollbar-color:auto;--thumb:var(--line-strong)}
+  #app,.scroll,.scroll.vscroll,.site-accts{scrollbar-width:auto;scrollbar-color:auto;--thumb:var(--line-strong)}
   .site-accts{--thumb:color-mix(in oklch,var(--plate-ink) 55%,transparent)}
-  .scroll::-webkit-scrollbar,.site-accts::-webkit-scrollbar{width:10px}
-  .scroll::-webkit-scrollbar-button,.site-accts::-webkit-scrollbar-button{display:none}
-  .scroll::-webkit-scrollbar-track,.site-accts::-webkit-scrollbar-track{background:transparent}
-  .scroll::-webkit-scrollbar-thumb,.site-accts::-webkit-scrollbar-thumb{min-height:32px;border:3px solid transparent;border-radius:5px;background:var(--thumb) content-box}
+  #app::-webkit-scrollbar,.scroll::-webkit-scrollbar,.site-accts::-webkit-scrollbar{width:10px}
+  #app::-webkit-scrollbar-button,.scroll::-webkit-scrollbar-button,.site-accts::-webkit-scrollbar-button{display:none}
+  #app::-webkit-scrollbar-track,.scroll::-webkit-scrollbar-track,.site-accts::-webkit-scrollbar-track{background:transparent}
+  #app::-webkit-scrollbar-thumb,.scroll::-webkit-scrollbar-thumb,.site-accts::-webkit-scrollbar-thumb{min-height:32px;border:3px solid transparent;border-radius:5px;background:var(--thumb) content-box}
 }
 
 .foot .msg.bad{color:var(--bad);font-weight:600}
@@ -134,8 +134,9 @@
 .org{display:inline-flex;align-items:center;gap:4px;min-width:0;font-size:var(--t-xs);line-height:17px;font-weight:400;white-space:nowrap}
 .org>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .row .org{flex:0 1 auto;max-width:124px;color:var(--ink-2)}
-.site-accts .acct .meta:has(.org){flex:0 0 auto;min-width:0;max-width:52%;justify-content:flex-end}
+.site-accts .acct .meta:has(.org){flex:0 0 auto;min-width:0;max-width:58%;justify-content:flex-end}
 .site-accts .acct .meta .sub{flex:0 1 auto;min-width:0;max-width:96px}
+.site-accts .acct .meta:not(:has(.org)) .sub{max-width:none}
 .site-accts .acct .org{flex:0 0 auto;max-width:124px;margin-left:4px}
 .site-accts .acct .org .i{visibility:visible}
 .shared-from{display:flex;align-items:flex-start;gap:6px;margin-top:5px!important;font-size:var(--t-sm);line-height:18px}

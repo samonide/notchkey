@@ -118,6 +118,11 @@ jobs:
       - name: Browser version
         run: |
           case "${{ matrix.browser }}" in chrome) google-chrome --version ;; *) "${FIREFOX_BIN:-firefox}" --version ;; esac
+      - name: Verify popup suite (${{ matrix.browser }})
+        if: matrix.shard == 1
+        run: |
+          b="${{ matrix.browser }}"
+          node scripts/test-fill.mjs --browser "${b%-140}" --label "fix-$b-popup" --group popup --out fill-results
       - name: Verify full screens suite (${{ matrix.browser }}, shard ${{ matrix.shard }})
         run: |
           b="${{ matrix.browser }}"

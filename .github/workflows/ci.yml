@@ -259,7 +259,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chrome, firefox, firefox-140]
+        browser: [chrome, firefox, firefox-esr]
         check: [cursor home, cursor locked, size normal, size small, shared normal]
         include:
           - { browser: chrome, check: size zoom }
@@ -291,12 +291,12 @@ jobs:
           scripts/screen-tools.sh install screen-tools
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
           echo "CHROME_BIN=/usr/bin/google-chrome" >> "$GITHUB_ENV"
-      - name: Older Firefox (140 ESR)
-        if: matrix.browser == 'firefox-140'
+      - name: Firefox 153.9.0 ESR
+        if: matrix.browser == 'firefox-esr'
         run: |
-          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
-          # From https://archive.mozilla.org/pub/firefox/releases/140.0esr/SHA256SUMS
-          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/linux-x86_64/en-US/firefox-153.9.0esr.tar.xz
+          # From https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/SHA256SUMS
+          echo "59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
           # Or it updates itself to a newer version between two starts
           mkdir -p "$RUNNER_TEMP/firefox/distribution"
@@ -307,7 +307,7 @@ jobs:
           LABEL: ${{ matrix.browser }}
           CHECK: ${{ matrix.check }}
         run: |
-          set -- --browser "${LABEL%-140}" --label "$LABEL"
+          set -- --browser "${LABEL%-esr}" --label "$LABEL"
           case "$CHECK" in
             size*) scripts/test-toolbar-popup.sh "$@" --type size --case ${CHECK#size } ;;
             shared*) scripts/test-toolbar-popup.sh "$@" --type shared --case ${CHECK#shared } ;;
@@ -317,7 +317,7 @@ jobs:
         if: matrix.check == 'size normal'
         env:
           LABEL: ${{ matrix.browser }}
-        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-140}" --label "$LABEL" --type esc
+        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-esr}" --label "$LABEL" --type esc
       - name: Something else that takes the cursor first keeps it
         if: matrix.browser != 'chrome' && matrix.check == 'cursor locked' # home is often drawn too late to choose
         env:
@@ -374,11 +374,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        browser: [chrome, firefox, firefox-140]
+        browser: [chrome, firefox, firefox-esr]
         # popup: the real toolbar popup. screens: pressing its buttons, with pictures. mutants: every safety test must fail without its check.
         group: [cases, popup, screens, mutants]
         exclude:
-          - browser: firefox-140
+          - browser: firefox-esr
             group: mutants
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -416,12 +416,12 @@ jobs:
         run: sudo sysctl -q net.ipv4.ip_unprivileged_port_start=80
       - name: Allow the browser sandbox
         run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Older Firefox (140 ESR)
-        if: matrix.browser == 'firefox-140'
+      - name: Firefox 153.9.0 ESR
+        if: matrix.browser == 'firefox-esr'
         run: |
-          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
-          # From https://archive.mozilla.org/pub/firefox/releases/140.0esr/SHA256SUMS
-          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/linux-x86_64/en-US/firefox-153.9.0esr.tar.xz
+          # From https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/SHA256SUMS
+          echo "59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
           # Or it updates itself to a newer version between two starts
           mkdir -p "$RUNNER_TEMP/firefox/distribution"
@@ -439,7 +439,7 @@ jobs:
       - name: Fill, ${{ matrix.group }}
         run: |
           b="${{ matrix.browser }}"
-          node scripts/test-fill.mjs --browser "${b%-140}" --label "$b" --group ${{ matrix.group }} --out fill-results
+          node scripts/test-fill.mjs --browser "${b%-esr}" --label "$b" --group ${{ matrix.group }} --out fill-results
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

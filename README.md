@@ -48,6 +48,8 @@ If Blood is not installed, `npm run build` exits with a plain message showing th
 - `dist/chrome/` (Chrome / Chromium: load unpacked via `chrome://extensions`)
 - `dist/firefox/` (Firefox: load temporary add-on via `about:debugging`)
 
+Tested with current Firefox and the current ESR. In Firefox 140 ESR, which Mozilla no longer supports, the popup sometimes opens without the cursor, and a click on the search box fixes it.
+
 ## Try the design mockup
 
 Open `design/index.html` in a browser to browse the full clickable UI mockup (invented data only).

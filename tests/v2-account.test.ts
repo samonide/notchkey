@@ -121,7 +121,7 @@ function makeBrowser(kind: 'chrome' | 'firefox' = 'firefox') {
   const local = new Map<string, any>();
   const session = new Map<string, any>();
   const files = new Map<string, string>();
-  const fail = { localSet: false, opfsWrite: '', opfsRead: '', opfs: false };
+  const fail = { localSet: false, opfsWrite: '', opfsRead: '', opfs: false as boolean | 'hangs' };
   const area = (map: Map<string, any>, isLocal: boolean) => ({
     async get(keys?: string | string[] | null) {
       const list = keys == null ? [...map.keys()] : Array.isArray(keys) ? keys : [keys];
@@ -191,6 +191,7 @@ function makeBrowser(kind: 'chrome' | 'firefox' = 'firefox') {
     },
   };
   const getDirectory = async () => {
+    if (fail.opfs === 'hangs') return new Promise<never>(() => {});
     if (fail.opfs) throw new Error('not available');
     return root;
   };
@@ -468,6 +469,36 @@ describe('V2 account: sync', () => {
       t.server.keys = GOOD;
       assert.deepEqual(names(await t.sync()), ['Later login']);
       assert.equal(t.account()!.v2.verifyingKey, GOOD.signatureKeyPair.verifyingKey);
+    }
+  });
+
+  it('says that the keys changed when the user key was replaced elsewhere', async () => {
+    const newKey = makeV2UserKey();
+    const key = await encryptV1(newKey, await stretchedFor(PASSWORD));
+    for (const seed of [7, 9]) {
+      const t = await openV2('chrome');
+      const before = snapshot(t.local);
+      Object.assign(t.server, { key, keys: await signedAccountKeys({ userKey: newKey, seed }), ciphers: LOGINS.v2Next });
+      assertStopped(await t.sync(), `signing key ${seed}`);
+      assert.deepEqual(snapshot(t.local), before, 'nothing on disk may change');
+    }
+  });
+
+  it('goes on after a new master password elsewhere, which keeps the user key', async () => {
+    const t = await openV2();
+    Object.assign(t.server, { key: WRAPPED.v2New, ciphers: LOGINS.v2Next });
+    const st = await t.sync();
+    assert.equal(st.serverNote ?? null, null);
+    assert.equal(st.keyRotationWarning, true);
+    assert.deepEqual(names(st), ['Later login']);
+    assert.equal(t.account()!.wrappedUserKey, WRAPPED.v2);
+  });
+
+  it('names a failed check, not a change, for a server’s own signing key next to the old user key', async () => {
+    const t = await openV2();
+    for (const key of [WRAPPED.v2, undefined, null, 5]) {
+      Object.assign(t.server, { key, keys: SERVER_MADE });
+      assertStopped(await t.sync(), String(key), /safety check/);
     }
   });
 
@@ -803,16 +834,59 @@ describe('Second copy of the V2 note in Chrome', () => {
     assert.equal(t.account()!.v2, undefined);
   });
 
-  it('must be written before a sign-in is saved', async () => {
+  const NO_COPY: Array<[string, (t: Setup) => void]> = [
+    ['no OPFS', (t) => { t.fail.opfs = true; }],
+    ['OPFS doesn’t answer', (t) => { t.fail.opfs = 'hangs'; }],
+    ['no room for the file', (t) => { t.fail.opfsWrite = 'nk-v2'; }],
+    ['a damaged file in the way', (t) => { t.files.set('nk-v2', 'damaged'); t.fail.opfsWrite = 'nk-v2'; }],
+    [
+      'a file of an earlier sign-in in the way',
+      (t) => {
+        const { verifyingKey } = OTHER.signatureKeyPair;
+        t.files.set('nk-v2', JSON.stringify({ deviceId: 'earlier', verifyingKey, securityVersion: 9 }));
+        t.fail.opfsWrite = 'nk-v2';
+      },
+    ],
+  ];
+  for (const [label, spoil] of NO_COPY) {
+    it(`is not needed to sign in and go on: ${label}`, async () => {
+      const t = setup(2, 'chrome');
+      spoil(t);
+      const fine = (st: PopupStateSnapshot, login: string) => {
+        assert.equal(st.serverNote ?? null, null);
+        assert.deepEqual(names(st), [login]);
+      };
+      okState(await t.connect());
+      assert.equal(t.account()!.v2.securityVersion, 2);
+      fine(await t.sync(), 'Saved login');
+      await t.send({ type: 'lock' });
+      fine(okState(await t.unlock()), 'Saved login');
+      t.restart();
+      fine(okState(await t.unlock()), 'Saved login');
+      for (const [name, keys] of DOWNGRADES) {
+        t.server.keys = keys;
+        assertStopped(await t.sync(), name);
+      }
+      Object.assign(t.server, { keys: NEWER, ciphers: LOGINS.v2Next });
+      fine(await t.sync(), 'Later login');
+      assert.equal(t.account()!.v2.securityVersion, 3);
+
+      // Works again after a restart of the browser: the next sync writes the copy
+      Object.assign(t.fail, { opfs: false, opfsWrite: '' });
+      t.restart();
+      fine(okState(await t.unlock()), 'Later login');
+      assert.deepEqual(copyOf(t), { deviceId: t.account()!.deviceId, ...t.account()!.v2 });
+    });
+  }
+
+  it('or not, a sign-in on a full disk saves nothing and says so', async () => {
     const t = setup(2, 'chrome');
-    t.fail.opfsWrite = 'nk-v2';
+    Object.assign(t.fail, { opfsWrite: 'nk-v2', localSet: true });
     const res = await t.connect();
-    assert.match(res.ok ? '' : res.error, /couldn’t save/);
+    assert.match(res.ok ? '' : res.error, /couldn’t save.*disk space/);
     assert.equal(t.account(), undefined);
+    assert.equal(t.session.get('userKeyB64'), undefined);
     assert.equal(t.files.has('nk-v2'), false, 'no empty file stays behind');
-    t.fail.opfsWrite = '';
-    okState(await t.connect());
-    assert.equal(copyOf(t).securityVersion, 2);
   });
 
   it('is written again by a sync when it is missing, behind, empty or damaged', async () => {

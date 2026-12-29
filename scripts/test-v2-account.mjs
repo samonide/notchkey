@@ -201,6 +201,8 @@ async function startProxy(app) {
     }),
     // Made with the user key, as after a real key change
     'another key': (k) => signed(k, state.userKey),
+    // Another user key, as after replacing it elsewhere
+    'another user key': (k) => signed(k, app.makeV2UserKey()),
     // Both signatures are valid, but the server doesn't have the user key
     'made by the server': (k) => signed(k, app.makeV2UserKey()),
     'private key as signing key': (k) => ({
@@ -230,6 +232,7 @@ async function startProxy(app) {
           holder[name] = await alter(holder[name]);
           holder[data.profile ? 'privateKey' : 'PrivateKey'] = holder[name].publicKeyEncryptionKeyPair.wrappedPrivateKey;
         }
+        if (state.mode === 'another user key' && data.profile) holder.key = await app.encryptV1(app.makeV2UserKey(), app.randomBytes(64));
         body = Buffer.from(JSON.stringify(data));
       }
       res.writeHead(real.status, { 'Content-Type': real.headers.get('content-type') ?? 'text/plain' });
@@ -401,18 +404,18 @@ async function run(app, { accountKeys, userKey }, proxy) {
     }
 
     // Sync
-    for (const [mode, reason] of [['v1', NO_MATCH], ['another key', NO_MATCH], ['changed signature', NOT_VALID]]) {
+    for (const [mode, reason] of [['v1', NO_MATCH], ['another key', NO_MATCH], ['another user key', NO_MATCH], ['made by the server', NOT_VALID], ['changed signature', NOT_VALID]]) {
       proxy.state.mode = mode;
       await synced();
       await press('.foot [data-act=sync]');
       await waitFor(() => text(reason), `${mode} at sync`);
       await expectStopped(saved, reason, `${mode} at sync`);
-      await shotBothThemes(popup, `${TARGET_BROWSER}-sync-stopped-${mode.replace(' ', '-')}`);
+      await shotBothThemes(popup, `${TARGET_BROWSER}-sync-stopped-${mode.replaceAll(' ', '-')}`);
     }
     proxy.state.mode = 'good';
     await press('.foot [data-act=sync]');
     await waitFor(async () => !(await text(STOPPED)), 'the note goes away after a good sync');
-    ok('sync refused for V1, another key and a changed signature; saved login stays; a good sync clears the note');
+    ok('sync refused for V1, another key, another user key, keys made by the server and a changed signature; saved login stays; a good sync clears the note');
 
     // Unlock, also after the browser was closed
     saved = await disk();

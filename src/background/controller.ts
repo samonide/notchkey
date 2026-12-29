@@ -101,6 +101,7 @@ import type {
   ServerNote,
 } from '../types/messages.js';
 import type {
+  KdfParams,
   LockReason,
   SharedOrganisationSummary,
   StayDuration,
@@ -122,12 +123,24 @@ const SESSION_NOTE = 'serverNote';
 const SESSION_SIGN_IN = 'signInId';
 const SESSION_UNSAVED = 'unsaved';
 
-/** What locking or signing out could not write to disk, for example because it is full. */
+/** Encrypted-only account fields not yet written to disk (never user key or password). */
+interface UnsavedAccountPatch {
+  kdf?: KdfParams;
+  wrappedUserKey?: string;
+  encryptedRefreshToken?: string | null;
+  v2?: VerifiedV2Account;
+}
+
+/** What locking, signing out, or unlocking could not write to disk, for example because it is full. */
 interface Unsaved {
   epoch: number;
   lockReason?: LockReason;
   signingOut?: boolean;
   signOutReason?: 'storage' | 'backup' | 'opfs';
+  /** Account owning pending patches; dropped on sign-out, another deviceId, or a newer disk epoch. */
+  deviceId?: string;
+  prefs?: Partial<StoredPrefs>;
+  account?: UnsavedAccountPatch;
 }
 
 const STILL_HERE =
@@ -525,6 +538,174 @@ export function createBackgroundController(
     );
   }
 
+  function hasPendingData(u: Unsaved | null | undefined): boolean {
+    if (!u) return false;
+    const hasPrefs = Boolean(u.prefs && Object.keys(u.prefs).length > 0);
+    const hasAccount = Boolean(u.account && Object.keys(u.account).length > 0);
+    return hasPrefs || hasAccount;
+  }
+
+  function sameKdf(a: KdfParams, b: KdfParams): boolean {
+    if (a.kdf !== b.kdf || a.iterations !== b.iterations) return false;
+    return a.kdf === 0 || (b.kdf === 1 && a.memory === b.memory && a.parallelism === b.parallelism);
+  }
+
+  function sameV2(a: VerifiedV2Account | undefined, b: VerifiedV2Account | undefined): boolean {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return a.verifyingKey === b.verifyingKey && a.securityVersion === b.securityVersion;
+  }
+
+  function diffPrefs(disk: StoredPrefs, next: StoredPrefs): Partial<StoredPrefs> | undefined {
+    const patch: Partial<StoredPrefs> = {};
+    if (next.stayDuration !== disk.stayDuration) patch.stayDuration = next.stayDuration;
+    if (next.theme !== disk.theme) patch.theme = next.theme;
+    return Object.keys(patch).length > 0 ? patch : undefined;
+  }
+
+  function diffAccount(disk: StoredAccount, next: StoredAccount): UnsavedAccountPatch | undefined {
+    const patch: UnsavedAccountPatch = {};
+    if (!sameKdf(disk.kdf, next.kdf)) patch.kdf = next.kdf;
+    if (next.wrappedUserKey !== disk.wrappedUserKey) patch.wrappedUserKey = next.wrappedUserKey;
+    if (next.encryptedRefreshToken !== disk.encryptedRefreshToken) {
+      patch.encryptedRefreshToken = next.encryptedRefreshToken;
+    }
+    if (!sameV2(disk.v2, next.v2) && next.v2) patch.v2 = next.v2;
+    return Object.keys(patch).length > 0 ? patch : undefined;
+  }
+
+  function pendingForAccount(
+    u: Unsaved | null,
+    account: StoredAccount | null,
+    savedEpoch: number,
+    signingOut: boolean,
+  ): { deviceId: string; prefs?: Partial<StoredPrefs>; account?: UnsavedAccountPatch } | null {
+    if (!u || signingOut || !account || !u.deviceId) return null;
+    if (u.deviceId !== account.deviceId || savedEpoch > u.epoch) return null;
+    if (!hasPendingData(u)) return null;
+    return {
+      deviceId: u.deviceId,
+      ...(u.prefs && Object.keys(u.prefs).length > 0 && { prefs: u.prefs }),
+      ...(u.account && Object.keys(u.account).length > 0 && { account: u.account }),
+    };
+  }
+
+  function mergeAccountPatch(
+    base: StoredAccount,
+    patch: UnsavedAccountPatch | undefined,
+    v2: VerifiedV2Account | undefined = base.v2,
+  ): StoredAccount {
+    return {
+      ...base,
+      ...(patch?.kdf !== undefined && { kdf: patch.kdf }),
+      ...(patch?.wrappedUserKey !== undefined && { wrappedUserKey: patch.wrappedUserKey }),
+      ...(patch && 'encryptedRefreshToken' in patch && { encryptedRefreshToken: patch.encryptedRefreshToken ?? null }),
+      ...(v2 ? { v2 } : {}),
+    };
+  }
+
+  // Ensures a pending V2 note has its second copy before being written to LOCAL_ACCOUNT, matching PR 36.
+  // Never overwrites an equal/newer or conflicting V2 note already saved on disk.
+  async function pickV2ToSave(
+    deviceId: string,
+    diskV2: VerifiedV2Account | undefined,
+    pendingV2: VerifiedV2Account | undefined,
+  ): Promise<{ v2: VerifiedV2Account | undefined; keptPending: VerifiedV2Account | undefined }> {
+    if (!pendingV2) return { v2: diskV2, keptPending: undefined };
+    if (
+      diskV2 &&
+      (diskV2.verifyingKey !== pendingV2.verifyingKey || diskV2.securityVersion >= pendingV2.securityVersion)
+    ) {
+      return { v2: diskV2, keptPending: undefined };
+    }
+    const read = await healer.readV2Note(deviceId);
+    const copy = read.status === 'found' ? read.note : null;
+    if (!diskV2 && !copy && read.status !== 'none') {
+      return { v2: diskV2, keptPending: pendingV2 };
+    }
+    if (copy && (copy.verifyingKey !== pendingV2.verifyingKey || copy.securityVersion >= pendingV2.securityVersion)) {
+      return { v2: diskV2, keptPending: undefined };
+    }
+    const written = await healer.saveV2Note(deviceId, pendingV2);
+    if (!written && !diskV2) {
+      return { v2: diskV2, keptPending: pendingV2 };
+    }
+    return { v2: pendingV2, keptPending: undefined };
+  }
+
+  function mergeV2Newer(
+    a: VerifiedV2Account | undefined,
+    b: VerifiedV2Account | undefined,
+  ): VerifiedV2Account | undefined {
+    if (!b) return a;
+    if (!a) return b;
+    if (a.verifyingKey !== b.verifyingKey) return a;
+    return b.securityVersion >= a.securityVersion ? b : a;
+  }
+
+  async function keepUnsaved(next: Unsaved): Promise<void> {
+    unsaved = next;
+    await ext.storage.session.set({ [SESSION_UNSAVED]: next }).catch(() => {});
+  }
+
+  async function keepOnlyPendingV2(
+    epoch: number,
+    deviceId: string,
+    v2: VerifiedV2Account | undefined,
+    lockReason?: LockReason,
+  ): Promise<void> {
+    if (!v2 && !lockReason) {
+      await forgetUnsaved();
+      return;
+    }
+    await keepUnsaved({
+      epoch,
+      ...(lockReason && { lockReason }),
+      ...(v2 && { deviceId, account: { v2 } }),
+    });
+  }
+
+  function withoutPendingData(u: Unsaved): Unsaved {
+    return {
+      epoch: u.epoch,
+      ...(u.lockReason && { lockReason: u.lockReason }),
+      ...(u.signingOut && { signingOut: u.signingOut }),
+      ...(u.signOutReason && { signOutReason: u.signOutReason }),
+    };
+  }
+
+  async function stripPendingRefreshToken(deviceId: string): Promise<void> {
+    const keptAfterStrip = await readUnsaved().catch(() => null);
+    if (
+      keptAfterStrip?.deviceId !== deviceId ||
+      !keptAfterStrip.account ||
+      !('encryptedRefreshToken' in keptAfterStrip.account)
+    ) {
+      return;
+    }
+    const nextPatch = { ...keptAfterStrip.account };
+    delete nextPatch.encryptedRefreshToken;
+    const nextU: Unsaved = { ...keptAfterStrip };
+    if (Object.keys(nextPatch).length > 0) nextU.account = nextPatch;
+    else delete nextU.account;
+    if (hasPendingData(nextU) || nextU.lockReason || nextU.signingOut) {
+      await keepUnsaved(nextU);
+    } else {
+      await forgetUnsaved();
+    }
+  }
+
+  async function readDiskEpoch(): Promise<number> {
+    const raw = await ext.storage.local.get(LOCAL_EPOCH).catch(() => ({} as Record<string, unknown>));
+    return typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
+  }
+
+  async function readPendingFor(account: StoredAccount, signingOut: boolean) {
+    const kept = await readUnsaved().catch(() => null);
+    const savedEpoch = await readDiskEpoch();
+    return { kept, pending: pendingForAccount(kept, account, savedEpoch, signingOut) };
+  }
+
   async function readUnsaved(): Promise<Unsaved | null> {
     unsaved ??=
       ((await ext.storage.session.get(SESSION_UNSAVED))[SESSION_UNSAVED] as Unsaved | undefined) ??
@@ -532,15 +713,14 @@ export function createBackgroundController(
     return unsaved;
   }
 
-  // Only after the session was cleared. Never throws: locking must not depend on the disk.
+  // Only after the session was cleared (or from unlock on SaveError). Never throws: locking must not depend on the disk.
   // Must only be called inside enqueueWrite.
   async function saveOrRemember(next: Unsaved): Promise<void> {
     unsaved = null;
     if (healer.enabled && healer.isDamaged()) {
       const healed = await healer.healNow(await currentBackupMeta()).catch(() => false);
       if (!healed) {
-        unsaved = next;
-        await ext.storage.session.set({ [SESSION_UNSAVED]: next }).catch(() => {});
+        await keepUnsaved(next);
         return;
       }
     }
@@ -553,10 +733,18 @@ export function createBackgroundController(
         ...(next.signingOut && { [LOCAL_SIGNING_OUT]: true }),
       });
       if (healer.enabled) await healer.recordGen(nextGen);
+      if (!next.signingOut && hasPendingData(next)) {
+        // Pending account/prefs patches are not written during lock; keep them for the next unlock/sync.
+        await keepUnsaved({
+          epoch: next.epoch,
+          deviceId: next.deviceId,
+          ...(next.prefs && { prefs: next.prefs }),
+          ...(next.account && { account: next.account }),
+        });
+      }
     } catch {
       if (healer.enabled) await healer.markDamaged();
-      unsaved = next;
-      await ext.storage.session.set({ [SESSION_UNSAVED]: next }).catch(() => {});
+      await keepUnsaved(next);
     }
   }
 
@@ -564,6 +752,35 @@ export function createBackgroundController(
   async function forgetUnsaved(): Promise<void> {
     unsaved = null;
     await ext.storage.session.remove(SESSION_UNSAVED);
+  }
+
+  // Shared guard before any place clears or replaces SESSION_NOTE: never clear while data is unsaved,
+  // and keep a safety note (kind: 'account') while unsaved data remains (or unless explicitly verified clear).
+  async function nextServerNote(
+    candidate: ServerNote | null,
+    opts?: { clearAccount?: boolean },
+  ): Promise<ServerNote | null> {
+    if (candidate?.kind === 'account') return candidate;
+    const pending = hasPendingData(await readUnsaved().catch(() => null));
+    const curNote = (await ext.storage.session.get(SESSION_NOTE))[SESSION_NOTE] as ServerNote | undefined;
+    if (pending) {
+      if (curNote?.kind === 'account') return curNote;
+      return candidate ?? noteFor(new SaveError());
+    }
+    if (!opts?.clearAccount && curNote?.kind === 'account') return curNote;
+    return candidate;
+  }
+
+  async function setOrClearServerNote(
+    candidate: ServerNote | null,
+    opts?: { clearAccount?: boolean },
+  ): Promise<void> {
+    const next = await nextServerNote(candidate, opts);
+    if (next === null) {
+      await ext.storage.session.remove(SESSION_NOTE);
+    } else {
+      await ext.storage.session.set({ [SESSION_NOTE]: next });
+    }
   }
 
   async function readEpochRaw(): Promise<number> {
@@ -750,7 +967,7 @@ export function createBackgroundController(
     signingOut: boolean;
     signOutReason?: 'storage' | 'backup' | 'opfs';
   }> {
-    const kept = await readUnsaved();
+    let kept = await readUnsaved();
     if (healer.enabled) {
       const backupState = await healer.prepareRead({ signingOut: kept?.signingOut === true });
       if (backupState === 'error') {
@@ -773,26 +990,67 @@ export function createBackgroundController(
       await healer.checkNeedsHeal(storageGen);
     }
 
+    const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
+    let rawAccount = (raw[LOCAL_ACCOUNT] as StoredAccount | undefined) ?? null;
+    let prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
     const signingOut =
       raw[LOCAL_SIGNING_OUT] === true ||
       kept?.signingOut === true ||
       (healer.enabled && healer.hasPendingSigningOut());
+    const pending = pendingForAccount(kept, rawAccount, saved, signingOut);
+    if (kept && !signingOut && hasPendingData(kept) && !pending) {
+      // Stale pending patch (no account, different deviceId, or newer disk epoch): drop it.
+      const trimmed = withoutPendingData(kept);
+      if (trimmed.lockReason || saved < trimmed.epoch) {
+        await keepUnsaved(trimmed);
+      } else {
+        await forgetUnsaved();
+      }
+      kept = trimmed;
+    }
     if (kept && !signingOut) {
       let ready = true;
       if (healer.enabled && healer.isDamaged()) {
         ready = await healer.healNow(await currentBackupMeta()).catch(() => false);
       }
       if (ready) {
+        const nextEpoch = Math.max(saved, kept.epoch);
+        let mergedAccount: StoredAccount | undefined;
+        let mergedPrefs: StoredPrefs | undefined;
+        let keptPendingV2: VerifiedV2Account | undefined;
+        if (pending && rawAccount) {
+          if (pending.account) {
+            const v2Choice = await pickV2ToSave(rawAccount.deviceId, rawAccount.v2, pending.account.v2);
+            keptPendingV2 = v2Choice.keptPending;
+            const candidate = mergeAccountPatch(rawAccount, pending.account, v2Choice.v2);
+            if (diffAccount(rawAccount, candidate)) mergedAccount = candidate;
+          }
+          if (pending.prefs) {
+            mergedPrefs = {
+              stayDuration: prefsRaw?.stayDuration ?? '12h',
+              theme: prefsRaw?.theme ?? null,
+              ...pending.prefs,
+            };
+          }
+        }
         const nextGen = healer.enabled ? ++storageGen : 0;
         try {
           await ext.storage.local.set({
-            [LOCAL_EPOCH]: kept.epoch,
+            [LOCAL_EPOCH]: nextEpoch,
             ...(healer.enabled && { [LOCAL_STORAGE_GEN]: nextGen }),
             ...(kept.lockReason && { [LOCAL_LOCK_REASON]: kept.lockReason }),
             ...(kept.signingOut && { [LOCAL_SIGNING_OUT]: true }),
+            ...(mergedAccount && { [LOCAL_ACCOUNT]: mergedAccount }),
+            ...(mergedPrefs && { [LOCAL_PREFS]: mergedPrefs }),
           });
           if (healer.enabled) await healer.recordGen(nextGen);
-          await forgetUnsaved();
+          if (mergedAccount) rawAccount = mergedAccount;
+          if (mergedPrefs) prefsRaw = mergedPrefs;
+          if (keptPendingV2 && pending) {
+            await keepOnlyPendingV2(nextEpoch, pending.deviceId, keptPendingV2);
+          } else {
+            await forgetUnsaved();
+          }
         } catch {
           if (healer.enabled) await healer.markDamaged();
           // Disk still full; keep the unsaved record in session memory.
@@ -804,11 +1062,9 @@ export function createBackgroundController(
         if (healer.enabled) await healer.markDamaged();
       });
     }
-    const saved = typeof raw[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
     const markEpoch = healer.enabled ? healer.getSigningOutEpoch() : 0;
     const epoch = Math.max(saved, kept?.epoch ?? 0, highestEpoch, markEpoch);
     highestEpoch = epoch;
-    const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',
       theme: prefsRaw?.theme ?? null,
@@ -839,7 +1095,7 @@ export function createBackgroundController(
       };
     }
 
-    let account = (raw[LOCAL_ACCOUNT] as StoredAccount | undefined) ?? null;
+    let account = rawAccount;
 
     // R3 migration: migrate legacy plaintext refreshToken if unlocked, or drop it if locked.
     if (account && 'refreshToken' in account) {
@@ -905,6 +1161,13 @@ export function createBackgroundController(
       epoch: (await readEpochRaw()) + 1,
       lockReason: nextReason,
       signingOut: kept?.signingOut,
+      ...(!kept?.signingOut &&
+        kept?.deviceId &&
+        hasPendingData(kept) && {
+          deviceId: kept.deviceId,
+          ...(kept.prefs && { prefs: kept.prefs }),
+          ...(kept.account && { account: kept.account }),
+        }),
     });
     if (!cleared) await reloadIfSessionStuckInQueue();
     if (cleared) notifyStateChanged();
@@ -1570,11 +1833,37 @@ export function createBackgroundController(
             if (!cur.account || cur.signingOut || cur.account.deviceId !== account.deviceId) {
               return 'aborted' as const;
             }
+            const { kept, pending } = await readPendingFor(cur.account, cur.signingOut);
+            const v2Choice = pending?.account?.v2
+              ? await pickV2ToSave(cur.account.deviceId, cur.account.v2, pending.account.v2)
+              : { v2: cur.account.v2, keptPending: undefined };
             const nextAccount: StoredAccount = {
-              ...cur.account,
+              ...mergeAccountPatch(cur.account, pending?.account, v2Choice.v2),
               encryptedRefreshToken: nextEncRefresh,
             };
-            await saveLocal({ [LOCAL_ACCOUNT]: nextAccount });
+            const nextPrefs: StoredPrefs | undefined = pending?.prefs
+              ? { ...cur.prefs, ...pending.prefs }
+              : undefined;
+            try {
+              await saveLocal({
+                [LOCAL_ACCOUNT]: nextAccount,
+                ...(nextPrefs && { [LOCAL_PREFS]: nextPrefs }),
+              });
+              if (pending) {
+                await keepOnlyPendingV2(cur.epoch, cur.account.deviceId, v2Choice.keptPending, kept?.lockReason);
+              }
+            } catch (err) {
+              if (pending && err instanceof SaveError) {
+                await keepUnsaved({
+                  epoch: Math.max(cur.epoch, kept?.epoch ?? 0),
+                  ...(kept?.lockReason && { lockReason: kept.lockReason }),
+                  deviceId: cur.account.deviceId,
+                  ...(pending.prefs && { prefs: pending.prefs }),
+                  account: { ...pending.account, encryptedRefreshToken: nextEncRefresh },
+                });
+              }
+              throw err;
+            }
 
             const resolved = resolveSessionStatus({
               hasAccount: true,
@@ -1633,7 +1922,10 @@ export function createBackgroundController(
           return false;
         }
 
-        await checkAgainstSaved(cur.account, cur.syncCache, found, userKey.version, userKey.version);
+        const { kept, pending } = await readPendingFor(cur.account, cur.signingOut);
+        const effectiveV2 = mergeV2Newer(cur.account.v2, pending?.account?.v2);
+        const effectiveAccount: StoredAccount = effectiveV2 ? { ...cur.account, v2: effectiveV2 } : cur.account;
+        await checkAgainstSaved(effectiveAccount, cur.syncCache, found, userKey.version, userKey.version);
 
         // H7: never overwrite stored wrappedUserKey with an unverified profile.key.
         if (syncData.profile?.key && syncData.profile.key !== cur.account.wrappedUserKey) {
@@ -1650,14 +1942,44 @@ export function createBackgroundController(
           ciphers: ciphersArr,
           ...(profile ? { profile } : {}),
         };
+        const v2Choice = found
+          ? { v2: mergeV2Newer(pending?.account?.v2, found), keptPending: undefined }
+          : pending?.account?.v2
+            ? await pickV2ToSave(cur.account.deviceId, cur.account.v2, pending.account.v2)
+            : { v2: cur.account.v2, keptPending: undefined };
+        const mergedAccount =
+          pending?.account || found
+            ? mergeAccountPatch(cur.account, pending?.account, v2Choice.v2)
+            : null;
+        const mergedPrefs: StoredPrefs | undefined = pending?.prefs
+          ? { ...cur.prefs, ...pending.prefs }
+          : undefined;
         const nextSeq = syncStampSeq + 1;
         const stamp = `${syncedAt}:${nextSeq}`;
-        await saveLocal({
-          [LOCAL_SYNC_CACHE]: cache,
-          [LOCAL_SYNC_STAMP]: stamp,
-          // In one write with the vault, so neither is there without the other
-          ...(found && { [LOCAL_ACCOUNT]: { ...cur.account, v2: found } }),
-        });
+        try {
+          await saveLocal({
+            [LOCAL_SYNC_CACHE]: cache,
+            [LOCAL_SYNC_STAMP]: stamp,
+            // In one write with the vault, so neither is there without the other
+            ...(mergedAccount && { [LOCAL_ACCOUNT]: mergedAccount }),
+            ...(mergedPrefs && { [LOCAL_PREFS]: mergedPrefs }),
+          });
+          if (pending) {
+            await keepOnlyPendingV2(cur.epoch, cur.account.deviceId, v2Choice.keptPending, kept?.lockReason);
+          }
+        } catch (err) {
+          if (err instanceof SaveError && found && (pending || !sameV2(cur.account.v2, found))) {
+            const nextV2 = mergeV2Newer(pending?.account?.v2, found);
+            await keepUnsaved({
+              epoch: Math.max(cur.epoch, kept?.epoch ?? 0),
+              ...(kept?.lockReason && { lockReason: kept.lockReason }),
+              deviceId: cur.account.deviceId,
+              ...(pending?.prefs && { prefs: pending.prefs }),
+              account: { ...pending?.account, ...(nextV2 && { v2: nextV2 }) },
+            });
+          }
+          throw err;
+        }
         syncStampSeq = nextSeq;
         closeShared();
         coreIndex.invalidateIndex();
@@ -1686,7 +2008,7 @@ export function createBackgroundController(
           }
         }
         lastSyncOffline = false;
-        await ext.storage.session.remove(SESSION_NOTE);
+        await setOrClearServerNote(null, { clearAccount: true });
         return true;
       });
 
@@ -1712,6 +2034,7 @@ export function createBackgroundController(
           const cleared = await lockWithReasonInQueue({ kind: reasonKind, at: Date.now() });
           // The server refuses this token already, so keeping it costs nothing.
           await saveLocal({ [LOCAL_ACCOUNT]: stripped }).catch(() => {});
+          await stripPendingRefreshToken(cur.account.deviceId);
           return cleared;
         });
         return ended ? 'session_ended' : 'aborted';
@@ -1721,7 +2044,7 @@ export function createBackgroundController(
       await enqueueWrite(async () => {
         const { userKey: openKey } = await readSessionRaw();
         if (openKey && (await readEpochRaw()) === startEpoch) {
-          await ext.storage.session.set({ [SESSION_NOTE]: note });
+          await setOrClearServerNote(note);
         }
       });
       return 'offline';
@@ -1853,7 +2176,7 @@ export function createBackgroundController(
         });
         if (healer.enabled) await healer.clearSigningOutMark();
         await forgetUnsaved();
-        await ext.storage.session.remove(SESSION_NOTE);
+        await setOrClearServerNote(null, { clearAccount: true });
         await ext.storage.session.set({ [SESSION_SIGN_IN]: req.signInId ?? null });
         sessionGen++;
         closeShared();
@@ -1952,6 +2275,7 @@ export function createBackgroundController(
       let updatedWrappedUserKey = account.wrappedUserKey;
       let accessToken: string | null = null;
       let freshEncryptedRefreshToken = account.encryptedRefreshToken;
+      let refreshTokenChanged = false;
       let serverNote: ServerNote | null = null;
       // A new sign-in at the server. Used only once it fits the account on disk, below.
       let signedIn: {
@@ -1992,6 +2316,7 @@ export function createBackgroundController(
         if (!plainRefreshToken) {
           needsServerAuth = true;
           freshEncryptedRefreshToken = null;
+          refreshTokenChanged = true;
         } else {
           const refreshP = refreshAccessToken(
             { serverUrl: account.serverUrl, refreshToken: plainRefreshToken },
@@ -2025,6 +2350,7 @@ export function createBackgroundController(
                 userKey,
                 bindingFor(account),
               );
+              refreshTokenChanged = true;
             }
             lastSyncOffline = false;
           } else {
@@ -2032,6 +2358,7 @@ export function createBackgroundController(
             if (err instanceof SessionEndedError) {
               needsServerAuth = true;
               freshEncryptedRefreshToken = null;
+              refreshTokenChanged = true;
             } else if (err instanceof AccountDisabledError) {
               const res = await enqueueWrite(async () => {
                 const cleared = await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
@@ -2205,16 +2532,22 @@ export function createBackgroundController(
         ) {
           return { aborted: true as const, snapshot: await buildSnapshotInQueue() };
         }
+        const { kept, pending } = await readPendingFor(cur.account, cur.signingOut);
         let v2: VerifiedV2Account | null = null;
+        let acceptedSignedIn = false;
         if (signedIn) {
           try {
-            await checkAgainstSaved(cur.account, cur.syncCache, signedIn.v2, signedIn.userKey.version, userKey?.version);
+            const effectiveV2 = mergeV2Newer(cur.account.v2, pending?.account?.v2);
+            const effectiveAccount: StoredAccount = effectiveV2 ? { ...cur.account, v2: effectiveV2 } : cur.account;
+            await checkAgainstSaved(effectiveAccount, cur.syncCache, signedIn.v2, signedIn.userKey.version, userKey?.version);
             v2 = signedIn.v2;
             userKey = signedIn.userKey;
             updatedKdf = signedIn.kdf;
             updatedWrappedUserKey = signedIn.wrappedUserKey;
             accessToken = signedIn.accessToken;
             freshEncryptedRefreshToken = signedIn.encryptedRefreshToken;
+            refreshTokenChanged = true;
+            acceptedSignedIn = true;
             keyRotationWarning = false;
           } catch (err) {
             const isRefusal =
@@ -2229,15 +2562,30 @@ export function createBackgroundController(
             serverNote = noteFor(err);
           }
         }
+        const v2Choice = v2
+          ? { v2: mergeV2Newer(pending?.account?.v2, v2), keptPending: undefined }
+          : pending?.account?.v2
+            ? await pickV2ToSave(cur.account.deviceId, cur.account.v2, pending.account.v2)
+            : { v2: cur.account.v2, keptPending: undefined };
         const nextEpoch = cur.epoch + 1;
         const updatedAccount: StoredAccount = {
           ...cur.account,
-          kdf: updatedKdf,
-          wrappedUserKey: updatedWrappedUserKey,
-          encryptedRefreshToken: freshEncryptedRefreshToken,
-          ...(v2 && { v2 }),
+          kdf: acceptedSignedIn ? updatedKdf : (pending?.account?.kdf ?? cur.account.kdf),
+          wrappedUserKey: acceptedSignedIn
+            ? updatedWrappedUserKey
+            : (pending?.account?.wrappedUserKey ?? cur.account.wrappedUserKey),
+          encryptedRefreshToken: refreshTokenChanged
+            ? freshEncryptedRefreshToken
+            : pending?.account && 'encryptedRefreshToken' in pending.account
+              ? (pending.account.encryptedRefreshToken ?? null)
+              : cur.account.encryptedRefreshToken,
+          ...(v2Choice.v2 && { v2: v2Choice.v2 }),
         };
-        const nextPrefs: StoredPrefs = { ...cur.prefs, stayDuration: req.stayDuration };
+        const nextPrefs: StoredPrefs = {
+          ...cur.prefs,
+          ...pending?.prefs,
+          stayDuration: req.stayDuration,
+        };
         const lockAt = computeLockAt(req.stayDuration);
 
         try {
@@ -2250,7 +2598,7 @@ export function createBackgroundController(
           await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
             if (healer.enabled) await healer.markDamaged();
           });
-          await forgetUnsaved();
+          await keepOnlyPendingV2(nextEpoch, cur.account.deviceId, v2Choice.keptPending);
         } catch (err) {
           if (!(err instanceof SaveError)) throw err;
           // Full disk must not lock the user out of their saved vault: open from memory with the disk note.
@@ -2258,12 +2606,25 @@ export function createBackgroundController(
           await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
             if (healer.enabled) await healer.markDamaged();
           });
-          await saveOrRemember({ epoch: nextEpoch });
+          const desiredAccount: StoredAccount = v2Choice.keptPending
+            ? { ...updatedAccount, v2: v2Choice.keptPending }
+            : updatedAccount;
+          const prefsPatch = diffPrefs(cur.prefs, nextPrefs);
+          const accountPatch = diffAccount(cur.account, desiredAccount);
+          await saveOrRemember({
+            epoch: nextEpoch,
+            ...((prefsPatch || accountPatch) && {
+              deviceId: cur.account.deviceId,
+              ...(prefsPatch && { prefs: prefsPatch }),
+              ...(accountPatch && { account: accountPatch }),
+            }),
+          });
           // Refused keys matter more than a full disk
           if (serverNote?.kind !== 'account') serverNote = noteFor(err);
         }
+        const finalNote = await nextServerNote(serverNote);
         await ext.storage.session.set({
-          [SESSION_NOTE]: serverNote,
+          [SESSION_NOTE]: finalNote,
           [SESSION_SIGN_IN]: req.signInId ?? null,
         });
         sessionGen++;
@@ -2301,19 +2662,43 @@ export function createBackgroundController(
                 storedLockReason: cur.lockReason,
               });
               if (cur.epoch !== openedEpoch || resolved.state !== 'unlocked') return null;
+              const { kept, pending } = await readPendingFor(cur.account, cur.signingOut);
+              const v2Choice = pending?.account?.v2
+                ? await pickV2ToSave(cur.account.deviceId, cur.account.v2, pending.account.v2)
+                : { v2: cur.account.v2, keptPending: undefined };
               const nextAccount: StoredAccount = {
-                ...cur.account,
+                ...mergeAccountPatch(cur.account, pending?.account, v2Choice.v2),
                 encryptedRefreshToken: nextEncRefresh,
               };
+              const nextPrefs: StoredPrefs | undefined = pending?.prefs
+                ? { ...cur.prefs, ...pending.prefs }
+                : undefined;
               let noteAfter: ServerNote | null = null;
               try {
-                await saveLocal({ [LOCAL_ACCOUNT]: nextAccount });
+                await saveLocal({
+                  [LOCAL_ACCOUNT]: nextAccount,
+                  ...(nextPrefs && { [LOCAL_PREFS]: nextPrefs }),
+                });
+                if (pending) {
+                  await keepOnlyPendingV2(cur.epoch, cur.account.deviceId, v2Choice.keptPending, kept?.lockReason);
+                }
               } catch (err) {
-                if (err instanceof SaveError) noteAfter = noteFor(err);
+                if (err instanceof SaveError) {
+                  if (pending) {
+                    await keepUnsaved({
+                      epoch: Math.max(cur.epoch, kept?.epoch ?? 0),
+                      ...(kept?.lockReason && { lockReason: kept.lockReason }),
+                      deviceId: cur.account.deviceId,
+                      ...(pending.prefs && { prefs: pending.prefs }),
+                      account: { ...pending.account, encryptedRefreshToken: nextEncRefresh },
+                    });
+                  }
+                  noteAfter = noteFor(err);
+                }
               }
               await ext.storage.session.set({
                 [SESSION_ACCESS_TOKEN]: refreshed.accessToken,
-                [SESSION_NOTE]: noteAfter,
+                [SESSION_NOTE]: await nextServerNote(noteAfter),
               });
               lastSyncOffline = false;
               return nextAccount;
@@ -2353,13 +2738,14 @@ export function createBackgroundController(
                 await saveLocal({
                   [LOCAL_ACCOUNT]: { ...cur.account, encryptedRefreshToken: null },
                 }).catch(() => {});
+                await stripPendingRefreshToken(cur.account.deviceId);
               } else if (err instanceof ServerError) {
                 lastSyncOffline = false;
-                await ext.storage.session.set({ [SESSION_NOTE]: noteFor(err) });
+                await setOrClearServerNote(noteFor(err));
                 changed = true;
               } else if (err instanceof NetworkError) {
                 lastSyncOffline = true;
-                await ext.storage.session.set({ [SESSION_NOTE]: noteFor(err) });
+                await setOrClearServerNote(noteFor(err));
                 changed = true;
               }
             });
@@ -2456,9 +2842,24 @@ export function createBackgroundController(
   }
 
   // Null when saved. If not, the reply holds what is really in force. Only inside enqueueWrite!
-  async function savePrefs(prefs: StoredPrefs): Promise<BgResponse | null> {
+  async function savePrefs(prefs: StoredPrefs, changedKey?: keyof StoredPrefs): Promise<BgResponse | null> {
     try {
       await saveLocal({ [LOCAL_PREFS]: prefs });
+      if (changedKey) {
+        const kept = await readUnsaved().catch(() => null);
+        if (kept?.prefs && changedKey in kept.prefs) {
+          const nextPrefsPatch = { ...kept.prefs };
+          delete nextPrefsPatch[changedKey];
+          const remaining: Unsaved = { ...kept };
+          if (Object.keys(nextPrefsPatch).length > 0) remaining.prefs = nextPrefsPatch;
+          else delete remaining.prefs;
+          if (hasPendingData(remaining) || remaining.lockReason || remaining.signingOut) {
+            await keepUnsaved(remaining);
+          } else {
+            await forgetUnsaved();
+          }
+        }
+      }
       return null;
     } catch (err) {
       try {
@@ -2686,7 +3087,7 @@ export function createBackgroundController(
           // Locking sooner never waits for the disk. Staying open longer needs to be saved first.
           const sooner = nextLockAt !== null && nextLockAt < (session.lockAt ?? Infinity);
           if (sooner) await apply();
-          const failed = await savePrefs({ ...loc.prefs, stayDuration: req.stayDuration });
+          const failed = await savePrefs({ ...loc.prefs, stayDuration: req.stayDuration }, 'stayDuration');
           if (failed) return failed;
           if (!sooner) await apply();
           return { ok: true, state: await buildSnapshotInQueue() };
@@ -2696,7 +3097,7 @@ export function createBackgroundController(
         return enqueueWrite(async () => {
           const s = await readSessionRaw();
           const loc = await readLocalAndRecoverRaw(s.userKey);
-          const failed = await savePrefs({ ...loc.prefs, theme: req.theme });
+          const failed = await savePrefs({ ...loc.prefs, theme: req.theme }, 'theme');
           return failed ?? { ok: true, state: await buildSnapshotInQueue() };
         });
 

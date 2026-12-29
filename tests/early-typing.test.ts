@@ -26,8 +26,8 @@ describe('EarlyTyping', () => {
     et.onKey({ key: 'Escape' });
     et.onKey({ key: 'ArrowDown' });
     et.onKey({ key: 'c', ctrlKey: true });
-    et.onKey({ key: 'v', metaKey: true });
-    et.onKey({ key: 'x', altKey: true });
+    et.onKey({ key: 's', metaKey: true });
+    et.onKey({ key: 'ArrowLeft', altKey: true });
     et.onKey({ key: 'b' });
     assert.equal(et.drain('unlocked', 'q'), 'ab');
   });
@@ -112,5 +112,49 @@ describe('EarlyTyping', () => {
     et.onKey({ key: 'e' });
     assert.equal(et.isActive, false);
     assert.equal(et.drain('locked', 'mp'), '');
+  });
+
+  it('drops everything on Alt with a printable character and no AltGraph (Mac Option)', () => {
+    const et = new EarlyTyping();
+    et.onKey({ key: 'p' });
+    et.onKey({ key: '@', altKey: true });
+    et.onKey({ key: 'q' });
+    assert.equal(et.isActive, false);
+    assert.equal(et.drain('locked', 'mp'), '');
+  });
+
+  it('drops everything on modified Backspace (Ctrl, Alt, Meta, or AltGraph)', () => {
+    for (const mod of [
+      { ctrlKey: true },
+      { altKey: true },
+      { metaKey: true },
+      { getModifierState: (k: string) => k === 'AltGraph' },
+    ]) {
+      const et = new EarlyTyping();
+      et.onKey({ key: 'a' });
+      et.onKey({ key: 'Backspace', ...mod });
+      et.onKey({ key: 'b' });
+      assert.equal(et.isActive, false);
+      assert.equal(et.drain('locked', 'mp'), '');
+    }
+  });
+
+  it('drops everything on Ctrl/Cmd + A, V, X, Z and ignores other shortcuts like Ctrl+C', () => {
+    for (const k of ['a', 'v', 'x', 'z', 'A', 'V', 'X', 'Z']) {
+      for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+        const et = new EarlyTyping();
+        et.onKey({ key: 'p' });
+        et.onKey({ key: k, ...mod });
+        et.onKey({ key: 'q' });
+        assert.equal(et.isActive, false, `expected drop for ${k} with ${JSON.stringify(mod)}`);
+        assert.equal(et.drain('unlocked', 'q'), '');
+      }
+    }
+    const et = new EarlyTyping();
+    et.onKey({ key: 'p' });
+    et.onKey({ key: 'c', ctrlKey: true });
+    et.onKey({ key: 'c', metaKey: true });
+    et.onKey({ key: 'q' });
+    assert.equal(et.drain('unlocked', 'q'), 'pq');
   });
 });

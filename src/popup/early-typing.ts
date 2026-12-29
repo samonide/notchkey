@@ -24,19 +24,25 @@ export class EarlyTyping {
       (e.key.length === 1 && e.key.charCodeAt(0) >= 0x20) ||
       (e.key.length === 2 && [...e.key].length === 1);
     const altGraph = Boolean(e.getModifierState?.('AltGraph'));
+    // Keep every character or drop the lot: a silently missing character is worse than none.
+    if (e.key === 'Backspace') {
+      if (e.ctrlKey || e.altKey || e.metaKey || altGraph) this.drop();
+      else this.chars.pop();
+      return;
+    }
     if (altGraph && !e.metaKey) {
       if (printable) this.chars.push(e.key);
       return;
     }
-    if (e.ctrlKey && e.altKey && !e.metaKey && printable) {
+    if (e.altKey && !e.metaKey && printable) {
       this.drop();
       return;
     }
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.key === 'Backspace') {
-      this.chars.pop();
+    if (e.ctrlKey || e.metaKey) {
+      if (['a', 'v', 'x', 'z'].includes(e.key.toLowerCase())) this.drop();
       return;
     }
+    if (e.altKey) return;
     if (printable) {
       this.chars.push(e.key);
     }

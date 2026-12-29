@@ -395,6 +395,7 @@ async function runBrowserSuite(bname, server, fixture) {
       return {
         hasSub: Boolean(sub),
         hidden: sub ? sub.hidden : null,
+        subWidth: sub ? sub.getBoundingClientRect().width : 0,
         aria: btn?.getAttribute('aria-label') ?? '',
         truncWidth: tr ? tr.width : 0,
         truncRight: tr ? tr.right : 0,
@@ -403,7 +404,7 @@ async function runBrowserSuite(bname, server, fixture) {
         ghSubVisible: Boolean(ghSub && !ghSub.hidden && ghSub.getBoundingClientRect().width >= 48),
       };
     })()`);
-    assert(longRowCheck.hasSub && longRowCheck.hidden === true, `s-long-site .sub should hide when < 48px (${JSON.stringify(longRowCheck)})`);
+    assert(longRowCheck.hidden === false && longRowCheck.subWidth >= 48, `s-long-site .sub should have room next to a long org name (${JSON.stringify(longRowCheck)})`);
     assert(longRowCheck.aria.includes('Mitgliederverwaltung und Raumbuchung'), `s-long-site aria-label should keep full login name (${longRowCheck.aria})`);
     assert(longRowCheck.truncWidth > 0, `s-long-site .trunc width must be > 0 (${JSON.stringify(longRowCheck)})`);
     assert(longRowCheck.truncRight <= longRowCheck.metaLeft, `s-long-site .trunc overlaps .meta (${JSON.stringify(longRowCheck)})`);
@@ -411,6 +412,15 @@ async function runBrowserSuite(bname, server, fixture) {
     assert(longRowCheck.ghSubVisible, `holt-deploy .sub should stay visible on s-long (${JSON.stringify(longRowCheck)})`);
     await js('(() => { const r = document.querySelector(\'[data-item-id="s-long"]\'); if (r) r.scrollIntoView({ block: "center" }); })()');
     await shotBothThemes(popup, `${bname}-s-long`);
+    // With less room than the popup has now, the name must go away instead of shrinking to a few letters
+    await js(`(() => {
+      const tight = new CSSStyleSheet();
+      tight.replaceSync('#site-accts .acct .meta:has(.org){max-width:44%}');
+      document.adoptedStyleSheets = [tight];
+    })()`);
+    await popup.realClick('.foot [data-act="sync"]');
+    await until('document.querySelector(\'#site-accts [data-item-id="s-long-site"] .meta .sub\')?.hidden === true', 'cramped .sub (<48px) hides');
+    await js('void (document.adoptedStyleSheets = [])');
     server.setSync(fixture.syncOpen);
     await popup.realClick('.foot [data-act="sync"]');
     await until('Boolean(document.querySelector(\'#site-accts [data-item-id="s-denied"]\'))', 'restored open fixture');
@@ -420,7 +430,7 @@ async function runBrowserSuite(bname, server, fixture) {
       return { hasSub: true, hidden: sub.hidden, width: sub.getBoundingClientRect().width };
     })()`);
     assert(openSubCheck.hasSub && openSubCheck.hidden === false && openSubCheck.width >= 48, `s-gh .sub should stay visible when >= 48px (${JSON.stringify(openSubCheck)})`);
-    ok('s-long hides cramped .sub (<48px), keeps aria-label, and leaves roomy .sub visible (>=48px)');
+    ok('s-long keeps aria-label, shows roomy .sub (>=48px) and hides cramped .sub (<48px)');
 
     // 3. Search shows org tag
     await js('(() => { const q = document.getElementById("q"); q.value = "st"; q.dispatchEvent(new Event("input", { bubbles: true })); })()');

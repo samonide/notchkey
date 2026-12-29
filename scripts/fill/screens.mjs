@@ -355,7 +355,10 @@ export async function screens(t) {
   const GONE = 'Nothing filled. That login is gone.';
   for (const [how, text, action, act] of [
     ['delete', GONE, 'choosing another login', () => choose('mouse', 'billing')],
-    ['readdress', 'Nothing was filled.', 'typing', () => void x('type', 'c')],
+    ['readdress', 'Nothing was filled.', 'typing', async () => {
+      await click('#q'); // The mouse left the cursor on the Fill button
+      x('type', 'c');
+    }],
   ]) {
     await test(`bottom bar: ${how} during a fill, the text stays until ${action}`, async () => {
       const tabId = await start(LOGIN, code, `/bar-${how}`);

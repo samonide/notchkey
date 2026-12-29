@@ -382,7 +382,13 @@ describe('SESSION_UNSAVED design guarantees', () => {
     assert.equal((b.local.get('account') as StoredAccount).kdf.iterations, KDF1.iterations);
     assert.equal(b.session.get('unsaved'), undefined);
 
-    // Case 3: Newer disk epoch drops pending patch.
+    // Case 3: Newer disk epoch drops pending patch without a spurious local.set.
+    let localWritesOnDrop = 0;
+    const origLocalSet = b.ext.storage.local.set.bind(b.ext.storage.local);
+    b.ext.storage.local.set = async (items) => {
+      localWritesOnDrop++;
+      return origLocalSet(items);
+    };
     const ctrl3 = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
     b.session.set('unsaved', {
       epoch: diskEpoch - 1,
@@ -394,6 +400,8 @@ describe('SESSION_UNSAVED design guarantees', () => {
     assert.equal(stNewer.stayDuration, '12h');
     assert.equal((b.local.get('account') as StoredAccount).kdf.iterations, KDF1.iterations);
     assert.equal(b.session.get('unsaved'), undefined);
+    assert.equal(localWritesOnDrop, 0, 'dropping stale unsaved data must not write storage.local');
+    b.ext.storage.local.set = origLocalSet;
   });
 
   it('refuses a first V2 note when OPFS and disk both fail during unlock, keeps no v2, and still opens the saved vault', async () => {
@@ -644,6 +652,168 @@ describe('SESSION_UNSAVED design guarantees', () => {
     b.fail.localSet = false;
     await ctrl2.handleMessage({ type: 'getState' });
     assert.equal((b.local.get('account') as StoredAccount).encryptedRefreshToken, null);
+    assert.equal(b.session.get('unsaved'), undefined);
+  });
+
+  it('replaces safety note with derived disk note after verified sync when prefs remain kept', async () => {
+    const fx = await makeV2Fixture();
+    let serverKeys: Json = fx.keysV1;
+    let refreshWorks = false;
+    let failPrefsOnly = false;
+    const b = makeBrowser('firefox', (items) => {
+      if (failPrefsOnly && 'prefs' in items) {
+        throw new Error('QuotaExceededError');
+      }
+    });
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/prelogin/password')) return json({ kdf: KDF1.kdf, kdfIterations: KDF1.iterations });
+      if (url.endsWith('/identity/connect/token')) {
+        if (String(init?.body ?? '').includes('refresh_token')) {
+          return refreshWorks
+            ? json({ access_token: 'access-2', refresh_token: 'refresh-2' })
+            : json({ error: 'invalid_grant' }, 400);
+        }
+        return json({
+          access_token: 'access-1',
+          refresh_token: 'refresh-1',
+          Key: fx.wrapped1,
+          PrivateKey: serverKeys.publicKeyEncryptionKeyPair?.wrappedPrivateKey ?? null,
+          AccountKeys: serverKeys,
+        });
+      }
+      if (url.endsWith('/api/sync')) {
+        return json({
+          profile: {
+            key: fx.wrapped1,
+            privateKey: serverKeys.publicKeyEncryptionKeyPair?.wrappedPrivateKey ?? null,
+            accountKeys: serverKeys,
+          },
+          ciphers: [{ id: 'c1', type: 1, name: fx.cipherName, login: {} }],
+        });
+      }
+      return json({}, 404);
+    };
+
+    const ctrl = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
+    okState(await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PW1, stayDuration: '12h' }));
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+
+    // Unlock with refresh succeeding (keeping accessToken) while sync returns downgraded keys
+    // and prefs writes fail: safety note is set and unsaved.prefs stays kept.
+    serverKeys = fx.downgraded;
+    refreshWorks = true;
+    failPrefsOnly = true;
+    const u = okState(await ctrl.handleMessage({ type: 'unlock', masterPassword: PW1, stayDuration: '4h' }));
+    assert.equal(u.serverNote?.kind, 'account');
+    assert.equal(b.session.get('unsaved')?.prefs?.stayDuration, '4h');
+
+    // Verified sync succeeds (writes syncCache + account without prefs) while prefs stay unsaved:
+    // the safety note must clear and become the derived disk note (kind: 'problem'), not stay 'account'.
+    serverKeys = fx.keysV1;
+    const afterSync = okState(await ctrl.handleMessage({ type: 'sync' }));
+    assert.equal(afterSync.serverNote?.kind, 'problem', 'verified sync must clear kind: account even while prefs stay kept');
+    assert.equal(b.session.get('serverNote'), undefined, 'derived disk note must not be stored in SESSION_NOTE');
+    assert.equal(b.session.get('unsaved')?.prefs?.stayDuration, '4h');
+  });
+
+  it('derives unlock disk note so freeing disk offline clears it, while a failed sync disk note stays until sync succeeds', async () => {
+    const fx = await makeV1Fixture(PW1, KDF1);
+    let failSyncSave = false;
+    let offline = false;
+    let refreshWorks = false;
+    const b = makeBrowser('firefox', (items) => {
+      if (failSyncSave && 'syncCache' in items) throw new Error('QuotaExceededError');
+    });
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (offline) throw new TypeError('Failed to fetch');
+      const url = String(input);
+      if (url.endsWith('/prelogin/password')) return json({ kdf: KDF1.kdf, kdfIterations: KDF1.iterations });
+      if (url.endsWith('/identity/connect/token')) {
+        if (String(init?.body ?? '').includes('refresh_token')) {
+          return refreshWorks
+            ? json({ access_token: 'a2', refresh_token: 'r2' })
+            : json({ error: 'invalid_grant' }, 400);
+        }
+        return json({ access_token: 'a1', refresh_token: 'r1', Key: fx.wrappedUserKey, Kdf: KDF1.kdf, KdfIterations: KDF1.iterations });
+      }
+      if (url.endsWith('/api/sync')) return json({ ciphers: [{ id: 'c1', type: 1, name: fx.cipherName, login: {} }] });
+      return json({}, 404);
+    };
+
+    const ctrl = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
+    okState(await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PW1, stayDuration: '12h' }));
+    await ctrl.handleMessage({ type: 'sync' });
+    await ctrl.handleMessage({ type: 'lock' });
+
+    // Case A: Failed unlock save while offline -> derived disk note clears on getState once disk is freed.
+    b.fail.localSet = true;
+    offline = true;
+    const u = okState(await ctrl.handleMessage({ type: 'unlock', masterPassword: PW1, stayDuration: '4h' }));
+    assert.equal(u.serverNote?.kind, 'problem');
+    assert.equal(b.session.get('unsaved')?.prefs?.stayDuration, '4h');
+    assert.equal(b.session.get('serverNote') ?? null, null, 'kept unlock disk note must be derived, not stored');
+
+    b.fail.localSet = false;
+    const freed = okState(await ctrl.handleMessage({ type: 'getState' }));
+    assert.equal(freed.serverNote ?? null, null, 'derived disk note must clear offline when getState flushes unsaved');
+    assert.equal((b.local.get('prefs') as StoredPrefs).stayDuration, '4h');
+    assert.equal(b.session.get('unsaved'), undefined);
+
+    // Case B: Failed sync's own disk note stays in SESSION_NOTE offline until a sync succeeds.
+    offline = false;
+    refreshWorks = true;
+    failSyncSave = true;
+    const badSync = okState(await ctrl.handleMessage({ type: 'sync' }));
+    assert.equal(badSync.serverNote?.kind, 'problem');
+    assert.equal(b.session.get('serverNote')?.kind, 'problem');
+
+    failSyncSave = false;
+    offline = true;
+    const stillThere = okState(await ctrl.handleMessage({ type: 'getState' }));
+    assert.equal(stillThere.serverNote?.kind, 'problem', 'failed sync disk note must stay until a sync succeeds');
+
+    offline = false;
+    const goodSync = okState(await ctrl.handleMessage({ type: 'sync' }));
+    assert.equal(goodSync.serverNote ?? null, null);
+  });
+
+  it('resetLocal on Firefox never writes erased account or prefs back into storage.session[SESSION_UNSAVED]', async () => {
+    const fx = await makeV1Fixture(PW1, KDF1);
+    const b = makeBrowser('firefox');
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/prelogin/password')) return json({ kdf: KDF1.kdf, kdfIterations: KDF1.iterations });
+      if (url.endsWith('/identity/connect/token')) {
+        if (String(init?.body ?? '').includes('refresh_token')) return json({ error: 'invalid_grant' }, 400);
+        return json({ access_token: 'a1', refresh_token: 'r1', Key: fx.wrappedUserKey, Kdf: KDF1.kdf, KdfIterations: KDF1.iterations });
+      }
+      if (url.endsWith('/api/sync')) return json({ ciphers: [{ id: 'c1', type: 1, name: fx.cipherName, login: {} }] });
+      return json({}, 404);
+    };
+
+    const ctrl = createBackgroundController(b.ext, fetchImpl, { fastCheckMs: 30 });
+    okState(await ctrl.handleMessage({ type: 'connect', serverUrl: SERVER, email: EMAIL, masterPassword: PW1, stayDuration: '12h' }));
+    await ctrl.handleMessage({ type: 'lock' });
+
+    b.fail.localSet = true;
+    await ctrl.handleMessage({ type: 'unlock', masterPassword: PW1, stayDuration: '4h' });
+    assert.ok(b.session.get('unsaved')?.account);
+    assert.ok(b.session.get('unsaved')?.prefs);
+
+    const leakedDuringReset: unknown[] = [];
+    const origSessionSet = b.ext.storage.session.set.bind(b.ext.storage.session);
+    b.ext.storage.session.set = async (items) => {
+      const u = items.unsaved as Record<string, unknown> | undefined;
+      if (u && ('account' in u || 'prefs' in u)) leakedDuringReset.push(structuredClone(u));
+      return origSessionSet(items);
+    };
+
+    b.fail.localSet = false;
+    const resetRes = await ctrl.handleMessage({ type: 'resetLocal' });
+    assert.equal(resetRes.ok, true);
+    assert.deepEqual(leakedDuringReset, [], 'resetLocal must never write account/prefs back into storage.session');
     assert.equal(b.session.get('unsaved'), undefined);
   });
 });

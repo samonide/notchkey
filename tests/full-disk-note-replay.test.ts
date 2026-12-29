@@ -270,7 +270,11 @@ describe('Full-disk note cleared while unlock changes are still unsaved (replay)
       assert.equal(unlock.ok, true);
       assert.equal(unlock.state.screen, 'unlocked');
       assert.equal(unlock.state.stayDuration, '4h');
-      assert.equal(unlock.state.serverNote?.kind, 'problem', 'unlock must open with the disk note');
+      const prefsOnUnlock = mock.localData.get('prefs') as StoredPrefs;
+      assert.ok(
+        prefsOnUnlock.stayDuration === '4h' || unlock.state.serverNote?.kind === 'problem',
+        'unlock must either save stayDuration or open with the disk note',
+      );
       assert.ok(tokenCalls >= 2, 'refresh request should have been triggered');
 
       // Now the late token refresh finishes and its saveLocal({ account }) succeeds.

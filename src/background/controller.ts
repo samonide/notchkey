@@ -607,14 +607,12 @@ export function createBackgroundController(
     });
   }
 
-  // Single guard before clearing or replacing SESSION_NOTE: never clear while data is kept,
-  // and never replace a safety note (kind: 'account') with a disk, server, or network note.
+  // Single guard before clearing or replacing SESSION_NOTE:
+  // a safety note (kind: 'account') is replaced only by another safety note or cleared by a verified sync/connect.
   async function nextServerNote(candidate: ServerNote | null, clearAccount = false): Promise<ServerNote | null> {
     if (candidate?.kind === 'account') return candidate;
-    const kept = hasKeptData(await readUnsaved().catch(() => null));
     const cur = (await ext.storage.session.get(SESSION_NOTE))[SESSION_NOTE] as ServerNote | undefined;
-    if (cur?.kind === 'account' && (kept || !clearAccount)) return cur;
-    if (kept) return candidate ?? noteFor(new SaveError());
+    if (cur?.kind === 'account' && !clearAccount) return cur;
     return candidate;
   }
 
@@ -885,9 +883,13 @@ export function createBackgroundController(
     const pending = keptForAccount(kept, rawAccount, saved, signingOut);
     if (kept && !signingOut && hasKeptData(kept) && !pending) {
       const trimmed: Unsaved = { epoch: kept.epoch, ...(kept.lockReason && { lockReason: kept.lockReason }) };
-      if (trimmed.lockReason || saved < trimmed.epoch) await keepUnsaved(trimmed);
-      else await forgetUnsaved();
-      kept = trimmed;
+      if (trimmed.lockReason || saved < trimmed.epoch) {
+        await keepUnsaved(trimmed);
+        kept = trimmed;
+      } else {
+        await forgetUnsaved();
+        kept = null;
+      }
     }
     if (pending) {
       if (pending.account) rawAccount = pending.account;
@@ -1306,8 +1308,12 @@ export function createBackgroundController(
       }
       return { ok: false, error, state };
     } else {
-      await saveOrRemember({ epoch: nextEpoch });
       await forgetUnsaved().catch(() => {});
+      try {
+        await ext.storage.local.set({ [LOCAL_EPOCH]: nextEpoch });
+      } catch {
+        await keepUnsaved({ epoch: nextEpoch });
+      }
     }
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR };
@@ -1553,10 +1559,16 @@ export function createBackgroundController(
     }
 
     // Kept in the session, so it outlives a stopped background part and goes away on lock.
-    const serverNote =
+    // A disk note for kept unlock/refresh data is derived here so it clears as soon as the write lands.
+    const storedNote =
       resolved.state === 'unlocked'
         ? (((await ext.storage.session.get(SESSION_NOTE))[SESSION_NOTE] as ServerNote | undefined) ??
           null)
+        : null;
+    const serverNote =
+      resolved.state === 'unlocked'
+        ? (storedNote ??
+          (hasKeptData(await readUnsaved().catch(() => null)) ? noteFor(new SaveError()) : null))
         : null;
 
     const screen =
@@ -2375,8 +2387,10 @@ export function createBackgroundController(
             if (healer.enabled) await healer.markDamaged();
           });
           await saveOrRemember({ epoch: nextEpoch });
-          // Refused keys matter more than a full disk
-          if (serverNote?.kind !== 'account') serverNote = noteFor(err);
+          // Refused keys matter more than a full disk; kept writes derive their disk note in buildSnapshotInQueue.
+          if (serverNote?.kind !== 'account') {
+            serverNote = hasKeptData(await readUnsaved().catch(() => null)) ? null : noteFor(err);
+          }
         }
         await ext.storage.session.set({
           [SESSION_NOTE]: await nextServerNote(serverNote),
@@ -2425,7 +2439,9 @@ export function createBackgroundController(
               try {
                 await saveLocal({ [LOCAL_ACCOUNT]: nextAccount });
               } catch (err) {
-                if (err instanceof SaveError) noteAfter = noteFor(err);
+                if (err instanceof SaveError && !hasKeptData(await readUnsaved().catch(() => null))) {
+                  noteAfter = noteFor(err);
+                }
               }
               await ext.storage.session.set({
                 [SESSION_ACCESS_TOKEN]: refreshed.accessToken,

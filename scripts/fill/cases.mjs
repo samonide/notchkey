@@ -121,8 +121,8 @@ export const cases = [
   { id: 'F step two', html: form(`<input name=email value=mira readonly>${P}${GO}`), want: 'done:passStep', filled: { p: true } },
   { id: 'F search box before a password without a form', html: `<input name=q placeholder=Search>${P}`, want: 'done:passStep', filled: { p: true } },
   { id: 'F login without a form', html: `<div>${U}${P}</div>`, want: 'done:filled', filled: both },
-  { id: 'F login without a username', login: 'nouser', html: LOGIN, want: 'done:noUser', filled: { p: true } },
-  { id: 'F login without a password', login: 'nopass', html: LOGIN, want: 'done:noPass', filled: { u: true } },
+  { id: 'F login without a username', login: 'nouser', html: LOGIN, want: 'done:noUser', filled: { p: true }, check: { js: 'u.value', is: '' } },
+  { id: 'F login without a password', login: 'nopass', html: LOGIN, want: 'done:noPass', filled: { u: true }, check: { js: 'p.value', is: '' } },
 
   ...['open', 'closed'].map((mode) => ({
     id: `G ${mode} shadow tree`,

@@ -331,12 +331,13 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
   };
 
   try {
-    if (args.username !== null && user) {
-      if (args.password === null || !pass) user.focus({ preventScroll: true });
+    // Chrome leaves out null on the way into the page
+    if (args.username != null && user) {
+      if (args.password == null || !pass) user.focus({ preventScroll: true });
       if (!isUnchanged()) return { stop: 'changed' };
       write(user, args.username);
     }
-    if (args.password !== null && pass) {
+    if (args.password != null && pass) {
       pass.focus({ preventScroll: true });
       if (!isUnchanged()) return { stop: written.length ? 'half' : 'changed' };
       write(pass, args.password);

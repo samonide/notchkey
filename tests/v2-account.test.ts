@@ -456,6 +456,11 @@ describe('V2 account: unlock', () => {
       assert.match(res.ok ? '' : res.error, /old master password/);
       assert.deepEqual(t.account(), account);
       assert.equal(t.session.get('userKeyB64'), undefined);
+      Object.assign(t.server, { key: WRAPPED.v2New, keys: BROKEN[0]![1] });
+      const broken = await t.unlock(NEW_PASSWORD);
+      assert.match(broken.ok ? '' : broken.error, /safety check.*old master password/);
+      assert.deepEqual(t.account(), account);
+      t.server.keys = V1_KEYS;
       assertStopped(okState(await t.unlock()), 'old password');
     }
   });

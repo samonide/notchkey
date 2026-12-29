@@ -136,8 +136,9 @@ const BACKUP_STILL_HERE =
 const OPFS_UNAVAILABLE =
   'Your account was cleared from this browser, but local recovery storage couldn’t be checked. Restart your browser, then sign out again.';
 
+const OLD_PASSWORD_WORKS = 'Your saved vault still opens with your old master password.';
 const NEW_PASSWORD_REFUSED =
-  'The server took that password, but its keys for your account don’t match the ones saved here. Your saved vault still opens with your old master password. If you changed your keys, choose “Use another account or server” and connect again.';
+  `The server took that password, but its keys for your account don’t match the ones saved here. ${OLD_PASSWORD_WORKS} If you changed your keys, choose “Use another account or server” and connect again.`;
 
 function signOutNoteFor(reason: 'storage' | 'backup' | 'opfs' | undefined, hasAccount: boolean): string {
   if (hasAccount || reason === 'storage') return STILL_HERE;
@@ -2106,7 +2107,12 @@ export function createBackgroundController(
           if (err instanceof AccountSignatureError || err instanceof NoteUnreadableError) {
             // Nothing from this sign-in is used, so there is no sync either.
             if (!localMatched || knownDisabled) {
-              return { ok: false, error: localMatched ? err.message : NEW_PASSWORD_REFUSED };
+              if (localMatched) return { ok: false, error: err.message };
+              const isChanged = err instanceof AccountSignatureError && err.problem === 'changed';
+              return {
+                ok: false,
+                error: isChanged ? NEW_PASSWORD_REFUSED : `${err.message} ${OLD_PASSWORD_WORKS}`,
+              };
             }
             serverNote = noteFor(err);
             lastSyncOffline = false;

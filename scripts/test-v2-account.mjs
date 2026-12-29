@@ -155,12 +155,19 @@ async function addLogin(app) {
   });
   assert(res.ok, `adding a login failed: ${res.status}`);
   const { profile } = await app.fetchSync(VW_URL, tok.accessToken);
-  return profile.accountKeys;
+  return { accountKeys: profile.accountKeys, userKey: userKey.rawKey };
 }
 
 /** Passes everything on to the real server and changes the account keys in its answers. */
 async function startProxy(app) {
-  const state = { mode: 'good' };
+  const state = { mode: 'good', userKey: null };
+  const signed = (k, userKey) =>
+    app.signedAccountKeys({
+      seed: 9,
+      userKey,
+      wrappedPrivateKey: k.publicKeyEncryptionKeyPair.wrappedPrivateKey,
+      publicKey: app.base64ToBytes(k.publicKeyEncryptionKeyPair.publicKey),
+    });
   const change = {
     v1: (k) => ({
       ...k,
@@ -168,12 +175,14 @@ async function startProxy(app) {
       signatureKeyPair: null,
       securityState: null,
     }),
-    'another key': (k) =>
-      app.signedAccountKeys({
-        seed: 9,
-        wrappedPrivateKey: k.publicKeyEncryptionKeyPair.wrappedPrivateKey,
-        publicKey: app.base64ToBytes(k.publicKeyEncryptionKeyPair.publicKey),
-      }),
+    // Made with the user key, as after a real key change
+    'another key': (k) => signed(k, state.userKey),
+    // Both signatures are valid, but the server doesn't have the user key
+    'made by the server': (k) => signed(k, app.makeV2UserKey()),
+    'private key as signing key': (k) => ({
+      ...k,
+      signatureKeyPair: { ...k.signatureKeyPair, wrappedSigningKey: k.publicKeyEncryptionKeyPair.wrappedPrivateKey },
+    }),
     'changed signature': (k) => {
       const bytes = app.base64ToBytes(k.securityState.securityState);
       bytes[bytes.length - 100] ^= 1;
@@ -194,7 +203,7 @@ async function startProxy(app) {
         const holder = data.profile ?? data;
         const name = data.profile ? 'accountKeys' : 'AccountKeys';
         if (holder[name]) {
-          holder[name] = alter(holder[name]);
+          holder[name] = await alter(holder[name]);
           holder[data.profile ? 'privateKey' : 'PrivateKey'] = holder[name].publicKeyEncryptionKeyPair.wrappedPrivateKey;
         }
         body = Buffer.from(JSON.stringify(data));
@@ -210,7 +219,7 @@ async function startProxy(app) {
   return { state, server, forward, url: `http://127.0.0.1:${server.address().port}` };
 }
 
-async function run(app, accountKeys, proxy) {
+async function run(app, { accountKeys, userKey }, proxy) {
   const chrome = TARGET_BROWSER === 'chrome';
   const extDir = makeTestExtCopy(chrome ? DIST_CHROME : DIST_FIREFOX, 'https://other.example/');
   const profDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-v2-prof-'));
@@ -252,7 +261,7 @@ async function run(app, accountKeys, proxy) {
     const NOT_VALID = 'didn’t pass a safety check';
 
     // Sign-in
-    for (const mode of ['v1', 'changed signature']) {
+    for (const mode of ['v1', 'changed signature', 'made by the server', 'private key as signing key']) {
       proxy.state.mode = mode;
       await waitFor(() => popup.evalJs('Boolean(document.getElementById("srv"))'), 'setup screen');
       await popup.evalJs(`(() => {
@@ -267,7 +276,7 @@ async function run(app, accountKeys, proxy) {
       await popup.close();
       popup = await browser.openPopup();
     }
-    ok('sign-in refused for V1 parts and for a changed signature, nothing saved');
+    ok('sign-in refused for V1 parts, a changed signature, keys made by the server and a wrong signing key, nothing saved');
 
     proxy.state.mode = 'good';
     await connectInPopup(popup, proxy.url, EMAIL, PASSWORD);
@@ -309,19 +318,29 @@ async function run(app, accountKeys, proxy) {
     await expectStopped(saved, NO_MATCH, 'V1 at unlock after a restart');
     ok('downgrade refused at unlock, also after closing the browser');
 
+    // As if an older notchkey saved the account
+    const dropNote = () =>
+      popup.evalJs(`(async () => {
+        const { local } = (globalThis.browser ?? chrome).storage;
+        const { account } = await local.get('account');
+        delete account.v2;
+        await local.set({ account });
+      })()`);
+    await dropNote();
+    saved = await disk();
+    proxy.state.mode = 'made by the server';
+    await synced();
+    await press('.foot [data-act=sync]');
+    await waitFor(() => text(NOT_VALID), 'keys made by the server at the first sync of an older account');
+    await expectStopped(saved, NOT_VALID, 'keys made by the server');
+    proxy.state.mode = 'good';
+    await synced();
+    await press('.foot [data-act=sync]');
+    await waitFor(async () => (await disk()).v2, 'an older account gets its note');
+    ok('older account: keys made by the server refused at its first sync, noted at a good one');
+
     if (chrome) {
-      // As if an older notchkey saved the account, and then as if Chrome lost the write with the note
-      const dropNote = () =>
-        popup.evalJs(`(async () => {
-          const { account } = await chrome.storage.local.get('account');
-          delete account.v2;
-          await chrome.storage.local.set({ account });
-        })()`);
-      await dropNote();
-      proxy.state.mode = 'good';
-      await synced();
-      await press('.foot [data-act=sync]');
-      await waitFor(async () => (await disk()).v2, 'an older account gets its note');
+      // As if Chrome lost the write with the note
       await dropNote();
       await browser.close();
       await sleep(1000);
@@ -332,19 +351,20 @@ async function run(app, accountKeys, proxy) {
       await unlock();
       await waitFor(() => text(NO_MATCH), 'another key refused after the lost write');
       assert(!(await disk()).v2, 'another key was trusted after the lost write');
-      ok('older account: noted at a good sync; a note that Chrome loses is still known');
+      ok('a note that Chrome loses is still known');
     }
 
     // Time of one check in this browser, without a warm-up and after one
     const code = await bundle(`export { checkAccountKeys } from './src/crypto/signature.ts';`, 'iife');
     const times = JSON.parse(
-      await popup.evalJs(`(() => {
+      await popup.evalJs(`(async () => {
         ${code}
         const keys = ${JSON.stringify(accountKeys)};
+        const userKey = { version: 2, rawKey: Uint8Array.from(${JSON.stringify([...userKey])}) };
         const times = [];
         for (let i = 0; i < 60; i++) {
           const t = performance.now();
-          if (!nk.checkAccountKeys(keys, null)) throw new Error('not valid');
+          if (!(await nk.checkAccountKeys(keys, null, userKey))) throw new Error('not valid');
           times.push(performance.now() - t);
         }
         return JSON.stringify(times);
@@ -386,8 +406,9 @@ const proxy = await startProxy(app);
 const webVault = await startHttps(proxy.forward);
 try {
   await registerInWebVault();
-  const accountKeys = await addLogin(app);
-  await run(app, accountKeys, proxy);
+  const account = await addLogin(app);
+  proxy.state.userKey = account.userKey;
+  await run(app, account, proxy);
   console.log(`V2 ACCOUNT TESTS PASSED (${TARGET_BROWSER})`);
 } finally {
   for (const server of [proxy.server, webVault]) {

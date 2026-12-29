@@ -237,7 +237,7 @@ export async function startMockServer() {
       authHash,
       kdf,
       wrappedUserKey,
-      accountKeys: cryptoHelper.signedAccountKeys(),
+      accountKeys: await cryptoHelper.signedAccountKeys({ userKey: rawKey }),
       ciphers,
       syncCount: 0,
     });

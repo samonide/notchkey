@@ -7,10 +7,10 @@ import { base64ToBytes, bytesToBase64, randomBytes, utf8ToBytes } from '../src/c
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { deriveMasterKey, stretchMasterKey } from '../src/crypto/kdf.js';
 import { unwrapUserKey } from '../src/crypto/vault.js';
-import { cborEncode, encryptV2Text, type CborValue } from '../src/crypto/cose.js';
+import { cborDecode, cborEncode, encryptV2Text, parseV2Key, type CborValue } from '../src/crypto/cose.js';
 import type { WebExtApi } from '../src/platform/ext.js';
 import type { BgItemRequest, BgRequest, BgResponse, PopupStateSnapshot } from '../src/types/messages.js';
-import { signedAccountKeys } from './v2-account-keys.js';
+import { makeV2UserKey, signedAccountKeys, signingKeyBytes, wrapWithUserKey } from './v2-account-keys.js';
 
 type Json = Record<string, any>;
 const SERVER = 'https://vault.example.test';
@@ -32,26 +32,17 @@ const OFFICIAL: Json = JSON.parse(
 const stretchedFor = async (password: string, email = EMAIL) =>
   stretchMasterKey(await deriveMasterKey(password, email, KDF));
 
-function v2UserKey(): Uint8Array {
-  const body = cborEncode(
-    new Map<CborValue, CborValue>([[1, 4], [2, randomBytes(16)], [3, -70010], [4, [3, 4]], [-1, randomBytes(32)]]),
-  );
-  const pad = 69 - body.length;
-  const out = new Uint8Array(69).fill(pad);
-  out.set(body);
-  return out;
-}
-
-const RAW = { v1: randomBytes(64), v2: v2UserKey() };
+const RAW = { v1: randomBytes(64), v2: makeV2UserKey() };
 const WRAPPED = {
   v1: await encryptV1(RAW.v1, await stretchedFor(PASSWORD)),
   v2: await encryptV1(RAW.v2, await stretchedFor(PASSWORD)),
   v1New: await encryptV1(RAW.v1, await stretchedFor(NEW_PASSWORD)),
   v2New: await encryptV1(RAW.v2, await stretchedFor(NEW_PASSWORD)),
 };
-const GOOD = signedAccountKeys();
-const NEWER = signedAccountKeys({ version: 3 });
-const OTHER = signedAccountKeys({ seed: 9 });
+const GOOD = await signedAccountKeys({ userKey: RAW.v2 });
+const NEWER = await signedAccountKeys({ userKey: RAW.v2, version: 3 });
+/** A real key change: made with the user key */
+const OTHER = await signedAccountKeys({ userKey: RAW.v2, seed: 9 });
 
 async function login(version: 1 | 2, name: string): Promise<Json> {
   const enc = async (text: string) =>
@@ -291,6 +282,54 @@ const BROKEN: Array<[string, Json | null | undefined]> = [
   ],
 ];
 
+/** The good answer with another value where the wrapped signing key belongs. */
+const withSigningKey = (wrappedSigningKey: string, keys: Json = GOOD): Json => ({
+  ...keys,
+  signatureKeyPair: { ...keys.signatureKeyPair, wrappedSigningKey },
+});
+const wrapped = (next: Array<[CborValue, CborValue | undefined]>, seed = 7) =>
+  wrapWithUserKey(signingKeyBytes(seed, next), RAW.v2);
+
+function changedPart(part: 0 | 1 | 2): string {
+  const parts = cborDecode(base64ToBytes(GOOD.signatureKeyPair.wrappedSigningKey.slice(2))) as CborValue[];
+  const bytes = (part === 1 ? (parts[1] as Map<CborValue, CborValue>).get(5) : parts[part]) as Uint8Array;
+  bytes[bytes.length >> 1]! ^= 1;
+  return `7.${bytesToBase64(cborEncode(parts))}`;
+}
+
+/** Both signatures are valid in all of these, but the signing key wasn't wrapped by the user or isn't the right one. */
+const SERVER_KEY = makeV2UserKey();
+const SERVER_MADE = await signedAccountKeys({ userKey: SERVER_KEY, seed: 9 });
+const NOT_THE_USERS: Array<[string, Json]> = [
+  ['a whole set made by the server', SERVER_MADE],
+  [
+    'a set made by the server, naming the id of the user key',
+    await signedAccountKeys({ userKey: makeV2UserKey(parseV2Key(RAW.v2).kid), seed: 9 }),
+  ],
+  ['a set made by the server, with the real wrapped signing key', withSigningKey(GOOD.signatureKeyPair.wrappedSigningKey, SERVER_MADE)],
+  ['a wrapped signing key from another account', withSigningKey(await wrapWithUserKey(signingKeyBytes(7), SERVER_KEY))],
+  ['an earlier signing key of the same account', withSigningKey(OTHER.signatureKeyPair.wrappedSigningKey)],
+  ['the private key in its place', withSigningKey(await wrapWithUserKey(randomBytes(1218), RAW.v2, 284))],
+  ['a text in its place', withSigningKey(LOGINS.v2[0]!.name)],
+  ['the right bytes, wrapped as something else', withSigningKey(await wrapWithUserKey(signingKeyBytes(7), RAW.v2, 284))],
+  ['one changed byte in the header', withSigningKey(changedPart(0))],
+  ['one changed byte in the nonce', withSigningKey(changedPart(1))],
+  ['one changed byte in the encrypted part', withSigningKey(changedPart(2))],
+  ['not Base64', withSigningKey('7.not base64!')],
+  ['nothing after the 7.', withSigningKey('7.')],
+  ['not a COSE key', withSigningKey(await wrapWithUserKey(cborEncode([1, 7]), RAW.v2))],
+  ['another key type', withSigningKey(await wrapped([[1, 1]]))],
+  ['another algorithm', withSigningKey(await wrapped([[3, -49]]))],
+  ['a key that may only verify', withSigningKey(await wrapped([[4, [2]]]))],
+  ['a key without operations', withSigningKey(await wrapped([[4, undefined]]))],
+  ['another key id', withSigningKey(await wrapped([[2, new Uint8Array(16).fill(8)]]))],
+  ['no key id', withSigningKey(await wrapped([[2, undefined]]))],
+  ['another secret with the right public key', withSigningKey(await wrapped([[-2, new Uint8Array(32).fill(8)]]))],
+  ['another public key with the right secret', withSigningKey(await wrapped([[-1, new Uint8Array(1312)]]))],
+  ['a secret that is too short', withSigningKey(await wrapped([[-2, new Uint8Array(31).fill(7)]]))],
+  ['no secret', withSigningKey(await wrapped([[-2, undefined]]))],
+];
+
 /** Valid answers, but for a weaker or another account. */
 const DOWNGRADES: Array<[string, Json | null | undefined]> = [
   ['V1', V1_KEYS],
@@ -324,6 +363,27 @@ describe('V2 account: sign-in', () => {
       assert.equal(t.account(), undefined, `${label}: nothing saved`);
       assert.equal(t.session.get('userKeyB64'), undefined, `${label}: not open`);
     }
+  });
+
+  it('refuses a signing key that the user didn’t wrap, or that is not the right one, at the first connection', async () => {
+    for (const [label, keys] of NOT_THE_USERS) {
+      const t = setup(2);
+      t.server.keys = keys;
+      const res = await t.connect();
+      assert.equal(res.ok, false, label);
+      assert.match(res.ok ? '' : res.error, /Sign-in stopped.*safety check/, label);
+      assert.equal(t.account(), undefined, `${label}: nothing saved`);
+      assert.equal(t.session.get('userKeyB64'), undefined, `${label}: not open`);
+    }
+  });
+
+  it('refuses the private key of the real account in place of its signing key', async () => {
+    const t = setup(2);
+    const keys = withSigningKey(OFFICIAL.accountKeys.publicKeyEncryptionKeyPair.wrappedPrivateKey, OFFICIAL.accountKeys);
+    Object.assign(t.server, { email: OFFICIAL.email, key: OFFICIAL.key, keys, ciphers: [] });
+    const res = await t.connect(OFFICIAL.masterPassword);
+    assert.match(res.ok ? '' : res.error, /Sign-in stopped.*safety check/);
+    assert.equal(t.account(), undefined);
   });
 
   it('refuses V2 parts on an account with a V1 key', async () => {
@@ -379,6 +439,37 @@ describe('V2 account: sync', () => {
     assert.equal(t.account()!.v2.verifyingKey, GOOD.signatureKeyPair.verifyingKey);
     t.server.keys = OTHER;
     assertStopped(await t.sync(), 'another key after the note');
+  });
+
+  it('refuses a signing key that isn’t the user’s at the first sync of an account saved before this check', async () => {
+    for (const kind of ['chrome', 'firefox'] as const) {
+      const t = await openV2(kind);
+      dropNote(t);
+      const before = snapshot(t.local);
+      t.server.ciphers = LOGINS.v2Next;
+      for (const [label, keys] of NOT_THE_USERS) {
+        t.server.keys = keys;
+        assertStopped(await t.sync(), label, /safety check/);
+        assert.deepEqual(snapshot(t.local), before, `${label}: nothing on disk may change`);
+        assert.equal(t.files.has('nk-v2'), false, `${label}: no second copy`);
+      }
+      t.server.keys = GOOD;
+      assert.deepEqual(names(await t.sync()), ['Later login']);
+      assert.equal(t.account()!.v2.verifyingKey, GOOD.signatureKeyPair.verifyingKey);
+    }
+  });
+
+  it('never keeps the opened signing key', async () => {
+    const t = await openV2('chrome');
+    dropNote(t);
+    okState(await t.send({ type: 'sync' }));
+    t.restart();
+    t.server.refreshWorks = false;
+    const st = okState(await t.unlock());
+    const kept = JSON.stringify([snapshot(t.local), snapshot(t.session), [...t.files], st]);
+    const seed = new Uint8Array(33).fill(7);
+    assert.ok(!kept.includes(bytesToBase64(seed).slice(4, 40)));
+    assert.ok(!kept.includes(GOOD.signatureKeyPair.wrappedSigningKey.slice(100, 160)), 'nor the wrapped one');
   });
 
   it('stays locked and writes nothing when the vault locks during the check', async () => {
@@ -441,6 +532,21 @@ describe('V2 account: unlock', () => {
         assert.deepEqual(t.local.get('syncCache'), syncCache, label);
         assert.equal(t.server.syncs, 0, `${label}: no sync with that sign-in`);
       }
+    }
+  });
+
+  it('opens the saved vault, and takes nothing, when a new sign-in gives a signing key that isn’t the user’s', async () => {
+    for (const [label, keys] of NOT_THE_USERS.slice(0, 4)) {
+      const t = await openV2();
+      dropNote(t);
+      const { account, syncCache } = snapshot(t.local);
+      t.restart();
+      Object.assign(t.server, { refreshWorks: false, keys, ciphers: LOGINS.v2Next, syncs: 0 });
+      assertStopped(okState(await t.unlock()), label, /safety check/);
+      assert.equal(t.account()!.v2, undefined, label);
+      assert.equal(t.account()!.wrappedUserKey, account.wrappedUserKey, label);
+      assert.deepEqual(t.local.get('syncCache'), syncCache, label);
+      assert.equal(t.server.syncs, 0, `${label}: no sync with that sign-in`);
     }
   });
 

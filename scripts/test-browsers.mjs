@@ -44,7 +44,6 @@ async function loadCryptoHelper() {
     outfile: helperOut,
   });
   cryptoHelper = await import(helperOut);
-  V2_ACCOUNT_KEYS = cryptoHelper.signedAccountKeys();
 }
 
 function assert(cond, msg) {
@@ -107,9 +106,6 @@ function makeHeadlessExtCopy(srcDir, target) {
   }
   return tmpDir;
 }
-
-// What the real server returns for an account marked as V2
-let V2_ACCOUNT_KEYS;
 
 const BIG_ITEMS = 4500;
 
@@ -219,6 +215,7 @@ async function startMockServer() {
       twoFactorProviders: ['0'],
       validTotp: '123456',
       v2: true,
+      accountKeys: await cryptoHelper.signedAccountKeys({ userKey: v2UserKey }),
     });
   }
 
@@ -560,8 +557,8 @@ async function startMockServer() {
         KdfParallelism: acct.kdf.parallelism ?? null,
       };
       if (acct.v2) {
-        resp.PrivateKey = V2_ACCOUNT_KEYS.publicKeyEncryptionKeyPair.wrappedPrivateKey;
-        resp.AccountKeys = V2_ACCOUNT_KEYS;
+        resp.PrivateKey = acct.accountKeys.publicKeyEncryptionKeyPair.wrappedPrivateKey;
+        resp.AccountKeys = acct.accountKeys;
         resp.UserDecryptionOptions = {
           masterPasswordUnlock: { masterKeyWrappedUserKey: acct.wrappedUserKey },
         };
@@ -585,7 +582,7 @@ async function startMockServer() {
         profile: {
           email: acct.email,
           key: acct.wrappedUserKey,
-          ...(acct.v2 && { accountKeys: V2_ACCOUNT_KEYS }),
+          ...(acct.v2 && { accountKeys: acct.accountKeys }),
         },
         ciphers: acct.ciphers,
         object: 'sync',

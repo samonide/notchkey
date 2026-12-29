@@ -133,7 +133,9 @@ async function registerAccount({ email, password, kdf, v2 }) {
     ? '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(privPkcs8, rawUserKey))
     : await app.encryptV1(privPkcs8, rawUserKey);
 
-  const keys = v2 && app.signedAccountKeys({ wrappedPrivateKey: encryptedPrivateKey, publicKey: pubSpki });
+  const keys =
+    v2 &&
+    (await app.signedAccountKeys({ userKey: rawUserKey, wrappedPrivateKey: encryptedPrivateKey, publicKey: pubSpki }));
 
   // Step 1: request registration token (Vaultwarden returns it directly when email verification is off)
   const verRes = await fetch(`${VW_URL}/identity/accounts/register/send-verification-email`, {

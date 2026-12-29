@@ -463,7 +463,8 @@ jobs:
         ports:
           - 8080:80
         env:
-          DOMAIN: http://127.0.0.1:8080
+          # The web vault makes accounts only over HTTPS; the test puts it in front of the server
+          DOMAIN: https://localhost:8443
           I_REALLY_WANT_VOLATILE_STORAGE: "true"
           SIGNUPS_ALLOWED: "true"
           SIGNUPS_VERIFY: "false"

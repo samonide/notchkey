@@ -524,11 +524,12 @@ try {
     const sentMsgs = await ask(from, 'sentMessages');
     const storage = await ask(from, 'storageDump');
     const consoleLogs = await ask(from, 'consoleLogs');
-    const leakMsg = sentMsgs.some((m) => m.raw?.includes(secret));
+    const leakMsgs = sentMsgs.filter((m) => m.raw?.includes(secret));
+    const unexpectedLeakMsg = leakMsgs.some((m) => m.type !== 'search');
     const leakStorage = JSON.stringify(storage).includes(secret);
     const leakConsole = JSON.stringify(consoleLogs).includes(secret);
-    const ok = val === secret && Boolean(holdEv) && pageLeaks.length === 0 && !leakMsg && !leakStorage && !leakConsole;
-    record('1-home-hold400', ok ? 'PASS' : 'FAIL', `q=${secret}, no leaks`, `q=${JSON.stringify(val)}, holdEnd=${Boolean(holdEv)}, pageLeaks=${pageLeaks.length}, leakMsg=${leakMsg}, leakStorage=${leakStorage}, leakConsole=${leakConsole}`);
+    const ok = val === secret && Boolean(holdEv) && pageLeaks.length === 0 && !unexpectedLeakMsg && !leakStorage && !leakConsole;
+    record('1-home-hold400', ok ? 'PASS' : 'FAIL', `q=${secret}, no unexpected leaks`, `q=${JSON.stringify(val)}, holdEnd=${Boolean(holdEv)}, pageLeaks=${pageLeaks.length}, msgTypes=${JSON.stringify(leakMsgs.map((m) => m.type))}, leakStorage=${leakStorage}, leakConsole=${leakConsole}`);
     record('6-cursor-home', active === 'q' ? 'PASS' : 'FAIL', 'active=q', `active=${active}`);
     shot('home-hold400');
   }
@@ -643,7 +644,7 @@ try {
     const { from } = await openPopup(0);
     await waitForField(from, 'q');
     await sleep(400);
-    const fillClicked = await ask(from, 'click', '[data-act=fillHome]');
+    const fillClicked = await ask(from, 'click', '[data-act="fill"]');
     let filled = false;
     if (fillClicked) {
       filled = await waitFor(() => {

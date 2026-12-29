@@ -65,7 +65,7 @@ jobs:
           path: dist/
       - name: Install screen tools (Xvfb, openbox, xdotool)
         run: |
-          scripts/screen-tools.sh install
+          scripts/screen-tools.sh install screen-tools
           (Xvfb :99 -screen 0 1280x900x24 >/dev/null 2>&1 &)
           sleep 1
           (DISPLAY=:99 openbox >/dev/null 2>&1 &)

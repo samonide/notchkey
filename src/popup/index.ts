@@ -200,10 +200,59 @@ const searchTracker = new RequestTracker();
 const pendingSearchEnter = new PendingSearchEnter();
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
 let scrollRaf = 0;
+// Hold non-security redraws between pointerdown and pointerup so the browser never drops a click.
 let pointerIsDown = false;
-addEventListener('pointerdown', () => { pointerIsDown = true; }, true);
-addEventListener('pointerup', () => { setTimeout(() => { pointerIsDown = false; }, 0); }, true);
-addEventListener('pointercancel', () => { pointerIsDown = false; }, true);
+const afterPointerUp = new Map<string, () => void>();
+let pointerFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingListOpts: { resetScroll?: boolean; restoreScroll?: number } | undefined;
+let pendingItemFocus: string | null = null;
+
+function flushAfterPointerUp(): void {
+  pointerFlushTimer = null;
+  if (pointerIsDown) return;
+  const fns = [...afterPointerUp.values()];
+  afterPointerUp.clear();
+  for (const fn of fns) fn();
+}
+
+function clearAfterPointerUp(): void {
+  afterPointerUp.clear();
+  pendingListOpts = undefined;
+  pendingItemFocus = null;
+  if (pointerFlushTimer !== null) {
+    clearTimeout(pointerFlushTimer);
+    pointerFlushTimer = null;
+  }
+}
+
+function whenPointerUp(key: string, fn: () => void): boolean {
+  if (!pointerIsDown) return false;
+  afterPointerUp.set(key, fn);
+  return true;
+}
+
+function endPointer(deferFlush: boolean): void {
+  pointerIsDown = false;
+  if (afterPointerUp.size === 0) return;
+  if (deferFlush) {
+    if (pointerFlushTimer === null) pointerFlushTimer = setTimeout(flushAfterPointerUp, 0);
+    return;
+  }
+  if (pointerFlushTimer !== null) {
+    clearTimeout(pointerFlushTimer);
+    pointerFlushTimer = null;
+  }
+  flushAfterPointerUp();
+}
+
+addEventListener('pointerdown', (e) => {
+  if (e.isPrimary && e.button === 0) pointerIsDown = true;
+}, true);
+// Flush on the next task so click runs synchronously on the original element before queued redraws apply.
+addEventListener('pointerup', () => { endPointer(true); }, true);
+addEventListener('pointercancel', () => { endPointer(false); }, true);
+addEventListener('contextmenu', () => { endPointer(false); }, true);
+addEventListener('blur', () => { endPointer(false); });
 
 // Goes up whenever the user leaves a screen or state moves between open and locked.
 let visit = 0;
@@ -323,6 +372,13 @@ function stopTotpTimers(): void {
   }
 }
 
+function maskRevealedSecretsInDom(): void {
+  app.querySelectorAll<HTMLElement>('.val.pw:not(.dots)').forEach((el) => {
+    el.classList.add('dots');
+    el.textContent = '••••••••••••';
+  });
+}
+
 function hideRevealedSecretsOnly(): void {
   detailState.secretSeq++;
   stopPasswordHideTimer();
@@ -333,6 +389,7 @@ function hideRevealedSecretsOnly(): void {
   detailState.shownFields.clear();
   detailState.loadingFieldIndex = null;
   detailState.fieldErrors.clear();
+  if (pointerIsDown) maskRevealedSecretsInDom();
 }
 
 function clearDetailMemory(opts?: { notifyBackground?: boolean }): void {
@@ -574,11 +631,7 @@ async function saveSetting(
     updateHomeNotes();
   } else {
     // Only the lock time can have changed. Leave the list and its scroll position alone.
-    const foot = app.querySelector('.foot');
-    const act = (document.activeElement as HTMLElement | null)?.dataset?.act;
-    const hadFocus = foot?.contains(document.activeElement);
-    if (foot) foot.outerHTML = renderFooter(res.state);
-    if (hadFocus && act) app.querySelector<HTMLElement>(`.foot [data-act=${act}]`)?.focus();
+    updateFooterInPlace();
   }
 }
 
@@ -989,6 +1042,7 @@ function getVisibleListItems(): VaultItemSummary[] {
 }
 
 function mountHomeShell(): void {
+  clearAfterPointerUp();
   app.innerHTML = `<section class="plate plain" id="home-plate">
     <div class="top">
       <label class="search">
@@ -1065,6 +1119,8 @@ function updateSrStatus(text: string): void {
 }
 
 function updateHomePlate(): void {
+  if (whenPointerUp('home-plate', updateHomePlate)) return;
+  afterPointerUp.delete('home-plate');
   const plate = document.getElementById('home-plate');
   const siteSlot = document.getElementById('site-slot');
   const edgeSlot = document.getElementById('edge-slot');
@@ -1420,6 +1476,8 @@ async function handleFillSubmit(): Promise<void> {
 }
 
 function updateHomeNotes(): void {
+  if (whenPointerUp('home-notes', updateHomeNotes)) return;
+  afterPointerUp.delete('home-notes');
   const notesSlot = document.getElementById('notes-slot');
   const st = ui.state;
   if (!notesSlot || !st) return;
@@ -1450,6 +1508,8 @@ function updateHomeNotes(): void {
 }
 
 function updateHomeTabs(): void {
+  if (whenPointerUp('home-tabs', updateHomeTabs)) return;
+  afterPointerUp.delete('home-tabs');
   const tabsSlot = document.getElementById('tabs-slot');
   const st = ui.state;
   if (!tabsSlot || !st) return;
@@ -1487,6 +1547,8 @@ function updateHomeTabs(): void {
 }
 
 function updateHomeFooter(): void {
+  if (whenPointerUp('home-footer', updateHomeFooter)) return;
+  afterPointerUp.delete('home-footer');
   const footSlot = document.getElementById('foot-slot');
   const st = ui.state;
   if (!footSlot || !st) return;
@@ -1580,6 +1642,18 @@ function renderVirtualSlice(force: boolean): void {
 }
 
 function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }): void {
+  if (pointerIsDown) {
+    if (opts?.resetScroll) pendingListOpts = { resetScroll: true };
+    else if (opts && !pendingListOpts?.resetScroll) pendingListOpts = opts;
+    whenPointerUp('home-list', () => {
+      const merged = pendingListOpts;
+      pendingListOpts = undefined;
+      updateHomeList(merged);
+    });
+    return;
+  }
+  afterPointerUp.delete('home-list');
+  pendingListOpts = undefined;
   const listWrap = document.getElementById('list-wrap');
   const listEl = document.getElementById('list');
   const pinEl = document.getElementById('letter-pin');
@@ -1728,6 +1802,11 @@ function updateActiveDescendant(): void {
 }
 
 function refreshSelectionVisuals(scrollToActive: boolean): void {
+  if (pointerIsDown) {
+    whenPointerUp('selection', () => refreshSelectionVisuals(scrollToActive));
+    return;
+  }
+  afterPointerUp.delete('selection');
   const siteId = home.siteLogin();
   const drawnId = document.querySelector<HTMLElement>('#site-accts .on')?.dataset.itemId;
   if (drawnId && drawnId !== siteId) {
@@ -2188,6 +2267,7 @@ function render(focusSelector?: string | null): void {
   else if (ui.view === 'settings') html = renderSettings(st!);
   else if (ui.view === 'generator') html = renderGenerator(st!);
 
+  clearAfterPointerUp();
   app.innerHTML = html;
   updateGenerator();
 
@@ -2208,6 +2288,8 @@ function render(focusSelector?: string | null): void {
 }
 
 function updateFooterInPlace(): void {
+  if (whenPointerUp('footer', updateFooterInPlace)) return;
+  afterPointerUp.delete('footer');
   const st = ui.state;
   if (!st) return;
   const oldFoot = app.querySelector('footer.foot');
@@ -2246,7 +2328,7 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
   if (ui.view === 'unlocked' && ui.homeMounted) {
     if (copiedKey !== undefined) updateHomePlate();
     updateHomeFooter();
-    if (refocusSelector) {
+    if (refocusSelector && !pointerIsDown) {
       app.querySelector<HTMLElement>(`${refocusSelector}:not(:disabled)`)?.focus({
         preventScroll: true,
       });
@@ -2256,7 +2338,7 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
       renderItemPreservingScroll(refocusSelector ?? null);
     } else {
       updateFooterInPlace();
-      if (refocusSelector) {
+      if (refocusSelector && !pointerIsDown) {
         app.querySelector<HTMLElement>(`${refocusSelector}:not(:disabled)`)?.focus({
           preventScroll: true,
         });
@@ -2265,7 +2347,8 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
   } else if (ui.view === 'generator') {
     updateFooterInPlace();
     updateGenerator();
-  } else {
+  } else if (!whenPointerUp('flash-render', () => render(refocusSelector ?? null))) {
+    afterPointerUp.delete('flash-render');
     render(refocusSelector ?? null);
   }
   const clearLater = () => {
@@ -2605,6 +2688,17 @@ function clearSearch(): void {
 
 function renderItemPreservingScroll(focusSelector?: string | null): void {
   if (ui.view !== 'item') return;
+  if (pointerIsDown) {
+    if (typeof focusSelector === 'string' && focusSelector) pendingItemFocus = focusSelector;
+    whenPointerUp('item', () => {
+      const nextFocus = pendingItemFocus;
+      pendingItemFocus = null;
+      renderItemPreservingScroll(nextFocus);
+    });
+    return;
+  }
+  afterPointerUp.delete('item');
+  pendingItemFocus = null;
   const sc = document.getElementById('detail-scroll')?.scrollTop ?? 0;
   const rmpBefore = app.querySelector<HTMLInputElement>('#rmp,#hrmp');
   const rmpVal = rmpBefore ? rmpBefore.value : null;
@@ -3448,6 +3542,19 @@ async function performCopy(opts: {
 function refreshOpenItemAfterSync(): void {
   if (ui.view !== 'item' || !ui.selectedItemId) return;
   const item = ui.itemsById.get(ui.selectedItemId);
+  if (pointerIsDown) {
+    if (!item || item.error || isClosedSharedItem(item)) {
+      stopTotpTimers();
+      const totpEl = document.getElementById('detail-totp-code');
+      if (totpEl) totpEl.textContent = '••••••';
+      maskRevealedSecretsInDom();
+    } else if (item.viewPassword === false) {
+      maskRevealedSecretsInDom();
+    }
+    whenPointerUp('refresh-item', refreshOpenItemAfterSync);
+    return;
+  }
+  afterPointerUp.delete('refresh-item');
   if (!item) {
     clearDetailMemory({ notifyBackground: true });
     render('[data-act=back]');
@@ -3532,6 +3639,7 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
     ui.syncedAfterClosed = false;
   }
   if (st.screen !== 'unlocked') {
+    clearAfterPointerUp();
     clearHomeMemory();
   }
   home.reconcile();
@@ -4717,6 +4825,7 @@ async function init(): Promise<void> {
 }
 
 function wipeOnClose(): void {
+  clearAfterPointerUp();
   genSession.close();
   clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });

@@ -288,4 +288,178 @@ describe('Full-disk note cleared while unlock changes are still unsaved (replay)
       releaseRefresh();
     }
   });
+
+  it('Path 3: background restarted between failed unlock saveLocal and next good sync clears SESSION_NOTE while unlock changes stay unsaved', async () => {
+    const oldFx = await makeAccountFixture('Old-Pass-123!', 'alice@example.test', 600_000);
+    const newFx = await makeAccountFixture('New-Pass-456!', 'alice@example.test', 600_001);
+    let serverFx = oldFx;
+    let failUnlockSave = false;
+    let failNextSyncSave = false;
+    let refreshToken = 'refresh-v1';
+
+    const mock = createMockExt((items) => {
+      if (failUnlockSave && 'account' in items && 'prefs' in items) {
+        failUnlockSave = false;
+        throw new Error('QuotaExceededError');
+      }
+      if (failNextSyncSave && 'syncCache' in items) {
+        failNextSyncSave = false;
+        throw new Error('QuotaExceededError');
+      }
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/prelogin/password')) {
+        return json({ kdf: serverFx.kdf.kdf, kdfIterations: serverFx.kdf.iterations });
+      }
+      if (url.endsWith('/identity/connect/token')) {
+        const params = new URLSearchParams(String(init?.body ?? ''));
+        if (params.get('grant_type') === 'refresh_token') {
+          return json({ error: 'invalid_grant' }, 400);
+        }
+        return json({
+          access_token: 'access-v2',
+          refresh_token: refreshToken,
+          Key: serverFx.wrappedUserKey,
+          Kdf: serverFx.kdf.kdf,
+          KdfIterations: serverFx.kdf.iterations,
+        });
+      }
+      if (url.endsWith('/api/sync')) {
+        return json({
+          ciphers: [{ id: 'c1', type: 1, name: serverFx.cipherName, login: {} }],
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const ctrl1 = createBackgroundController(mock.api, fetchImpl, { fastCheckMs: 50 });
+    await ctrl1.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: oldFx.email,
+      masterPassword: oldFx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl1.handleMessage({ type: 'lock' });
+
+    serverFx = newFx;
+    refreshToken = 'refresh-v2';
+    failUnlockSave = true;
+    failNextSyncSave = true;
+    const unlock = (await ctrl1.handleMessage({
+      type: 'unlock',
+      masterPassword: newFx.pw,
+      stayDuration: '4h',
+    })) as Extract<BgResponse, { ok: true }>;
+    assert.equal(unlock.ok, true);
+    assert.equal(unlock.state.serverNote?.kind, 'problem');
+
+    // Simulate background restart (new controller instance, same storage.local & storage.session).
+    const ctrl2 = createBackgroundController(mock.api, fetchImpl, { fastCheckMs: 50 });
+    const syncAfter = (await ctrl2.handleMessage({ type: 'sync' })) as Extract<BgResponse, { ok: true }>;
+    assert.equal(syncAfter.ok, true);
+
+    const prefsAfter = mock.localData.get('prefs') as StoredPrefs;
+    const acctAfter = mock.localData.get('account') as StoredAccount;
+    const nothingLeftUnsaved =
+      prefsAfter.stayDuration === '4h' &&
+      acctAfter.kdf.iterations === 600_001 &&
+      acctAfter.wrappedUserKey === newFx.wrappedUserKey;
+
+    assert.ok(
+      nothingLeftUnsaved || syncAfter.state.serverNote?.kind === 'problem',
+      `serverNote disappeared (${JSON.stringify(syncAfter.state.serverNote)}) after background restart while stay=${prefsAfter.stayDuration}, kdf=${acctAfter.kdf.iterations}`,
+    );
+  });
+
+  it('Path 4: lock and unlock between failed unlock saveLocal and next good sync clears SESSION_NOTE while unlock changes stay unsaved', async () => {
+    const oldFx = await makeAccountFixture('Old-Pass-123!', 'alice@example.test', 600_000);
+    const newFx = await makeAccountFixture('New-Pass-456!', 'alice@example.test', 600_001);
+    let serverFx = oldFx;
+    let failUnlockSave = false;
+    let failNextSyncSave = false;
+
+    const mock = createMockExt((items) => {
+      if (failUnlockSave && 'account' in items && 'prefs' in items) {
+        failUnlockSave = false;
+        throw new Error('QuotaExceededError');
+      }
+      if (failNextSyncSave && 'syncCache' in items) {
+        failNextSyncSave = false;
+        throw new Error('QuotaExceededError');
+      }
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/prelogin/password')) {
+        return json({ kdf: serverFx.kdf.kdf, kdfIterations: serverFx.kdf.iterations });
+      }
+      if (url.endsWith('/identity/connect/token')) {
+        const params = new URLSearchParams(String(init?.body ?? ''));
+        if (params.get('grant_type') === 'refresh_token') {
+          return json({ error: 'invalid_grant' }, 400);
+        }
+        return json({
+          access_token: 'access-v2',
+          refresh_token: 'refresh-v2',
+          Key: serverFx.wrappedUserKey,
+          Kdf: serverFx.kdf.kdf,
+          KdfIterations: serverFx.kdf.iterations,
+        });
+      }
+      if (url.endsWith('/api/sync')) {
+        return json({
+          ciphers: [{ id: 'c1', type: 1, name: serverFx.cipherName, login: {} }],
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    const ctrl = createBackgroundController(mock.api, fetchImpl, { fastCheckMs: 50 });
+    await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: oldFx.email,
+      masterPassword: oldFx.pw,
+      stayDuration: '12h',
+    });
+    await ctrl.handleMessage({ type: 'lock' });
+
+    // First unlock changes password/KDF/stayTime on a full disk (fails saveLocal).
+    serverFx = newFx;
+    failUnlockSave = true;
+    failNextSyncSave = true;
+    const unlock1 = (await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: newFx.pw,
+      stayDuration: '4h',
+    })) as Extract<BgResponse, { ok: true }>;
+    assert.equal(unlock1.ok, true);
+    assert.equal(unlock1.state.serverNote?.kind, 'problem');
+
+    // Lock, then unlock again with the same account/stayTime while syncCache write succeeds.
+    await ctrl.handleMessage({ type: 'lock' });
+    failUnlockSave = true;
+    const unlock2 = (await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: newFx.pw,
+      stayDuration: '4h',
+    })) as Extract<BgResponse, { ok: true }>;
+    assert.equal(unlock2.ok, true);
+
+    const prefsAfter = mock.localData.get('prefs') as StoredPrefs;
+    const acctAfter = mock.localData.get('account') as StoredAccount;
+    const nothingLeftUnsaved =
+      prefsAfter.stayDuration === '4h' &&
+      acctAfter.kdf.iterations === 600_001 &&
+      acctAfter.wrappedUserKey === newFx.wrappedUserKey;
+
+    assert.ok(
+      nothingLeftUnsaved || unlock2.state.serverNote?.kind === 'problem',
+      `serverNote disappeared (${JSON.stringify(unlock2.state.serverNote)}) after lock+unlock while stay=${prefsAfter.stayDuration}, kdf=${acctAfter.kdf.iterations}`,
+    );
+  });
 });

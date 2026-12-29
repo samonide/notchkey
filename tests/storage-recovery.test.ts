@@ -1512,6 +1512,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
     let throwOnKeyRead = false;
     let throwOnAllSessionGet = false;
     let sessionClearCalls = 0;
+    let sessionRemoveCalls = 0;
     const mock = createMockExt({
       origin: 'chrome',
       hooks: {
@@ -1523,6 +1524,9 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         },
         onSessionClear: () => {
           sessionClearCalls++;
+        },
+        onSessionRemove: () => {
+          sessionRemoveCalls++;
         },
       },
     });
@@ -1541,8 +1545,10 @@ describe('Chrome post-ENOSPC storage recovery', () => {
       mock.sessionData.set('unsaved', { epoch: 999, lockReason: { kind: 'manual', at: 1 } });
       throwOnKeyRead = true;
       sessionClearCalls = 0;
+      sessionRemoveCalls = 0;
       await ctrl.handleMessage({ type: 'lock' }).catch(() => null);
-      assert.ok(sessionClearCalls >= 1, 'lock must call session.clear even when readSessionRaw throws');
+      assert.equal(sessionClearCalls, 0, 'lock must not call session.clear (would race signOut on save keys)');
+      assert.ok(sessionRemoveCalls >= 1, 'lock must call session.remove even when readSessionRaw throws');
       assert.equal(mock.sessionData.has('userKeyB64'), false, 'session key must be cleared');
       assert.ok((mock.localData.get(LOCAL_EPOCH) as number) >= 1000, 'unsaved epoch must not be lost when readSessionRaw throws');
       throwOnKeyRead = false;
@@ -2000,9 +2006,10 @@ describe('Chrome post-ENOSPC storage recovery', () => {
   it('clearSessionRaw retries remove and null-overwrite, and reports ok: false when session key stays', async () => {
     const fx = await makeFixture();
 
-    // 1. clear fails once -> remove clears key -> lock succeeds.
+    // 1. clear fails once -> remove clears key -> signOut succeeds; lock removes non-save keys without clear.
     {
       let clearAttempts = 0;
+      let removeAttempts = 0;
       const events: string[] = [];
       const mock = createMockExt({
         origin: 'chrome',
@@ -2011,7 +2018,10 @@ describe('Chrome post-ENOSPC storage recovery', () => {
             events.push('clear');
             if (++clearAttempts === 1) throw new Error('transient session clear error');
           },
-          onSessionRemove: () => { events.push('remove'); },
+          onSessionRemove: () => {
+            events.push('remove');
+            if (++removeAttempts === 1) throw new Error('transient session remove error');
+          },
         },
       });
       await withMockNavigatorOpfs(createMockOpfs().root, async () => {
@@ -2024,10 +2034,17 @@ describe('Chrome post-ENOSPC storage recovery', () => {
           stayDuration: '4h',
         });
         events.length = 0;
-        const r = await ctrl.handleMessage({ type: 'lock' });
-        assert.equal(r.ok, true);
+        const lockR = await ctrl.handleMessage({ type: 'lock' });
+        assert.equal(lockR.ok, true);
+        assert.equal(mock.sessionData.has('userKeyB64'), false, 'session key must be gone after remove retry');
+        assert.ok(!events.includes('clear') && events.filter((e) => e === 'remove').length >= 2, `lock expected remove retry without clear, got ${JSON.stringify(events)}`);
+
+        await ctrl.handleMessage({ type: 'unlock', masterPassword: TEST_PW, stayDuration: '4h' });
+        events.length = 0;
+        const soR = await ctrl.handleMessage({ type: 'signOut' });
+        assert.equal(soR.ok, true);
         assert.equal(mock.sessionData.has('userKeyB64'), false, 'session key must be gone after remove fallback');
-        assert.ok(events.includes('clear') && events.includes('remove'), `expected clear + remove, got ${JSON.stringify(events)}`);
+        assert.ok(events.includes('clear') && events.includes('remove'), `signOut expected clear + remove, got ${JSON.stringify(events)}`);
       });
     }
 
@@ -2100,7 +2117,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         if (action === 'alarm') {
           mock.sessionData.set('lockAt', Date.now() - 1000);
           await ctrl.handleAlarm('notchkey-autolock');
-          assert.ok(attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `alarm must try clear, remove, and set-null: ${JSON.stringify(attempts)}`);
+          assert.ok(!attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `alarm must try remove and set-null without clear: ${JSON.stringify(attempts)}`);
           assert.equal((mock.localData.get('lockReason') as { kind: string } | undefined)?.kind, 'timeout', 'alarm must still write timeout lock reason');
           assert.equal(mock.sessionData.has('userKeyB64'), true);
           return;
@@ -2113,7 +2130,11 @@ describe('Chrome post-ENOSPC storage recovery', () => {
           assert.notEqual(res.state?.screen, 'locked', `${action} must not return a false locked screen`);
           assert.notEqual(res.state?.screen, 'setup', `${action} must not return a false setup screen`);
         }
-        assert.ok(attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `${action} must try clear, remove, and set-null: ${JSON.stringify(attempts)}`);
+        if (action === 'lock') {
+          assert.ok(!attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `${action} must try remove and set-null without clear: ${JSON.stringify(attempts)}`);
+        } else {
+          assert.ok(attempts.includes('clear') && attempts.includes('remove') && attempts.includes('set-null'), `${action} must try clear, remove, and set-null: ${JSON.stringify(attempts)}`);
+        }
         if (action === 'lock') {
           assert.equal((mock.localData.get('lockReason') as { kind: string } | undefined)?.kind, 'manual', 'lock must still save lock reason');
         } else {

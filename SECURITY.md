@@ -18,3 +18,11 @@ Found a problem? Report it privately with **Report a vulnerability** in this rep
   - Lock, closing the popup and switching tabs stop a fill until the moment the values leave for the page. After that they can’t be taken back.
   - If the page reloads itself while the username is written, browsers without the Navigation API (for example Firefox 140) can’t tell notchkey. The page that was checked may then still get the password. The next page never does.
 - **Old logins and Fill:** A dishonest server can change how closely an old login’s address has to match, for example from “exact” to “whole domain”, because that setting isn’t encrypted. It can also swap addresses, together with their checksums, between logins that share a key. Newer sealed logins don’t have this problem.
+- **What saving can’t protect** (the saving part is built, its screens aren’t):
+  - Before the first save on a vault that matters, make an **encrypted export** in the official Bitwarden app.
+  - Vaultwarden 1.38.0 compares versions with about 2 seconds of leeway. If two devices save the same login within that time, the later save wins and the earlier change is gone, also from the password history. notchkey loads the login again right before it saves, which makes this rare, not impossible. Only the server can close this gap.
+  - A request that was sent can’t be taken back. Locking or signing out in that moment doesn’t stop it, and the login may still be saved.
+  - If the account’s keys are replaced in the instant between notchkey’s check and its save, a new login could be stored with the old key. Nobody could open it then.
+  - notchkey reads a login back after saving. A dishonest server can show the right answer once and still throw the login away later.
+  - Vaultwarden silently drops parts of a login that it doesn’t know. notchkey refuses to edit a login with sealed parts it doesn’t know, but can’t see what a server left out.
+  - Unsaved typing is kept encrypted in the browser’s session memory, also while locked, together with the ids of the logins and the times. The key isn’t there while locked. Closing the browser, a browser crash or signing out deletes it, also a new password that you already set on a website but didn’t save yet.

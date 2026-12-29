@@ -171,7 +171,7 @@ function extractHost(uri: string | null | undefined): string {
   }
 }
 
-async function unwrapCipherKey(
+export async function unwrapCipherKey(
   encCipherKey: string,
   userKey: UnwrappedUserKey,
 ): Promise<Uint8Array> {
@@ -189,7 +189,7 @@ async function unwrapCipherKey(
   throw new Error(`Unsupported cipher key type: ${parsed.type}`);
 }
 
-async function decryptEncText(enc: string | null | undefined, key: Uint8Array): Promise<string> {
+export async function decryptEncText(enc: string | null | undefined, key: Uint8Array): Promise<string> {
   if (!enc) return '';
   const parsed = parseEncString(enc);
   if (parsed.type === 7 && parsed.raw) {
@@ -216,11 +216,11 @@ function getMapMatch(map: Map<CborValue, CborValue> | undefined): number | null 
 }
 
 /** Same rule as the official apps: only old logins, saved before checksums existed, may lack one. */
-function requiresUriChecksum(cipher: RawCipher, accountVersion: AccountVersion): boolean {
+export function requiresUriChecksum(cipher: RawCipher, accountVersion: AccountVersion): boolean {
   return Boolean(cipher.key) || accountVersion !== 1;
 }
 
-async function verifyV1UriChecksum(
+export async function verifyV1UriChecksum(
   uri: string,
   encChecksum: unknown,
   itemKey: Uint8Array,

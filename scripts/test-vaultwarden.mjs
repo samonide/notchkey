@@ -4,6 +4,7 @@ import * as esbuild from 'esbuild';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { makeFakeExt, registerRealAccount } from './qa/real-accounts.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
@@ -86,102 +87,7 @@ function generateTotp(secretBase32, nowMs = Date.now()) {
   return String(code).padStart(6, '0');
 }
 
-async function registerAccount({ email, password, kdf, v2 }) {
-  const mk = await app.deriveMasterKey(password, email, kdf);
-  const stretched = await app.stretchMasterKey(mk);
-  const masterPasswordHash = await app.hashMasterPassword(mk, password);
-
-  // Build user key (V2 COSE_Key or V1 64-byte symmetric key)
-  let rawUserKey;
-  if (v2) {
-    const kid = app.randomBytes(16);
-    const k = app.randomBytes(32);
-    const rawCose = app.cborEncode(
-      new Map([
-        [1, 4],
-        [2, kid],
-        [3, -70010],
-        [4, [3, 4, 5, 6]],
-        [-1, k],
-      ]),
-    );
-    const padLen = 69 - rawCose.length;
-    rawUserKey = new Uint8Array(69);
-    rawUserKey.set(rawCose);
-    rawUserKey.fill(padLen, rawCose.length);
-  } else {
-    rawUserKey = app.randomBytes(64);
-  }
-
-  const userSymmetricKey = await app.encryptV1(rawUserKey, stretched);
-
-  // Dummy RSA keypair bytes (valid SPKI/PKCS8 not needed for basic cipher sync, generate real RSA pair)
-  const rsaPair = await crypto.subtle.generateKey(
-    {
-      name: 'RSA-OAEP',
-      modulusLength: 2048,
-      publicExponent: new Uint8Array([1, 0, 1]),
-      hash: 'SHA-1',
-    },
-    true,
-    ['encrypt', 'decrypt'],
-  );
-  const pubSpki = new Uint8Array(await crypto.subtle.exportKey('spki', rsaPair.publicKey));
-  const privPkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', rsaPair.privateKey));
-
-  const encryptedPrivateKey = v2
-    ? '7.' + app.bytesToBase64(await app.wrapV1KeyWithV2(privPkcs8, rawUserKey))
-    : await app.encryptV1(privPkcs8, rawUserKey);
-
-  const keys =
-    v2 &&
-    (await app.signedAccountKeys({ userKey: rawUserKey, wrappedPrivateKey: encryptedPrivateKey, publicKey: pubSpki }));
-
-  // Step 1: request registration token (Vaultwarden returns it directly when email verification is off)
-  const verRes = await fetch(`${VW_URL}/identity/accounts/register/send-verification-email`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, name: 'Test User', receiveMarketingEmails: false }),
-  });
-  assert(verRes.ok, `send-verification-email failed: ${verRes.status}`);
-  const verBody = await verRes.text();
-  const emailVerificationToken = verBody.replace(/^"|"$/g, '');
-
-  // Step 2: finish registration
-  const finishRes = await fetch(`${VW_URL}/identity/accounts/register/finish`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      email,
-      name: 'Test User',
-      masterPasswordHash,
-      masterPasswordHint: null,
-      emailVerificationToken,
-      kdf: kdf.kdf,
-      kdfIterations: kdf.iterations,
-      kdfMemory: kdf.kdf === 1 ? kdf.memory : null,
-      kdfParallelism: kdf.kdf === 1 ? kdf.parallelism : null,
-      userSymmetricKey,
-      userAsymmetricKeys: {
-        publicKey: app.bytesToBase64(pubSpki),
-        encryptedPrivateKey,
-      },
-      // What the web vault sends too. The server then marks the account as V2 and checks the
-      // client version. It stores the signature parts without reading them.
-      ...(v2 && {
-        accountKeys: {
-          userKeyEncryptedAccountPrivateKey: encryptedPrivateKey,
-          accountPublicKey: app.bytesToBase64(pubSpki),
-          publicKeyEncryptionKeyPair: keys.publicKeyEncryptionKeyPair,
-          signatureKeyPair: { signatureAlgorithm: 'mldsa44', ...keys.signatureKeyPair },
-          securityState: keys.securityState,
-        },
-      }),
-    }),
-  });
-  assert(finishRes.ok, `register/finish failed: ${finishRes.status}`);
-  return { rawUserKey, masterPasswordHash };
-}
+const registerAccount = (account) => registerRealAccount(app, VW_URL, account);
 
 async function createCipher(accessToken, userKey, { name, username, password, uri, v2 }) {
   let body;
@@ -239,42 +145,6 @@ async function createCipher(accessToken, userKey, { name, username, password, ur
     body: JSON.stringify(body),
   });
   assert(res.ok, `POST /api/ciphers failed: ${res.status}`);
-}
-
-// In-memory extension storage, so the real background controller can run here
-function makeFakeExt() {
-  const localMap = new Map();
-  const sessionMap = new Map();
-  const makeArea = (m) => ({
-    async get(keys) {
-      const out = {};
-      if (!keys) {
-        for (const [k, v] of m) out[k] = structuredClone(v);
-        return out;
-      }
-      for (const k of Array.isArray(keys) ? keys : [keys]) {
-        if (m.has(k)) out[k] = structuredClone(m.get(k));
-      }
-      return out;
-    },
-    async set(itemsObj) {
-      for (const [k, v] of Object.entries(itemsObj)) m.set(k, structuredClone(v));
-    },
-    async remove(keys) {
-      for (const k of Array.isArray(keys) ? keys : [keys]) m.delete(k);
-    },
-    async clear() {
-      m.clear();
-    },
-    async setAccessLevel() {},
-  });
-  const fakeExt = {
-    storage: { local: makeArea(localMap), session: makeArea(sessionMap) },
-    alarms: { async create() {}, async clear() { return true; }, onAlarm: { addListener() {} } },
-    permissions: { async contains() { return true; }, async request() { return true; } },
-    runtime: { id: 'vw-test', getURL: (p) => `chrome-extension://vw-test/${p}`, sendMessage: async () => {}, onMessage: { addListener() {} } },
-  };
-  return { fakeExt, localMap, sessionMap };
 }
 
 await waitForServer();

@@ -203,7 +203,11 @@ async function startBrowser() {
     const found = contexts.find((c) => c.url && c.url.startsWith('moz-extension://') && c.url.endsWith('/popup.html'));
     return found ? found.context : null;
   }, 'Firefox popup tab', 20000);
-  await bidi.send('browsingContext.setViewport', { context, viewport: { width: 400, height: 600 } });
+  try {
+    await bidi.send('browsingContext.setViewport', { context, viewport: { width: 400, height: 600 } });
+  } catch {
+    // Firefox 161 rejects setViewport on privileged extension contexts.
+  }
   await until(async () => {
     const r = await bidi.send('script.evaluate', {
       expression: `Boolean(document.querySelector('#app'))`,

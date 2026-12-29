@@ -762,6 +762,11 @@ export async function launchChrome(extDir, profileDir, pasteUrl) {
     openPopup,
     readClipboard,
     stopServiceWorker,
+    /** Like a crash: nothing gets the time to finish. */
+    kill() {
+      cdp.close();
+      proc.kill('SIGKILL');
+    },
     async close() {
       await cdp.send('Browser.close').catch(() => {});
       cdp.close();

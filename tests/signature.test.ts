@@ -5,6 +5,7 @@ import { base64ToBytes, bytesToBase64 } from '../src/crypto/bytes.js';
 import { cborDecode, cborEncode, type CborValue } from '../src/crypto/cose.js';
 import {
   AccountSignatureError,
+  checkAccountKeys,
   verifyAccountKeys,
   type AccountKeyFields,
   type AccountSignatureProblem,
@@ -32,11 +33,11 @@ function change(entries: Entries, next: Array<[CborValue, CborValue | undefined]
   return [...map];
 }
 
-function sign1(header: Entries, payload: Entries, secret = SECRET): string {
+function sign1(header: Entries, payload: Entries, secret = SECRET, unsigned: Entries = []): string {
   const rawHeader = cborEncode(new Map(header));
   const rawPayload = cborEncode(new Map(payload));
   const message = cborEncode(['Signature1', rawHeader, new Uint8Array(), rawPayload]);
-  return b64([rawHeader, new Map(), rawPayload, ml_dsa44.sign(message, secret)]);
+  return b64([rawHeader, new Map(unsigned), rawPayload, ml_dsa44.sign(message, secret)]);
 }
 
 const keyEntries: Entries = [[1, 7], [2, KID], [3, -48], [4, [2]], [-1, PUB]];
@@ -238,6 +239,73 @@ describe('Account signatures', () => {
         'malformed',
         `verifying key field ${next[0]}`,
       );
+    }
+  });
+
+  it('refuses anything in the header part that nobody signed', () => {
+    for (const unsigned of [[[4, KID]], [[1, -48]], [['note', 'x']]] as Entries[]) {
+      refused({ securityState: sign1(header(2), statePayload, SECRET, unsigned) }, 'malformed', 'state');
+      refused({ signedPublicKey: sign1(header(1), publicPayload, SECRET, unsigned) }, 'malformed', 'public key');
+    }
+  });
+
+  it('refuses a second Base64 text for the same bytes', () => {
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let tried = 0;
+    for (const good of [GOOD.verifyingKey as string, b64(new Map([...keyEntries, [-9, 0]])), b64(new Map([...keyEntries, ['a', 0]]))]) {
+      const pad = good.match(/=*$/)![0].length;
+      if (pad === 0) continue;
+      const at = good.length - pad - 1;
+      const other = good.slice(0, at) + letters[letters.indexOf(good[at]!) + 1] + good.slice(at + 1);
+      assert.deepEqual(base64ToBytes(other), base64ToBytes(good));
+      refused({ verifyingKey: other }, 'malformed', 'unused bits');
+      tried++;
+    }
+    assert.ok(tried > 0);
+  });
+
+  it('refuses an RSA key whose stated length is not its real length', () => {
+    const cut = RSA_PUBLIC.slice(0, -1);
+    const longer = new Uint8Array(295);
+    longer.set(RSA_PUBLIC);
+    const bad: Array<[string, Uint8Array]> = [
+      ['one byte', Uint8Array.of(0x30)],
+      ['cut off', cut],
+      ['a byte too many', longer],
+      ['length without its bytes', Uint8Array.of(0x30, 0x82, 0x01)],
+      ['no end stated', Uint8Array.of(0x30, 0x80, 0, 0)],
+      ['a longer form than needed', Uint8Array.of(0x30, 0x81, 0x02, 0x05, 0x00)],
+      ['no sequence', Uint8Array.of(0x31, 0x02, 0x05, 0x00)],
+    ];
+    for (const [label, key] of bad) {
+      const signedPublicKey = sign1(header(1), change(publicPayload, [['publicKey', key]]));
+      refused({ publicKey: bytesToBase64(key), signedPublicKey }, 'public_key', label);
+    }
+  });
+
+  it('names the algorithm, not the length, for a key of another kind', () => {
+    const ed25519: Entries = change(keyEntries, [[1, 1], [3, -8], [-1, new Uint8Array(32)]]);
+    refused({ verifyingKey: b64(new Map(ed25519)) }, 'algorithm', 'Ed25519');
+  });
+
+  it('refuses account keys that are no object, and two different private keys', async () => {
+    const userKey = { version: 1 as const, rawKey: new Uint8Array(64) };
+    const answer = (accountKeys: unknown, privateKey: unknown) => checkAccountKeys(accountKeys, privateKey, userKey);
+    const v1 = '2.AAAA|AAAA|AAAA';
+    const keys = (wrappedPrivateKey: unknown) => ({ publicKeyEncryptionKeyPair: { wrappedPrivateKey } });
+    const is = (problem: AccountSignatureProblem) => (err: unknown) =>
+      err instanceof AccountSignatureError && err.problem === problem;
+
+    for (const bad of ['text', '', 0, 1, true, false, [], [keys(v1)]]) {
+      await assert.rejects(answer(bad, v1), is('malformed'), JSON.stringify(bad));
+      await assert.rejects(answer({ securityState: bad }, v1), is('malformed'), `inside: ${JSON.stringify(bad)}`);
+    }
+    for (const [inside, outside] of [[v1, '7.AAAA'], ['', '7.AAAA'], ['7.AAAA', v1], [v1, '2.BBBB|AAAA|AAAA']]) {
+      await assert.rejects(answer(keys(inside), outside), is('mixed'), `${inside} and ${outside}`);
+    }
+    // As real servers answer: both the same, only one of them, or none
+    for (const [accountKeys, privateKey] of [[keys(v1), v1], [keys(v1), null], [keys(null), v1], [null, v1], [undefined, v1], [null, null]]) {
+      assert.equal(await answer(accountKeys, privateKey), null);
     }
   });
 

@@ -107,6 +107,9 @@ function createMockOpfs(hooks: OpfsHooks = {}) {
     entries() {
       return files.keys();
     },
+    async *keys() {
+      yield* [...files.keys()];
+    },
   } as unknown as FileSystemDirectoryHandle;
 
   return { files, root };
@@ -1266,6 +1269,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
         files.delete(name);
       },
       entries() { return files.keys(); },
+      async *keys() { yield* [...files.keys()]; },
     } as unknown as FileSystemDirectoryHandle;
 
     const mock = createMockExt({ origin: 'chrome' });
@@ -1619,6 +1623,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
           files.delete(name);
         },
         entries() { return files.keys(); },
+        async *keys() { yield* [...files.keys()]; },
       } as unknown as FileSystemDirectoryHandle;
 
       const mock = createMockExt({ origin: 'chrome' });
@@ -1684,6 +1689,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
           files.delete(name);
         },
         entries() { return files.keys(); },
+        async *keys() { yield* [...files.keys()]; },
       } as unknown as FileSystemDirectoryHandle;
 
       const mock = createMockExt({ origin: 'chrome' });
@@ -1734,6 +1740,7 @@ describe('Chrome post-ENOSPC storage recovery', () => {
           files.delete(name);
         },
         entries() { return files.keys(); },
+        async *keys() { yield* [...files.keys()]; },
       } as unknown as FileSystemDirectoryHandle;
 
       const mock = createMockExt({ origin: 'chrome' });

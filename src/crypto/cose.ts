@@ -307,7 +307,7 @@ function coseEncrypt0Aad(protectedHeader: Uint8Array): Uint8Array {
 async function openCose(
   bytes: Uint8Array,
   key: Uint8Array,
-): Promise<{ header: Map<CborValue, CborValue>; plain: Uint8Array }> {
+): Promise<{ header: Map<CborValue, CborValue>; unprotected: Map<CborValue, CborValue>; plain: Uint8Array }> {
   const decoded = cborDecode(bytes);
   if (!Array.isArray(decoded) || decoded.length !== 3) {
     throw new Error('Malformed COSE_Encrypt0');
@@ -350,7 +350,7 @@ async function openCose(
       toArrayBuffer(ciphertext),
     ),
   );
-  return { header, plain };
+  return { header, unprotected, plain };
 }
 
 async function sealCose(
@@ -428,11 +428,16 @@ export async function wrapV1KeyWithV2(v1Key: Uint8Array, v2Key: Uint8Array): Pro
   return sealCose(v1Key, v2Key, CT_V1_KEY);
 }
 
+/** An item with parts we would lose when sealing it again. */
+export class UnknownPartsError extends Error {}
+
+/** `forEdit` also refuses anything that `sealV2Item` would not write back the same. */
 export async function openV2Item(
   bytes: Uint8Array,
   cek: Uint8Array,
+  forEdit = false,
 ): Promise<Map<CborValue, CborValue>> {
-  const { header, plain } = await openCose(bytes, cek);
+  const { header, unprotected, plain } = await openCose(bytes, cek);
   if (
     header.get(HDR_OBJECT) !== 2 ||
     header.get(HDR_CONTENT) !== 1 ||
@@ -440,9 +445,17 @@ export async function openV2Item(
   ) {
     throw new Error('Not a sealed V2 vault item');
   }
-  const item = cborDecode(unpadBytes(plain));
+  const raw = unpadBytes(plain);
+  const item = cborDecode(raw);
   if (!(item instanceof Map) || item.get('version') !== '1') {
     throw new Error('Unsupported V2 vault item version');
+  }
+  // The five headers and the nonce are what we write ourselves, and so are `version` and `content`.
+  if (forEdit && (header.size !== 5 || unprotected.size !== 1 || item.size !== 2)) {
+    throw new UnknownPartsError('More in this item than we know');
+  }
+  if (forEdit && !constantTimeEqual(cborEncode(item), raw)) {
+    throw new UnknownPartsError('This item can not be written back the same');
   }
   const content = item.get('content');
   if (!(content instanceof Map)) throw new Error('Malformed V2 vault item content');

@@ -26,6 +26,8 @@ const SIGN_IN: Limits = { totalMs: 25_000, maxBytes: MIB };
 // A big vault takes time to build and send. Chrome ends any single task after 5 minutes, and an
 // unlock can spend about a minute on other requests first, so 4 minutes leaves room for the message.
 const SYNC: Limits = { totalMs: 240_000, silenceMs: 25_000, maxBytes: 64 * MIB };
+// One item, with up to 500,000 characters of sealed data and its attachments. Also when saving: under 30 s.
+const ITEM: Limits = { totalMs: 25_000, maxBytes: 4 * MIB };
 
 export class NetworkError extends Error {
   override readonly name = 'NetworkError';
@@ -466,4 +468,63 @@ export async function fetchSync(
     throw new ServerError('The server sent an incomplete answer. Your saved logins were kept.');
   }
   return data as SyncResponse;
+}
+
+const apiHeaders = (accessToken: string) => ({
+  Authorization: `Bearer ${accessToken}`,
+  Accept: 'application/json',
+  'Bitwarden-Client-Version': CLIENT_VERSION,
+});
+
+async function getObject(url: string, accessToken: string, fetchImpl: typeof fetch): Promise<Record<string, unknown> | null> {
+  const res = await safeFetch(fetchImpl, url, { method: 'GET', headers: apiHeaders(accessToken) }, ITEM);
+  if (res.status === 401) throw new SessionEndedError('Access token expired');
+  throwForHttpStatus(res.status);
+  const data = await parseJsonOrNetworkError(res);
+  return res.ok ? data : null;
+}
+
+export async function fetchProfile(
+  serverUrl: string,
+  accessToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, unknown>> {
+  const profile = await getObject(`${serverUrl}/api/accounts/profile`, accessToken, fetchImpl);
+  if (!profile) throw new ServerError('The server refused to show your account.');
+  return profile;
+}
+
+/** Null when the server says that this account has no such item. */
+export function fetchCipher(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, unknown> | null> {
+  return getObject(`${serverUrl}/api/ciphers/${encodeURIComponent(id)}`, accessToken, fetchImpl);
+}
+
+/**
+ * Sends a new item, or a changed one when there is an id. Never repeats. Any answer can come after the item
+ * was written, and so can no answer: the caller must look at the server to know. 401 means that nothing ran.
+ */
+export async function sendCipher(
+  serverUrl: string,
+  accessToken: string,
+  id: string | null,
+  body: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ id: string | null; refusal: string | null }> {
+  const res = await safeFetch(fetchImpl, `${serverUrl}/api/ciphers${id === null ? '' : `/${encodeURIComponent(id)}`}`, {
+    method: id === null ? 'POST' : 'PUT',
+    headers: { ...apiHeaders(accessToken), 'Content-Type': 'application/json' },
+    body,
+  }, ITEM);
+  if (res.status === 401) throw new SessionEndedError('Access token expired');
+  throwForHttpStatus(res.status);
+  const data = await parseJsonOrNetworkError(res);
+  return {
+    id: res.ok && typeof data.id === 'string' ? data.id : null,
+    refusal: res.ok ? null : extractServerErrorText(data),
+  };
 }

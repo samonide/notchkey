@@ -5,6 +5,7 @@ import {
   type BgGeneratorRequest,
   type BgItemRequest,
   type BgRequest,
+  type BgSaveRequest,
 } from '../types/messages.js';
 import { createBackgroundController } from './controller.js';
 import { BackgroundGenerator, createGeneratorAssetLoader } from './generator.js';
@@ -20,9 +21,20 @@ const ITEM_REQUEST_TYPES = new Set([
   'clearReprompt',
 ]);
 
-const controller = createBackgroundController(ext);
+const SAVE_REQUEST_TYPES = new Set([
+  'openForm',
+  'putDraft',
+  'generateIntoDraft',
+  'save',
+  'checkSave',
+  'saveStatus',
+  'discardForm',
+]);
+
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
+const controller = createBackgroundController(ext, undefined, { generate: (options) => generator.generate(options) });
 void controller.ensureTrustedSessionAccess();
+void controller.resumeSaves().catch(() => {});
 
 ext.runtime.onStartup?.addListener(() => {
   void controller.clearReloadMark();
@@ -45,7 +57,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!isAllowedSender(sender, ext.runtime.id, ext.runtime.getURL(''))) {
     return false;
   }
-  const req = message as BgRequest | BgCoreRequest | BgItemRequest | BgGeneratorRequest;
+  const req = message as BgRequest | BgCoreRequest | BgItemRequest | BgGeneratorRequest | BgSaveRequest;
   if (!req || typeof req !== 'object' || typeof req.type !== 'string') {
     return false;
   }
@@ -57,7 +69,10 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ? generator.generate((req as BgGeneratorRequest).options)
         : ITEM_REQUEST_TYPES.has(req.type)
           ? controller.handleItemMessage(req as BgItemRequest)
-          : controller.handleMessage(req as BgRequest);
+          : SAVE_REQUEST_TYPES.has(req.type)
+            ? controller.handleSaveMessage(req as BgSaveRequest)
+            : controller.handleMessage(req as BgRequest);
+  if (req.type === 'unlock') void pending.then(() => controller.resumeSaves()).catch(() => {});
   void pending.then(sendResponse, () => sendResponse(undefined));
   return true;
 });

@@ -79,8 +79,10 @@ import {
   pruneRecentEntries,
   recordRecentEntry,
 } from './recent.js';
+import type { GeneratorOptions } from '../core/generator.js';
 import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
+import { createSaver, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
 import type { StorageAccountHint } from '../platform/opfs.js';
 import type { WebExtApi } from '../platform/ext.js';
@@ -88,6 +90,7 @@ import type {
   BgCopyValueResponse,
   BgCoreRequest,
   BgCoreResponse,
+  BgGeneratorResponse,
   BgItemDetailResponse,
   BgItemRequest,
   BgItemResponse,
@@ -281,6 +284,7 @@ export function createBackgroundController(
     now?: () => number;
     repromptTtlMs?: number;
     repromptBackoffMs?: number[];
+    generate?: (options: GeneratorOptions) => Promise<BgGeneratorResponse>;
   },
 ) {
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
@@ -661,6 +665,7 @@ export function createBackgroundController(
     SESSION_NOTE,
     SESSION_SIGN_IN,
     SESSION_UNSAVED,
+    ...SAVE_SESSION_KEYS,
   ];
   const SESSION_CLEAR_ERROR = 'Could not lock the open session. Close the browser to clear it.';
 
@@ -674,13 +679,16 @@ export function createBackgroundController(
   }
 
   // Always returns whether the session key was cleared; falls back once to remove and null-overwrite.
-  async function clearSessionRaw(): Promise<boolean> {
+  // `keepSaves` when locking: drafts and pending saves stay, encrypted with the key that goes.
+  async function clearSessionRaw(keepSaves = false): Promise<boolean> {
     // Refuse queries synchronously before wiping and hold the refusal until key removal completes.
     clearRepromptState();
     closeShared();
     coreIndex.beginSessionClear();
+    saver.forget();
     let cleared = false;
     try {
+      const saves = keepSaves ? await ext.storage.session.get(SAVE_SESSION_KEYS).catch(() => null) : null;
       let opOk = false;
       try {
         await ext.storage.session.clear();
@@ -702,6 +710,7 @@ export function createBackgroundController(
       if (cleared) {
         stuckDisabledReason = null;
         await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
+        if (saves && Object.keys(saves).length > 0) await ext.storage.session.set(saves).catch(() => {});
       }
       return cleared;
     } finally {
@@ -887,7 +896,7 @@ export function createBackgroundController(
       kept = await readUnsaved().catch(() => null); // Keep in memory so clearing session does not lose it
     } finally {
       // Clear session key FIRST so if background dies mid-lock, vault is already locked.
-      cleared = await clearSessionRaw();
+      cleared = await clearSessionRaw(true);
     }
     let nextReason = reason;
     if (!wasOpen) {
@@ -2633,7 +2642,7 @@ export function createBackgroundController(
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
-          await clearSessionRaw();
+          await clearSessionRaw(true);
         }
         return enqueueWrite(async (): Promise<BgResponse> => {
           const reason: LockReason = { kind: 'manual', at: Date.now() };
@@ -3543,7 +3552,92 @@ export function createBackgroundController(
     verifyPassword: (itemId, masterPassword) => verifyMasterPassword(itemId, masterPassword, false),
   });
 
+  type OpenSession = SaveSession & { sessionGen: number; lockWipeGen: number; lockAt: number | null };
+
+  const isSessionOpen = (s: OpenSession) =>
+    !coreIndex.isClearBlocked() &&
+    sessionGen === s.sessionGen &&
+    coreIndex.getLockWipeGen() === s.lockWipeGen &&
+    !isSessionExpired(s.lockAt, nowFn());
+
+  async function openSaveSession(): Promise<OpenSession | null> {
+    return enqueueWrite(async () => {
+      if (coreIndex.isClearBlocked()) return null;
+      const lockWipeGen = coreIndex.getLockWipeGen();
+      const { userKey, accessToken, lockAt, stayDuration } = await readSessionRaw();
+      const loc = await readLocalOrLockExpired({ userKey, lockAt, stayDuration }, { skipSyncCache: true });
+      if (!userKey || !loc.account || loc.signingOut) return null;
+      const s = {
+        userKey,
+        accessToken,
+        lockAt,
+        account: loc.account,
+        epoch: loc.epoch,
+        sessionGen,
+        lockWipeGen,
+        stamp: `${sessionGen}:${lockWipeGen}`,
+      };
+      return isSessionOpen(s) ? s : null;
+    }).catch(() => null);
+  }
+
+  const inSaveSession = <T>(s: OpenSession, fn: () => Promise<T>): Promise<T | null> =>
+    enqueueWrite(async () => (isSessionOpen(s) && (await readEpochRaw()) === s.epoch ? fn() : null));
+
+  const saver = createSaver<OpenSession>({
+    ext,
+    fetch: fetchImpl,
+    now: nowFn,
+    openSession: openSaveSession,
+    isOpen: isSessionOpen,
+    queue: enqueueWrite,
+    inSession: inSaveSession,
+    async renew() {
+      await handleSync();
+      return openSaveSession();
+    },
+    async cachedItem(id) {
+      const found = await loadUnlockedItemInQueue(id);
+      return found.status === 'ok' ? { ok: true, item: found.snap.cipher } : itemLookupError(found);
+    },
+    storeItem: (s, item, savedAt) =>
+      inSaveSession(s, async () => {
+        const { syncCache, account } = await readLocalAndRecoverRaw(s.userKey);
+        if (!syncCache || account?.deviceId !== s.account.deviceId) return null;
+        // A sync that wrote the copy since then knows better.
+        const next = syncCache.syncedAt > savedAt ? null : withItem(syncCache.ciphers as RawCipher[], item);
+        let copy: 'ok' | 'behind' = 'ok';
+        if (next) {
+          const nextSeq = syncStampSeq + 1;
+          try {
+            await saveLocal({
+              [LOCAL_SYNC_CACHE]: { ...syncCache, ciphers: next },
+              [LOCAL_SYNC_STAMP]: `${syncCache.syncedAt}:${nextSeq}:${item.revisionDate}`,
+            });
+          } catch {
+            copy = 'behind';
+          }
+        }
+        const ahead = copy === 'ok' ? null : { deviceId: s.account.deviceId, epoch: s.epoch, savedAt, item };
+        await setAhead(ext, item.id, ahead).catch(() => {});
+        if (next) {
+          syncStampSeq++;
+          closeShared();
+          coreIndex.invalidateIndex();
+          notifyStateChanged('sync');
+        }
+        return copy;
+      }),
+    hasPasswordAllowance: (id) => hasValidRepromptAllowance(id, sessionGen, coreIndex.getLockWipeGen()),
+    verifyPassword: (itemId, masterPassword) => verifyMasterPassword(itemId, masterPassword, false),
+    generate:
+      opts?.generate ?? (async () => ({ ok: false, reason: 'core_failed', error: 'Generator failed' })),
+    notify: () => notifyStateChanged('sync'),
+  });
+
   return {
+    handleSaveMessage: saver.handleMessage,
+    resumeSaves: saver.resume,
     ensureTrustedSessionAccess,
     clearReloadMark,
     handleMessage,

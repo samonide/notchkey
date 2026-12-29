@@ -1,0 +1,703 @@
+// Saves a new or changed login, in one fixed order: check the account, load the item again, build, note,
+// send once, look at the server. A save is never repeated by itself, and only a look says how it ended.
+
+import {
+  fetchCipher,
+  fetchProfile,
+  fetchSync,
+  NetworkError,
+  sendCipher,
+  ServerError,
+  SessionEndedError,
+} from '../api/client.js';
+import {
+  buildCreate,
+  buildEdit,
+  isStored,
+  readFormValues,
+  SaveRefusedError,
+  type LoginChanges,
+  type SaveAccount,
+  type SaveBody,
+  type StoredItem,
+} from '../crypto/save.js';
+import { checkAccountKeys, checkSameAccount } from '../crypto/signature.js';
+import { openForDevice, sealForDevice } from '../crypto/token.js';
+import type { UnwrappedUserKey } from '../crypto/vault.js';
+import type { GeneratorOptions } from '../core/generator.js';
+import type { WebExtApi } from '../platform/ext.js';
+import {
+  NEW_LOGIN,
+  type BgDraftResponse,
+  type BgGeneratorResponse,
+  type BgItemErrorReason,
+  type BgOpenFormResponse,
+  type BgSaveRequest,
+  type BgSaveResponse,
+  type BgSaveStatusResponse,
+  type BgVerifyRepromptResponse,
+  type SaveForm,
+  type SaveProblem,
+  type SaveResult,
+} from '../types/messages.js';
+import type { StoredAccount, StoredSyncCache } from '../types/vault.js';
+
+const DRAFTS = 'saveDrafts';
+const PENDING = 'savePending';
+const AHEAD = 'saveAhead';
+const DRAFT_LOST = 'saveDraftLost';
+/** Everything in it is encrypted, except ids, dates and flags. Stays when locking, goes when signing out. */
+export const SAVE_SESSION_KEYS = [DRAFTS, PENDING, AHEAD, DRAFT_LOST];
+
+/** A request without an answer may still be on its way for this long. */
+const LATE_MS = 30_000;
+const PURPOSE = 'notchkey:save-draft:v1';
+
+interface Draft {
+  /** Tells one new login from the next. */
+  start: number;
+  /** `revisionDate` of the login that the user saw. */
+  base: string | null;
+  changes: LoginChanges;
+}
+
+interface StoredDraft {
+  deviceId: string;
+  rev: number;
+  box: string;
+}
+
+interface Pending {
+  form: SaveForm;
+  itemId: string | null;
+  deviceId: string;
+  start: number;
+  rev: number;
+  sentAt: number;
+  base: string | null;
+  /** The item as it was, until the save is certain. */
+  before: StoredItem | null;
+  sent: SaveBody;
+  /** The changes that were sent, encrypted. */
+  box: string;
+  /** `lost`: seen as not saved, though it had no answer. Kept so that a late arrival is found before the next send. */
+  state: 'sent' | 'lost';
+}
+
+/** A login that is saved on the server while this device could not write it down. */
+export interface AheadItem {
+  deviceId: string;
+  epoch: number;
+  savedAt: number;
+  item: StoredItem;
+}
+
+export interface SaveSession {
+  userKey: UnwrappedUserKey;
+  account: StoredAccount;
+  accessToken: string | null;
+  epoch: number;
+  /** Another one after every lock and unlock. */
+  stamp: string;
+}
+
+export interface SaveDeps<S extends SaveSession> {
+  ext: WebExtApi;
+  fetch: typeof fetch;
+  now: () => number;
+  openSession(): Promise<S | null>;
+  /** Answers at once, so nothing can happen between this check and the request. */
+  isOpen(session: S): boolean;
+  /** One at a time with every other change of what is stored. */
+  queue<T>(fn: () => Promise<T>): Promise<T>;
+  /** The same, or null without running when this session is over. */
+  inSession<T>(session: S, fn: () => Promise<T>): Promise<T | null>;
+  /** A sync, which also gets a new access token. */
+  renew(): Promise<S | null>;
+  cachedItem(id: string): Promise<{ ok: true; item: StoredItem } | { ok: false; reason: BgItemErrorReason; error: string }>;
+  /** Puts the server's item into the local copy. `behind`: the disk refused. Null: locked. */
+  storeItem(session: S, item: StoredItem, savedAt: number): Promise<'ok' | 'behind' | null>;
+  hasPasswordAllowance(itemId: string): boolean;
+  verifyPassword(itemId: string, masterPassword: string): Promise<BgVerifyRepromptResponse>;
+  generate(options: GeneratorOptions): Promise<BgGeneratorResponse>;
+  notify(): void;
+}
+
+const UNREADABLE = 'Can’t read this login. It may be damaged. Nothing was changed.';
+const NOT_ALL_KNOWN = 'This login has parts that notchkey doesn’t know and could lose. Edit it in the official app.';
+const ERRORS: Record<SaveProblem, string> = {
+  not_login: 'This item is not a login.',
+  shared: 'Shared logins can’t be edited in notchkey yet.',
+  not_allowed: 'You’re not allowed to change this login.',
+  deleted: 'This login is in the trash.',
+  protection: 'This login has a protection setting that notchkey doesn’t know.',
+  old_format: 'This login is stored in a format that doesn’t match your account. Edit it in the official app.',
+  unknown_parts: NOT_ALL_KNOWN,
+  unreadable: UNREADABLE,
+  bad_address: 'A website address of this login doesn’t pass its check, so the server may have changed it. Fix it in the official app.',
+  addresses_changed: 'The website addresses changed on another device. Look at them and try again.',
+  no_name: 'Enter a name.',
+  nothing_changed: 'Nothing was changed.',
+  too_big: 'This login is too big for your server.',
+  self_check: 'notchkey checked the login before sending and it wasn’t right, so nothing was sent.',
+  locked: 'Vault is locked.',
+  behind: 'This login was changed in another notchkey window.',
+  busy: 'This login is being saved in another window.',
+  not_found: 'This login is no longer in your vault.',
+  reprompt_required: 'Enter your master password.',
+  wrong_password: 'That master password didn’t match.',
+  rate_limited: 'Too many wrong tries. Wait a moment and try again.',
+  keys_changed: 'Your keys changed. Sign in again.',
+  account_check: 'Your account’s keys couldn’t be checked, so nothing was sent. Sync, then try again.',
+  offline: 'Can’t reach your server. Nothing was sent.',
+  server: 'Your server had a problem. Nothing was sent.',
+  session: 'Your server ended the session. Nothing was sent.',
+  policy: 'An organisation you belong to doesn’t allow personal logins.',
+  refused: 'Your server refused the change.',
+  never_arrived: 'The login didn’t reach your server.',
+  no_room: 'The browser has no room to save this safely, so nothing was sent.',
+  failed: 'Something went wrong. Try again.',
+};
+
+type NotSaved = Extract<SaveResult, { kind: 'notSaved' }>;
+const no = (reason: SaveProblem, more: Partial<NotSaved> = {}): NotSaved => ({
+  kind: 'notSaved',
+  reason,
+  error: ERRORS[reason],
+  ...more,
+});
+const problem = ({ kind: _kind, ...rest }: NotSaved) => ({ ok: false as const, ...rest });
+
+class Refused extends Error {
+  readonly result: NotSaved;
+  constructor(result: NotSaved) {
+    super(result.reason);
+    this.result = result;
+  }
+}
+
+/** For errors before anything was sent. */
+function beforeSending(err: unknown): NotSaved {
+  if (err instanceof Refused) return err.result;
+  if (err instanceof SaveRefusedError) return no(err.reason, err.address === undefined ? {} : { address: err.address });
+  if (err instanceof SessionEndedError) return no('session');
+  if (err instanceof NetworkError) return no('offline');
+  if (err instanceof ServerError) return no('server');
+  return no('failed');
+}
+
+const isNewer = (a: string | null | undefined, b: string | null | undefined) => Boolean(a && b && a > b);
+
+/**
+ * The local copy with logins on top that were saved after it was written. A sync that wrote the copy later
+ * knows better, and so does a copy that is as new: neither is ever hidden.
+ */
+export function layOver(
+  cache: StoredSyncCache | null,
+  ahead: unknown,
+  account: Pick<StoredAccount, 'deviceId'> | null,
+  epoch: number,
+): StoredSyncCache | null {
+  if (!cache || !account || !ahead || typeof ahead !== 'object') return cache;
+  let ciphers = cache.ciphers as StoredItem[];
+  for (const a of Object.values(ahead as Record<string, AheadItem>)) {
+    if (a.deviceId !== account.deviceId || a.epoch > epoch || cache.syncedAt > a.savedAt) continue;
+    const next = withItem(ciphers, a.item);
+    if (next) ciphers = next;
+  }
+  return ciphers === cache.ciphers ? cache : { ...cache, ciphers };
+}
+
+/** Null when the list has this item already, as new or newer. */
+export function withItem(ciphers: StoredItem[], item: StoredItem): StoredItem[] | null {
+  const at = ciphers.findIndex((c) => c?.id === item.id);
+  if (at < 0) return [...ciphers, item];
+  if (!isNewer(item.revisionDate, ciphers[at]!.revisionDate)) return null;
+  return ciphers.map((c, i) => (i === at ? item : c));
+}
+
+/** Remembers in the session what the disk refused. Only inside the write queue. */
+export async function setAhead(ext: WebExtApi, id: string, ahead: AheadItem | null): Promise<void> {
+  const all = ((await ext.storage.session.get(AHEAD))[AHEAD] ?? {}) as Record<string, AheadItem>;
+  if (!ahead && !all[id]) return;
+  if (ahead) all[id] = ahead;
+  else delete all[id];
+  await ext.storage.session.set({ [AHEAD]: all });
+}
+
+export const readAhead = async (ext: WebExtApi): Promise<unknown> => (await ext.storage.session.get(AHEAD))[AHEAD];
+
+/** The same draft, for the addresses as they are after the first save. */
+function afterSave(changes: LoginChanges, sent: LoginChanges): LoginChanges {
+  if (!changes.uris) return changes;
+  const free = [...(sent.uris ?? [])];
+  const uris = changes.uris.map((row) => {
+    const at = free.findIndex((s) => (row.was === null ? s.was === null && s.uri === row.uri : s.was === row.was));
+    return at < 0 ? row : { ...row, was: free.splice(at, 1)[0]!.uri };
+  });
+  return { ...changes, uris };
+}
+
+export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
+  const area = deps.ext.storage.session;
+  const running = new Map<SaveForm, { what: string; done: Promise<SaveResult> }>();
+  // Both are only for the session they were made in. Results can hold a user name or notes.
+  let results = new Map<SaveForm, SaveResult>();
+  let allowed = new Map<SaveForm, string>();
+
+  const read = async <T>(key: string): Promise<Record<string, T>> => ((await area.get(key))[key] ?? {}) as Record<string, T>;
+  const change = async <T>(key: string, fn: (all: Record<string, T>) => void): Promise<void> => {
+    const all = await read<T>(key);
+    fn(all);
+    await area.set({ [key]: all });
+  };
+
+  const sealBox = (s: S, form: SaveForm, value: unknown) =>
+    sealForDevice(`${PURPOSE}:${form}`, JSON.stringify(value), s.userKey, s.account);
+  const openBox = async <T>(s: S, form: SaveForm, box: string): Promise<T> =>
+    JSON.parse(await openForDevice(`${PURPOSE}:${form}`, box, s.userKey, s.account)) as T;
+
+  // --- Drafts. Only inside the write queue. ---
+
+  /** A draft that can't be opened was made with a user key that is gone. */
+  async function readDraft(s: S, form: SaveForm): Promise<(Draft & { rev: number }) | null> {
+    const stored = (await read<StoredDraft>(DRAFTS))[form];
+    if (!stored) return null;
+    const isOurs = stored.deviceId === s.account.deviceId;
+    try {
+      if (isOurs) return { ...(await openBox<Draft>(s, form, stored.box)), rev: stored.rev };
+    } catch {
+      await area.set({ [DRAFT_LOST]: true });
+    }
+    await change<StoredDraft>(DRAFTS, (all) => delete all[form]);
+    return null;
+  }
+
+  async function writeDraft(s: S, form: SaveForm, draft: Draft, oldRev: number): Promise<number> {
+    // Never used twice, also not after the draft was deleted and another one started.
+    const rev = Math.max(deps.now(), oldRev + 1);
+    const box = await sealBox(s, form, draft);
+    await change<StoredDraft>(DRAFTS, (all) => (all[form] = { deviceId: s.account.deviceId, rev, box }));
+    return rev;
+  }
+
+  type Put = { ok: true; draft: Draft & { rev: number } } | { ok: false; rev: number } | null;
+  /** Writes only on top of the draft that the window knows. Without `changes` the draft stays as it is. */
+  const putDraft = (s: S, form: SaveForm, rev: number, base: string | null, changes?: LoginChanges): Promise<Put> =>
+    deps.inSession(s, async () => {
+      const old = await readDraft(s, form);
+      if ((old?.rev ?? 0) !== rev) return { ok: false as const, rev: old?.rev ?? 0 };
+      const next: Draft = { start: old?.start ?? deps.now(), base, changes: changes ?? old?.changes ?? {} };
+      const isSame = old && old.base === base && JSON.stringify(old.changes) === JSON.stringify(next.changes);
+      return { ok: true as const, draft: { ...next, rev: isSame ? rev : await writeDraft(s, form, next, rev) } };
+    });
+
+  // --- Pending saves ---
+
+  const pendingKey = (form: SaveForm, start: number) => (form === NEW_LOGIN ? `${form}:${start}` : form);
+  const dropPending = (p: Pending) =>
+    deps.queue(async () => {
+      const key = pendingKey(p.form, p.start);
+      if ((await read<Pending>(PENDING))[key]) await change<Pending>(PENDING, (all) => delete all[key]);
+    });
+
+  /** Runs with the session's token. When that ran out, once more after a sync. */
+  async function withToken<T>(ctx: { s: S }, fn: (token: string) => Promise<T>): Promise<T> {
+    try {
+      if (!ctx.s.accessToken) throw new SessionEndedError('No access token');
+      return await fn(ctx.s.accessToken);
+    } catch (err) {
+      if (!(err instanceof SessionEndedError)) throw err;
+      const next = await deps.renew();
+      if (!next?.accessToken) throw err;
+      ctx.s = next;
+      return fn(next.accessToken);
+    }
+  }
+
+  const loadItem = (ctx: { s: S }, id: string) =>
+    withToken(ctx, async (token) => {
+      const item = await fetchCipher(ctx.s.account.serverUrl, token, id, deps.fetch);
+      if (item && (item.id !== id || typeof item.revisionDate !== 'string')) throw new ServerError('Not the item we asked for');
+      return item as StoredItem | null;
+    });
+
+  /** A new login has no id before the server gives one, but its item key is random. */
+  async function findCreated(ctx: { s: S }, p: Pending, id: string | null): Promise<StoredItem | null> {
+    if (id) {
+      const item = await loadItem(ctx, id);
+      if (item?.key === p.sent.key) return item;
+    }
+    const { ciphers } = await withToken(ctx, (token) => fetchSync(ctx.s.account.serverUrl, token, deps.fetch));
+    return (ciphers as StoredItem[]).find((c) => c?.key === p.sent.key) ?? null;
+  }
+
+  /** Someone else's version, now also in the local copy. */
+  async function changedElsewhere(ctx: { s: S }, item: StoredItem): Promise<SaveResult> {
+    await deps.storeItem(ctx.s, item, deps.now());
+    const current = await readFormValues(item, savedAccount(ctx.s)).catch(() => null);
+    return { kind: 'changed', id: item.id, revision: item.revisionDate!, current };
+  }
+
+  /** What was typed since the save goes on as an edit of the saved login. True when there is any. */
+  const settleDraft = (s: S, p: Pending, item: StoredItem, isSaved: boolean) =>
+    deps.inSession(s, async () => {
+      const draft = await readDraft(s, p.form);
+      const isOther = p.form === NEW_LOGIN && draft?.start !== p.start;
+      if (!draft || isOther) return false;
+      const isDone = isSaved && draft.rev === p.rev;
+      if (!isDone) {
+        const sent = await openBox<LoginChanges>(s, p.form, p.box);
+        const next = { start: draft.start, base: item.revisionDate!, changes: afterSave(draft.changes, sent) };
+        await writeDraft(s, item.id, next, draft.rev);
+      }
+      if (isDone || p.form !== item.id) await change<StoredDraft>(DRAFTS, (all) => delete all[p.form]);
+      return !isDone;
+    });
+
+  /** Looks at the server and says how a save ended. `answer` is null when there was no clear one. */
+  async function settle(
+    ctx: { s: S },
+    p: Pending,
+    answer: { id: string | null; refusal: string | null } | null,
+  ): Promise<SaveResult> {
+    const checkAfter = p.sentAt + LATE_MS;
+    // Taken first: a look that started too early proves nothing.
+    const isLate = deps.now() >= checkAfter;
+    let item: StoredItem | null;
+    try {
+      item = p.itemId ? await loadItem(ctx, p.itemId) : await findCreated(ctx, p, answer?.id ?? null);
+    } catch {
+      return { kind: 'unsure', checkAfter };
+    }
+    // Locked meanwhile: show and store nothing. The note stays for the next unlock.
+    if (!deps.isOpen(ctx.s)) return { kind: 'unsure', checkAfter };
+
+    if (item && isStored(p.sent, item)) {
+      const copy = await deps.storeItem(ctx.s, item, deps.now());
+      if (!copy) return { kind: 'unsure', checkAfter };
+      const draftLeft = await settleDraft(ctx.s, p, item, true).catch(() => null);
+      await dropPending(p).catch(() => {});
+      return { kind: 'saved', id: item.id, copy, ...(draftLeft && { draftLeft: true as const }) };
+    }
+    if (item && (!p.itemId || item.revisionDate !== p.base)) {
+      const result = await changedElsewhere(ctx, item);
+      if (!p.itemId) await settleDraft(ctx.s, p, item, false);
+      await dropPending(p);
+      return result;
+    }
+    if (!item && p.itemId) {
+      await dropPending(p);
+      return no('not_found');
+    }
+    if (answer) {
+      await dropPending(p);
+      return no(/restricted from saving items to your personal vault/i.test(answer.refusal ?? '') ? 'policy' : 'refused');
+    }
+    if (!isLate) return { kind: 'unsure', checkAfter };
+    await deps.inSession(ctx.s, () =>
+      change<Pending>(PENDING, (all) => (all[pendingKey(p.form, p.start)] = { ...p, state: 'lost' })),
+    );
+    return no('never_arrived');
+  }
+
+  // --- Saving ---
+
+  /** With the signatures as they were checked at the last sync. Good for reading, not for sending. */
+  const savedAccount = (s: S): SaveAccount => ({ userKey: s.userKey, v2: s.account.v2 ?? null, userId: '' });
+  const isChecked = (s: S) => s.userKey.version === 1 || Boolean(s.account.v2);
+
+  async function checkAccount(ctx: { s: S }): Promise<SaveAccount> {
+    const profile = await withToken(ctx, (token) => fetchProfile(ctx.s.account.serverUrl, token, deps.fetch));
+    const { userKey, account } = ctx.s;
+    // An old session can keep working after the keys were replaced. Nobody could open what we'd send.
+    if (profile.key !== account.wrappedUserKey) throw new Refused(no('keys_changed'));
+    try {
+      const v2 = await checkAccountKeys(profile.accountKeys, profile.privateKey, userKey);
+      checkSameAccount(v2, userKey.version, account.v2 ?? null);
+      if (isChecked(ctx.s) && typeof profile.id === 'string') return { userKey, v2, userId: profile.id };
+    } catch {
+      // Told below
+    }
+    throw new Refused(no('account_check'));
+  }
+
+  async function checkPassword(s: S, id: string, masterPassword: string | undefined): Promise<NotSaved | null> {
+    if (deps.hasPasswordAllowance(id)) return null;
+    if (!masterPassword) return no('reprompt_required');
+    const res = await deps.verifyPassword(id, masterPassword);
+    if (res.ok) return null;
+    const { retryAfterMs } = res;
+    const reason = res.reason === 'wrong_password' || res.reason === 'rate_limited' || res.reason === 'locked' ? res.reason : 'failed';
+    return no(reason, retryAfterMs === undefined ? {} : { retryAfterMs });
+  }
+
+  type SaveRequest = Extract<BgSaveRequest, { type: 'save' }>;
+
+  /** Null when the server says the token ran out, which it does before anything else. */
+  async function sendOnce(ctx: { s: S }, req: SaveRequest, draft: Draft & { rev: number }): Promise<SaveResult | null> {
+    const isNew = req.form === NEW_LOGIN;
+    const account = await checkAccount(ctx);
+    let raw: StoredItem | null = null;
+    if (!isNew) {
+      raw = await loadItem(ctx, req.form);
+      if (!raw) return no('not_found');
+      if (raw.revisionDate !== draft.base) return changedElsewhere(ctx, raw);
+      if (raw.reprompt && allowed.get(req.form) !== ctx.s.stamp) {
+        const refusal = await checkPassword(ctx.s, req.form, req.masterPassword);
+        if (refusal) return refusal;
+      }
+    }
+    const sent = raw
+      ? await buildEdit(raw, draft.changes, account, new Date(deps.now()))
+      : await buildCreate(draft.changes, account);
+    const { s } = ctx;
+    const box = await sealBox(s, req.form, draft.changes);
+    const p: Pending = {
+      form: req.form,
+      itemId: raw?.id ?? null,
+      deviceId: s.account.deviceId,
+      start: draft.start,
+      rev: draft.rev,
+      sentAt: deps.now(),
+      base: draft.base,
+      before: raw,
+      sent,
+      box,
+      state: 'sent',
+    };
+    let noted: true | null;
+    try {
+      noted = await deps.inSession(s, async () => {
+        await change<Pending>(PENDING, (all) => (all[pendingKey(p.form, p.start)] = p));
+        return true as const;
+      });
+    } catch {
+      return no('no_room');
+    }
+    if (!noted || !deps.isOpen(s)) {
+      await dropPending(p);
+      return no('locked');
+    }
+    let answer = null;
+    try {
+      answer = await sendCipher(s.account.serverUrl, s.accessToken!, p.itemId, JSON.stringify(sent), deps.fetch);
+    } catch (err) {
+      if (err instanceof SessionEndedError) {
+        await dropPending(p);
+        return null;
+      }
+      // Anything else can come after the server wrote it.
+    }
+    // From here on, nothing that goes wrong on this device may read as "not saved".
+    return settle(ctx, p, answer).catch(() => ({ kind: 'unsure' as const, checkAfter: p.sentAt + LATE_MS }));
+  }
+
+  async function save(req: SaveRequest): Promise<SaveResult> {
+    const first = await deps.openSession();
+    if (!first) return no('locked');
+    const ctx = { s: first };
+    let put: Put;
+    try {
+      put = await putDraft(ctx.s, req.form, req.rev, req.base, req.changes);
+    } catch {
+      return no('no_room');
+    }
+    if (!put) return no('locked');
+    if (!put.ok) return no('behind');
+    const { draft } = put;
+    if (Object.keys(draft.changes).length === 0) return no('nothing_changed');
+    try {
+      // An earlier try without an answer comes first. It may have arrived after all.
+      const earlier = (await read<Pending>(PENDING))[pendingKey(req.form, draft.start)];
+      if (earlier?.deviceId === ctx.s.account.deviceId) {
+        const result = await settle(ctx, earlier, null);
+        if (result.kind === 'saved' || result.kind === 'unsure') return result;
+        if (result.kind === 'changed' && !earlier.itemId) return result;
+      }
+      const result = await sendOnce(ctx, req, draft);
+      if (result) return result;
+      const next = await deps.renew();
+      if (!next) return no('session');
+      ctx.s = next;
+      return (await sendOnce(ctx, req, draft)) ?? no('session');
+    } catch (err) {
+      return beforeSending(err);
+    }
+  }
+
+  /** One at a time for each form, here and not in the popup, which can close and open again. */
+  function runOne(form: SaveForm, what: string, fn: () => Promise<SaveResult>): Promise<SaveResult> {
+    const already = running.get(form);
+    // The same press twice is one save. Something else typed elsewhere must not look saved.
+    if (already) return already.what === what ? already.done : Promise.resolve(no('busy'));
+    const mine = results;
+    const done = fn()
+      .catch(() => no('failed'))
+      .then((result) => {
+        running.delete(form);
+        mine.set(form, result);
+        deps.notify();
+        return result;
+      });
+    running.set(form, { what, done });
+    return done;
+  }
+
+  async function pendingOf(s: S): Promise<Pending[]> {
+    const all = Object.values(await read<Pending>(PENDING));
+    return all.filter((p) => p.deviceId === s.account.deviceId).sort((a, b) => b.sentAt - a.sentAt);
+  }
+
+  async function check(form: SaveForm): Promise<SaveResult> {
+    const s = await deps.openSession();
+    if (!s) return no('locked');
+    const p = (await pendingOf(s)).find((x) => x.form === form);
+    return p ? settle({ s }, p, null) : (results.get(form) ?? no('nothing_changed'));
+  }
+
+  /** After a start or an unlock: how did saves end that were cut off, and can the disk take what it refused? */
+  async function resume(): Promise<void> {
+    const s = await deps.openSession();
+    if (!s) return;
+    for (const p of await pendingOf(s)) {
+      if (p.state === 'sent' && !running.has(p.form)) await runOne(p.form, 'check', () => settle({ s }, p, null));
+    }
+    for (const a of Object.values((await read<AheadItem>(AHEAD)) ?? {})) {
+      if (a.deviceId === s.account.deviceId) await deps.storeItem(s, a.item, a.savedAt);
+    }
+  }
+
+  // --- Messages ---
+
+  async function openForm(req: Extract<BgSaveRequest, { type: 'openForm' }>): Promise<BgOpenFormResponse> {
+    const s = await deps.openSession();
+    if (!s) return problem(no('locked'));
+    const form = req.itemId ?? NEW_LOGIN;
+    if (!isChecked(s)) return problem(no('account_check'));
+    let values = null;
+    let revision: string | null = null;
+    if (req.itemId !== null) {
+      const found = await deps.cachedItem(req.itemId);
+      if (!found.ok) {
+        const known = found.reason === 'locked' || found.reason === 'not_found' || found.reason === 'not_login';
+        return { ...problem(no(known ? (found.reason as SaveProblem) : 'failed')), error: found.error };
+      }
+      try {
+        values = await readFormValues(found.item, savedAccount(s));
+      } catch (err) {
+        return problem(beforeSending(err));
+      }
+      revision = found.item.revisionDate ?? null;
+      if (values.reprompt) {
+        const refusal = await checkPassword(s, req.itemId, req.masterPassword);
+        if (refusal) return problem(refusal);
+      }
+    }
+    const got = await deps.inSession(s, async () => ({ draft: await readDraft(s, form) }));
+    if (!got || !deps.isOpen(s)) return problem(no('locked'));
+    if (values?.reprompt) allowed.set(form, s.stamp);
+    const { draft } = got;
+    return {
+      ok: true,
+      form,
+      rev: draft?.rev ?? 0,
+      values,
+      revision,
+      draft: draft && { changes: draft.changes, base: draft.base },
+    };
+  }
+
+  async function storeDraft(
+    req: Extract<BgSaveRequest, { type: 'putDraft' | 'generateIntoDraft' }>,
+  ): Promise<BgDraftResponse> {
+    const s = await deps.openSession();
+    if (!s) return problem(no('locked'));
+    let { changes } = req;
+    let value: string | undefined;
+    if (req.type === 'generateIntoDraft') {
+      const made = await deps.generate(req.options);
+      if (!made.ok) return { ...problem(no('failed')), error: made.error };
+      value = made.value;
+      changes = { ...changes, password: value };
+    }
+    const put = await putDraft(s, req.form, req.rev, req.base, changes).catch(() => undefined);
+    if (put === undefined) return problem(no('no_room'));
+    if (put === null || !deps.isOpen(s)) return problem(no('locked'));
+    if (!put.ok) return { ...problem(no('behind')), rev: put.rev };
+    return { ok: true, rev: put.draft.rev, ...(value !== undefined && { value }) };
+  }
+
+  async function status(): Promise<BgSaveStatusResponse> {
+    const s = await deps.openSession();
+    if (!s) return problem(no('locked'));
+    const got = await deps.inSession(s, async () => {
+      const drafts: SaveForm[] = [];
+      for (const form of Object.keys(await read<StoredDraft>(DRAFTS))) if (await readDraft(s, form)) drafts.push(form);
+      const draftLost = (await area.get(DRAFT_LOST))[DRAFT_LOST] === true;
+      if (draftLost) await area.remove(DRAFT_LOST);
+      return { drafts, draftLost, pending: await pendingOf(s) };
+    });
+    if (!got) return problem(no('locked'));
+    const unsure = new Map<SaveForm, SaveResult>();
+    for (const p of got.pending) if (p.state === 'sent') unsure.set(p.form, { kind: 'unsure', checkAfter: p.sentAt + LATE_MS });
+    const forms = [...new Set([...got.drafts, ...running.keys(), ...unsure.keys(), ...results.keys()])];
+    return {
+      ok: true,
+      draftLost: got.draftLost,
+      forms: forms.map((form) => ({
+        form,
+        hasDraft: got.drafts.includes(form),
+        saving: running.has(form),
+        result: running.has(form) ? null : (results.get(form) ?? unsure.get(form) ?? null),
+      })),
+    };
+  }
+
+  async function discard(form: SaveForm, rev: number): Promise<BgDraftResponse> {
+    const s = await deps.openSession();
+    if (!s) return problem(no('locked'));
+    if (running.has(form)) return problem(no('busy'));
+    const now = await deps.inSession(s, async () => {
+      const draft = await readDraft(s, form);
+      if ((draft?.rev ?? 0) !== rev) return draft?.rev ?? 0;
+      await change<StoredDraft>(DRAFTS, (all) => delete all[form]);
+      const key = pendingKey(form, draft?.start ?? 0);
+      if ((await read<Pending>(PENDING))[key]?.state === 'lost') await change<Pending>(PENDING, (all) => delete all[key]);
+      return rev;
+    });
+    if (now === null) return problem(no('locked'));
+    if (now !== rev) return { ...problem(no('behind')), rev: now };
+    results.delete(form);
+    allowed.delete(form);
+    return { ok: true, rev: 0 };
+  }
+
+  async function handleMessage(req: BgSaveRequest): Promise<BgSaveResponse> {
+    switch (req.type) {
+      case 'openForm':
+        return openForm(req);
+      case 'putDraft':
+      case 'generateIntoDraft':
+        return storeDraft(req);
+      case 'save':
+        return runOne(req.form, JSON.stringify([req.rev, req.base, req.changes]), () => save(req));
+      case 'checkSave':
+        return runOne(req.form, 'check', () => check(req.form));
+      case 'saveStatus':
+        return status();
+      case 'discardForm':
+        return discard(req.form, req.rev);
+    }
+  }
+
+  return {
+    handleMessage,
+    resume,
+    /** When locking: a save that is still running can't bring its result back. */
+    forget(): void {
+      results = new Map();
+      allowed = new Map();
+    },
+  };
+}

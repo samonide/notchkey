@@ -130,9 +130,17 @@ function startProxy(app) {
     for await (const c of req) chunks.push(c);
     const headers = { ...req.headers };
     for (const h of ['host', 'connection', 'content-length', 'accept-encoding']) delete headers[h];
-    if (/connect\/token/.test(req.url)) state.tokenCalls++;
+    if (/connect\/token/.test(req.url)) {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      if (state.forceAuthFailOnce && bodyStr.includes('grant_type=refresh_token')) {
+        state.tokenCalls++;
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_grant' }));
+        return;
+      }
+      state.tokenCalls++;
+    }
     if (state.forceAuthFailOnce && /api\/sync/.test(req.url)) {
-      state.forceAuthFailOnce = false;
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'invalid_token' }));
       return;
@@ -390,20 +398,24 @@ async function runCase() {
       proxy.state.forceAuthFailOnce = true;
       await popup.evalJs(`document.querySelector('[data-act=lock]').click()`);
       await waitFor(() => popup.evalJs('Boolean(document.getElementById("mp"))'), 'locked for case d');
+      const tokenCallsBefore = proxy.state.tokenCalls;
       await popup.evalJs(`(() => { document.getElementById('mp').value = ${JSON.stringify(PASSWORD)}; document.getElementById('uf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); })()`);
-      await sleep(1500);
+      await sleep(2000);
+      const tokenCallsAfter = proxy.state.tokenCalls;
       const b = await getBannerTexts(popup);
       await popupShot(popup, 'case-d-after-unlock');
       const hasStopped = b.snippet.includes(STOPPED);
       const hasDisk = b.snippet.includes(DISK_MSG);
-      record('d-unlock-refused-full-disk', hasStopped && !hasDisk ? 'PASS' : 'FAIL', `hasStopped=${hasStopped}, hasDisk=${hasDisk}, banner=${JSON.stringify(b)}`);
+      record('d-unlock-refused-full-disk', hasStopped && !hasDisk ? 'PASS' : 'FAIL', `tokenCallsDelta=${tokenCallsAfter - tokenCallsBefore}, hasStopped=${hasStopped}, hasDisk=${hasDisk}, banner=${JSON.stringify(b)}`);
     } else if (CASE === 'e') {
       proxy.state.mode = 'server-keys';
       await popup.evalJs(`document.querySelector('.foot [data-act=sync]').click()`);
       await waitFor(() => popup.evalJs(`document.body.textContent.includes(${JSON.stringify(STOPPED)})`), 'sync stopped for case e', 15000);
+      const hasFillBtn = await waitFor(() => popup.evalJs(`Boolean(document.querySelector('[data-act="fill"]'))`), 'fill button visible', 8000).then(() => true).catch(() => false);
       await popupShot(popup, 'case-e-stopped-before-fill');
-      // Click Fill button
-      await popup.evalJs(`document.querySelector('[data-act="fill"]')?.click()`);
+      if (hasFillBtn) {
+        await popup.evalJs(`document.querySelector('[data-act="fill"]')?.click()`);
+      }
       const askedHttp = await waitFor(() => popup.evalJs(`document.body.textContent.includes('Fill anyway')`), 'HTTP confirm button', 5000).then(() => true).catch(() => false);
       if (askedHttp) {
         await sleep(300);
@@ -414,8 +426,9 @@ async function runCase() {
         const p = loginEvents.find((e) => e.id === 'pass')?.value;
         return u === ITEM_USER && p === ITEM_PASS;
       }, 'login form filled', 8000).then(() => true).catch(() => false);
+      const afterE = await getBannerTexts(popup);
       await popupShot(popup, 'case-e-after-fill');
-      record('e-fill-while-stopped', filled ? 'PASS' : 'FAIL', `askedHttp=${askedHttp}, filled=${filled}, events=${JSON.stringify(loginEvents)}`);
+      record('e-fill-while-stopped', filled ? 'PASS' : 'FAIL', `hasFillBtn=${hasFillBtn}, askedHttp=${askedHttp}, filled=${filled}, events=${JSON.stringify(loginEvents)}, snippet=${JSON.stringify(afterE.snippet)}`);
     } else {
       // Cases a, b, c: change password (and optionally rotate key) in the ALREADY-SIGNED-IN web vault
       await wv.nav(`${WEB_VAULT}/#/settings/security/password`);
@@ -447,7 +460,14 @@ async function runCase() {
           const el = document.querySelectorAll('input[type=checkbox]')[${rot.i}];
           if (!el.checked) el.click();
         })()`);
-        await sleep(200);
+        await sleep(600);
+        await wv.dumpUi('pw-form-rotate-modal');
+        // Click "Yes" on the "Rotate encryption key" confirmation dialog BEFORE filling the form
+        const yesClicked = await wv.press('^yes$');
+        console.log(`ROTATE_MODAL_YES=${yesClicked}`);
+        await sleep(500);
+        const nowChecked = await wv.evalJs(`document.querySelectorAll('input[type=checkbox]')[${rot.i}]?.checked`);
+        console.log(`ROTATE_CHECKBOX_AFTER_YES=${nowChecked}`);
         await wv.dumpUi('pw-form-rotate-checked');
       } else {
         // Ensure rotate checkbox is unchecked for case a

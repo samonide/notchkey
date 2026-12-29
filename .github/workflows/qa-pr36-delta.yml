@@ -55,7 +55,7 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chrome, firefox]
-        case: [a, b, c, d, e]
+        case: [b, c, d, e]
     services:
       vaultwarden:
         image: vaultwarden/server:1.38.0

@@ -27,7 +27,7 @@ describe('EarlyTyping', () => {
     et.onKey({ key: 'ArrowDown' });
     et.onKey({ key: 'c', ctrlKey: true });
     et.onKey({ key: 's', metaKey: true });
-    et.onKey({ key: 'ArrowLeft', altKey: true });
+    et.onKey({ key: 'ArrowDown', altKey: true });
     et.onKey({ key: 'b' });
     assert.equal(et.drain('unlocked', 'q'), 'ab');
   });
@@ -156,5 +156,22 @@ describe('EarlyTyping', () => {
     et.onKey({ key: 'c', metaKey: true });
     et.onKey({ key: 'q' });
     assert.equal(et.drain('unlocked', 'q'), 'pq');
+  });
+
+  it('drops everything on ArrowLeft, ArrowRight, Home, End, and Delete; ignores ArrowUp and ArrowDown', () => {
+    for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Delete']) {
+      const et = new EarlyTyping();
+      et.onKey({ key: 'a' });
+      et.onKey({ key });
+      et.onKey({ key: 'b' });
+      assert.equal(et.isActive, false, `expected drop for ${key}`);
+      assert.equal(et.drain('locked', 'mp'), '');
+    }
+    const et = new EarlyTyping();
+    et.onKey({ key: 'a' });
+    et.onKey({ key: 'ArrowUp' });
+    et.onKey({ key: 'ArrowDown' });
+    et.onKey({ key: 'b' });
+    assert.equal(et.drain('unlocked', 'q'), 'ab');
   });
 });

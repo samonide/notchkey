@@ -16,7 +16,17 @@ export class EarlyTyping {
     getModifierState?: (key: string) => boolean;
   }): void {
     if (!this.active) return;
-    if (e.isComposing || e.key === 'Process' || e.key === 'Dead' || e.keyCode === 229) {
+    if (
+      e.isComposing ||
+      e.key === 'Process' ||
+      e.key === 'Dead' ||
+      e.keyCode === 229 ||
+      e.key === 'ArrowLeft' ||
+      e.key === 'ArrowRight' ||
+      e.key === 'Home' ||
+      e.key === 'End' ||
+      e.key === 'Delete'
+    ) {
       this.drop();
       return;
     }

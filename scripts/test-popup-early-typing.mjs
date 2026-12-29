@@ -133,7 +133,7 @@ async function run(bname, server) {
       await waitFor(() => js('Boolean(window.__nkHoldStarted)'), 'hold started');
       await fireKeys(js, [
         'a', 't', 'x', 'Backspace', 'l', 'a', 's', '7',
-        'Enter', 'Tab', 'Escape', { key: 'c', ctrlKey: true }, { key: 's', metaKey: true }, { key: 'ArrowLeft', altKey: true },
+        'Enter', 'Tab', 'Escape', { key: 'c', ctrlKey: true }, { key: 'w', metaKey: true },
       ]);
       await waitFor(() => js('window.__nkGetStateDone && Boolean(document.getElementById("q"))'), 'home drawn');
       const state = await js(`(async () => {
@@ -191,19 +191,24 @@ async function run(bname, server) {
       await p.close();
     });
 
-    // 4b. Edit shortcut (Ctrl+Z) and Option/Alt printable char drop kept text
-    await check('home Ctrl+Z and Alt+char drop kept text', async () => {
-      for (const killer of [{ key: 'z', ctrlKey: true }, { key: '@', altKey: true }]) {
+    // 4b. Each dropping key/shortcut in its own check
+    for (const [label, killer] of [
+      ['Ctrl+Z', { key: 'z', ctrlKey: true }],
+      ['Ctrl+V', { key: 'v', ctrlKey: true }],
+      ['Alt+Q', { key: 'q', altKey: true }],
+      ['Ctrl+Backspace', { key: 'Backspace', ctrlKey: true }],
+    ]) {
+      await check(`home ${label} drops kept text`, async () => {
         const p = await browser.openPopup();
         const js = (e) => p.evalJs(e);
         await waitFor(() => js('Boolean(window.__nkHoldStarted)'), 'hold started');
         await fireKeys(js, ['a', killer, 'b']);
         await waitFor(() => js('window.__nkGetStateDone && Boolean(document.getElementById("q"))'), 'home drawn');
         const val = await js('document.getElementById("q")?.value');
-        assert(val === '', `expected empty #q after ${JSON.stringify(killer)}, got ${JSON.stringify(val)}`);
+        assert(val === '', `expected empty #q after ${label}, got ${JSON.stringify(val)}`);
         await p.close();
-      }
-    });
+      });
+    }
 
     // 5. Dropped first focus (Firefox focusWish) drains once when window gets focus
     injectBeforePopup(extDir, makeHoldHook(400, { dropFocus: true }));

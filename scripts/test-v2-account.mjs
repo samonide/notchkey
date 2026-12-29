@@ -1,0 +1,337 @@
+// A real V2 account, made by the official web vault on a real Vaultwarden 1.38.0, in notchkey in a real browser.
+// Then the same server seems to downgrade it, through a small proxy that changes its answers.
+import * as esbuild from 'esbuild';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { CDP, CHROME_BIN, sleep } from './test-browsers.mjs';
+import {
+  assert,
+  connectInPopup,
+  DIST_CHROME,
+  DIST_FIREFOX,
+  launchChrome,
+  launchFirefox,
+  makeTestExtCopy,
+  shotBothThemes,
+  TARGET_BROWSER,
+  waitFor,
+} from './test-popup-2d2.mjs';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+const EMAIL = `web-vault-${Date.now()}@example.test`;
+const PASSWORD = `${crypto.randomBytes(16).toString('base64url')}Aa1!`;
+const ITEM = 'Made-up V2 login';
+const ok = (text) => console.log(`  [ok] ${TARGET_BROWSER}: ${text}`);
+
+async function bundle(contents, format) {
+  const out = await esbuild.build({
+    stdin: { contents, resolveDir: ROOT, loader: 'ts' },
+    bundle: true,
+    write: false,
+    format,
+    globalName: format === 'iife' ? 'nk' : undefined,
+    platform: format === 'iife' ? 'browser' : 'node',
+    target: 'es2022',
+    packages: format === 'iife' ? undefined : 'external',
+  });
+  return out.outputFiles[0].text;
+}
+
+async function loadApp() {
+  const file = path.join(ROOT, 'out', 'test-v2-account.mjs');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const modules = ['crypto/bytes', 'crypto/kdf', 'crypto/enc-v1', 'crypto/cose', 'crypto/vault', 'api/client'];
+  const lines = modules.map((m) => `export * from './src/${m}.ts';`);
+  fs.writeFileSync(file, await bundle([...lines, `export * from './tests/v2-account-keys.ts';`].join('\n'), 'esm'));
+  return import(file);
+}
+
+/** Fills in the register form of the official web vault, which Vaultwarden ships. */
+async function registerInWebVault() {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-web-vault-'));
+  const proc = spawn(
+    CHROME_BIN,
+    ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run',
+      '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1280,900', 'about:blank'],
+    { stdio: ['ignore', 'ignore', 'pipe'] },
+  );
+  let stderr = '';
+  proc.stderr.on('data', (d) => (stderr += d));
+  let cdp;
+  let evalJs;
+  try {
+    const wsUrl = () => stderr.match(/DevTools listening on (ws:\/\/\S+)/)?.[1];
+    await waitFor(wsUrl, 'Chrome for the web vault', 45000);
+    cdp = new CDP(wsUrl());
+    await cdp.open();
+    const { targetId } = await cdp.send('Target.createTarget', { url: `${VW_URL}/#/register` });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    evalJs = async (expression) => {
+      const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+      if (r.exceptionDetails) throw new Error(`web vault: ${r.exceptionDetails.text}`);
+      return r.result?.value;
+    };
+    const type = (selector, index, text) =>
+      evalJs(`(() => {
+        const el = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
+        el.focus();
+        el.value = ${JSON.stringify(text)};
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+      })()`);
+    const press = (words) =>
+      evalJs(`(() => {
+        const b = [...document.querySelectorAll('button')].find((x) => ${words}.test(x.textContent.trim()) && x.offsetParent);
+        b?.click();
+        return Boolean(b);
+      })()`);
+    await waitFor(() => evalJs(`Boolean(document.querySelector('input[type=email]'))`), 'web vault register page', 45000);
+    await type('input[type=email]', 0, EMAIL);
+    await sleep(300);
+    assert(await press('/^(continue|create account)$/i'), 'no Continue button in the web vault');
+    await waitFor(() => evalJs(`document.querySelectorAll('input[type=password]').length >= 2`), 'web vault password step', 30000);
+    await type('input[type=password]', 0, PASSWORD);
+    await type('input[type=password]', 1, PASSWORD);
+    await sleep(300);
+    assert(await press('/^create account$/i'), 'no Create account button in the web vault');
+    await waitFor(
+      async () => (await fetch(`${VW_URL}/admin/users/by-mail/${encodeURIComponent(EMAIL)}`)).ok,
+      'the web vault made the account',
+      45000,
+    );
+  } catch (err) {
+    const seen = await evalJs?.(`location.href + ' | ' + document.body.innerText.slice(0, 600)`).catch(() => '');
+    throw new Error(`${err.message}\nThe web vault showed: ${seen}`);
+  } finally {
+    cdp?.close();
+    proc.kill('SIGKILL');
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
+async function addLogin(app) {
+  const kdf = await app.fetchPrelogin(VW_URL, EMAIL);
+  const masterKey = await app.deriveMasterKey(PASSWORD, EMAIL, kdf);
+  const tok = await app.requestPasswordToken({
+    serverUrl: VW_URL,
+    email: EMAIL,
+    passwordHash: await app.hashMasterPassword(masterKey, PASSWORD),
+    deviceId: crypto.randomUUID(),
+  });
+  const userKey = await app.unwrapUserKey(tok.wrappedUserKey, await app.stretchMasterKey(masterKey));
+  assert(userKey.version === 2, 'the web vault did not make a V2 account');
+  const enc = async (text) => `7.${app.bytesToBase64(await app.encryptV2Text(text, userKey.rawKey))}`;
+  const res = await fetch(`${VW_URL}/api/ciphers`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 1, name: await enc(ITEM), login: { username: await enc('alice'), password: await enc('made up'), uris: [] } }),
+  });
+  assert(res.ok, `adding a login failed: ${res.status}`);
+  const { profile } = await app.fetchSync(VW_URL, tok.accessToken);
+  return profile.accountKeys;
+}
+
+/** Passes everything on to the real server and changes the account keys in its answers. */
+async function startProxy(app) {
+  const state = { mode: 'good' };
+  const change = {
+    v1: (k) => ({
+      ...k,
+      publicKeyEncryptionKeyPair: { ...k.publicKeyEncryptionKeyPair, wrappedPrivateKey: '2.AAAA|AAAA|AAAA', signedPublicKey: null },
+      signatureKeyPair: null,
+      securityState: null,
+    }),
+    'another key': (k) =>
+      app.signedAccountKeys({
+        seed: 9,
+        wrappedPrivateKey: k.publicKeyEncryptionKeyPair.wrappedPrivateKey,
+        publicKey: app.base64ToBytes(k.publicKeyEncryptionKeyPair.publicKey),
+      }),
+    'changed signature': (k) => {
+      const bytes = app.base64ToBytes(k.securityState.securityState);
+      bytes[bytes.length - 100] ^= 1;
+      return { ...k, securityState: { ...k.securityState, securityState: app.bytesToBase64(bytes) } };
+    },
+  };
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const headers = { ...req.headers };
+    for (const h of ['host', 'connection', 'content-length', 'accept-encoding']) delete headers[h];
+    try {
+      const real = await fetch(VW_URL + req.url, { method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined });
+      let body = Buffer.from(await real.arrayBuffer());
+      const alter = change[state.mode];
+      if (alter && real.ok && /connect\/token|api\/sync/.test(req.url)) {
+        const data = JSON.parse(body);
+        const holder = data.profile ?? data;
+        const name = data.profile ? 'accountKeys' : 'AccountKeys';
+        if (holder[name]) {
+          holder[name] = alter(holder[name]);
+          holder[data.profile ? 'privateKey' : 'PrivateKey'] = holder[name].publicKeyEncryptionKeyPair.wrappedPrivateKey;
+        }
+        body = Buffer.from(JSON.stringify(data));
+      }
+      res.writeHead(real.status, { 'Content-Type': real.headers.get('content-type') ?? 'text/plain' });
+      res.end(body);
+    } catch {
+      res.writeHead(502).end();
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  return { state, server, url: `http://127.0.0.1:${server.address().port}` };
+}
+
+async function run(app, accountKeys, proxy) {
+  const chrome = TARGET_BROWSER === 'chrome';
+  const extDir = makeTestExtCopy(chrome ? DIST_CHROME : DIST_FIREFOX, 'https://other.example/');
+  const profDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-v2-prof-'));
+  const start = () => (chrome ? launchChrome : launchFirefox)(extDir, profDir, `${proxy.url}/alive`);
+  let browser = await start();
+  try {
+    let popup = await browser.openPopup();
+    const text = (part) => popup.evalJs(`document.body.textContent.includes(${JSON.stringify(part)})`);
+    const disk = async () => {
+      const all = JSON.parse(
+        await popup.evalJs(`(globalThis.browser ?? chrome).storage.local.get(null).then((x) => JSON.stringify(x))`),
+      );
+      return { v2: all.account?.v2, account: all.account, vault: JSON.stringify([all.syncCache, all.syncStamp]) };
+    };
+    const press = (selector) => popup.evalJs(`document.querySelector(${JSON.stringify(selector)}).click()`);
+    const synced = () =>
+      waitFor(() => popup.evalJs(`!document.querySelector('.foot .spin') && Boolean(document.querySelector('.foot [data-act=sync]'))`), 'sync finished');
+    const unlock = () =>
+      popup.evalJs(`(() => {
+        document.getElementById('mp').value = ${JSON.stringify(PASSWORD)};
+        document.getElementById('uf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+    const STOPPED = 'Sync stopped for your safety';
+    const expectStopped = async (before, reason, label) => {
+      await waitFor(() => text(STOPPED), `${label}: the note`);
+      assert(await text(reason), `${label}: the reason`);
+      assert(await text(ITEM), `${label}: the saved login stays`);
+      const now = await disk();
+      assert(now.vault === before.vault, `${label}: the saved vault changed`);
+      assert(JSON.stringify(now.v2) === JSON.stringify(before.v2), `${label}: the note on disk changed`);
+    };
+    const NO_MATCH = 'don’t match the ones saved here';
+    const NOT_VALID = 'didn’t pass a safety check';
+
+    // Sign-in
+    for (const mode of ['v1', 'changed signature']) {
+      proxy.state.mode = mode;
+      await waitFor(() => popup.evalJs('Boolean(document.getElementById("srv"))'), 'setup screen');
+      await popup.evalJs(`(() => {
+        document.getElementById('srv').value = ${JSON.stringify(proxy.url)};
+        document.getElementById('em').value = ${JSON.stringify(EMAIL)};
+        document.getElementById('mp').value = ${JSON.stringify(PASSWORD)};
+        document.getElementById('sf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      })()`);
+      await waitFor(() => text('Sign-in stopped.'), `sign-in refused: ${mode}`, 20000);
+      assert(!(await disk()).account, `${mode}: a refused sign-in saved an account`);
+      await shotBothThemes(popup, `${TARGET_BROWSER}-sign-in-stopped`);
+      await popup.close();
+      popup = await browser.openPopup();
+    }
+    ok('sign-in refused for V1 parts and for a changed signature, nothing saved');
+
+    proxy.state.mode = 'good';
+    await connectInPopup(popup, proxy.url, EMAIL, PASSWORD);
+    await waitFor(() => text(ITEM), 'the login of the real account');
+    let saved = await disk();
+    assert(saved.v2?.verifyingKey === accountKeys.signatureKeyPair.verifyingKey, 'verifying key not remembered');
+    assert(saved.v2.securityVersion === accountKeys.securityState.securityVersion, 'version not remembered');
+    assert(!(await text(STOPPED)), 'a real account must not be refused');
+    ok('real V2 account from the official web vault: sign-in, sync, key and version remembered');
+
+    // Sync
+    for (const [mode, reason] of [['v1', NO_MATCH], ['another key', NO_MATCH], ['changed signature', NOT_VALID]]) {
+      proxy.state.mode = mode;
+      await synced();
+      await press('.foot [data-act=sync]');
+      await waitFor(() => text(reason), `${mode} at sync`);
+      await expectStopped(saved, reason, `${mode} at sync`);
+      await shotBothThemes(popup, `${TARGET_BROWSER}-sync-stopped-${mode.replace(' ', '-')}`);
+    }
+    proxy.state.mode = 'good';
+    await press('.foot [data-act=sync]');
+    await waitFor(async () => !(await text(STOPPED)), 'the note goes away after a good sync');
+    ok('sync refused for V1, another key and a changed signature; saved login stays; a good sync clears the note');
+
+    // Unlock, also after the browser was closed
+    saved = await disk();
+    proxy.state.mode = 'v1';
+    await synced();
+    await press('[data-act=lock]');
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("mp"))'), 'locked');
+    await unlock();
+    await expectStopped(saved, NO_MATCH, 'V1 at unlock');
+    await browser.close();
+    await sleep(1000);
+    browser = await start();
+    popup = await browser.openPopup();
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("uf"))'), 'locked after the restart');
+    await unlock();
+    await expectStopped(saved, NO_MATCH, 'V1 at unlock after a restart');
+    ok('downgrade refused at unlock, also after closing the browser');
+
+    // Time of one check in this browser, without a warm-up and after one
+    const code = await bundle(`export { checkAccountKeys } from './src/crypto/signature.ts';`, 'iife');
+    const times = JSON.parse(
+      await popup.evalJs(`(() => {
+        ${code}
+        const keys = ${JSON.stringify(accountKeys)};
+        const times = [];
+        for (let i = 0; i < 60; i++) {
+          const t = performance.now();
+          if (!nk.checkAccountKeys(keys, null)) throw new Error('not valid');
+          times.push(performance.now() - t);
+        }
+        return JSON.stringify(times);
+      })()`),
+    );
+    const median = times.slice(10).sort((a, b) => a - b)[25];
+    console.log(`V2_CHECK_TIME ${TARGET_BROWSER}: first ${times[0].toFixed(1)} ms, then ${median.toFixed(1)} ms`);
+
+    // Sign-out erases the note; connecting again is the way out after a real key change
+    await popup.evalJs(`(globalThis.browser ?? chrome).runtime.sendMessage({ type: 'signOut' })`);
+    const left = await popup.evalJs(`(async () => {
+      const api = globalThis.browser ?? chrome;
+      const files = [];
+      try {
+        for await (const name of (await navigator.storage.getDirectory()).keys()) files.push(name);
+      } catch {}
+      return JSON.stringify([await api.storage.local.get(null), await api.storage.session.get(null), files]);
+    })()`);
+    assert(!left.includes(accountKeys.signatureKeyPair.verifyingKey.slice(40, 90)), 'sign-out left the verifying key');
+    assert(!left.includes('nk-v2'), 'sign-out left the second copy');
+    await popup.close();
+    popup = await browser.openPopup();
+    proxy.state.mode = 'another key';
+    await connectInPopup(popup, proxy.url, EMAIL, PASSWORD);
+    await waitFor(() => text(ITEM), 'connected again with the new key');
+    assert(!(await text(STOPPED)), 'a changed key must be accepted after signing out');
+    ok('sign-out erases the note, and connecting again accepts a changed key');
+  } finally {
+    await browser.close();
+    for (const dir of [profDir, extDir]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
+const app = await loadApp();
+await waitFor(async () => (await fetch(`${VW_URL}/alive`).catch(() => null))?.ok, 'Vaultwarden', 30000);
+await registerInWebVault();
+const accountKeys = await addLogin(app);
+const proxy = await startProxy(app);
+try {
+  await run(app, accountKeys, proxy);
+  console.log(`V2 ACCOUNT TESTS PASSED (${TARGET_BROWSER})`);
+} finally {
+  proxy.server.closeAllConnections();
+  proxy.server.close();
+}

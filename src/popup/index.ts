@@ -2046,7 +2046,7 @@ function renderLocked(st: PopupStateSnapshot): string {
           offline: st.offline,
           hasDraft: saveUi.lockedHasDraft,
           draftName: '',
-          busy: ui.busy,
+          busy: false,
         })}</div>`
       : `<form class="gform" id="uf" novalidate>
     <div>
@@ -5329,7 +5329,7 @@ app.addEventListener('click', (e) => {
   }
 
   if (act === 'saveContinue') {
-    void continueExistingDraft(null);
+    void continueExistingDraft('back');
     return;
   }
 

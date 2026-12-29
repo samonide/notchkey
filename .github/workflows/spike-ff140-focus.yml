@@ -9,36 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - name: Download and verify pinned Blood toolchain
-        run: |
-          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
-          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
-          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
-          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/blood"
-          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
-          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
-          test -x "$BLOOD_BIN"
-          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
-      - run: node scripts/build-core.mjs && node scripts/build-psl.mjs && node scripts/build-wordlist.mjs && npm run build
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: spike-dist-head
-          path: dist/
-          retention-days: 3
-
   build-main:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -84,71 +54,25 @@ jobs:
           path: screen-tools/
           retention-days: 1
 
-  ff140-head-probe:
+  compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    needs: [build, screen-tools]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: spike-dist-head
-          path: dist/
-      - continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: spike-screen-tools
-          path: screen-tools/
-      - name: Virtual screen, real mouse and keyboard
-        timeout-minutes: 3
-        run: |
-          scripts/screen-tools.sh install screen-tools
-          (Xvfb :99 -screen 0 1280x900x24 >/dev/null 2>&1 &)
-          sleep 1
-          (DISPLAY=:99 openbox >/dev/null 2>&1 &)
-          echo "DISPLAY=:99" >> "$GITHUB_ENV"
-      - run: sudo sysctl -q net.ipv4.ip_unprivileged_port_start=80 kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Older Firefox (140 ESR)
-        run: |
-          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
-          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
-          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
-          mkdir -p "$RUNNER_TEMP/firefox/distribution"
-          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
-          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
-      - name: HEAD full screens with keyboard + focus recovery probe (shard ${{ matrix.shard }})
-        run: |
-          node scripts/test-fill.mjs --browser firefox --label "head-s${{ matrix.shard }}" --group screens --out fill-results
-      - name: Upload trace results
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: probe-head-s${{ matrix.shard }}
-          path: fill-results/
-          retention-days: 7
-          if-no-files-found: warn
-
-  ff140-main-probe:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     needs: [build-main, screen-tools]
     if: ${{ !cancelled() && needs.build-main.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
+        mode: [ff-latest, ff140-hover, ff140-base-clicktest]
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        exclude:
+          - mode: ff140-base-clicktest
+            shard: 5
+          - mode: ff140-base-clicktest
+            shard: 6
+          - mode: ff140-base-clicktest
+            shard: 7
+          - mode: ff140-base-clicktest
+            shard: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -177,6 +101,7 @@ jobs:
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
       - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
       - name: Older Firefox (140 ESR)
+        if: matrix.mode != 'ff-latest'
         run: |
           curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
           echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
@@ -184,14 +109,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/firefox/distribution"
           echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
-      - name: main popup 71 opens with keyboard + focus recovery probe (shard ${{ matrix.shard }})
+      - name: Browser version
+        run: "${FIREFOX_BIN:-firefox}" --version
+      - name: Run ${{ matrix.mode }} shard ${{ matrix.shard }}
         run: |
-          node scripts/test-fill.mjs --browser firefox --label "main-s${{ matrix.shard }}" --group mainprobe --opens 71 --out fill-results
+          extra=""
+          if [ "${{ matrix.mode }}" = "ff140-hover" ]; then extra="--hover-first"; fi
+          node scripts/test-fill.mjs --browser firefox --label "${{ matrix.mode }}-s${{ matrix.shard }}" --group mainprobe --opens 71 $extra --out fill-results
       - name: Upload trace results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: probe-main-s${{ matrix.shard }}
+          name: cmp-${{ matrix.mode }}-s${{ matrix.shard }}
           path: fill-results/
           retention-days: 7
           if-no-files-found: warn

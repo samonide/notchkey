@@ -24,6 +24,7 @@ const opt = (name, fallback) => {
 const BROWSER = opt('browser', 'chrome');
 const GROUP = opt('group', 'cases');
 const ONLY = opt('only', '');
+const HOVER_FIRST = process.argv.includes('--hover-first');
 const OUT = path.resolve(opt('out', 'out/fill'));
 fs.mkdirSync(OUT, { recursive: true });
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-fill-'));
@@ -554,14 +555,25 @@ async function headed(run) {
     };
     const openPopup = async () => {
       for (let tries = 0; tries < 3; tries++) {
-        x('mousemove', 500, 650);
+        if (HOVER_FIRST) {
+          x('mousemove', 60, 330, 'click', 1);
+          await sleep(100);
+        } else {
+          x('mousemove', 500, 650);
+        }
         const icon = await until(async () => {
           const one = findIcon();
           await sleep(120);
           return one && String(one) === String(findIcon()) && one;
         }, 'toolbar button');
         const before = xShort();
-        x('mousemove', ...icon, 'click', 1);
+        if (HOVER_FIRST) {
+          x('mousemove', ...icon);
+          await sleep(120);
+          x('click', 1);
+        } else {
+          x('mousemove', ...icon, 'click', 1);
+        }
         await until(() => b.isUp('popup'), 'popup', 3000).catch(() => {});
         await sleep(400);
         const after = xShort();
@@ -645,9 +657,16 @@ async function headed(run) {
         try { x('type', '--delay', '25', 'rrq'); } catch {}
         await sleep(200);
         const afterType3 = await ask('popup', 'probe', {}, 3000).catch((e) => ({ error: e.message }));
+        // Test D: does clicking inside #q restore hasFocus and keyboard input for a user?
+        const qAt = await ask('popup', 'spot', { sel: '#q' }, 3000).catch(() => null);
+        if (qAt) { try { x('mousemove', ...qAt, 'click', 1); } catch {} }
+        await sleep(200);
+        try { x('type', '--delay', '25', 'cck'); } catch {}
+        await sleep(200);
+        const afterClickQ = await ask('popup', 'probe', {}, 3000).catch((e) => ({ error: e.message }));
         const popupTrace = await ask('popup', 'trace', {}, 3000).catch((e) => ({ error: e.message }));
         const xinfo = xFocusInfo();
-        const probes = { beforeProbe, pageValsBefore, afterType, pageValsAfter, afterWinFocus, afterType2, afterRefocusQ, afterType3 };
+        const probes = { beforeProbe, pageValsBefore, afterType, pageValsAfter, afterWinFocus, afterType2, afterRefocusQ, afterType3, qAt, afterClickQ };
         const dump = { id, label: opt('label', BROWSER), lastOpenX, probes, xinfo: { ...xinfo, winTree: undefined }, popupTrace };
         fs.writeFileSync(path.join(OUT, `trace-FAIL-${slug}.json`), JSON.stringify({ ...dump, winTree: xinfo.winTree }, null, 2));
         console.log(`TRACE_FAIL ${id}: openX=${JSON.stringify(lastOpenX)} xFocus=${xinfo.focusWin} (${xinfo.focusName})`);

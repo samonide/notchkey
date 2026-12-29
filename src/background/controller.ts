@@ -72,6 +72,7 @@ import {
   pruneRecentEntries,
   recordRecentEntry,
 } from './recent.js';
+import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
 import { createStorageHealer } from './storage-heal.js';
 import type { StorageAccountHint } from '../platform/opfs.js';
@@ -1320,6 +1321,7 @@ export function createBackgroundController(
                 host,
                 favorite: row.favorite,
                 ...(row.hasTotp ? { hasTotp: true } : {}),
+                ...(row.noPassword ? { noPassword: true } : {}),
                 shared: true,
                 ...(orgName ? { organisation: orgName } : {}),
                 ...(rawCipher?.viewPassword !== true ? { viewPassword: false } : {}),
@@ -2442,7 +2444,8 @@ export function createBackgroundController(
       });
 
       if (out.coreAvailable || out.reason !== 'stale') {
-        return { ok: true, ...out };
+        const host = parsePageUrl(req.pageUrl)?.host;
+        return { ok: true, ...out, ...(host && { pageDomain: coreIndex.registrableDomain(host) }) };
       }
     }
 
@@ -2891,7 +2894,8 @@ export function createBackgroundController(
         const repromptGranted =
           !snap.protection.reprompt ||
           hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen);
-        return { ok: true, detail, repromptGranted } satisfies BgItemDetailResponse;
+        const domain = coreIndex.registrableDomain(detail.host);
+        return { ok: true, detail, domain, repromptGranted } satisfies BgItemDetailResponse;
       }
 
       case 'revealItemSecret': {

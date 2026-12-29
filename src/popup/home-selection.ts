@@ -8,7 +8,7 @@ export interface HomeRows {
 }
 
 /**
- * The highlighted login, and the site login that Copy uses. Kept as item ids: a row number would
+ * The highlighted login, and the site login that Fill and Copy use. Kept as item ids: a row number would
  * point at another login as soon as a sync changes the rows.
  */
 export class HomeSelection {
@@ -41,8 +41,11 @@ export class HomeSelection {
     const siteIds = this.siteIds();
     const ids = [...siteIds, ...this.rows.listIds()];
     if (ids.length === 0) return false;
-    const min = this.rows.searching() ? 0 : -1;
-    const next = Math.max(min, Math.min(ids.length - 1, this.row() + delta));
+    const min = this.rows.searching() || siteIds.length > 0 ? 0 : -1;
+    // With nothing highlighted, the login that Fill uses is already the chosen one
+    const row = this.row();
+    const from = row < 0 && siteIds.length > 0 ? siteIds.indexOf(this.siteLogin()!) : row;
+    const next = Math.max(min, Math.min(ids.length - 1, from + delta));
     this.choose(
       next < 0
         ? null
@@ -67,7 +70,7 @@ export class HomeSelection {
     return this.siteId;
   }
 
-  /** What Enter opens. */
+  /** What Enter fills (a site login) or opens (a list row). */
   enterTarget(): HighlightTarget | null {
     const { target } = this.resolve();
     if (target) return target;

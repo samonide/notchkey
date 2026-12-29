@@ -30,6 +30,7 @@ export interface VaultItemSummary {
   host: string;
   favorite?: boolean;
   hasTotp?: boolean;
+  noPassword?: boolean;
   shared?: boolean;
   /** Organisation name for shared items; never contains keys or server errors. */
   organisation?: string;

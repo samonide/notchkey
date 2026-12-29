@@ -36,6 +36,8 @@ export interface VaultCoreItem {
   uris: DecryptedUriEntry[];
   favorite: boolean;
   hasTotp?: boolean;
+  /** Only that there is none. The password itself is never decrypted here. */
+  noPassword?: boolean;
   shared?: boolean;
   failed: boolean;
 }
@@ -263,10 +265,12 @@ async function decryptSingleCipherForCore(
       const typeData = content.get('typeData');
       let username = '';
       let hasTotp = false;
+      let noPassword = false;
       const uris: DecryptedUriEntry[] = [];
       if (typeData instanceof Map) {
         username = getMapString(typeData, 'username');
         hasTotp = cipher.type === 1 && getMapString(typeData, 'totp').trim().length > 0;
+        noPassword = cipher.type === 1 && !getMapString(typeData, 'password');
         const rawUris = typeData.get('uris');
         if (Array.isArray(rawUris)) {
           for (const u of rawUris) {
@@ -286,6 +290,7 @@ async function decryptSingleCipherForCore(
         uris,
         favorite: Boolean(cipher.favorite),
         hasTotp,
+        ...(noPassword && { noPassword }),
         failed: false,
       };
     }
@@ -295,10 +300,12 @@ async function decryptSingleCipherForCore(
   const name = (await decryptEncText(cipher.name, itemKey)) || '(Unnamed)';
   let username = '';
   let hasTotp = false;
+  let noPassword = false;
   const uris: DecryptedUriEntry[] = [];
   if (cipher.login) {
     username = await decryptEncText(cipher.login.username, itemKey);
     hasTotp = cipher.type === 1 && Boolean(cipher.login.totp && cipher.login.totp.trim());
+    noPassword = cipher.type === 1 && !cipher.login.password;
     if (Array.isArray(cipher.login.uris)) {
       const checksumRequired = requiresUriChecksum(cipher, accountVersion);
       for (const u of cipher.login.uris) {
@@ -321,6 +328,7 @@ async function decryptSingleCipherForCore(
     uris,
     favorite: Boolean(cipher.favorite),
     hasTotp,
+    ...(noPassword && { noPassword }),
     failed: false,
   };
 }
@@ -414,6 +422,7 @@ export async function decryptVaultItems(
       host,
       favorite: it.favorite,
       ...(it.hasTotp && { hasTotp: true }),
+      ...(it.noPassword && { noPassword: true }),
     };
   });
   results.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));

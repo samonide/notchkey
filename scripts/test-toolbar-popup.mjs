@@ -533,9 +533,9 @@ async function sharedRun(server) {
   const stop = await start(server);
   try {
     await openReal();
-    await waitFor(() => ask('has', '#site-accts .acct'), 'matching site logins loaded');
+    await waitFor(() => ask('has', '#site-accts [data-item-id]'), 'matching site logins loaded');
     await waitFor(() => ask('has', '#notes-slot [data-act="sync"]'), 'closed-org notice loaded');
-    await measure('shared-home', '#site-accts .acct');
+    await measure('shared-home', '#site-accts [data-item-id]');
     await ask('click', '#tab-logins');
     await waitFor(() => ask('has', '#list [data-item-id="s-long"]'), 's-long row in home list');
     await measure('shared-long', '#site-accts [data-item-id="s-long-site"]');
@@ -547,7 +547,7 @@ async function sharedRun(server) {
     await measure('shared-closed-still', '#notes-slot .note');
     // Shared item page
     await ask('click', '#site-accts [data-item-id="s-site"]');
-    await ask('click', '#site-accts [data-item-id="s-site"]');
+    await ask('click', '#site-accts .more');
     await waitFor(() => ask('has', '#detail-totp-code'), 'shared item page loaded');
     await measure('shared-item', '#detail-scroll');
   } finally {

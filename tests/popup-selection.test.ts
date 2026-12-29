@@ -19,7 +19,7 @@ function home(place: Place) {
 function highlightSecond(place: Place) {
   const h = home(place);
   h.selection.reconcile(); // A search starts on its first result
-  const steps = { site: 2, list: 5, search: 1 }[place];
+  const steps = { site: 1, list: 4, search: 1 }[place];
   for (let i = 0; i < steps; i++) h.selection.move(1);
   const itemId = h.rows[place][1]!;
   assert.equal(h.selection.target?.itemId, itemId);
@@ -101,12 +101,20 @@ describe('Chosen login after a sync behind another screen', () => {
     assert.deepEqual(selection.enterTarget(), { section: 'site', itemId: 's1' });
   });
 
-  it('arrow keys stop at both ends, and step off the rows only outside a search', () => {
+  it('arrow keys stop at both ends, and step off the rows only without site logins', () => {
     const plain = home('site').selection;
+    plain.move(1);
+    assert.equal(plain.target?.itemId, 's2', 'the first login is already chosen');
     for (let i = 0; i < 9; i++) plain.move(1);
     assert.equal(plain.target?.itemId, 'l3');
     for (let i = 0; i < 9; i++) plain.move(-1);
-    assert.equal(plain.target, null);
+    assert.equal(plain.target?.itemId, 's1');
+    const other = home('site');
+    other.rows.site = [];
+    other.selection.move(1);
+    assert.equal(other.selection.target?.itemId, 'l1');
+    other.selection.move(-1);
+    assert.equal(other.selection.target, null);
     const search = home('search').selection;
     for (let i = 0; i < 9; i++) search.move(-1);
     assert.equal(search.target?.itemId, 'r1');

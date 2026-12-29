@@ -67,6 +67,8 @@ export interface BgCoreResponse {
   reason?: CoreUnavailableReason;
   totalMatched: number;
   matches: CoreMatchResultItem[];
+  /** The part of the page's host someone owns. Null: keep the host whole. */
+  pageDomain?: string | null;
 }
 
 export type BgRequest =
@@ -138,7 +140,8 @@ export type BgItemRequest =
   | { type: 'clearReprompt'; itemId?: string };
 
 export type BgItemDetailResponse =
-  | { ok: true; detail: LoginItemDetail; repromptGranted: boolean }
+  /** `domain`: the part of `detail.host` someone owns. Null: keep the host whole. */
+  | { ok: true; detail: LoginItemDetail; domain?: string | null; repromptGranted: boolean }
   | { ok: false; reason: BgItemErrorReason; error: string };
 
 export type BgRevealSecretResponse =

@@ -363,7 +363,7 @@ async function runBrowserSuite(bname, server, fixture) {
 
     await proveConsoleIsRead(popup, bname);
     await connectInPopup(popup, server.url, EMAIL, PASSWORD);
-    await until('document.querySelectorAll("#site-accts .acct").length === 3', 'site logins loaded');
+    await until('document.querySelectorAll("#site-accts [data-item-id]").length === 3', 'site logins loaded');
 
     // 1. Site list with personal + shared + viewPassword:false
     await shotBothThemes(popup, `${bname}-s-home`);
@@ -427,26 +427,26 @@ async function runBrowserSuite(bname, server, fixture) {
     await until('document.querySelector("#list").textContent.includes("Studio billing")', 'search results');
     await shotBothThemes(popup, `${bname}-s-search`);
     await js('(() => { const q = document.getElementById("q"); q.value = ""; q.dispatchEvent(new Event("input", { bubbles: true })); })()');
-    await until('document.querySelectorAll("#site-accts .acct").length === 3', 'search cleared');
+    await until('document.querySelectorAll("#site-accts [data-item-id]").length === 3', 'search cleared');
     ok('search shows shared logins with organisation');
 
     // 4. viewPassword:false on home plate
     await popup.realClick('#site-accts [data-item-id="s-denied"]');
     await until('Boolean(document.getElementById("nosee"))', 'nosee hint visible');
     const noseeText = await js('document.getElementById("nosee").textContent');
-    assert(noseeText === `${STUDIO} doesn’t let you see or copy this password.`, `unexpected nosee text: ${noseeText}`);
+    assert(noseeText === `You can fill this password, but ${STUDIO} doesn’t let you see or copy it.`, `unexpected nosee text: ${noseeText}`);
     assert(await js('document.querySelector(\'.trio button[aria-disabled="true"]\')?.textContent.includes("Password")'), 'password button disabled');
     await shotBothThemes(popup, `${bname}-s-nosee`);
     ok('viewPassword:false disables Password button with designed text on home');
 
     // 5. viewPassword:false item page: no eye/copy for password or hidden field, 2FA code live
-    await popup.realClick('#site-accts [data-item-id="s-denied"]');
+    await popup.realClick('#site-accts .more');
     await until('Boolean(document.getElementById("detail-totp-code"))', 'denied shared item detail loaded');
     assert(!(await js('Boolean(document.querySelector("[data-act=togglePassword]"))')), 'no password reveal button');
     assert(!(await js('Boolean(document.querySelector("[data-act=toggleField]"))')), 'no hidden field reveal button');
     const bodyText = await js('document.body.textContent');
     assert(bodyText.includes(`Shared from ${STUDIO}`), 'Shared from shown on denied item page');
-    assert(bodyText.includes(`${STUDIO} doesn’t let you see or copy this password.`), 'password hidden text shown');
+    assert(bodyText.includes(`You can fill this password, but ${STUDIO} doesn’t let you see or copy it.`), 'password hidden text shown');
     assert(bodyText.includes(`${STUDIO} doesn’t let you see this.`), 'hidden field text shown');
     assert(!bodyText.includes(SECRETS.deniedPass), 'denied password not in DOM');
     assert(!bodyText.includes(SECRETS.deniedHidden), 'denied hidden field not in DOM');
@@ -468,7 +468,7 @@ async function runBrowserSuite(bname, server, fixture) {
     // 7. Open shared login item page + reveal password + copy + Recent
     await popup.realClick('#site-accts [data-item-id="s-gh"]');
     await until('Boolean(document.querySelector("#site-accts [data-item-id=\\"s-gh\\"].on"))', 's-gh selected');
-    await popup.realClick('#site-accts [data-item-id="s-gh"]');
+    await popup.realClick('#site-accts .more');
     await until('Boolean(document.getElementById("detail-totp-code"))', 's-gh detail loaded');
     assert(await js('document.body.textContent.includes("Shared from Holt Homelab")'), 'org name on item page');
     await shotBothThemes(popup, `${bname}-s-page`);
@@ -490,7 +490,7 @@ async function runBrowserSuite(bname, server, fixture) {
     await until(`document.getElementById("detail-pw-val")?.textContent.includes(${JSON.stringify(SECRETS.sharedPassUpdated)})`, 'updated shared password revealed');
     server.setSync(fixture.syncViewOff);
     await popup.realClick('.foot [data-act="sync"]');
-    await until(`document.body.textContent.includes("${LAB} doesn’t let you see or copy this password.")`, 'sync turned viewPassword off on open item');
+    await until(`document.body.textContent.includes("You can fill this password, but ${LAB} doesn’t let you see or copy it.")`, 'sync turned viewPassword off on open item');
     assert(!(await js(`document.body.textContent.includes(${JSON.stringify(SECRETS.sharedPassUpdated)})`)), 'revealed password must leave screen when viewPassword turns off');
     ok('sync turning viewPassword off clears revealed password immediately');
 

@@ -236,8 +236,8 @@ async function runBrowserSuite(bname, server) {
     await popup.realClick('[data-act="back"]');
     await until('Boolean(document.querySelector(\'#site-slot [data-act="gen"]\'))', 'back to the same site');
     await js('window.__nkSetTabUrl("https://atlas.example/login")');
-    await until('document.querySelectorAll("#site-accts .acct").length === 2', 'site logins');
-    await js('document.querySelector("#site-accts .acct.on").click()');
+    await until('document.querySelectorAll("#site-accts [data-item-id]").length === 2', 'site logins');
+    await js('document.querySelector("#site-accts .more").click()');
     await until('Boolean(document.querySelector(\'[data-act="copyDetail"]\')) && !document.querySelector(\'.detail-wait\')', 'item page');
     const title = await js('document.querySelector(".ttl h1").textContent');
     await popup.realClick('.foot [data-act="gen"]');
@@ -326,7 +326,7 @@ async function runScreensOnTop(bname, server) {
       }
     };
     const siteRows = (ids) =>
-      `JSON.stringify([...document.querySelectorAll('#site-accts .acct')].map((r) => r.dataset.itemId)) === ${JSON.stringify(JSON.stringify(ids))}`;
+      `JSON.stringify([...document.querySelectorAll('#site-accts [data-item-id]')].map((r) => r.dataset.itemId)) === ${JSON.stringify(JSON.stringify(ids))}`;
     const goHome = async () => {
       if (!(await js('Boolean(document.getElementById("q"))'))) {
         await until('!document.querySelector(".detail-loading, .detail-wait")', 'item loaded');
@@ -351,7 +351,7 @@ async function runScreensOnTop(bname, server) {
     const otherPopupSync = () =>
       js('(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: "sync", syncOriginId: "another-popup" }).then(() => true)');
     const screens = [
-      ['item', () => popup.realKey('Enter', '#q'), '[data-act="copyDetail"]', footerSync],
+      ['item', () => popup.realClick('#site-accts .more'), '[data-act="copyDetail"]', footerSync],
       ['settings', () => popup.realClick('.foot [data-act="settings"]'), '#stay', otherPopupSync],
       ['generator', () => popup.realClick('.foot [data-act="gen"]'), '#gout', footerSync],
     ];
@@ -360,7 +360,7 @@ async function runScreensOnTop(bname, server) {
         for (const id of ['sync-a', 'sync-b']) {
           await js(`document.querySelector('#site-accts [data-act="selectSiteAcct"][data-item-id="${id}"]')?.click()`);
         }
-        await until('document.querySelector("#site-accts .acct.cur.on")?.dataset.itemId === "sync-b"', 'second login chosen');
+        await until('document.querySelector("#site-accts .on")?.dataset.itemId === "sync-b"', 'second login chosen');
         await open();
         await until(`Boolean(document.querySelector(${JSON.stringify(marker)}))`, `${screen} is open`);
         acct.ciphers = original.filter((c) => c.id !== 'sync-a');
@@ -369,11 +369,10 @@ async function runScreensOnTop(bname, server) {
         await waitFor(() => acct.syncCount > count, `${bname}: sync behind ${screen}`);
         await until('!document.querySelector(\'.foot [data-act="sync"]\').disabled', 'sync finished');
         await popup.realClick('[data-act="back"]');
-        const want = JSON.stringify({ rows: ['sync-b', 'sync-c'], cur: 'sync-b', on: 'sync-b', copy: 'sync-b' });
+        const want = JSON.stringify({ rows: ['sync-b', 'sync-c'], on: 'sync-b', copy: 'sync-b' });
         const seen = `JSON.stringify({
-          rows: [...document.querySelectorAll('#site-accts .acct')].map((r) => r.dataset.itemId),
-          cur: document.querySelector('#site-accts .acct.cur')?.dataset.itemId,
-          on: document.querySelector('#site-accts .acct.on')?.dataset.itemId,
+          rows: [...document.querySelectorAll('#site-accts [data-item-id]')].map((r) => r.dataset.itemId),
+          on: document.querySelector('#site-accts .on')?.dataset.itemId,
           copy: document.querySelector('[data-act="copyHome"][data-kind="password"]')?.dataset.x,
         })`;
         await until(`${seen} === ${JSON.stringify(want)}`, 'same login', 5000).catch(async () => {
@@ -382,8 +381,8 @@ async function runScreensOnTop(bname, server) {
         await popup.realClick('[data-act="copyHome"][data-kind="password"]');
         await until('document.body.textContent.includes("Password copied")', 'copied');
         assert((await browser.readClipboard(popup)) === 'Pass-Sync-B!', `${bname}: Copy took another login`);
-        await popup.realKey('Enter', '#q');
-        await until('Boolean(document.querySelector(\'[data-act="copyDetail"]\')) && document.querySelector(".ttl h1")?.textContent.includes("Sync Beta")', 'Enter opens the same login', 5000);
+        await popup.realClick('#site-accts .more');
+        await until('Boolean(document.querySelector(\'[data-act="copyDetail"]\')) && document.querySelector(".ttl h1")?.textContent.includes("Sync Beta")', 'its page opens the same login', 5000);
       });
       acct.ciphers = original;
       await goHome();

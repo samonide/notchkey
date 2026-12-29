@@ -192,11 +192,11 @@ describe('shared logins popup helpers', () => {
   it('formats hidden password and field messages matching the design', () => {
     assert.equal(
       noSeeText('Tidewater Studio'),
-      'Tidewater Studio doesn’t let you see or copy this password.',
+      'You can fill this password, but Tidewater Studio doesn’t let you see or copy it.',
     );
     assert.equal(
       noSeeText(''),
-      'This organisation doesn’t let you see or copy this password.',
+      'You can fill this password, but this organisation doesn’t let you see or copy it.',
     );
     assert.equal(
       noSeeFieldText('Tidewater Studio'),

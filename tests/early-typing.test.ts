@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { EarlyTyping } from '../src/popup/early-typing.js';
+
+describe('EarlyTyping', () => {
+  it('keeps plain characters in order and drains once into home #q', () => {
+    const et = new EarlyTyping();
+    for (const key of ['a', 't', 'l', 'a', 's', '7']) et.onKey({ key });
+    assert.equal(et.drain('unlocked', 'q'), 'atlas7');
+    assert.equal(et.isActive, false);
+    assert.equal(et.drain('unlocked', 'q'), '');
+  });
+
+  it('drains once into Locked #mp', () => {
+    const et = new EarlyTyping();
+    for (const key of ['P', 'a', 's', 's', '!']) et.onKey({ key });
+    assert.equal(et.drain('locked', 'mp'), 'Pass!');
+    assert.equal(et.drain('locked', 'mp'), '');
+  });
+
+  it('ignores Enter, Tab, Escape, arrows, and shortcuts', () => {
+    const et = new EarlyTyping();
+    et.onKey({ key: 'a' });
+    et.onKey({ key: 'Enter' });
+    et.onKey({ key: 'Tab' });
+    et.onKey({ key: 'Escape' });
+    et.onKey({ key: 'ArrowDown' });
+    et.onKey({ key: 'c', ctrlKey: true });
+    et.onKey({ key: 'v', metaKey: true });
+    et.onKey({ key: 'x', altKey: true });
+    et.onKey({ key: 'b' });
+    assert.equal(et.drain('unlocked', 'q'), 'ab');
+  });
+
+  it('handles Backspace including surrogate pairs', () => {
+    const et = new EarlyTyping();
+    et.onKey({ key: 'a' });
+    et.onKey({ key: '🔑' });
+    et.onKey({ key: 'Backspace' });
+    et.onKey({ key: 'x' });
+    et.onKey({ key: 'Backspace' });
+    et.onKey({ key: 'b' });
+    assert.equal(et.drain('locked', 'mp'), 'ab');
+  });
+
+  it('drops kept text on IME input', () => {
+    for (const imeKey of [
+      { key: 'a', isComposing: true },
+      { key: 'Process' },
+      { key: 'a', keyCode: 229 },
+    ]) {
+      const et = new EarlyTyping();
+      et.onKey({ key: 'x' });
+      et.onKey(imeKey);
+      et.onKey({ key: 'y' });
+      assert.equal(et.isActive, false);
+      assert.equal(et.drain('unlocked', 'q'), '');
+    }
+  });
+
+  it('drops kept text on any screen or field other than unlocked+#q or locked+#mp', () => {
+    for (const [view, id] of [
+      ['setup', 'srv'],
+      ['setup', 'mp'],
+      ['2fa', 'totp'],
+      ['weak', ''],
+      ['syncing', ''],
+      ['unreadable', ''],
+      ['locked', 'switchAccount'],
+      ['unlocked', 'other'],
+    ] as const) {
+      const et = new EarlyTyping();
+      et.onKey({ key: 's' });
+      et.onKey({ key: 'e' });
+      assert.equal(et.drain(view, id), '');
+      assert.equal(et.isActive, false);
+    }
+  });
+
+  it('drops kept text immediately on drop()', () => {
+    const et = new EarlyTyping();
+    et.onKey({ key: 'a' });
+    et.drop();
+    et.onKey({ key: 'b' });
+    assert.equal(et.drain('unlocked', 'q'), '');
+  });
+});

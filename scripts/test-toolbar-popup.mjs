@@ -667,9 +667,9 @@ async function escRun(server) {
     await ask('click', '[data-act=copyHome][data-kind=password]');
     await waitFor(() => ask('has', '#hrmp'), 'home reprompt #hrmp');
     await ask('setVal', { sel: '#hrmp', val: 'partial-home-secret' });
-    await checkEsc('home-reprompt', async () => !(await ask('has', '#hrmp')) && (await ask('has', '#site-accts .acct')));
+    await checkEsc('home-reprompt', async () => !(await ask('has', '#hrmp')) && (await ask('has', '#site-accts [data-item-id]')));
     if (!popupHeight()) {
-      await checkReopen('home-reprompt', async () => (await ask('has', '#site-accts .acct')) && !(await ask('has', '#hrmp')));
+      await checkReopen('home-reprompt', async () => (await ask('has', '#site-accts [data-item-id]')) && !(await ask('has', '#hrmp')));
       await ask('click', '[data-act=copyHome][data-kind=password]');
       await waitFor(() => ask('has', '#hrmp'), 'home reprompt reopened');
       const hrmpCleared = (await ask('val', '#hrmp')) === '';

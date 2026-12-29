@@ -137,6 +137,15 @@ for (const [label, v, keyed] of KINDS) {
 }
 
 describe('save: addresses with a bad checksum', () => {
+  it('a changed address gets the checksum of exactly what was typed, spaces too', async () => {
+    const item = await makeItem(1);
+    const [, b] = (await readItem(item)).login.uris;
+    const typed = '  https://b.example.test/new ';
+    const body = await buildEdit(asStored(item), { uris: [{ was: ' https://a.example.test/x ', uri: ' https://a.example.test/x ' }, { was: b.uri, uri: typed }] }, accountOf(1), new Date());
+    const { uris } = (await readItem(body as Json)).login;
+    assert.deepEqual(uris[1], { uri: typed, uriChecksum: await checksum(typed), match: 1 });
+  });
+
   it('refuses and names the address, and never writes a new checksum for it', async () => {
     for (const bad of ['wrong', 'missing'] as const) {
       const item = await makeItem(1);

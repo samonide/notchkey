@@ -350,6 +350,36 @@ describe('save: locking and signing out in the middle', () => {
       });
     }
   }
+
+  it('a lock during the look tells nothing about another device\'s version, and keeps the note', async () => {
+    const item = await makeItem(2);
+    const app = await setup(2, [item]);
+    let isWritten = false;
+    app.server.hook = async (c, real) => {
+      if (c.method === 'PUT') {
+        // The request got lost and another device saved
+        app.server.touch(item.id);
+        isWritten = true;
+        throw new TypeError('cut');
+      }
+      const res = real();
+      if (isWritten) await app.controller.handleMessage({ type: 'lock' });
+      return res;
+    };
+    const res = await app.save(item.id, { name: 'x' });
+    assert.deepEqual([res.kind, 'current' in res, pending(app).length], ['unsure', false, 1]);
+  });
+
+  it('a result with readable parts is forgotten when locking', async () => {
+    const item = await makeItem(1);
+    const app = await setup(1, [item]);
+    app.server.touch(item.id);
+    assert.equal((await app.save(item.id, { name: 'x' })).current.username, 'alice ');
+    assert.equal((await statusOf(app, item.id)).result.kind, 'changed');
+    await app.controller.handleMessage({ type: 'lock' });
+    await app.unlock();
+    assert.equal((await statusOf(app, item.id)).result, null);
+  });
 });
 
 describe('save: the background part stops', () => {

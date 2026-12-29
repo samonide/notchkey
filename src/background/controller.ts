@@ -3397,7 +3397,11 @@ export function createBackgroundController(
     }
   }
 
-  /** `allow` opens Copy and Show for this login for a minute. Fill never asks for that. */
+  /** For Fill and Save: good for one press, and never opens Copy or Show. */
+  const checkPasswordOnce = (itemId: string, masterPassword: string) =>
+    verifyMasterPassword(itemId, masterPassword, false);
+
+  /** `allow` opens Copy and Show for this login for a minute. */
   async function verifyMasterPassword(
     itemId: string,
     masterPassword: string,
@@ -3549,7 +3553,7 @@ export function createBackgroundController(
     },
     matchPage: (pageUrl) => handleCoreQuery({ type: 'queryCore', pageUrl, pageOnly: true }),
     registrableDomain: (host) => coreIndex.registrableDomain(host),
-    verifyPassword: (itemId, masterPassword) => verifyMasterPassword(itemId, masterPassword, false),
+    verifyPassword: checkPasswordOnce,
   });
 
   type OpenSession = SaveSession & { sessionGen: number; lockWipeGen: number; lockAt: number | null };
@@ -3629,7 +3633,7 @@ export function createBackgroundController(
         return copy;
       }),
     hasPasswordAllowance: (id) => hasValidRepromptAllowance(id, sessionGen, coreIndex.getLockWipeGen()),
-    verifyPassword: (itemId, masterPassword) => verifyMasterPassword(itemId, masterPassword, false),
+    verifyPassword: checkPasswordOnce,
     generate:
       opts?.generate ?? (async () => ({ ok: false, reason: 'core_failed', error: 'Generator failed' })),
     notify: () => notifyStateChanged('sync'),

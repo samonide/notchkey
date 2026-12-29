@@ -4,9 +4,10 @@ import * as esbuild from 'esbuild';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { CDP, CHROME_BIN, sleep } from './test-browsers.mjs';
 import {
   assert,
@@ -23,6 +24,8 @@ import {
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+// Must be the server's DOMAIN
+const WEB_VAULT = 'https://localhost:8443';
 const EMAIL = `web-vault-${Date.now()}@example.test`;
 const PASSWORD = `${crypto.randomBytes(16).toString('base64url')}Aa1!`;
 const ITEM = 'Made-up V2 login';
@@ -51,13 +54,25 @@ async function loadApp() {
   return import(file);
 }
 
+/** The web vault only makes accounts over HTTPS: a throwaway certificate, and a browser that accepts it. */
+async function startHttps(forward) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-tls-'));
+  const [key, cert] = ['key', 'cert'].map((name) => path.join(dir, name));
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost', '-keyout', key, '-out', cert], { stdio: 'ignore' });
+  const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, forward);
+  fs.rmSync(dir, { recursive: true, force: true });
+  const { port } = new URL(WEB_VAULT);
+  await new Promise((r) => server.listen(Number(port), '127.0.0.1', r));
+  return server;
+}
+
 /** Fills in the register form of the official web vault, which Vaultwarden ships. */
 async function registerInWebVault() {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-web-vault-'));
   const proc = spawn(
     CHROME_BIN,
     ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run',
-      '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1280,900', 'about:blank'],
+      '--ignore-certificate-errors', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1280,900', 'about:blank'],
     { stdio: ['ignore', 'ignore', 'pipe'] },
   );
   let stderr = '';
@@ -69,7 +84,7 @@ async function registerInWebVault() {
     await waitFor(wsUrl, 'Chrome for the web vault', 45000);
     cdp = new CDP(wsUrl());
     await cdp.open();
-    const { targetId } = await cdp.send('Target.createTarget', { url: `${VW_URL}/#/register` });
+    const { targetId } = await cdp.send('Target.createTarget', { url: `${WEB_VAULT}/#/register` });
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
     evalJs = async (expression) => {
       const r = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
@@ -165,7 +180,7 @@ async function startProxy(app) {
       return { ...k, securityState: { ...k.securityState, securityState: app.bytesToBase64(bytes) } };
     },
   };
-  const server = http.createServer(async (req, res) => {
+  const forward = async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const headers = { ...req.headers };
@@ -189,9 +204,10 @@ async function startProxy(app) {
     } catch {
       res.writeHead(502).end();
     }
-  });
+  };
+  const server = http.createServer(forward);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { state, server, url: `http://127.0.0.1:${server.address().port}` };
+  return { state, server, forward, url: `http://127.0.0.1:${server.address().port}` };
 }
 
 async function run(app, accountKeys, proxy) {
@@ -360,13 +376,16 @@ async function run(app, accountKeys, proxy) {
 
 const app = await loadApp();
 await waitFor(async () => (await fetch(`${VW_URL}/alive`).catch(() => null))?.ok, 'Vaultwarden', 30000);
-await registerInWebVault();
-const accountKeys = await addLogin(app);
 const proxy = await startProxy(app);
+const webVault = await startHttps(proxy.forward);
 try {
+  await registerInWebVault();
+  const accountKeys = await addLogin(app);
   await run(app, accountKeys, proxy);
   console.log(`V2 ACCOUNT TESTS PASSED (${TARGET_BROWSER})`);
 } finally {
-  proxy.server.closeAllConnections();
-  proxy.server.close();
+  for (const server of [proxy.server, webVault]) {
+    server.closeAllConnections();
+    server.close();
+  }
 }

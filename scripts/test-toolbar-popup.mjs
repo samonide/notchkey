@@ -37,7 +37,7 @@ const WORD = 'atlas7';
 const EXT_ID = 'notchkey@notchkey.example';
 const EXT_UUID = '44445555-6666-7777-8888-9999aaaabbbb';
 fs.mkdirSync(OUT, { recursive: true });
-const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}${opt('zoom', '')}` : TYPE === 'shared' ? `${LABEL}-shared-${CASE}` : `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
+const NAME = TYPE === 'size' ? `${LABEL}-size-${CASE}${opt('zoom', '')}` : TYPE === 'shared' ? `${LABEL}-shared-${CASE}` : TYPE === 'esc' ? `${LABEL}-esc` : `${LABEL}-${SCREEN}-${START}-${TYPE}${opt('part', '')}`;
 
 // ---------- notes from the popup and the page ----------
 const events = [], orders = []; // orders go to the popup in the answer to its notes
@@ -68,6 +68,22 @@ const OPS = String.raw`
     active: () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; },
     activeInFootSync: () => Boolean(document.activeElement?.matches('.foot [data-act=sync]')),
     click: (sel) => { const el = document.querySelector(sel); el?.click(); return Boolean(el); },
+    clickText: ({ sel, text }) => { const el = [...document.querySelectorAll(sel)].find((e) => e.textContent?.includes(text)); el?.click(); return Boolean(el); },
+    setVal: ({ sel, val }) => { const el = document.querySelector(sel); if (!el) return false; el.value = val; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; },
+    val: (sel) => document.querySelector(sel)?.value ?? null,
+    attr: ({ sel, name }) => document.querySelector(sel)?.getAttribute(name) ?? null,
+    installEscCapture: () => {
+      for (const phase of ['keydown', 'keypress', 'keyup']) {
+        window.addEventListener(phase, (e) => {
+          if (e.key === 'Escape' || e.keyCode === 27) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            navigator.sendBeacon(notesUrl + from, JSON.stringify([{ from, type: 'escEvent', at: Date.now(), phase }]));
+          }
+        }, true);
+      }
+      return true;
+    },
     focusClick: (sel) => { const el = document.querySelector(sel); if (!el) return false; el.focus(); el.click(); return true; },
     theme: async (theme) => { document.documentElement.dataset.theme = theme; await frame(); return true; },
     end: async (bottom) => { for (const el of document.querySelectorAll('#app, #app *')) if (/auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = bottom ? 1e6 : 0; await frame(); return true; },
@@ -109,17 +125,17 @@ const OPS = String.raw`
   };`;
 
 const PROBE = `(() => { // Only watches
-  const from = Math.random().toString(36).slice(2), out = [];
+  const from = Math.random().toString(36).slice(2), out = [], notesUrl = ${JSON.stringify(NOTES)};
   const say = (type, x) => out.push({ from, type, at: Date.now(), ...x });
   const active = () => { const a = document.activeElement; return a?.id || a?.dataset?.act || a?.tagName || ''; };
   say('start');
-  ${TYPE === 'size' || TYPE === 'shared' ? OPS : 'const ops = {};'}
+  ${TYPE === 'size' || TYPE === 'shared' || TYPE === 'esc' ? OPS : 'const ops = {};'}
   const realFocus = HTMLElement.prototype.focus;
   if (${CHOSEN}) HTMLElement.prototype.focus = () => {};
   if (${CHOSEN}) addEventListener('focus', () => { HTMLElement.prototype.focus = realFocus; document.querySelector('#app button:not([hidden]):not(:disabled)')?.focus(); say('chose', { active: active() }); }, { once: true });
   (async function send() {
     const batch = out.splice(0);
-    if (batch.length || ${TYPE === 'size' || TYPE === 'shared'}) await fetch(${JSON.stringify(NOTES)} + from, { method: 'POST', body: JSON.stringify(batch) })
+    if (batch.length || ${TYPE === 'size' || TYPE === 'shared' || TYPE === 'esc'}) await fetch(${JSON.stringify(NOTES)} + from, { method: 'POST', body: JSON.stringify(batch) })
       .then(async (res) => { for (const o of await res.json()) say('done', { id: o.id, answer: await ops[o.op](o.arg) }); })
       .catch(() => out.unshift(...batch));
     setTimeout(send, 50);
@@ -539,6 +555,202 @@ async function sharedRun(server) {
   }
 }
 
+async function makeEscAuthServer(mode) {
+  const srv = http.createServer((req, res) => {
+    const url = (req.url || '').split('?')[0];
+    res.setHeader('Content-Type', 'application/json');
+    if (url === '/identity/accounts/prelogin') {
+      res.writeHead(200);
+      return res.end(JSON.stringify({ kdf: 0, kdfIterations: mode === 'weak' ? 10000 : 600000 }));
+    }
+    if (url === '/identity/connect/token' && mode === '2fa') {
+      res.writeHead(400);
+      return res.end(JSON.stringify({ error: 'invalid_grant', error_description: 'Two factor required.', TwoFactorProviders: [0] }));
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return { url: `http://127.0.0.1:${srv.address().port}`, close: () => new Promise((r) => srv.close(r)) };
+}
+
+const escResults = [];
+const escIsFirefox = BROWSER === 'firefox';
+const wantBackLabel = escIsFirefox ? 'Back' : 'Back (Esc)';
+
+async function checkEsc(screen, expectFn, note) {
+  if (!(popupHeight() > 0)) throw new Error(`${screen}: popup was not open before Esc`);
+  x('key', 'Escape');
+  await sleep(600);
+  const height = popupHeight();
+  const closedPopup = height === 0;
+  let stayed = false;
+  if (!closedPopup) {
+    stayed = await waitFor(expectFn, `${screen} after Esc`, 4000).then(() => true).catch(() => false);
+  }
+  const ok = escIsFirefox ? closedPopup : !closedPopup && stayed;
+  const r = { screen, closedPopup, stayed, ok, ...(note ? { note } : {}) };
+  escResults.push(r);
+  console.log(`${NAME} esc:${screen}: ${JSON.stringify(r)}`);
+  return r;
+}
+
+function checkBackLabel(screen, ariaLabel, title) {
+  const ok = ariaLabel === wantBackLabel && title === wantBackLabel;
+  const r = { screen: `${screen}-back-label`, closedPopup: false, stayed: ok, ok, note: `aria=${ariaLabel} title=${title} want=${wantBackLabel}` };
+  escResults.push(r);
+  console.log(`${NAME} esc:${r.screen}: ${JSON.stringify(r)}`);
+}
+
+async function checkReopen(screen, expectFn, note) {
+  await openReal();
+  const ok = await waitFor(expectFn, `${screen} reopen`, 5000).then(() => true).catch(() => false);
+  const r = { screen: `${screen}-reopen`, closedPopup: false, stayed: ok, ok, ...(note ? { note } : {}) };
+  escResults.push(r);
+  console.log(`${NAME} esc:${r.screen}: ${JSON.stringify(r)}`);
+  return r;
+}
+
+async function escRun(server) {
+  const v1 = server.accounts.get('v1@example.test');
+  v1.ciphers.push({
+    id: 'esc-home-reprompt',
+    type: 1,
+    reprompt: 1,
+    name: await v1.enc('Esc Home Protected'),
+    login: {
+      username: await v1.enc('home@esc.example'),
+      password: await v1.enc('Home-Reprompt-Pass!'),
+      uris: [{ uri: await v1.enc(NOTES), match: 1 }],
+    },
+  });
+  const weakSrv = await makeEscAuthServer('weak');
+  const tfaSrv = await makeEscAuthServer('2fa');
+  const submitSetup = async (url) => {
+    await waitFor(() => ask('has', '#srv'), 'setup #srv');
+    await ask('setVal', { sel: '#srv', val: url });
+    await ask('setVal', { sel: '#em', val: 'esc@example.test' });
+    await ask('setVal', { sel: '#mp', val: 'Esc-Test-Pass-1!' });
+    await ask('click', '#sf button[type=submit]');
+  };
+  let stop = null;
+  try {
+    stop = await start(server, async () => {
+      // 1. Weak protection screen
+      await openReal();
+      await submitSetup(weakSrv.url);
+      await waitFor(() => ask('has', '[data-act=weakback]'), 'weak protection screen');
+      await checkEsc('weak', () => ask('has', '#srv'));
+      if (escIsFirefox) await checkReopen('weak', async () => (await ask('has', '#srv')) && !(await ask('has', '[data-act=weakback]')) && (await ask('val', '#mp')) === '');
+
+      // 2. 2FA screen
+      if (!popupHeight()) await openReal();
+      await submitSetup(tfaSrv.url);
+      await waitFor(() => ask('has', '#totp'), '2FA screen');
+      await ask('setVal', { sel: '#totp', val: '123456' });
+      await checkEsc('2fa', () => ask('has', '#srv'));
+      if (escIsFirefox) await checkReopen('2fa', async () => (await ask('has', '#srv')) && !(await ask('has', '#totp')) && (await ask('val', '#mp')) === '');
+    });
+
+    // 3. Home search clear
+    await openReal();
+    await waitFor(() => ask('has', '#q'), 'home #q');
+    await ask('click', '#q');
+    x('type', '--delay', '20', 'atlas');
+    await waitFor(async () => (await ask('val', '#q')) === 'atlas', 'search typed');
+    await checkEsc('search', async () => (await ask('val', '#q')) === '');
+    if (escIsFirefox) await checkReopen('search', async () => (await ask('has', '#list .row')) && (await ask('val', '#q')) === '');
+
+    // 3b. Home master password prompt (#hrmp)
+    if (!popupHeight()) await openReal();
+    await waitFor(() => ask('has', '[data-act=copyHome][data-kind=password]'), 'home reprompt copy password button');
+    await ask('click', '[data-act=copyHome][data-kind=password]');
+    await waitFor(() => ask('has', '#hrmp'), 'home reprompt #hrmp');
+    await ask('setVal', { sel: '#hrmp', val: 'partial-home-secret' });
+    await checkEsc('home-reprompt', async () => !(await ask('has', '#hrmp')) && (await ask('has', '#site-accts .acct')));
+    if (!popupHeight()) {
+      await checkReopen('home-reprompt', async () => (await ask('has', '#site-accts .acct')) && !(await ask('has', '#hrmp')));
+      await ask('click', '[data-act=copyHome][data-kind=password]');
+      await waitFor(() => ask('has', '#hrmp'), 'home reprompt reopened');
+      const hrmpCleared = (await ask('val', '#hrmp')) === '';
+      escResults.push({ screen: 'home-reprompt-cleared', closedPopup: false, stayed: hrmpCleared, ok: hrmpCleared, note: `cleared=${hrmpCleared}` });
+      console.log(`${NAME} esc:home-reprompt-cleared: ${JSON.stringify(escResults.at(-1))}`);
+      await openReal();
+      await waitFor(() => ask('has', '#list .row'), 'home list after home reprompt');
+    }
+
+    // 4. Item master password prompt (#rmp)
+    if (!popupHeight()) await openReal();
+    await waitFor(() => ask('has', '#list .row'), 'home list');
+    await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
+    await waitFor(() => ask('has', '[data-act=togglePassword]'), 'Atlas Protected detail');
+    checkBackLabel('item', await ask('attr', { sel: '[data-act=back]', name: 'aria-label' }), await ask('attr', { sel: '[data-act=back]', name: 'title' }));
+    await ask('click', '[data-act=togglePassword]');
+    await waitFor(() => ask('has', '#rmp'), 'item reprompt #rmp');
+    await ask('setVal', { sel: '#rmp', val: 'partial-esc-secret' });
+    await checkEsc('item-reprompt', async () => !(await ask('has', '#rmp')) && (await ask('has', '#detail-scroll')));
+
+    // 5. Item page (and verify reprompt prompt + typed text did NOT survive reopen in Firefox)
+    if (!popupHeight()) {
+      await checkReopen('item-reprompt', async () => (await ask('has', '#list .row')) && !(await ask('has', '#rmp')));
+      await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
+      await waitFor(() => ask('has', '[data-act=togglePassword]'), 'item page reopened');
+      const rmpAbsentOnItem = !(await ask('has', '#rmp'));
+      await ask('click', '[data-act=togglePassword]');
+      await waitFor(() => ask('has', '#rmp'), 'item reprompt reopened');
+      const rmpCleared = (await ask('val', '#rmp')) === '';
+      const ok = rmpAbsentOnItem && rmpCleared;
+      escResults.push({ screen: 'item-reprompt-cleared', closedPopup: false, stayed: ok, ok, note: `absent=${rmpAbsentOnItem} cleared=${rmpCleared}` });
+      console.log(`${NAME} esc:item-reprompt-cleared: ${JSON.stringify(escResults.at(-1))}`);
+      // Close reprompt via Esc or reopen cleanly so item page Esc is tested without prompt open
+      await openReal();
+      await waitFor(() => ask('has', '#list .row'), 'home list for item Esc');
+      await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
+      await waitFor(() => ask('has', '#detail-scroll'), 'item page for Esc');
+    }
+    await checkEsc('item', () => ask('has', '#list .row'));
+    if (escIsFirefox) await checkReopen('item', () => ask('has', '#list .row'));
+
+    // 6. Settings
+    if (!popupHeight()) await openReal();
+    await waitFor(() => ask('has', '[data-act=settings]'), 'settings button');
+    await ask('click', '[data-act=settings]');
+    await waitFor(() => ask('has', '#theme, [data-act=signOut]'), 'settings screen');
+    checkBackLabel('settings', await ask('attr', { sel: '[data-act=back]', name: 'aria-label' }), await ask('attr', { sel: '[data-act=back]', name: 'title' }));
+    await checkEsc('settings', () => ask('has', '#list .row'));
+    if (escIsFirefox) await checkReopen('settings', () => ask('has', '#list .row'));
+
+    // 7. Generator
+    if (!popupHeight()) await openReal();
+    await waitFor(() => ask('has', '.foot [data-act=gen]'), 'generator button');
+    await ask('click', '.foot [data-act=gen]');
+    await waitFor(() => ask('has', '[data-act=copyGen]:not(:disabled)'), 'generator screen');
+    checkBackLabel('generator', await ask('attr', { sel: '[data-act=back]', name: 'aria-label' }), await ask('attr', { sel: '[data-act=back]', name: 'title' }));
+    await checkEsc('generator', () => ask('has', '#list .row'));
+    if (escIsFirefox) await checkReopen('generator', () => ask('has', '#list .row'));
+
+    // 8. Capture-phase intercept probe: window keydown + keypress + keyup with preventDefault & stopImmediatePropagation
+    if (!popupHeight()) await openReal();
+    await waitFor(() => ask('has', '[data-act=settings]'), 'settings for capture probe');
+    await ask('click', '[data-act=settings]');
+    await waitFor(() => ask('has', '#theme, [data-act=signOut]'), 'settings open for capture probe');
+    await ask('installEscCapture');
+    if (!(popupHeight() > 0)) throw new Error('capture-probe: popup was not open before Esc');
+    const tProbe = Date.now();
+    x('key', 'Escape');
+    await sleep(700);
+    const probeClosed = popupHeight() === 0;
+    const probeEvents = events.filter((e) => e.at >= tProbe && e.type === 'escEvent').map((e) => e.phase);
+    const probeOk = escIsFirefox ? probeClosed : !probeClosed;
+    escResults.push({ screen: 'capture-probe', closedPopup: probeClosed, stayed: !probeClosed, ok: probeOk, note: `events=[${probeEvents.join(',')}]` });
+    console.log(`${NAME} esc:capture-probe: ${JSON.stringify(escResults.at(-1))}`);
+  } finally {
+    await stop?.();
+    await weakSrv.close();
+    await tfaSrv.close();
+  }
+}
+
 const dropped = [], opens = [];
 let failure = null, stop = null;
 await loadCryptoHelper();
@@ -546,6 +758,7 @@ const server = TYPE === 'shared' ? await makeSharedToolbarServer(NOTES) : await 
 try {
   if (TYPE === 'size') await sizeRun(server);
   else if (TYPE === 'shared') await sharedRun(server);
+  else if (TYPE === 'esc') await escRun(server);
   else for (let i = 1; i <= OPENS; i++) {
     if (START === 'fresh' || !stop) { await stop?.(); stop = null; stop = await start(server); }
     const r = await openAndType(TYPE);
@@ -562,6 +775,14 @@ try {
   notes.close();
   await server.close();
   fs.rmSync(EXT, { recursive: true, force: true });
+}
+if (TYPE === 'esc') {
+  fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, escResults }, null, 2));
+  const bad = escResults.filter((r) => !r.ok);
+  console.log(`SUMMARY ${NAME} ${escResults.map((r) => `${r.screen}=${r.closedPopup ? 'CLOSED' : r.stayed ? 'OK' : 'WRONG'}`).join(', ')}`);
+  for (const r of bad) console.error(`ESC FAIL ${r.screen}: closedPopup=${r.closedPopup} stayed=${r.stayed}${r.note ? ` (${r.note})` : ''}`);
+  if (failure) console.error(failure);
+  process.exit(failure || bad.length ? 1 : 0);
 }
 if (TYPE === 'size' || TYPE === 'shared') {
   fs.writeFileSync(path.join(OUT, `${NAME}.json`), JSON.stringify({ name: NAME, failure, sizes }, null, 2));

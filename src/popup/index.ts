@@ -1803,12 +1803,15 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
   return parts.join('');
 }
 
+declare const __TARGET__: 'chrome' | 'firefox';
+const BACK_LABEL = __TARGET__ === 'firefox' ? 'Back' : 'Back (Esc)';
+
 function renderItemPage(): string {
   const item = ui.selectedItemId ? ui.itemsById.get(ui.selectedItemId) : undefined;
   const st = ui.state;
   if (!item || !st) {
     return `<section class="plate hue own" style="padding-bottom:10px">
-      <div class="dh">${ib('back', 'arrow-left', 'Back (Esc)')}</div>
+      <div class="dh">${ib('back', 'arrow-left', BACK_LABEL)}</div>
       ${plateEdge('', 400, { own: true })}
     </section>
     <div class="scroll under"><div class="empty"><h2>Item not available</h2><p>This item is no longer in your vault.</p></div></div>
@@ -1867,7 +1870,7 @@ function renderItemPage(): string {
   }
 
   return `<section class="${plateClass}" ${styleAttr}>
-    <div class="dh">${ib('back', 'arrow-left', 'Back (Esc)')}</div>
+    <div class="dh">${ib('back', 'arrow-left', BACK_LABEL)}</div>
     <div class="ttl"><div style="min-width:0"><h1 dir="auto">${esc(displayName)}</h1>${subHost}${sharedFromHtml}</div></div>
     ${plateEdge(hueKey, 400, { blank: Boolean(item.error || isClosed) })}
   </section>
@@ -1880,7 +1883,7 @@ function renderSettings(st: PopupStateSnapshot): string {
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
   return `<section class="plate hue own" style="padding-bottom:10px">
     <div class="dh">
-      ${ib('back', 'arrow-left', 'Back (Esc)')}
+      ${ib('back', 'arrow-left', BACK_LABEL)}
       <h1 style="font-size:19px;font-weight:700;padding-left:9px;letter-spacing:-.015em">Settings</h1>
     </div>
     ${plateEdge('', 400, { own: true })}
@@ -1921,7 +1924,7 @@ function renderGenerator(st: PopupStateSnapshot): string {
     `<label class="opt"><span class="g">${label}</span><input type="checkbox" class="sw" data-g="${key}" ${on ? 'checked' : ''}></label>`;
   return `<section class="plate hue own gen">
     <div class="dh">
-      ${ib('back', 'arrow-left', 'Back (Esc)')}
+      ${ib('back', 'arrow-left', BACK_LABEL)}
       <h1 style="font-size:16px;font-weight:700;padding-left:9px">Password generator</h1>
     </div>
     <div class="out" id="gout"></div>

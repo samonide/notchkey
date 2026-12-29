@@ -42,8 +42,10 @@ import {
   fillMessageHtml,
   fillPromptHtml,
   fillWord,
+  LOGIN_GONE,
   NOTHING_FILLED,
   promptHtml,
+  staysInBar,
 } from './fill-view.js';
 import { GeneratorSession } from './generator-session.js';
 import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
@@ -1235,7 +1237,7 @@ function updateHomePlate(): void {
   })();
   const acctScroll = document.getElementById('site-accts')?.scrollTop ?? 0;
   siteSlot.innerHTML = `${headingHtml}<div class="site-accts" id="site-accts">${rowsHtml}</div>${trioHtml}${noSeeHintHtml}${fillMessageHtml(fillHere?.message ?? null, fillPlace(selItem))}${homeRepromptHtml}${warnHtml}`;
-  if (fillHere?.message && ui.statusMsg === NOTHING_FILLED) {
+  if (fillHere?.message && staysInBar(ui.statusMsg)) {
     clearStatusBanner(); // The message has its place again, once is enough
     updateHomeFooter();
   }
@@ -1337,6 +1339,7 @@ function renderPick(item: VaultItemSummary, i: number, insecure: boolean): strin
 function renderItemFill(item: VaultItemSummary): string {
   if (!isSiteLogin(item.id)) return '';
   const here = fill.itemId === item.id ? fill : null;
+  if (here?.message && staysInBar(ui.statusMsg)) clearStatusBanner(); // As on home. The bar is drawn after this
   const key = here?.done || here?.asking ? '' : '<span class="key">↵</span>';
   return `<button type="button" class="btn solid wide" style="height:44px" data-act="fill" data-x="${esc(item.id)}" ${here?.message ? 'aria-describedby="fill-msg"' : ''}>${here?.done ? icon('check', 17) : ''}${fillWord(here)}${key}</button>${here ? fillMessageHtml(here.message, fillPlace(item)) + fillPromptHtml(here) : ''}`;
 }
@@ -1376,9 +1379,27 @@ async function pressFill(itemId: string, masterPassword?: string): Promise<void>
     if (result.kind === 'warn' || (result.kind === 'password' && result.reason === 'wrong_password')) input.value = '';
     input.focus({ preventScroll: true });
     document.querySelector('#site-accts .pick')?.scrollIntoView({ block: 'nearest' });
-  } else if (result.kind === 'stop' && result.stop !== 'half' && result.stop !== 'gone' && !document.getElementById('fill-msg')) {
-    flashStatus(NOTHING_FILLED, undefined, null); // A sync took the login, and its message with it
+  } else if (!document.getElementById('fill-msg')) {
+    sayNothingFilled();
   }
+}
+
+/** In the bottom bar, for when the login left the screen and took the place of its message with it. */
+function sayNothingFilled(): void {
+  const { message, itemId } = fill;
+  const wroteNothing =
+    message?.kind === 'stop'
+      ? message.stop !== 'half' && message.stop !== 'gone'
+      : message?.kind === 'error' && message.reason === 'not_found';
+  if (itemId && wroteNothing) flashStatus(ui.itemsById.has(itemId) ? NOTHING_FILLED : LOGIN_GONE, undefined, null);
+}
+
+/** The person did something else, so what came of the last fill can go. */
+function endFill(): void {
+  fill.cancel();
+  if (!staysInBar(ui.statusMsg)) return;
+  clearStatusBanner();
+  updateFooterInPlace();
 }
 
 async function handleFillSubmit(): Promise<void> {
@@ -2266,6 +2287,7 @@ function flashStatus(msg: string, refocusSelector?: string, copiedKey?: string |
       render(activeAct ? `[data-act=${CSS.escape(activeAct)}]` : (refocusSelector ?? null));
     }
   };
+  if (staysInBar(msg)) return;
   statusTimer = setTimeout(clearLater, ui.statusBad ? 5000 : 1800);
 }
 
@@ -2467,7 +2489,7 @@ async function refreshCurrentTab(): Promise<void> {
 // --- Search ---
 
 function handleSearchInput(raw: string): void {
-  fill.cancel();
+  endFill();
   const wasSearching = isSearching();
   ui.query = raw;
   const nowSearching = isSearching();
@@ -3534,6 +3556,7 @@ function applyVaultUpdate(st: PopupStateSnapshot): void {
   } else {
     updateFooterInPlace();
   }
+  if (fill.itemId && !ui.itemsById.has(fill.itemId)) sayNothingFilled();
   void querySiteMatches();
   if (isSearching()) void runSearchQuery(ui.query.trim(), false, { preserveHighlight: true });
 }
@@ -3849,7 +3872,7 @@ app.addEventListener('click', (e) => {
     fill.cancel();
     return;
   }
-  if (act && !FILL_STAYS.has(act)) fill.cancel();
+  if (act && !FILL_STAYS.has(act)) endFill();
 
   if (act === 'clear') {
     clearSearch();
@@ -4356,9 +4379,9 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 
   if (e.key === 'Escape') {
-    if (fill.busy || fill.message || fill.asking) {
+    if (fill.busy || fill.message || fill.asking || staysInBar(ui.statusMsg)) {
       e.preventDefault();
-      fill.cancel();
+      endFill();
       return;
     }
     if (ui.view === 'weak') {
@@ -4455,7 +4478,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     pendingSearchEnter.clear();
     const before = home.target;
     if (!home.move(e.key === 'ArrowDown' ? 1 : -1)) return;
-    if (home.target?.itemId !== before?.itemId) fill.cancel();
+    if (home.target?.itemId !== before?.itemId) endFill();
     if (ui.searchKeptId !== null) ui.searchKeptId = home.target?.itemId ?? '';
     e.preventDefault();
     refreshSelectionVisuals(true);

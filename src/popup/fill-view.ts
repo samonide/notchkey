@@ -12,6 +12,9 @@ export const FILL_DONE: Record<FillDone, string> = {
   noUser: 'Password filled, no username saved',
 };
 export const NOTHING_FILLED = 'Nothing was filled.';
+export const LOGIN_GONE = 'Nothing filled. That login is gone.';
+/** These have no other place on screen, so they stay in the bottom bar until the next action. */
+export const staysInBar = (text: string): boolean => text === NOTHING_FILLED || text === LOGIN_GONE;
 
 const WARNING_LINE = {
   http: () => 'This page isn’t secure',

@@ -465,7 +465,26 @@ const groups = {
 
   popup: () => headed(popup),
   screens: () => headed(screens),
+  mainprobe: () => headed(mainprobe),
 };
+
+async function mainprobe({ ask, openPopup, start, test, until }) {
+  const count = Number(opt('opens', '71'));
+  for (let i = 0; i < count; i++) {
+    await test(`main open #${i + 1}`, async () => {
+      await start(LOGIN, '{APP}', `/mp-${i}`);
+      await openPopup();
+      let last = null;
+      await until(async () => {
+        const p = await ask('popup', 'probe');
+        last = p;
+        return p.hasFocus && p.active === 'INPUT#q';
+      }, 'main popup focus').catch((e) => {
+        throw new Error(`${e.message}, last seen: ${JSON.stringify(last)}`);
+      });
+    });
+  }
+}
 
 /** The new page must never hold a value, whatever the timing. Back cache included. */
 async function race(b) {
@@ -608,13 +627,33 @@ async function headed(run) {
       const slug = `${BROWSER}-${id.replace(/\W+/g, '-')}`;
       if (failures.includes(id)) {
         execFileSync('import', ['-window', 'root', path.join(OUT, `${slug}.png`)]);
+        const beforeProbe = await ask('popup', 'probe', {}, 3000).catch((e) => ({ error: e.message }));
+        const pageBefore = await b.call('tabs.query', { active: true }).then((l) => l[0]?.id).catch(() => null);
+        const pageValsBefore = pageBefore ? await values(pageBefore).catch((e) => ({ error: e.message })) : null;
+        // Test A: do real keystrokes land in #q, on the page, or nowhere when hasFocus is false?
+        try { x('type', '--delay', '25', 'zzq'); } catch {}
+        await sleep(200);
+        const afterType = await ask('popup', 'probe', {}, 3000).catch((e) => ({ error: e.message }));
+        const pageValsAfter = pageBefore ? await values(pageBefore).catch((e) => ({ error: e.message })) : null;
+        // Test B: does window.focus() restore hasFocus and keyboard input?
+        const afterWinFocus = await ask('popup', 'winFocus', {}, 3000).catch((e) => ({ error: e.message }));
+        try { x('type', '--delay', '25', 'wwf'); } catch {}
+        await sleep(200);
+        const afterType2 = await ask('popup', 'probe', {}, 3000).catch((e) => ({ error: e.message }));
+        // Test C: does blur()+focus() on #q restore hasFocus?
+        const afterRefocusQ = await ask('popup', 'refocusQ', {}, 3000).catch((e) => ({ error: e.message }));
+        try { x('type', '--delay', '25', 'rrq'); } catch {}
+        await sleep(200);
+        const afterType3 = await ask('popup', 'probe', {}, 3000).catch((e) => ({ error: e.message }));
         const popupTrace = await ask('popup', 'trace', {}, 3000).catch((e) => ({ error: e.message }));
         const xinfo = xFocusInfo();
-        const dump = { id, label: opt('label', BROWSER), lastOpenX, xinfo: { ...xinfo, winTree: undefined }, popupTrace };
+        const probes = { beforeProbe, pageValsBefore, afterType, pageValsAfter, afterWinFocus, afterType2, afterRefocusQ, afterType3 };
+        const dump = { id, label: opt('label', BROWSER), lastOpenX, probes, xinfo: { ...xinfo, winTree: undefined }, popupTrace };
         fs.writeFileSync(path.join(OUT, `trace-FAIL-${slug}.json`), JSON.stringify({ ...dump, winTree: xinfo.winTree }, null, 2));
-        console.log(`TRACE_FAIL ${id}: openX=${JSON.stringify(lastOpenX)} xFocus=${xinfo.focusWin} (${xinfo.focusName} / ${xinfo.focusClass}) active=${xinfo.activeWin} (${xinfo.activeName}) xprop=${JSON.stringify(xinfo.focusXprop)}`);
+        console.log(`TRACE_FAIL ${id}: openX=${JSON.stringify(lastOpenX)} xFocus=${xinfo.focusWin} (${xinfo.focusName})`);
+        console.log(`TRACE_PROBE ${id}: ${JSON.stringify(probes)}`);
         console.log(`TRACE_EVENTS ${id}: ${JSON.stringify(popupTrace.events?.filter((e) => e.ev !== 'poll') ?? popupTrace)}`);
-      } else if (sampleSaved < 2 && id.startsWith('picture ')) {
+      } else if (sampleSaved < 2 && (id.startsWith('picture ') || id.startsWith('main open '))) {
         sampleSaved++;
         const popupTrace = await ask('popup', 'trace', {}, 3000).catch((e) => ({ error: e.message }));
         const xinfo = xFocusInfo();

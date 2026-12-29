@@ -258,6 +258,30 @@
       return [...corner(), innerWidth, innerHeight].map(Math.round);
     },
     stayOpen: () => void (window.close = () => {}), // `close` below still works
+    probe: () => {
+      const q = document.getElementById('q');
+      return {
+        hasFocus: document.hasFocus(),
+        active: desc(document.activeElement),
+        qVal: q?.value ?? null,
+        qMatchesFocus: q?.matches(':focus') ?? false,
+        qMatchesVis: q?.matches(':focus-visible') ?? false,
+        docVis: document.visibilityState,
+        t: dt(),
+      };
+    },
+    winFocus: async () => {
+      window.focus();
+      await new Promise((r) => setTimeout(r, 250));
+      return { hasFocus: document.hasFocus(), active: desc(document.activeElement), qMatchesFocus: document.getElementById('q')?.matches(':focus') ?? false };
+    },
+    refocusQ: async () => {
+      const q = document.getElementById('q');
+      q?.blur();
+      q?.focus({ preventScroll: true });
+      await new Promise((r) => setTimeout(r, 250));
+      return { hasFocus: document.hasFocus(), active: desc(document.activeElement), qMatchesFocus: q?.matches(':focus') ?? false };
+    },
     trace: () => ({ tNow: dt(), t0, qSeen, count: trace.length, events: trace }),
     self: () => ({ hasFocus: globalThis.document?.hasFocus() }),
     close: () => void setTimeout(realClose, 50),

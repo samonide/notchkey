@@ -410,22 +410,21 @@ async function runSuite(bname, server, fixture) {
     await popup2.evalJs('window.__lcHold = null');
     ok('held press on Fill anyway never counts as a second press after sync clears warning');
 
-    // 9c. Held press on Fill while active tab changes -> must do nothing
+    // 9c. Held press on Fill while active tab URL changes to another site -> must do nothing
     await popup2.evalJs('window.__lcFillMode = "pass"; window.__lcFillPresses = [];');
     await popup2.evalJs(`(() => {
       window.__lcTabSwitch = false;
       window.addEventListener('pointerdown', (e) => {
         if (!window.__lcTabSwitch && e.target?.closest?.('[data-act=fill]')) {
           window.__lcTabSwitch = true;
-          const api = globalThis.browser || globalThis.chrome;
-          void api.tabs.create({ url: ${JSON.stringify(server.url + '/other')}, active: true });
+          setTimeout(() => window.__nkSetTabUrl('https://grafana.holt.internal/login'), 15);
         }
       }, true);
     })()`);
     await popup2.realClickHold('#site-accts [data-act="fill"]', 300);
-    await new Promise((r) => setTimeout(r, 200));
-    assert((await popup2.evalJs('window.__lcFillPresses.length')) === 0, 'held click on Fill must not fire after active tab changed');
-    ok('held press on Fill does nothing when active tab changes during press');
+    await waitFor(() => popup2.evalJs('document.querySelector("#home-plate h1")?.textContent.includes("grafana.holt.internal")'), `${bname}: switched to grafana after release`);
+    assert((await popup2.evalJs('window.__lcFillPresses.length')) === 0, 'held click on Fill must not fire after active tab URL changed');
+    ok('held press on Fill does nothing when active tab URL changes during press');
   } finally {
     await browser.close();
     try { fs.rmSync(profDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}

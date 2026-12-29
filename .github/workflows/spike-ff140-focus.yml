@@ -9,13 +9,13 @@ permissions:
   contents: read
 
 jobs:
-  build-head:
+  build-main:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: spike/ff140-focus-fix
+          ref: ea66c2cbb575bf0ffb0cb61ae23cbfbb97994473
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -36,7 +36,7 @@ jobs:
       - run: node scripts/build-core.mjs && node scripts/build-psl.mjs && node scripts/build-wordlist.mjs && npm run build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: spike-dist-head
+          name: spike-dist-main
           path: dist/
           retention-days: 3
 
@@ -46,7 +46,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: spike/ff140-focus-fix
           persist-credentials: false
       - run: scripts/screen-tools.sh download screen-tools
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -55,20 +54,21 @@ jobs:
           path: screen-tools/
           retention-days: 1
 
-  check-coords:
+  esr-matrix:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    needs: [build-head, screen-tools]
-    if: ${{ !cancelled() && needs.build-head.result == 'success' }}
+    timeout-minutes: 10
+    needs: [build-main, screen-tools]
+    if: ${{ !cancelled() && needs.build-main.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
-        mode: [left-screens, right-screens]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        ff:
+          - { ver: 140.17.0esr, sha256: 86d049070ad80b74d8e674793e22d28923b4a7a1da06b4d65402f91c67a10314 }
+          - { ver: 153.9.0esr,  sha256: 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99 }
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: spike/ff140-focus-fix
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -77,7 +77,7 @@ jobs:
       - run: npm ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: spike-dist-head
+          name: spike-dist-main
           path: dist/
       - continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -92,35 +92,27 @@ jobs:
           sleep 1
           (DISPLAY=:99 openbox >/dev/null 2>&1 &)
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
-      - run: sudo sysctl -q net.ipv4.ip_unprivileged_port_start=80 kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Older Firefox (140 ESR)
+      - run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Firefox ${{ matrix.ff.ver }}
         run: |
-          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
-          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+          ver="${{ matrix.ff.ver }}"
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" "https://archive.mozilla.org/pub/firefox/releases/${ver}/linux-x86_64/en-US/firefox-${ver}.tar.xz"
+          echo "${{ matrix.ff.sha256 }}  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
           mkdir -p "$RUNNER_TEMP/firefox/distribution"
           echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
           echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
-      - name: Patch click coord and print active window state once
+      - name: Browser version
         run: |
-          if [ "${{ matrix.mode }}" = "left-screens" ]; then
-            sed -i "s/1250, 850/60, 330/" scripts/test-fill.mjs
-          fi
-          node -e '
-            const fs = require("fs");
-            let s = fs.readFileSync("scripts/test-fill.mjs", "utf8");
-            s = s.replace("await sleep(100);", "await sleep(100); if (!globalThis.__loggedAct) { globalThis.__loggedAct = true; try { console.log(\"AFTER_DESKTOP_CLICK_ACTIVE=\" + execFileSync(\"xdotool\", [\"getactivewindow\"]).toString().trim()); } catch (e) { console.log(\"AFTER_DESKTOP_CLICK_ACTIVE=NONE\"); } }");
-            fs.writeFileSync("scripts/test-fill.mjs", s);
-          '
-          grep -n "click', 1\|AFTER_DESKTOP_CLICK" scripts/test-fill.mjs
-      - name: Run ${{ matrix.mode }} shard ${{ matrix.shard }}
+          "$FIREFOX_BIN" --version
+      - name: Run mainprobe (${{ matrix.ff.ver }}, shard ${{ matrix.shard }})
         run: |
-          node scripts/test-fill.mjs --browser firefox --label "${{ matrix.mode }}-s${{ matrix.shard }}" --group screens --out fill-results
-      - name: Upload results
+          node scripts/test-fill.mjs --browser firefox --label "${{ matrix.ff.ver }}-s${{ matrix.shard }}" --group mainprobe --opens 71 --out fill-results
+      - name: Upload trace results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coord-${{ matrix.mode }}-s${{ matrix.shard }}
+          name: esr-${{ matrix.ff.ver }}-s${{ matrix.shard }}
           path: fill-results/
           retention-days: 7
           if-no-files-found: warn

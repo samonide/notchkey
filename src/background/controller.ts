@@ -1245,6 +1245,18 @@ export function createBackgroundController(
             sharedRows = await shared.listForCore(sharedCiphers);
           } catch {
             sharedRows = [];
+            const affectedOrgIds = new Set(
+              sharedCiphers
+                .filter((c) => c?.id && !c.deletedDate && c.organizationId)
+                .map((c) => c.organizationId!),
+            );
+            if (affectedOrgIds.size > 0) {
+              organizations = (organizations ?? []).map((o) =>
+                affectedOrgIds.has(o.id)
+                  ? { ...o, state: 'closed' as const, message: closedOrganisationMessage(o.name) }
+                  : o,
+              );
+            }
           }
           const sharedById = new Map<string, RawCipher>();
           for (const c of sharedCiphers) {

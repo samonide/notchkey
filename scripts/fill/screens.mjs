@@ -34,6 +34,8 @@ const LOGINS = {
   many5: ['Studio billing', 'tidewater-billing', 'https://many.test', { org: STUDIO, see: false }],
   long: ['Mitgliederverwaltung und Raumbuchung (nur Vorstand, bitte nicht ändern)', 'vorstand-kassenfuehrung+raumbuchung@musikschule-langenhagen.test', 'https://anmeldung.serviceportal.musikschule-langenhagen.test', { org: LONG, see: false }],
   mail: ['Mail', ME, 'https://mail.test', {}],
+  mixed: ['Router', 'admin', 'http://mixed.test', {}],
+  mixedlong: ['Router backup', 'vorstand-kassenfuehrung+raumbuchung@musikschule-langenhagen.test', 'https://mixed.test', {}],
 };
 
 export const SCREEN_HOSTS = [
@@ -109,6 +111,7 @@ const PICTURES = [
   { id: 'extra-login-deleted', at: code, html: LOGIN, meanwhile: 'delete', says: ['Nothing filled. That login is gone.'], ...NOPE },
   { id: 'extra-half', at: code, html: HALF, after: 'delete', first: HALF_BAR, says: [HALF_BAR], fields: [ME, ''] },
   { id: 'extra-gone', at: code, html: EMPTIED, after: 'delete', first: GONE_BAR, says: [GONE_BAR], fields: [ME, ''] },
+  { id: 'extra-notsecure-long', at: 'http://mixed.test', html: LOGIN, choose: 'mixed', press: 0, says: ['Not secure', 'Router backup'], ...NOPE },
   { id: 'locked', at: code, html: LOGIN, meanwhile: 'lock', says: ['Locked', 'Nothing was filled.'], ...NOPE },
   { id: 'noform', at: code, html: '<h1>News</h1>', by: 'key', says: ['Nothing filled. No login form found. Open the sign-in page and try again. If you can see a form, copy the password instead.'], fields: [] },
   { id: 'changed', at: code, html: LOGIN, meanwhile: 'move', says: ['Nothing filled. The page changed. Check the address, then close and reopen notchkey.'], ...NOPE },
@@ -521,6 +524,15 @@ export async function screens(t) {
       }
     });
   }
+
+  await test('tag: "Not secure" stays inside its row next to a very long username', async () => {
+    await start(LOGIN, 'http://mixed.test', '/tag');
+    await open();
+    await choose('mouse', 'mixed');
+    const tags = await ask('popup', 'tags');
+    same(tags.map((t) => t.id), ['mixedlong'], 'rows with a tag');
+    if (!tags[0].inside) same(tags[0], 'inside', 'the tag');
+  });
 
   for (const [where, by] of [['search box', 'key'], ['page of the login', 'mouse'], ['page of the login', 'key']]) {
     await test(`loading: ${by} on the ${where} fills nothing until the logins for the site are there`, async () => {

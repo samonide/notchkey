@@ -137,6 +137,8 @@
 .site-accts .acct .meta:has(.org){flex:0 0 auto;min-width:0;max-width:58%;justify-content:flex-end}
 .site-accts .acct .meta .sub{flex:0 1 auto;min-width:0;max-width:96px}
 .site-accts .acct .meta:not(:has(.org)) .sub{max-width:none}
+.site-accts .acct .meta:has(.http-tag):not(:has(.org)){display:contents}
+.site-accts .acct .meta:has(.http-tag):not(:has(.org)) .sub{flex:0 1000 auto}
 .site-accts .acct .org{flex:0 0 auto;max-width:124px;margin-left:4px}
 .site-accts .acct .org .i{visibility:visible}
 .shared-from{display:flex;align-items:flex-start;gap:6px;margin-top:5px!important;font-size:var(--t-sm);line-height:18px}

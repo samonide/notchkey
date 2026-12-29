@@ -175,6 +175,13 @@
       leak: document.documentElement.outerHTML.includes(secret) || popupHeard.some((m) => m.includes(secret)),
       repeats,
     }),
+    // Each "Not secure" tag against the space between the username and the end of its row
+    tags: () =>
+      [...document.querySelectorAll('#site-accts .acct .http-tag')].map((tag) => {
+        const row = tag.closest('.acct');
+        const [t, r, name] = [tag, row, row.querySelector('.trunc')].map((el) => el.getBoundingClientRect());
+        return { id: row.dataset.itemId, inside: t.width > 0 && t.right <= r.right && t.left >= name.right, tag: [t.left, t.right], name: name.right, row: r.right };
+      }),
     theme: async ({ theme }) => {
       document.documentElement.dataset.theme = theme;
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));

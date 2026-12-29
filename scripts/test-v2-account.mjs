@@ -1,5 +1,5 @@
-// A real V2 account, made by the official web vault on a real Vaultwarden 1.38.0, in notchkey in a real browser.
-// Then the same server seems to downgrade it, through a small proxy that changes its answers.
+// Real accounts, made by official web vaults on a real Vaultwarden 1.38.0, in notchkey in a real browser.
+// Then the same server seems to downgrade the V2 account, through a small proxy that changes its answers.
 import * as esbuild from 'esbuild';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -26,7 +26,10 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
 // Must be the server's DOMAIN
 const WEB_VAULT = 'https://localhost:8443';
+// Unpacked web vault 2026.10.1, the last version that still makes V1 accounts
+const OLD_WEB_VAULT = process.env.OLD_WEB_VAULT;
 const EMAIL = `web-vault-${Date.now()}@example.test`;
+const OLD_EMAIL = `old-${EMAIL}`;
 const PASSWORD = `${crypto.randomBytes(16).toString('base64url')}Aa1!`;
 const ITEM = 'Made-up V2 login';
 const ok = (text) => console.log(`  [ok] ${TARGET_BROWSER}: ${text}`);
@@ -59,7 +62,14 @@ async function startHttps(forward) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-tls-'));
   const [key, cert] = ['key', 'cert'].map((name) => path.join(dir, name));
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost', '-keyout', key, '-out', cert], { stdio: 'ignore' });
-  const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, forward);
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.wasm': 'application/wasm' };
+  const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
+    const { pathname } = new URL(req.url, WEB_VAULT);
+    const file = server.pages && path.join(server.pages, pathname === '/' ? 'index.html' : path.normalize(pathname));
+    if (!file || !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return forward(req, res);
+    res.writeHead(200, { 'Content-Type': types[path.extname(file)] ?? 'application/octet-stream' });
+    fs.createReadStream(file).pipe(res);
+  });
   fs.rmSync(dir, { recursive: true, force: true });
   const { port } = new URL(WEB_VAULT);
   await new Promise((r) => server.listen(Number(port), '127.0.0.1', r));
@@ -67,7 +77,7 @@ async function startHttps(forward) {
 }
 
 /** Fills in the register form of the official web vault, which Vaultwarden ships. */
-async function registerInWebVault() {
+async function registerInWebVault(email) {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-web-vault-'));
   const proc = spawn(
     CHROME_BIN,
@@ -110,7 +120,7 @@ async function registerInWebVault() {
     const atPasswords = () => evalJs(`document.querySelectorAll('input[type=password]').length >= 2`);
     await waitFor(async () => {
       if (await atPasswords()) return true;
-      await type('input[type=email]', 0, EMAIL);
+      await type('input[type=email]', 0, email);
       await sleep(300);
       await press('/^continue$/i');
       await sleep(3000);
@@ -121,7 +131,7 @@ async function registerInWebVault() {
     await sleep(300);
     assert(await press('/^create account$/i'), 'no Create account button in the web vault');
     await waitFor(
-      async () => (await fetch(`${VW_URL}/admin/users/by-mail/${encodeURIComponent(EMAIL)}`)).ok,
+      async () => (await fetch(`${VW_URL}/admin/users/by-mail/${encodeURIComponent(email)}`)).ok,
       'the web vault made the account',
       45000,
     );
@@ -136,18 +146,21 @@ async function registerInWebVault() {
   }
 }
 
-async function addLogin(app) {
-  const kdf = await app.fetchPrelogin(VW_URL, EMAIL);
-  const masterKey = await app.deriveMasterKey(PASSWORD, EMAIL, kdf);
+async function addLogin(app, email, version) {
+  const kdf = await app.fetchPrelogin(VW_URL, email);
+  const masterKey = await app.deriveMasterKey(PASSWORD, email, kdf);
   const tok = await app.requestPasswordToken({
     serverUrl: VW_URL,
-    email: EMAIL,
+    email,
     passwordHash: await app.hashMasterPassword(masterKey, PASSWORD),
     deviceId: crypto.randomUUID(),
   });
   const userKey = await app.unwrapUserKey(tok.wrappedUserKey, await app.stretchMasterKey(masterKey));
-  assert(userKey.version === 2, 'the web vault did not make a V2 account');
-  const enc = async (text) => `7.${app.bytesToBase64(await app.encryptV2Text(text, userKey.rawKey))}`;
+  assert(userKey.version === version, `the web vault did not make a V${version} account`);
+  const enc = async (text) =>
+    version === 1
+      ? app.encryptV1(app.utf8ToBytes(text), userKey.rawKey)
+      : `7.${app.bytesToBase64(await app.encryptV2Text(text, userKey.rawKey))}`;
   const res = await fetch(`${VW_URL}/api/ciphers`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
@@ -155,6 +168,17 @@ async function addLogin(app) {
   });
   assert(res.ok, `adding a login failed: ${res.status}`);
   const { profile } = await app.fetchSync(VW_URL, tok.accessToken);
+  // The server sends the private key twice. notchkey refuses an answer with two different ones.
+  for (const [where, inside, outside] of [
+    ['sign-in', tok.accountKeys, tok.privateKey],
+    ['sync', profile.accountKeys, profile.privateKey],
+  ]) {
+    const key = inside?.publicKeyEncryptionKeyPair?.wrappedPrivateKey;
+    console.log(`PRIVATE_KEYS V${version} ${where}: inside ${typeof key} ${String(key).slice(0, 2)}, outside ${typeof outside} ${String(outside).slice(0, 2)}, equal ${key === outside}`);
+    assert(typeof key === 'string' && key === outside && key.startsWith(version === 1 ? '2.' : '7.'), `V${version} ${where}: two private keys`);
+  }
+  const size = app.base64ToBytes(tok.wrappedUserKey.split('|')[1]).length;
+  console.log(`WRAPPED_USER_KEY V${version}: ${size} bytes`);
   return { accountKeys: profile.accountKeys, userKey: userKey.rawKey };
 }
 
@@ -217,6 +241,52 @@ async function startProxy(app) {
   const server = http.createServer(forward);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return { state, server, forward, url: `http://127.0.0.1:${server.address().port}` };
+}
+
+/** A real V1 account notices nothing of all this. */
+async function runV1(proxy) {
+  const chrome = TARGET_BROWSER === 'chrome';
+  const extDir = makeTestExtCopy(chrome ? DIST_CHROME : DIST_FIREFOX, 'https://other.example/');
+  const profDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-v1-prof-'));
+  const start = () => (chrome ? launchChrome : launchFirefox)(extDir, profDir, `${proxy.url}/alive`);
+  let browser = await start();
+  try {
+    let popup = await browser.openPopup();
+    const calm = async (label) => {
+      await waitFor(() => popup.evalJs(`document.body.textContent.includes(${JSON.stringify(ITEM)})`), `V1 login ${label}`);
+      await waitFor(() => popup.evalJs(`!document.querySelector('.foot .spin') && Boolean(document.querySelector('.foot [data-act=sync]'))`), `V1 sync finished ${label}`);
+      const seen = JSON.parse(await popup.evalJs(`(async () => {
+        const { account } = await (globalThis.browser ?? chrome).storage.local.get('account');
+        const files = [];
+        try {
+          for await (const name of (await navigator.storage.getDirectory()).keys()) files.push(name);
+        } catch {}
+        return JSON.stringify({ hasNote: 'v2' in account, files, message: document.querySelector('.note')?.textContent ?? null });
+      })()`));
+      assert(!seen.hasNote && !seen.files.includes('nk-v2') && seen.message === null, `V1 ${label}: ${JSON.stringify(seen)}`);
+    };
+    await connectInPopup(popup, proxy.url, OLD_EMAIL, PASSWORD);
+    await calm('after sign-in');
+    await popup.evalJs(`document.querySelector('.foot [data-act=sync]').click()`);
+    await sleep(300);
+    await calm('after a sync');
+    await browser.close();
+    await sleep(1000);
+    browser = await start();
+    popup = await browser.openPopup();
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("uf"))'), 'V1 locked after the restart');
+    await popup.evalJs(`(() => {
+      document.getElementById('mp').value = ${JSON.stringify(PASSWORD)};
+      document.getElementById('uf').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    })()`);
+    await calm('after a restart');
+    ok('real V1 account from the official web vault: sign-in, sync, restart and unlock, with no note and no message');
+  } finally {
+    await browser.close();
+    for (const dir of [profDir, extDir]) {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+    }
+  }
 }
 
 async function run(app, { accountKeys, userKey }, proxy) {
@@ -287,6 +357,49 @@ async function run(app, { accountKeys, userKey }, proxy) {
     assert(saved.v2.securityVersion === accountKeys.securityState.securityVersion, 'version not remembered');
     assert(!(await text(STOPPED)), 'a real account must not be refused');
     ok('real V2 account from the official web vault: sign-in, sync, key and version remembered');
+
+    if (chrome) {
+      const copy = () =>
+        popup.evalJs(`(async () => {
+          const root = await navigator.storage.getDirectory();
+          const file = await root.getFileHandle('nk-v2').catch(() => null);
+          return file ? (await file.getFile()).text() : '';
+        })()`);
+      // Leaves the write unfinished: the new text is written, the file is not closed
+      const startWrite = (end = '') =>
+        popup.evalJs(`(async () => {
+          const root = await navigator.storage.getDirectory();
+          const w = await (await root.getFileHandle('nk-v2')).createWritable();
+          await w.write('{"cut off');
+          ${end}
+          globalThis.unfinished = w;
+        })()`);
+      const before = await copy();
+      assert(before, 'no second copy after the first sign-in');
+      const { deviceId, verifyingKey, securityVersion } = JSON.parse(before);
+      assert(
+        deviceId === saved.account.deviceId &&
+          verifyingKey === saved.v2.verifyingKey &&
+          securityVersion === saved.v2.securityVersion,
+        'the second copy differs from the note after the first sign-in',
+      );
+      ok('the second copy of the note is there after a new sign-in');
+
+      await startWrite('await w.abort();');
+      assert((await copy()) === before, 'an aborted write changed the second copy');
+      await startWrite();
+      assert((await copy()) === before, 'an unfinished write changed the second copy');
+      browser.kill();
+      await sleep(1000);
+      browser = await start();
+      popup = await browser.openPopup();
+      assert((await copy()) === before, 'a crash during a write changed the second copy');
+      ok('an aborted write, and a crash in the middle of a write, leave the second copy as it was');
+      await waitFor(() => popup.evalJs('Boolean(document.getElementById("uf"))'), 'locked after the crash');
+      await unlock();
+      await waitFor(() => text(ITEM), 'open again after the crash');
+      saved = await disk();
+    }
 
     // Sync
     for (const [mode, reason] of [['v1', NO_MATCH], ['another key', NO_MATCH], ['changed signature', NOT_VALID]]) {
@@ -385,7 +498,7 @@ async function run(app, { accountKeys, userKey }, proxy) {
       return JSON.stringify([await api.storage.local.get(null), await api.storage.session.get(null), files]);
     })()`);
     assert(!left.includes(accountKeys.signatureKeyPair.verifyingKey.slice(40, 90)), 'sign-out left the verifying key');
-    assert(!left.includes('nk-v2'), 'sign-out left the second copy');
+    assert(!left.includes('nk-v2'), `sign-out left the second copy, or what the crash left of it: ${JSON.parse(left)[2]}`);
     await popup.close();
     popup = await browser.openPopup();
     proxy.state.mode = 'another key';
@@ -406,8 +519,14 @@ await waitFor(async () => (await fetch(`${VW_URL}/alive`).catch(() => null))?.ok
 const proxy = await startProxy(app);
 const webVault = await startHttps(proxy.forward);
 try {
-  await registerInWebVault();
-  const account = await addLogin(app);
+  assert(OLD_WEB_VAULT, 'OLD_WEB_VAULT is missing');
+  webVault.pages = OLD_WEB_VAULT;
+  await registerInWebVault(OLD_EMAIL);
+  webVault.pages = null;
+  await addLogin(app, OLD_EMAIL, 1);
+  await registerInWebVault(EMAIL);
+  const account = await addLogin(app, EMAIL, 2);
+  await runV1(proxy);
   proxy.state.userKey = account.userKey;
   await run(app, account, proxy);
   console.log(`V2 ACCOUNT TESTS PASSED (${TARGET_BROWSER})`);

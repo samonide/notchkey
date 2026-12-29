@@ -76,6 +76,8 @@ function makeServer(version: 1 | 2) {
     refreshWorks: true,
     syncs: 0,
     onSync: undefined as (() => Promise<void>) | undefined,
+    /** Runs before a sign-in with a password is answered */
+    onToken: undefined as (() => Promise<void>) | undefined,
   };
   const reply = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -88,6 +90,7 @@ function makeServer(version: 1 | 2) {
           ? reply(200, { access_token: 'access', refresh_token: 'refresh' })
           : reply(400, { error: 'invalid_grant' });
       }
+      await server.onToken?.();
       return reply(200, {
         access_token: 'access',
         refresh_token: 'refresh',
@@ -118,7 +121,7 @@ function makeBrowser(kind: 'chrome' | 'firefox' = 'firefox') {
   const local = new Map<string, any>();
   const session = new Map<string, any>();
   const files = new Map<string, string>();
-  const fail = { localSet: false, opfsWrite: '', opfsRead: '' };
+  const fail = { localSet: false, opfsWrite: '', opfsRead: '', opfs: false };
   const area = (map: Map<string, any>, isLocal: boolean) => ({
     async get(keys?: string | string[] | null) {
       const list = keys == null ? [...map.keys()] : Array.isArray(keys) ? keys : [keys];
@@ -180,13 +183,20 @@ function makeBrowser(kind: 'chrome' | 'firefox' = 'firefox') {
       }
       return handle(name);
     },
+    async *keys() {
+      yield* [...files.keys()];
+    },
     async removeEntry(name: string) {
       if (!files.delete(name)) throw notFound();
     },
   };
+  const getDirectory = async () => {
+    if (fail.opfs) throw new Error('not available');
+    return root;
+  };
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    value: kind === 'chrome' ? { storage: { getDirectory: async () => root } } : {},
+    value: kind === 'chrome' ? { storage: { getDirectory } } : {},
   });
   return { ext, local, session, files, fail };
 }
@@ -749,12 +759,16 @@ describe('V2 note on this computer', () => {
       const t = await openV2(kind);
       t.server.keys = NEWER;
       await t.sync();
-      if (kind === 'chrome') assert.ok(t.files.has('nk-v2'), 'second copy');
+      if (kind === 'chrome') {
+        assert.ok(t.files.has('nk-v2'), 'second copy');
+        // Chrome leaves these after a crash in the middle of a write
+        for (const name of ['nk-v2.crswap', 'nk-v2.1.crswap', 'nk-backup.json.crswap']) t.files.set(name, t.files.get('nk-v2')!);
+      }
       const res = await t.send({ type: 'signOut' });
       assert.ok(res.ok);
       const left = JSON.stringify([snapshot(t.local), snapshot(t.session), [...t.files]]);
       assert.ok(!left.includes(GOOD.signatureKeyPair.verifyingKey.slice(40, 90)), `${kind}: erased`);
-      assert.equal(t.files.has('nk-v2'), false);
+      assert.deepEqual([...t.files.keys()].filter((name) => /^nk-(v2|backup)/.test(name)), []);
       t.server.keys = OTHER;
       okState(await t.connect());
       assert.equal((await t.sync()).serverNote ?? null, null);
@@ -763,7 +777,220 @@ describe('V2 note on this computer', () => {
   });
 });
 
-it('the official account’s user key really is V2', async () => {
+const copyOf = (t: Setup): Json => JSON.parse(t.files.get('nk-v2')!);
+const noteMessage = (st: PopupStateSnapshot) => (st.serverNote as Json | null)?.message ?? '';
+
+describe('Second copy of the V2 note in Chrome', () => {
+  it('is there right after the first sign-in, and guards the account if Chrome loses the note', async () => {
+    const t = setup(2, 'chrome');
+    okState(await t.connect());
+    const { deviceId, v2 } = t.account()!;
+    assert.deepEqual(copyOf(t), { deviceId, ...v2 });
+    await t.sync();
+
+    const { v2: _lost, ...rest } = t.account()!;
+    t.local.set('account', rest);
+    t.server.ciphers = LOGINS.v2Next;
+    for (const [label, keys] of DOWNGRADES) {
+      t.server.keys = keys;
+      t.restart();
+      assertStopped(okState(await t.unlock()), label);
+    }
+    t.server.keys = OTHER;
+    t.files.set('nk-v2', '{');
+    t.restart();
+    assert.match(noteMessage(okState(await t.unlock())), /can’t read a file it needs/);
+    assert.equal(t.account()!.v2, undefined);
+  });
+
+  it('must be written before a sign-in is saved', async () => {
+    const t = setup(2, 'chrome');
+    t.fail.opfsWrite = 'nk-v2';
+    const res = await t.connect();
+    assert.match(res.ok ? '' : res.error, /couldn’t save/);
+    assert.equal(t.account(), undefined);
+    assert.equal(t.files.has('nk-v2'), false, 'no empty file stays behind');
+    t.fail.opfsWrite = '';
+    okState(await t.connect());
+    assert.equal(copyOf(t).securityVersion, 2);
+  });
+
+  it('is written again by a sync when it is missing, behind, empty or damaged', async () => {
+    const t = await openV2('chrome');
+    t.server.keys = NEWER;
+    await t.sync();
+    const good = t.files.get('nk-v2')!;
+    const behind = JSON.stringify({ ...JSON.parse(good), securityVersion: 2 });
+    for (const text of [undefined, behind, '', '{', JSON.stringify({ ...JSON.parse(good), deviceId: 'another sign-in' })]) {
+      if (text === undefined) t.files.delete('nk-v2');
+      else t.files.set('nk-v2', text);
+      assert.equal((await t.sync()).serverNote ?? null, null, text);
+      assert.equal(t.files.get('nk-v2'), good, text);
+    }
+  });
+
+  it('that names another key than the note stops the sync', async () => {
+    const t = await openV2('chrome');
+    const good = copyOf(t);
+    t.server.ciphers = LOGINS.v2Next;
+    for (const securityVersion of [1, 2, 3]) {
+      const other = JSON.stringify({ ...good, verifyingKey: OTHER.signatureKeyPair.verifyingKey, securityVersion });
+      t.files.set('nk-v2', other);
+      for (const keys of [GOOD, OTHER]) {
+        t.server.keys = keys;
+        assertStopped(await t.sync(), `version ${securityVersion}`);
+        assert.equal(t.files.get('nk-v2'), other);
+      }
+    }
+  });
+
+  it('that can’t be read or written doesn’t stop an account with a note, but the note still counts', async () => {
+    for (const broken of ['no OPFS', 'read fails', 'damaged, and no room'] as const) {
+      const t = await openV2('chrome');
+      if (broken === 'no OPFS') t.fail.opfs = true;
+      if (broken === 'read fails') t.fail.opfsRead = 'nk-v2';
+      if (broken === 'damaged, and no room') {
+        t.files.set('nk-v2', 'damaged');
+        t.fail.opfsWrite = 'nk-v2';
+      }
+      for (const [label, keys] of DOWNGRADES) {
+        t.server.keys = keys;
+        assertStopped(await t.sync(), `${broken}: ${label}`);
+      }
+      Object.assign(t.server, { keys: GOOD, ciphers: LOGINS.v2Next });
+      let st = await t.sync();
+      assert.equal(st.serverNote ?? null, null, broken);
+      assert.deepEqual(names(st), ['Later login'], broken);
+      t.server.keys = NEWER;
+      st = await t.sync();
+      assert.equal(st.serverNote ?? null, null, broken);
+      assert.equal(t.account()!.v2.securityVersion, 3, broken);
+    }
+  });
+
+  it('that is there but can’t be read stops an account without a note, whatever the server says', async () => {
+    const cases: Array<[string, (t: Setup) => void]> = [
+      ['no OPFS', (t) => { t.fail.opfs = true; }],
+      ['read fails', (t) => { t.fail.opfsRead = 'nk-v2'; }],
+      ['empty', (t) => { t.files.set('nk-v2', ''); }],
+      ...['{', 'null', '[]', '{}'].map((text) => [text, (t: Setup) => { t.files.set('nk-v2', text); }] as [string, (t: Setup) => void]),
+      ...[0, -1, 1.5, '2', null, 2 ** 53].map(
+        (securityVersion) => [
+          `version ${securityVersion}`,
+          (t: Setup) => { t.files.set('nk-v2', JSON.stringify({ ...copyOf(t), securityVersion })); },
+        ] as [string, (t: Setup) => void],
+      ),
+    ];
+    for (const [label, spoil] of cases) {
+      const t = await openV2('chrome');
+      const { v2: _lost, ...rest } = t.account()!;
+      t.local.set('account', rest);
+      spoil(t);
+      t.server.ciphers = LOGINS.v2Next;
+      for (const keys of [GOOD, V1_KEYS]) {
+        t.server.keys = keys;
+        const st = await t.sync();
+        assert.match(noteMessage(st), /can’t read a file it needs/, label);
+        assert.deepEqual(names(st), ['Saved login'], label);
+      }
+      // A new password with a V1 key: only the saved vault and the file can tell
+      Object.assign(t.server, { key: WRAPPED.v1New, keys: V1_KEYS });
+      t.restart();
+      const res = await t.unlock(NEW_PASSWORD);
+      assert.match(res.ok ? '' : res.error, /can’t read a file it needs.*old master password/, label);
+      assert.equal(t.account()!.wrappedUserKey, WRAPPED.v2, label);
+    }
+  });
+
+  it('that is damaged is a sign of V2 by itself, without a saved vault', async () => {
+    const t = setup(2, 'chrome');
+    okState(await t.connect());
+    const { v2: _lost, ...rest } = t.account()!;
+    t.local.set('account', rest);
+    t.files.set('nk-v2', '{');
+    Object.assign(t.server, { key: WRAPPED.v1New, keys: V1_KEYS });
+    t.restart();
+    const res = await t.unlock(NEW_PASSWORD);
+    assert.match(res.ok ? '' : res.error, /can’t read a file it needs/);
+    assert.equal(t.account()!.wrappedUserKey, WRAPPED.v2);
+  });
+
+  it('is nothing a V1 account ever hears about', async () => {
+    const t = setup(1, 'chrome');
+    okState(await t.connect());
+    await t.sync();
+    for (const spoil of [() => { t.fail.opfs = true; }, () => { t.fail.opfs = false; t.files.set('nk-v2', ''); }]) {
+      spoil();
+      assert.equal((await t.sync()).serverNote ?? null, null);
+      t.restart();
+      t.server.refreshWorks = false;
+      assert.equal(okState(await t.unlock()).serverNote ?? null, null);
+      Object.assign(t.server, { key: WRAPPED.v1New, refreshWorks: true });
+      t.restart();
+      assert.equal(okState(await t.unlock(NEW_PASSWORD)).serverNote ?? null, null);
+      t.server.key = WRAPPED.v1;
+      t.restart();
+      okState(await t.unlock());
+    }
+  });
+});
+
+describe('V2 account: a new sign-in at unlock', () => {
+  it('saves the note and its copy together with the new key, even if the sync after it fails', async () => {
+    for (const kind of ['chrome', 'firefox'] as const) {
+      for (const noted of [true, false]) {
+        const t = await openV2(kind);
+        if (!noted) dropNote(t);
+        t.restart();
+        Object.assign(t.server, { key: WRAPPED.v2New, keys: NEWER, syncKeys: V1_KEYS });
+        okState(await t.unlock(NEW_PASSWORD));
+        const { wrappedUserKey, v2, deviceId } = t.account()!;
+        assert.equal(wrappedUserKey, WRAPPED.v2New);
+        assert.equal(v2?.securityVersion, 3, `${kind}, ${noted}`);
+        if (kind === 'chrome') assert.deepEqual(copyOf(t), { deviceId, ...v2 });
+      }
+    }
+  });
+
+  it('is checked against the account as it is on disk when it is saved', async () => {
+    const t = await openV2('chrome');
+    const known = t.account()!.v2;
+    dropNote(t);
+    t.restart();
+    Object.assign(t.server, { key: WRAPPED.v2New, keys: OTHER });
+    // The note arrives while the server answers
+    t.server.onToken = async () => {
+      t.local.set('account', { ...t.account()!, v2: known });
+    };
+    const res = await t.unlock(NEW_PASSWORD);
+    assert.match(res.ok ? '' : res.error, /account’s keys .*have changed/);
+    assert.equal(t.account()!.wrappedUserKey, WRAPPED.v2);
+    assert.deepEqual(t.account()!.v2, known);
+  });
+
+  it('is not used when the first copy of its note can’t be written', async () => {
+    const t = await openV2('chrome');
+    dropNote(t);
+    t.fail.opfsWrite = 'nk-v2';
+    Object.assign(t.server, { key: WRAPPED.v2New, ciphers: LOGINS.v2Next });
+    t.restart();
+    const res = await t.unlock(NEW_PASSWORD);
+    assert.match(res.ok ? '' : res.error, /couldn’t save.*old master password/);
+    assert.equal(t.account()!.wrappedUserKey, WRAPPED.v2);
+    assert.equal(t.session.get('userKeyB64'), undefined);
+    t.server.refreshWorks = false;
+    t.server.key = WRAPPED.v2;
+    const st = okState(await t.unlock());
+    assert.deepEqual(names(st), ['Saved login']);
+    assert.match(noteMessage(st), /couldn’t save/);
+    t.fail.opfsWrite = '';
+    assert.equal(t.account()!.v2, undefined);
+  });
+});
+
+it('the official account’s user key really is V2, but its wrapped size says nothing', async () => {
   const stretched = await stretchedFor(OFFICIAL.masterPassword, OFFICIAL.email);
   assert.equal((await unwrapUserKey(OFFICIAL.key, stretched)).version, 2);
+  const size = (wrapped: string) => base64ToBytes(wrapped.split('|')[1]!).length;
+  assert.deepEqual([size(OFFICIAL.key), size(WRAPPED.v2), size(WRAPPED.v1)], [80, 80, 80]);
 });

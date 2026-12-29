@@ -4373,7 +4373,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     (ui.view === 'weak' ||
       ui.view === 'generator' ||
       (ui.view === 'unreadable' && ui.resetArmed) ||
-      document.activeElement?.matches('#q,#hrmp,[data-act=fill]'))
+      document.activeElement?.matches('#q,#hrmp,#hrf [type=submit],[data-act=fill]'))
   ) {
     e.preventDefault();
     return;

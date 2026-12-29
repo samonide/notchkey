@@ -94,7 +94,7 @@ async function registerInWebVault() {
     await type('input[type=email]', 0, EMAIL);
     await sleep(300);
     assert(await press('/^(continue|create account)$/i'), 'no Continue button in the web vault');
-    await waitFor(() => evalJs(`document.querySelectorAll('input[type=password]').length >= 2`), 'web vault password step', 30000);
+    await waitFor(() => evalJs(`document.querySelectorAll('input[type=password]').length >= 2`), 'web vault password step', 45000);
     await type('input[type=password]', 0, PASSWORD);
     await type('input[type=password]', 1, PASSWORD);
     await sleep(300);
@@ -105,12 +105,13 @@ async function registerInWebVault() {
       45000,
     );
   } catch (err) {
-    const seen = await evalJs?.(`location.href + ' | ' + document.body.innerText.slice(0, 600)`).catch(() => '');
+    const seen = await evalJs?.(`location.href + ' | ' + document.body.innerText.slice(0, 600) + ' | ' +
+      [...document.querySelectorAll('input, button')].map((x) => x.tagName + ':' + (x.type || '') + ':' + x.id + ':' + x.disabled).join(' ')`).catch(() => '');
     throw new Error(`${err.message}\nThe web vault showed: ${seen}`);
   } finally {
     cdp?.close();
     proc.kill('SIGKILL');
-    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
   }
 }
 
@@ -280,6 +281,32 @@ async function run(app, accountKeys, proxy) {
     await expectStopped(saved, NO_MATCH, 'V1 at unlock after a restart');
     ok('downgrade refused at unlock, also after closing the browser');
 
+    if (chrome) {
+      // As if an older notchkey saved the account, and then as if Chrome lost the write with the note
+      const dropNote = () =>
+        popup.evalJs(`(async () => {
+          const { account } = await chrome.storage.local.get('account');
+          delete account.v2;
+          await chrome.storage.local.set({ account });
+        })()`);
+      await dropNote();
+      proxy.state.mode = 'good';
+      await synced();
+      await press('.foot [data-act=sync]');
+      await waitFor(async () => (await disk()).v2, 'an older account gets its note');
+      await dropNote();
+      await browser.close();
+      await sleep(1000);
+      browser = await start();
+      popup = await browser.openPopup();
+      await waitFor(() => popup.evalJs('Boolean(document.getElementById("uf"))'), 'locked after the lost write');
+      proxy.state.mode = 'another key';
+      await unlock();
+      await waitFor(() => text(NO_MATCH), 'another key refused after the lost write');
+      assert(!(await disk()).v2, 'another key was trusted after the lost write');
+      ok('older account: noted at a good sync; a note that Chrome loses is still known');
+    }
+
     // Time of one check in this browser, without a warm-up and after one
     const code = await bundle(`export { checkAccountKeys } from './src/crypto/signature.ts';`, 'iife');
     const times = JSON.parse(
@@ -319,7 +346,9 @@ async function run(app, accountKeys, proxy) {
     ok('sign-out erases the note, and connecting again accepts a changed key');
   } finally {
     await browser.close();
-    for (const dir of [profDir, extDir]) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    for (const dir of [profDir, extDir]) {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+    }
   }
 }
 

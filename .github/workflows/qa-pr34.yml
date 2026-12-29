@@ -1,0 +1,208 @@
+name: qa-pr34
+
+on:
+  push:
+    branches: [spike/qa-pr34]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download and verify pinned Blood toolchain
+        run: |
+          BLOOD_URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.url)")
+          BLOOD_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('core/toolchain.json','utf8')).blood.sha256)")
+          curl -sSfL -o "$RUNNER_TEMP/blood.tar.gz" "$BLOOD_URL"
+          echo "$BLOOD_SHA  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          BLOOD_BIN=$(find "$RUNNER_TEMP/blood" -type f -name blood | head -n 1)
+          test -x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+      - name: Build core WASM, PSL, wordlist, and extensions
+        run: |
+          node scripts/build-core.mjs
+          node scripts/build-psl.mjs
+          node scripts/build-wordlist.mjs
+          npm run build
+      - name: Upload built extensions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr34-dist
+          path: dist/
+          retention-days: 3
+
+  screen-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the screen tools
+        run: scripts/screen-tools.sh download screen-tools
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr34-screen-tools
+          path: screen-tools/
+          retention-days: 1
+          if-no-files-found: error
+
+  qa-toolbar-esc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [build, screen-tools]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox, firefox-140]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-pr34-dist
+          path: dist/
+      - name: Downloaded screen tools
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-pr34-screen-tools
+          path: screen-tools/
+      - name: Virtual screen, window manager, real mouse and keyboard
+        timeout-minutes: 3
+        run: |
+          scripts/screen-tools.sh install screen-tools
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Older Firefox (140 ESR)
+        if: matrix.browser == 'firefox-140'
+        run: |
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
+          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/firefox/distribution"
+          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
+          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Browser version
+        run: |
+          case "${{ matrix.browser }}" in chrome) google-chrome --version ;; *) "${FIREFOX_BIN:-firefox}" --version ;; esac
+      - name: Run real toolbar popup Escape & Back-label QA (${{ matrix.browser }})
+        env:
+          LABEL: ${{ matrix.browser }}
+        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-140}" --label "$LABEL" --type esc
+      - name: Upload toolbar Esc results (${{ matrix.browser }})
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr34-toolbar-esc-${{ matrix.browser }}
+          path: out/toolbar-popup/
+          retention-days: 7
+          if-no-files-found: warn
+
+  qa-vw-shared:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox, firefox-140]
+    services:
+      mailpit:
+        image: axllent/mailpit:v1.35.1
+        ports: ["8025:8025"]
+        options: --health-interval 3s
+      vaultwarden:
+        image: vaultwarden/server:1.38.0
+        ports: ["8080:80"]
+        options: --health-interval 3s
+        env:
+          DOMAIN: http://127.0.0.1:8080
+          I_REALLY_WANT_VOLATILE_STORAGE: "true"
+          SIGNUPS_ALLOWED: "true"
+          SIGNUPS_VERIFY: "false"
+          SHOW_PASSWORD_HINT: "false"
+          ORG_CREATION_USERS: all
+          DISABLE_ADMIN_TOKEN: "true"
+          LOGIN_RATELIMIT_MAX_BURST: "1000"
+          SMTP_HOST: mailpit
+          SMTP_PORT: "1025"
+          SMTP_SECURITY: "off"
+          SMTP_FROM: vault@qa.test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-pr34-dist
+          path: dist/
+      - name: Allow the browser sandbox
+        run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Older Firefox (140 ESR)
+        if: matrix.browser == 'firefox-140'
+        run: |
+          curl -sSfL --max-time 90 -o "$RUNNER_TEMP/firefox.tar.xz" https://archive.mozilla.org/pub/firefox/releases/140.0esr/linux-x86_64/en-US/firefox-140.0esr.tar.xz
+          echo "275b6a15b61553469d18cf5ec9d3571e2e82c1e661702a83a695f13b94d80543  $RUNNER_TEMP/firefox.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/firefox.tar.xz" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/firefox/distribution"
+          echo '{"policies":{"DisableAppUpdate":true}}' > "$RUNNER_TEMP/firefox/distribution/policies.json"
+          echo "FIREFOX_BIN=$RUNNER_TEMP/firefox/firefox" >> "$GITHUB_ENV"
+      - name: Browser version
+        run: |
+          case "${{ matrix.browser }}" in chrome) google-chrome --version ;; *) "${FIREFOX_BIN:-firefox}" --version ;; esac
+      - name: Start QA proxy in front of Vaultwarden 1.38.0
+        run: |
+          TARGET_HOST=127.0.0.1 TARGET_PORT=8080 LISTEN_PORT=8090 CONTROL_PORT=8091 node scripts/qa-pr34/proxy.mjs &
+          sleep 1
+          curl -sSf http://127.0.0.1:8090/alive
+      - name: Seed Vaultwarden 1.38.0 with made-up account and org
+        env:
+          VAULTWARDEN_URL: http://127.0.0.1:8080
+          MAILPIT_URL: http://127.0.0.1:8025
+          OUT_DIR: ${{ runner.temp }}/qa-pr34-out
+        run: node scripts/qa-pr34/setup-vw.mjs
+      - name: Run independent Shared Login QA (Vaultwarden 1.38.0, ${{ matrix.browser }})
+        run: |
+          b="${{ matrix.browser }}"
+          node scripts/qa-pr34/run-vw-qa.mjs --browser "${b%-140}" --label "$b" --proxy http://127.0.0.1:8090 --control http://127.0.0.1:8091 --fixture "$RUNNER_TEMP/qa-pr34-out/qa-fixture.json" --out "$RUNNER_TEMP/qa-pr34-out"
+      - name: Upload results (${{ matrix.browser }})
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-pr34-vw-${{ matrix.browser }}
+          path: |
+            ${{ runner.temp }}/qa-pr34-out/qa-pr34-vw-${{ matrix.browser }}.json
+            ${{ runner.temp }}/qa-pr34-out/screenshots-vw-${{ matrix.browser }}/
+          retention-days: 7
+          if-no-files-found: warn

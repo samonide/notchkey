@@ -13,9 +13,22 @@ export class EarlyTyping {
     altKey?: boolean;
     isComposing?: boolean;
     keyCode?: number;
+    getModifierState?: (key: string) => boolean;
   }): void {
     if (!this.active) return;
-    if (e.isComposing || e.key === 'Process' || e.keyCode === 229) {
+    if (e.isComposing || e.key === 'Process' || e.key === 'Dead' || e.keyCode === 229) {
+      this.drop();
+      return;
+    }
+    const printable =
+      (e.key.length === 1 && e.key.charCodeAt(0) >= 0x20) ||
+      (e.key.length === 2 && [...e.key].length === 1);
+    const altGraph = Boolean(e.getModifierState?.('AltGraph'));
+    if (altGraph && !e.metaKey) {
+      if (printable) this.chars.push(e.key);
+      return;
+    }
+    if (e.ctrlKey && e.altKey && !e.metaKey && printable) {
       this.drop();
       return;
     }
@@ -24,7 +37,7 @@ export class EarlyTyping {
       this.chars.pop();
       return;
     }
-    if ((e.key.length === 1 && e.key.charCodeAt(0) >= 0x20) || (e.key.length === 2 && [...e.key].length === 1)) {
+    if (printable) {
       this.chars.push(e.key);
     }
   }

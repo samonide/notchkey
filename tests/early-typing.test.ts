@@ -84,4 +84,33 @@ describe('EarlyTyping', () => {
     et.onKey({ key: 'b' });
     assert.equal(et.drain('unlocked', 'q'), '');
   });
+
+  it('keeps printable AltGr characters even when ctrlKey and altKey are set', () => {
+    const et = new EarlyTyping();
+    const altGr = (mod: string) => mod === 'AltGraph';
+    et.onKey({ key: 'p' });
+    et.onKey({ key: '@', ctrlKey: true, altKey: true, getModifierState: altGr });
+    et.onKey({ key: '€', ctrlKey: true, altKey: true, getModifierState: altGr });
+    et.onKey({ key: '{', ctrlKey: false, altKey: false, getModifierState: altGr });
+    et.onKey({ key: 'q' });
+    assert.equal(et.drain('locked', 'mp'), 'p@€{q');
+  });
+
+  it('drops everything on a printable character with Ctrl+Alt and no AltGraph', () => {
+    const et = new EarlyTyping();
+    et.onKey({ key: 'a' });
+    et.onKey({ key: 'q', ctrlKey: true, altKey: true, getModifierState: () => false });
+    et.onKey({ key: 'b' });
+    assert.equal(et.isActive, false);
+    assert.equal(et.drain('locked', 'mp'), '');
+  });
+
+  it('drops everything on Dead accent keys', () => {
+    const et = new EarlyTyping();
+    et.onKey({ key: 'p' });
+    et.onKey({ key: 'Dead' });
+    et.onKey({ key: 'e' });
+    assert.equal(et.isActive, false);
+    assert.equal(et.drain('locked', 'mp'), '');
+  });
 });

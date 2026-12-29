@@ -244,6 +244,9 @@ jobs:
       - name: Run ${{ matrix.browser }} dropped first focus tests
         if: always()
         run: node scripts/test-popup-first-focus.mjs --browser ${{ matrix.browser }}
+      - name: Run ${{ matrix.browser }} early-typing popup tests
+        if: always()
+        run: node scripts/test-popup-early-typing.mjs --browser ${{ matrix.browser }}
       - name: Upload Step 2e2 ${{ matrix.browser }} screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -346,6 +349,12 @@ jobs:
         env:
           LABEL: ${{ matrix.browser }}
         run: scripts/test-toolbar-popup.sh --browser firefox --label "$LABEL" --screen locked --opens 10 --chosen --part -chosen
+      - name: Early typing while getState is held for 400 ms
+        if: matrix.check == 'cursor home' || matrix.check == 'cursor locked'
+        env:
+          LABEL: ${{ matrix.browser }}
+          CHECK: ${{ matrix.check }}
+        run: scripts/test-toolbar-popup.sh --browser "${LABEL%-esr}" --label "$LABEL" --screen "${CHECK#cursor }" --delay-get-state 400 --opens 5
       - name: Upload toolbar popup results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

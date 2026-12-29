@@ -73,7 +73,10 @@ function decodeField(value: unknown): Uint8Array {
       /^[A-Za-z0-9+/]+={0,2}$/.test(value),
     'malformed',
   );
-  return base64ToBytes(value);
+  const bytes = base64ToBytes(value);
+  // One text per value: unused bits at the end must be zero
+  check(bytesToBase64(bytes) === value, 'malformed');
+  return bytes;
 }
 
 function decodeCbor(bytes: Uint8Array): CborValue {
@@ -97,8 +100,8 @@ function parseVerifyingKey(bytes: Uint8Array): { kid: Uint8Array; pub: Uint8Arra
   const pub = key.get(-1);
   check(kid instanceof Uint8Array && kid.length === 16, 'malformed');
   check(Array.isArray(ops) && ops.includes(KEY_OP_VERIFY), 'malformed');
-  check(pub instanceof Uint8Array && pub.length === ml_dsa44.lengths.publicKey, 'malformed');
   check(key.get(1) === KTY_AKP && key.get(3) === ALG_ML_DSA_44, 'algorithm');
+  check(pub instanceof Uint8Array && pub.length === ml_dsa44.lengths.publicKey, 'malformed');
   return { kid, pub };
 }
 
@@ -114,6 +117,7 @@ function openSigned(
   check(
     rawHeader instanceof Uint8Array &&
       unprotectedHeader instanceof Map &&
+      unprotectedHeader.size === 0 && // Nobody signed what is in there
       payload instanceof Uint8Array &&
       signature instanceof Uint8Array &&
       signature.length === ml_dsa44.lengths.signature,
@@ -133,11 +137,23 @@ function openSigned(
   return decodeMap(payload);
 }
 
+/** One DER sequence that fills all the bytes, as an RSA public key does. */
+function isDerSequence(bytes: Uint8Array): boolean {
+  if (bytes[0] !== 0x30 || bytes.length < 2) return false;
+  const first = bytes[1]!;
+  if (first < 0x80) return bytes.length === 2 + first;
+  const size = first & 0x7f;
+  if (size < 1 || size > 2 || bytes.length < 2 + size) return false;
+  const length = size === 1 ? bytes[2]! : bytes[2]! * 256 + bytes[3]!;
+  // DER allows only the shortest form
+  return length >= (size === 1 ? 0x80 : 0x100) && bytes.length === 2 + size + length;
+}
+
 /** The signed kind must be one we know, and the key must really be of that kind. */
 function isLabelledRight(signed: CborMap, publicKey: Uint8Array): boolean {
   const algorithm = signed.get('algorithm');
   if (signed.get('contentFormat') !== algorithm) return false;
-  if (algorithm === 0) return publicKey[0] === 0x30; // RSA, as a DER sequence
+  if (algorithm === 0) return isDerSequence(publicKey); // RSA
   if (algorithm !== 1) return false;
   try {
     return cborDecode(publicKey) instanceof Map; // Post-quantum, as a COSE key
@@ -146,12 +162,14 @@ function isLabelledRight(signed: CborMap, publicKey: Uint8Array): boolean {
   }
 }
 
+/** Encrypted with a V2 key, which only a V2 account has. */
+export const isV2Value = (v: unknown): v is string => typeof v === 'string' && v.startsWith('7.');
+
 /**
  * Checks the two signatures of a V2 account: one over its security version, one over its public key.
  * Returns null for a V1 account, which has none. Throws for anything in between or not valid.
  */
 export function verifyAccountKeys(fields: AccountKeyFields): VerifiedV2Account | null {
-  const isV2Value = (v: unknown): boolean => typeof v === 'string' && v.startsWith('7.');
   const v2Parts = [
     fields.signedPublicKey,
     fields.wrappedSigningKey,
@@ -184,8 +202,12 @@ export function verifyAccountKeys(fields: AccountKeyFields): VerifiedV2Account |
   return { verifyingKey: bytesToBase64(verifyingKey), securityVersion: version };
 }
 
-const asRecord = (v: unknown): Record<string, unknown> =>
-  v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+/** A part of the answer, which older servers leave out. */
+function asRecord(v: unknown): Record<string, unknown> {
+  if (v == null) return {};
+  check(typeof v === 'object' && !Array.isArray(v), 'malformed');
+  return v as Record<string, unknown>;
+}
 
 /**
  * Checks that the verifying key belongs to the signing key wrapped with the user key. Only someone with
@@ -231,6 +253,11 @@ export async function checkAccountKeys(
   const pair = asRecord(keys.publicKeyEncryptionKeyPair);
   const signing = asRecord(keys.signatureKeyPair);
   const state = asRecord(keys.securityState);
+  // The server sends the same private key twice, and the saved vault keeps the one outside `accountKeys`.
+  check(
+    pair.wrappedPrivateKey == null || privateKey == null || pair.wrappedPrivateKey === privateKey,
+    'mixed',
+  );
   const found = verifyAccountKeys({
     wrappedPrivateKey: pair.wrappedPrivateKey ?? privateKey,
     publicKey: pair.publicKey,

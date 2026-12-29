@@ -257,18 +257,18 @@ async function runSuite(bname, server, fixture) {
     await until('Boolean(document.getElementById("q"))', 'back from grafana');
     ok('home list row keeps its click when sync arrives during press');
 
-    // 4. Site plate .more while queryCore redraws between pointerdown and pointerup
-    await until('Boolean(document.querySelector("#site-accts .more"))', 'site more ready for queryCore');
-    await js('window.__lcClicks = 0; window.__lcHold = { armed: true, held: false, released: false, msgType: "queryCore", selector: "#site-accts .more", release: null }');
+    // 4. Site plate .more while sync + querySiteMatches try to replace #site-accts between pointerdown and pointerup
+    await until('Boolean(document.querySelector("#site-accts .more"))', 'site more ready for sync');
+    await js('window.__lcClicks = 0; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "#site-accts .more", release: null }');
     await popup.realClick('.foot [data-act="sync"]');
-    await until('window.__lcHold.held === true', 'queryCore held');
+    await until('window.__lcHold.held === true', 'sync held for site more');
     await popup.realClickHold('#site-accts .more', 250);
-    await until('Boolean(document.getElementById("detail-scroll"))', 's-gh detail opened during held queryCore');
-    assert((await js('window.__lcClicks')) >= 1, 'site more click must fire during held queryCore');
+    await until('Boolean(document.getElementById("detail-scroll"))', 's-gh detail opened during held sync');
+    assert((await js('window.__lcClicks')) >= 1, 'site more click must fire during held sync');
     await js('window.__lcHold = null');
     await popup.realClick('[data-act="back"]');
     await until('Boolean(document.getElementById("q"))', 'back from s-gh');
-    ok('site plate .more keeps its click when queryCore arrives during press');
+    ok('site plate .more keeps its click when sync starts querySiteMatches during press');
 
     // 5. Footer Settings button while sync redraws between pointerdown and pointerup
     await js('window.__lcClicks = 0; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: ".foot [data-act=settings]", release: null }');

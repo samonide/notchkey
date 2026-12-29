@@ -438,6 +438,36 @@ export async function screens(t) {
     }
   });
 
+  for (const [where, by] of [['search box', 'key'], ['page of the login', 'mouse'], ['page of the login', 'key']]) {
+    await test(`loading: ${by} on the ${where} fills nothing until the logins for the site are there`, async () => {
+      const tabId = await start(LOGIN, code, `/loading-${where.length}-${by}`);
+      const onPage = where !== 'search box';
+      try {
+        await open();
+        if (onPage) {
+          await click('#site-accts .more');
+          await until(async () => (await see()).focus === 'fill', 'the page of the login');
+        }
+        await ask('popup', 'holdSite');
+        await changeLogin('edit');
+        await until(() => ask('popup', 'siteHeld'), 'the logins for the site are loading');
+        const now = await see();
+        same([now.chosen, now.focus], [null, onPage ? 'fill' : 'q'], 'chosen login and cursor while loading');
+        await press(by);
+        await sleep(1000);
+        same(await values(tabId), ['', ''], 'after a press while loading');
+        await ask('popup', 'releaseSite');
+        if (!onPage) await until(async () => (await see()).chosen === 'code', 'the logins for the site');
+        await sleep(600); // Past the double-click window
+        await press(by);
+        await shows('Filled. Press Enter on the page');
+        same(await values(tabId), [ME, 'Another-Pw-7!'], 'after a press when they are there');
+      } finally {
+        await undoChange();
+      }
+    });
+  }
+
   for (const [i, s] of PICTURES.entries()) {
     await test(`picture f-${s.id}`, async () => {
       const by = s.by ?? 'mouse';

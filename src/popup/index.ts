@@ -1345,6 +1345,7 @@ function renderItemFill(item: VaultItemSummary): string {
 }
 
 async function pressFill(itemId: string, masterPassword?: string): Promise<void> {
+  if (ui.siteCoreStatus !== 'ready') return; // Which logins belong here isn't known yet
   if (masterPassword === undefined && (fill.asking || ui.homeRepromptOpen)) {
     document.getElementById('hrmp')?.focus({ preventScroll: true });
     return;

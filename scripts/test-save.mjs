@@ -1,6 +1,8 @@
 // Saving logins on a real, pinned Vaultwarden 1.38.0. The official Bitwarden CLI (`bw` on the PATH) makes the
 // logins and opens every login that notchkey saved. Made-up accounts only. Prints no secrets.
+// VAULTWARDEN_DB: the server's database file, to make an attachment as it was years ago (needs sudo).
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -101,12 +103,17 @@ async function run(v2) {
   await cli.run('create', 'attachment', '--file', path.join(dir, 'one.bin'), '--itemid', id);
   if (!v2) {
     // As apps did years ago: the file is encrypted with the account key and has no key of its own.
+    // The server takes no new ones, so the key goes out of its database afterwards.
     files['old.bin'] = crypto.randomBytes(3000);
     const itemKey = await app.decryptV1((await raw(id)).key, rawUserKey);
     const [iv, ct, mac] = (await app.encryptV1(files['old.bin'], rawUserKey)).slice(2).split('|').map((p) => Buffer.from(p, 'base64'));
     const form = new FormData();
     form.append('data', new Blob([Buffer.concat([Buffer.from([2]), iv, mac, ct])]), await app.encryptV1(app.utf8ToBytes('old.bin'), itemKey));
+    form.append('key', 'none');
     await api(`/api/ciphers/${id}/attachment`, { method: 'POST', body: form });
+    const sql = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1],timeout=10); n=c.execute(\"UPDATE attachments SET akey=NULL WHERE akey='none'\").rowcount; c.commit(); print(n)";
+    assert.equal(execFileSync('sudo', ['python3', '-c', sql, process.env.VAULTWARDEN_DB]).toString().trim(), '1');
+    assert.deepEqual((await raw(id)).attachments.map((a) => a.key === null).sort(), [false, true]);
   }
   const checkFiles = async (item) => {
     assert.deepEqual(item.attachments.map((a) => a.fileName).sort(), Object.keys(files).sort());
@@ -252,11 +259,10 @@ async function run(v2) {
   ok(`two requests released together: the login that stayed was told Saved, the other one ${kindOf(results[last === 'A' ? 1 : 0])}`);
 
   // --- Master password changed on another device: the old session may not save ---
-  total = await countItems();
-  const saveLate = await one.open(id);
+  const [saveLate, createLate] = [await one.open(id), await one.open(null)];
   await changeMasterPassword(app, VW_URL, account, `Newer-${crypto.randomUUID()}`);
   const sent = one.writes;
-  const [edited, created] = [await saveLate({ username: 'too late' }), await one.save(null, { name: 'too late' })];
+  const [edited, created] = [await saveLate({ username: 'too late' }), await createLate({ name: 'too late' })];
   assert.deepEqual([edited.kind, created.kind, one.writes], ['notSaved', 'notSaved', sent]);
   ok(`master password changed elsewhere: nothing is sent (${edited.reason}, ${created.reason})`);
 

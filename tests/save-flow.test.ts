@@ -440,6 +440,15 @@ describe('save: a full disk after a good save', () => {
   const ahead = (patch: Json = {}) => ({ deviceId: 'd', epoch: 3, savedAt: 1000, item: { id: 'a', type: 1, revisionDate: '2026-01-02' }, ...patch });
   const lay = (a: Json, ciphers: Json[], cache: Json = {}, epoch = 5) =>
     layOver({ syncedAt: 900, ciphers, ...cache }, { a }, { deviceId: 'd' }, epoch)!.ciphers.map((c) => (c as Json).revisionDate);
+  it('before the first sync there is no copy: still Saved, and kept for later', async () => {
+    const app = await setup(1);
+    app.local.delete('syncCache');
+    const res = await app.save(null, { name: 'x' });
+    assert.deepEqual([res.kind, res.copy], ['saved', 'behind']);
+    assert.deepEqual(Object.keys(app.session.get('saveAhead')), [res.id]);
+    assert.deepEqual([pending(app), (await statusOf(app, 'new')).hasDraft], [[], false]);
+  });
+
   it('lays the saved login over an older copy only', () => {
     const old = [{ id: 'a', revisionDate: '2026-01-01' }];
     assert.deepEqual(lay(ahead(), old), ['2026-01-02']);
@@ -482,7 +491,9 @@ describe('save: drafts', () => {
     assert.equal((await put(app, 'new', 0, { name: 'second site' })).ok, true);
   });
 
-  it('two windows: the older one is told, also when it saves, discards, or the draft began anew', async () => {
+  it('two windows: the older one is told, also when it saves, discards, or the draft began anew', async (t) => {
+    // All of it in one millisecond
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const app = await setup(1);
     const a = await put(app, 'new', 0, { name: 'a' });
     const b = await put(app, 'new', a.rev, { name: 'ab' });

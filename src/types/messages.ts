@@ -297,7 +297,7 @@ export type SaveProblem =
   | 'failed';
 
 export type SaveResult =
-  /** `behind`: safe on the server, but this device could not write its copy. `draftLeft`: typed since, under `id`. */
+  /** `behind`: safe on the server, but not in this device's copy yet (full disk, or no sync so far). `draftLeft`: typed since, under `id`. */
   | { kind: 'saved'; id: string; copy: 'ok' | 'behind'; draftLeft?: true }
   | { kind: 'notSaved'; reason: SaveProblem; error: string; address?: string; retryAfterMs?: number }
   /** Another device changed it. `current` is null when it can't be edited any more. The draft is still there. */

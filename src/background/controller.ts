@@ -3607,11 +3607,11 @@ export function createBackgroundController(
     storeItem: (s, item, savedAt) =>
       inSaveSession(s, async () => {
         const { syncCache, account } = await readLocalAndRecoverRaw(s.userKey);
-        if (!syncCache || account?.deviceId !== s.account.deviceId) return null;
-        // A sync that wrote the copy since then knows better.
-        const next = syncCache.syncedAt > savedAt ? null : withItem(syncCache.ciphers as RawCipher[], item);
-        let copy: 'ok' | 'behind' = 'ok';
-        if (next) {
+        if (account?.deviceId !== s.account.deviceId) return null;
+        // Before the first sync there is no copy to put it in. A sync that wrote the copy since then knows better.
+        const next = syncCache && syncCache.syncedAt <= savedAt ? withItem(syncCache.ciphers as RawCipher[], item) : null;
+        let copy: 'ok' | 'behind' = syncCache ? 'ok' : 'behind';
+        if (syncCache && next) {
           const nextSeq = syncStampSeq + 1;
           try {
             await saveLocal({

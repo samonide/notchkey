@@ -244,6 +244,7 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
   // Both are only for the session they were made in. Results can hold a user name or notes.
   let results = new Map<SaveForm, SaveResult>();
   let allowed = new Map<SaveForm, string>();
+  let lastRev = 0;
 
   const read = async <T>(key: string): Promise<Record<string, T>> => ((await area.get(key))[key] ?? {}) as Record<string, T>;
   const change = async <T>(key: string, fn: (all: Record<string, T>) => void): Promise<void> => {
@@ -275,7 +276,7 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
 
   async function writeDraft(s: S, form: SaveForm, draft: Draft, oldRev: number): Promise<number> {
     // Never used twice, also not after the draft was deleted and another one started.
-    const rev = Math.max(deps.now(), oldRev + 1);
+    const rev = (lastRev = Math.max(deps.now(), oldRev + 1, lastRev + 1));
     const box = await sealBox(s, form, draft);
     await change<StoredDraft>(DRAFTS, (all) => (all[form] = { deviceId: s.account.deviceId, rev, box }));
     return rev;

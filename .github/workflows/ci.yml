@@ -603,6 +603,8 @@ jobs:
         image: vaultwarden/server:1.38.0
         ports:
           - 8080:80
+        volumes:
+          - /tmp/vw-data:/data
         env:
           # The official CLI wants HTTPS; the test puts it in front of the server
           DOMAIN: https://localhost:8443
@@ -626,6 +628,8 @@ jobs:
       - name: Install the pinned official Bitwarden CLI
         run: npm install -g @bitwarden/cli@2026.11.2
       - name: Every login saved by notchkey opens in the official CLI, with passkey and attachments
+        env:
+          VAULTWARDEN_DB: /tmp/vw-data/db.sqlite3
         run: node scripts/test-save.mjs
 
   save-browser:

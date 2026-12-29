@@ -118,6 +118,8 @@ try {
   const made = await ask((await open(null))({ name: 'Made up', username: 'zero', password: 'made up' }));
   assert.equal(made.kind, 'saved');
   const { id } = made;
+  // The first sync may still have been running.
+  assert.ok((await ask({ type: 'sync' })).ok);
   const userName = async () => (await ask({ type: 'openForm', itemId: id })).values.username;
   const loginCount = async () => {
     const res = await ask({ type: 'sync' });

@@ -155,10 +155,14 @@ export async function screens(t) {
   };
   const open = async () => {
     await openPopup();
+    let last = null;
     await until(async () => {
-      const now = await see();
-      return now.chosen && now.hasFocus && now.focus === 'q';
-    }, 'the logins for this site');
+      const { chosen, hasFocus, focus } = await see();
+      last = { chosen, hasFocus, focus };
+      return chosen && hasFocus && focus === 'q';
+    }, 'the logins for this site').catch((e) => {
+      throw new Error(`${e.message}, last seen: ${JSON.stringify(last)}`);
+    });
   };
   const press = (by) => (by === 'key' ? void x('key', 'Return') : click('[data-act=fill]'));
   const choose = async (by, id) => {

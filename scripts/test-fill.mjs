@@ -524,7 +524,13 @@ async function headed(run) {
     }
     const openPopup = async () => {
       for (let tries = 0; tries < 3; tries++) {
-        x('mousemove', 500, 650);
+        // Click the X11 desktop outside the browser first (Firefox 140 ESR only): without a fresh window activation it can open the popup with hasFocus() stuck false (~1%).
+        if (BROWSER === 'firefox') {
+          x('mousemove', 1250, 850, 'click', 1);
+          await sleep(100);
+        } else {
+          x('mousemove', 500, 650);
+        }
         const icon = await until(async () => {
           const one = findIcon();
           await sleep(120);

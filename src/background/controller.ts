@@ -2081,7 +2081,7 @@ export function createBackgroundController(
       if (err instanceof NetworkError) {
         return {
           ok: false,
-          error: err.message || 'No answer. Check the address, or your VPN.',
+          error: err.message || 'No answer. Check the address, your VPN, or that your browser trusts the server’s HTTPS certificate.',
           errorCode: 'network',
         };
       }

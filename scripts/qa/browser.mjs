@@ -96,6 +96,14 @@ class ChromeSession {
       else await sleep(100);
     }
     if (!swTargetId) throw new Error('Chrome extension service worker did not register');
+    try {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      for (const t of targetInfos) {
+        if (t.type === 'page' && t.url.endsWith('/popup.html?onboarding=1')) {
+          await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+        }
+      }
+    } catch {}
     return this;
   }
 
@@ -258,6 +266,14 @@ class FirefoxSession {
       throw new Error('Firefox popup context not found');
     }
     this.contextId = found.context;
+    try {
+      const { contexts } = await bidi.send('browsingContext.getTree', {});
+      for (const c of contexts) {
+        if (c.url && c.url.endsWith('/popup.html?onboarding=1')) {
+          await bidi.send('browsingContext.close', { context: c.context }).catch(() => {});
+        }
+      }
+    } catch {}
     try {
       await bidi.send('browsingContext.setViewport', {
         context: this.contextId,

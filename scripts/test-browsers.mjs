@@ -752,6 +752,14 @@ async function launchChrome(extDir, userDataDir, opts = {}) {
     await sleep(100);
   }
   assert(swTargetId, `Chrome extension service worker did not register for ${extId}`);
+  try {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    for (const t of targetInfos) {
+      if (t.type === 'page' && t.url.endsWith('/popup.html?onboarding=1')) {
+        await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+      }
+    }
+  } catch {}
 
   async function openPopup() {
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -990,6 +998,14 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
     }
     if (!popupContext) {
       popupContext = await findPopupContext();
+      try {
+        const { contexts } = await bidi.send('browsingContext.getTree', {});
+        for (const c of contexts) {
+          if (c.url && c.url.endsWith('/popup.html?onboarding=1')) {
+            await bidi.send('browsingContext.close', { context: c.context }).catch(() => {});
+          }
+        }
+      } catch {}
     }
     return pageIn(popupContext);
   }

@@ -172,7 +172,7 @@ try {
   // Locked sign-out confirmation must NEVER leak the draft name
   await click('[data-act="switchAccount"]');
   await waitFor(`document.querySelector('.ask')`, 'locked sign-out prompt');
-  await sleep(200);
+  await waitFor(`document.querySelector('.ask')?.innerText.includes('An unsaved login is lost too.')`, 'locked draft warning', 3000);
   const lockedAskText = await js(`document.querySelector('.ask').innerText`);
   assert.ok(lockedAskText.includes('An unsaved login is lost too.'), `missing locked draft warning: ${lockedAskText}`);
   assert.ok(!lockedAskText.includes('DraftSecretName'), 'locked screen leaked draft name!');

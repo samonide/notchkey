@@ -129,13 +129,14 @@ function buildManifest(target) {
     // scripting: fills the current tab after a press in the popup. Only together with activeTab. No warning at install.
     permissions: ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'],
     content_security_policy: {
-      extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
+      extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none';",
     },
   };
 
   if (target === 'chrome') {
     return {
       ...base,
+      minimum_chrome_version: '121',
       optional_host_permissions: [
         'https://*/*',
         'http://localhost/*',
@@ -165,6 +166,9 @@ function buildManifest(target) {
       gecko: {
         id: 'notchkey@notchkey.example',
         strict_min_version: '121.0',
+        data_collection_permissions: {
+          required: ['none'],
+        },
       },
     },
   };
@@ -224,6 +228,15 @@ async function bundleTarget(target) {
   fs.copyFileSync(DEFAULT_WASM_OUT, path.join(outDir, 'notchkey_core.wasm'));
   fs.copyFileSync(DEFAULT_PSL_BIN, path.join(outDir, 'psl.bin'));
   fs.copyFileSync(DEFAULT_WORDLIST_BIN, path.join(outDir, 'wordlist.bin'));
+  for (const [src, dest] of [
+    [path.join(ROOT, 'LICENSE'), 'LICENSE'],
+    [path.join(ROOT, 'NOTICE'), 'NOTICE'],
+    [path.join(DESIGN, 'fonts', 'OFL-next.txt'), 'OFL-next.txt'],
+    [path.join(DESIGN, 'fonts', 'OFL-mono.txt'), 'OFL-mono.txt'],
+    [path.join(DESIGN, 'LICENSE-tabler.txt'), 'LICENSE-tabler.txt'],
+  ]) {
+    fs.copyFileSync(src, path.join(outDir, dest));
+  }
   fs.writeFileSync(
     path.join(outDir, 'manifest.json'),
     JSON.stringify(buildManifest(target), null, 2) + '\n',

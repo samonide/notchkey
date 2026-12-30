@@ -2065,7 +2065,7 @@ export function createBackgroundController(
       if (err instanceof RedirectedError) {
         return { ok: false, error: err.message, errorCode: 'invalid_url' };
       }
-      if (err instanceof ServerError) {
+      if (err instanceof ServerError || err instanceof SaveError) {
         return { ok: false, error: err.message };
       }
       if (err instanceof NetworkError) {
@@ -2077,7 +2077,7 @@ export function createBackgroundController(
       }
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Could not connect to the server.',
+        error: 'Could not connect to the server.',
       };
     }
   }

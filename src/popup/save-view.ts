@@ -1,4 +1,4 @@
-// Pure HTML builders for Utaha's add/edit personal login form, door notes, and sign-out prompts.
+// Pure HTML builders for the add/edit personal login form, door notes, and sign-out prompts.
 import type { GeneratorChoices } from './generator-session.js';
 import { esc } from './home-helpers.js';
 import { icon, type IconName } from './icons.js';

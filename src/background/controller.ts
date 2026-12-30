@@ -2077,7 +2077,7 @@ export function createBackgroundController(
       }
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Could not connect to the server.',
+        error: 'Could not connect to the server.',
       };
     }
   }

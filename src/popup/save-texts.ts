@@ -1,4 +1,4 @@
-// Exact copy from Utaha's approved save design (texts.md). Keep values escaped with fillInEsc().
+// Copy for the add/edit personal login and sign-out screens. Keep values escaped with fillInEsc().
 import { esc } from './home-helpers.js';
 
 export interface SaveTextEntry {

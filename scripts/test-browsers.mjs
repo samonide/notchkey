@@ -78,9 +78,19 @@ function checkShippedManifests() {
   assert(cm.optional_host_permissions.includes('http://[::1]/*'), 'Chrome must allow http://[::1]/*');
   assert(Array.isArray(fm.optional_permissions), 'Firefox must use optional_permissions');
   assert(fm.optional_permissions.includes('http://[::1]/*'), 'Firefox must allow http://[::1]/*');
-  const expectedCsp = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';";
+  const expectedCsp = "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none';";
   assert(cm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Chrome CSP: ${cm.content_security_policy?.extension_pages}`);
   assert(fm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Firefox CSP: ${fm.content_security_policy?.extension_pages}`);
+  assert(cm.minimum_chrome_version === '121', `Unexpected minimum_chrome_version: ${cm.minimum_chrome_version}`);
+  assert(
+    JSON.stringify(fm.browser_specific_settings?.gecko?.data_collection_permissions) === JSON.stringify({ required: ['none'] }),
+    `Unexpected data_collection_permissions: ${JSON.stringify(fm.browser_specific_settings?.gecko?.data_collection_permissions)}`,
+  );
+  for (const dir of [DIST_CHROME, DIST_FIREFOX]) {
+    for (const file of ['LICENSE', 'NOTICE', 'OFL-next.txt', 'OFL-mono.txt', 'LICENSE-tabler.txt']) {
+      assert(fs.existsSync(path.join(dir, file)), `Missing notice file in ${dir}: ${file}`);
+    }
+  }
   assert(!cm.web_accessible_resources, 'Chrome manifest must not expose WASM via web_accessible_resources');
   assert(!fm.web_accessible_resources, 'Firefox manifest must not expose WASM via web_accessible_resources');
   assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);

@@ -2205,6 +2205,8 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `globalThis.__nk2c.heldUnlockCount() === 1`, 'abandoned unlock held');
     // Back out to setup while unlock #1 is still in flight, then start connect #2.
     await popup.evalJs(`document.querySelector('[data-act="switchAccount"]').click()`);
+    await waitForSelector(popup.evalJs, '[data-act="out"]');
+    await popup.evalJs(`document.querySelector('[data-act="out"]').click()`);
     await waitForSelector(popup.evalJs, '#sf');
     await popup.evalJs(`globalThis.__nk2c.holdNextConnectReply()`);
     await popup.evalJs(`(() => {

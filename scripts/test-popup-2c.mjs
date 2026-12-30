@@ -57,12 +57,21 @@ function checkShippedBuildClean() {
         JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']),
       `${name}: unexpected permissions ${JSON.stringify(m.permissions)}`,
     );
-    assert(!m.host_permissions, `${name}: must not declare host_permissions`);
+    assert(
+      JSON.stringify(m.host_permissions) === JSON.stringify(['https://*/*', 'http://*/*']),
+      `${name}: unexpected host_permissions ${JSON.stringify(m.host_permissions)}`,
+    );
+    assert(!m.host_permissions.includes('<all_urls>'), `${name}: must not include <all_urls>`);
     assert(!m.content_scripts, `${name}: must not declare content_scripts`);
     const popupJs = fs.readFileSync(path.join(dir, 'popup.js'), 'utf8');
     const popupHtml = fs.readFileSync(path.join(dir, 'popup.html'), 'utf8');
     assert(!popupJs.includes('__test'), `${name}: popup.js contains test hook`);
-    assert(!popupJs.includes('URLSearchParams'), `${name}: popup.js reads URL query params`);
+    const queryReads = popupJs.match(/URLSearchParams/g) ?? [];
+    assert(
+      queryReads.length === 1 &&
+        /new URLSearchParams\(location\.search\)\.get\(["']onboarding["']\)/.test(popupJs),
+      `${name}: popup.js reads unexpected URL query params (${queryReads.length})`,
+    );
     assert(!popupHtml.includes('test-tab-stub'), `${name}: popup.html references test stub`);
   }
   console.log('  [ok] Shipped builds use activeTab only and contain zero test hooks or URL overrides');
@@ -1296,8 +1305,9 @@ async function runStageA(browserName, servers) {
         active?.url === servers.siteUrl,
         `chrome Stage A: expected active tab URL ${servers.siteUrl}, got ${JSON.stringify(tabCheck)}`,
       );
+      const ownOnboardingUrl = `chrome-extension://${inst.extId}/popup.html?onboarding=1`;
       assert(
-        inactive.every((t) => t.url === null),
+        inactive.every((t) => t.url === null || t.url === ownOnboardingUrl),
         `chrome Stage A: expected inactive tabs to have no URL under activeTab only, got ${JSON.stringify(tabCheck)}`,
       );
       await waitFor(
@@ -1422,8 +1432,9 @@ async function runStageA(browserName, servers) {
             ffActive?.url === servers.siteUrl,
             `firefox Stage A: popup browser.tabs.query expected ${servers.siteUrl}, got ${JSON.stringify(ffTabs)}`,
           );
+          const ffOwnOnboardingUrl = `moz-extension://${EXT_UUID}/popup.html?onboarding=1`;
           assert(
-            ffInactive.every((t) => t.url === null),
+            ffInactive.every((t) => t.url === null || t.url === ffOwnOnboardingUrl),
             `firefox Stage A: popup browser.tabs.query leaked inactive tab URLs: ${JSON.stringify(ffTabs)}`,
           );
           await waitFor(

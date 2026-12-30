@@ -55,6 +55,9 @@ interface RuntimeApi {
   };
   connect?(info: { name: string }): ExtPort;
   onConnect?: { addListener(cb: (port: ExtPort) => void): void };
+  onInstalled?: {
+    addListener(cb: (details: { reason: string }) => void): void;
+  };
   onStartup?: {
     addListener(cb: () => void): void;
   };
@@ -80,6 +83,7 @@ interface TabsApi {
     lastFocusedWindow?: boolean;
   }): Promise<TabInfo[]>;
   get?(tabId: number): Promise<TabInfo>;
+  create?(info: { url?: string; active?: boolean }): Promise<TabInfo>;
   onUpdated?: {
     addListener(cb: (tabId: number, changeInfo: TabChangeInfo, tab: TabInfo) => void): void;
     removeListener?(cb: (tabId: number, changeInfo: TabChangeInfo, tab: TabInfo) => void): void;

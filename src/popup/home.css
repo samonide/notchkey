@@ -190,3 +190,8 @@
 #app:has(.fill-msg ~ .home-reprompt){overflow:hidden auto}
 #app:has(.fill-msg ~ .home-reprompt) .foot{position:sticky;bottom:0;z-index:4;background:var(--bg)}
 #app:has(.fill-msg ~ .home-reprompt) #foot-slot{display:contents} /* so the bottom bar can stick to the popup, not to its own slot */
+
+/* Full-page onboarding tab (popup.html?onboarding=1): center the 400px card using existing tokens only. */
+html[data-tab="1"]{width:auto;height:auto;min-height:100%;overflow:auto;background:var(--sunk)}
+html[data-tab="1"] body{width:auto;height:auto;min-height:100vh;overflow:auto;background:var(--sunk);display:flex;flex-direction:column;padding:48px 16px;box-sizing:border-box}
+html[data-tab="1"] #app{width:400px;max-width:100%;height:600px;min-height:0;margin:auto;border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--shadow);background:var(--bg)}

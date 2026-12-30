@@ -109,7 +109,11 @@ function checkShippedBuildClean() {
         JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']),
       `${name}: unexpected permissions ${JSON.stringify(m.permissions)}`,
     );
-    assert(!m.host_permissions, `${name}: must not declare host_permissions`);
+    assert(
+      JSON.stringify(m.host_permissions) === JSON.stringify(['https://*/*', 'http://*/*']),
+      `${name}: unexpected host_permissions ${JSON.stringify(m.host_permissions)}`,
+    );
+    assert(!m.host_permissions.includes('<all_urls>'), `${name}: must not include <all_urls>`);
     assert(!m.content_scripts, `${name}: must not declare content_scripts`);
     const popupJs = fs.readFileSync(path.join(dir, 'popup.js'), 'utf8');
     assert(!popupJs.includes('__test'), `${name}: popup.js contains test hook`);

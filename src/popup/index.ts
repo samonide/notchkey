@@ -1206,7 +1206,8 @@ function applySaveResult(result: SaveResult, auto = false): void {
     clearDetailMemory({ notifyBackground: false });
     ui.view = 'item';
     if (!isBehind) {
-      flashStatus(SAVE_TXT.saved.t, undefined, null);
+      ui.copiedKey = null;
+      flashStatus(SAVE_TXT.saved.t);
     }
     void send({ type: 'getState' }).then((res) => {
       if (res.ok) {

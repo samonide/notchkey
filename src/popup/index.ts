@@ -1,4 +1,4 @@
-import { normalizeServerUrl, serverOriginPattern } from '../api/url.js';
+import { isNonLocalHttp, normalizeServerUrl, serverOriginPattern } from '../api/url.js';
 import {
   computeLockAt,
   formatLockReason,
@@ -146,6 +146,7 @@ const app = document.getElementById('app')!;
 
 type View =
   | 'setup'
+  | 'http'
   | 'weak'
   | '2fa'
   | 'locked'
@@ -157,7 +158,7 @@ type View =
   | 'generator'
   | 'unreadable';
 
-// Pending credentials live ONLY in popup memory while awaiting a 2FA code or weak-KDF confirmation, never in storage.
+// Pending credentials live ONLY in popup memory while awaiting a 2FA code, HTTP opt-in, or weak-KDF confirmation, never in storage.
 interface PendingTwoFactor {
   mode: 'connect' | 'unlock';
   serverUrl: string;
@@ -165,6 +166,14 @@ interface PendingTwoFactor {
   masterPassword: string;
   stayDuration: StayDuration;
   acceptedWeakKdf?: KdfParams;
+  allowHttp?: boolean;
+}
+
+interface PendingHttp {
+  serverUrl: string;
+  email: string;
+  masterPassword: string;
+  stayDuration: StayDuration;
 }
 
 interface PendingWeakKdf {
@@ -173,6 +182,7 @@ interface PendingWeakKdf {
   masterPassword: string;
   stayDuration: StayDuration;
   kdf: KdfParams;
+  allowHttp?: boolean;
 }
 
 const ui = {
@@ -190,6 +200,7 @@ const ui = {
   setupDraft: { serverUrl: '', email: '', stayDuration: '12h' as StayDuration },
   unlockStay: '12h' as StayDuration,
   pending2fa: null as PendingTwoFactor | null,
+  pendingHttp: null as PendingHttp | null,
   pendingWeak: null as PendingWeakKdf | null,
   readFailedCount: 0,
   resetArmed: false,
@@ -2004,6 +2015,31 @@ function renderSetup(): string {
   </form>`;
 }
 
+function renderHttpWarning(): string {
+  let host = ui.pendingHttp?.serverUrl || '';
+  try {
+    host = new URL(host).host;
+  } catch {
+    host = host.replace(/^https?:\/\//, '').replace(/\/.*/, '');
+  }
+  return `<section class="plate hue own gate" style="padding-bottom:12px">
+    <h1 id="ht" style="margin:4px 0 6px;font-size:28px">Unencrypted connection</h1>
+    <p class="soft">Stopped before signing in. No password was sent.</p>
+    ${plateEdge('', 400, { own: true })}
+  </section>
+  <div class="gform weak" role="group" aria-labelledby="ht">
+    <p id="hd"><b class="he" title="${esc(host)}">${hostEnd(host)}</b>This server address uses plain HTTP, not HTTPS. Anyone on your network or between you and the server can see or change what is sent.</p>
+    <div class="opts">
+      <div class="case"><b>Private network or VPN</b>If you trust the network, you can continue anyway. Using HTTPS is still safer.</div>
+      <div class="case"><b>Public internet</b>Go back and use https:// instead.</div>
+    </div>
+    <div class="acts2">
+      <button type="button" class="btn solid wide" data-act="httpback" aria-describedby="hd" ${ui.busy ? 'disabled' : ''}>Go back<span class="key">↵</span></button>
+      <button type="button" class="btn quiet wide" data-act="httpgo" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Connecting…' : 'Continue anyway'}</button>
+    </div>
+  </div>`;
+}
+
 function renderWeakProtection(): string {
   let host = ui.pendingWeak?.serverUrl || '';
   try {
@@ -3575,6 +3611,7 @@ function render(focusSelector?: string | null): void {
   let html = '';
   if (ui.view === 'unreadable') html = renderUnreadable();
   else if (ui.view === 'setup') html = renderSetup();
+  else if (ui.view === 'http') html = renderHttpWarning();
   else if (ui.view === 'weak') html = renderWeakProtection();
   else if (ui.view === '2fa') html = renderTwoFactor();
   else if (ui.view === 'locked') html = renderLocked(st!);
@@ -3595,6 +3632,7 @@ function render(focusSelector?: string | null): void {
   if (focusSelector === null) return;
   const defaultFocus: Record<View, string> = {
     setup: '#srv',
+    http: '[data-act=httpback]',
     weak: '[data-act=weakback]',
     '2fa': '#totp',
     locked: st?.signOutNote ? '[data-act=switchAccount]' : saveUi.askOut ? '[data-act=nout]' : '#mp',
@@ -4991,6 +5029,7 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
   if (!keepView) {
     ui.view = st.screen;
   }
+  if (ui.view !== 'http') ui.pendingHttp = null;
   if (ui.view !== 'generator') genSession.close();
   if (st.screen === 'unlocked' && !wasUnlocked) {
     syncDefaultTabIfNeeded();
@@ -5055,6 +5094,116 @@ async function triggerInitialSync(): Promise<void> {
   }
 }
 
+async function runConnectRequest(params: {
+  serverUrl: string;
+  email: string;
+  masterPassword: string;
+  stayDuration: StayDuration;
+  allowHttp?: boolean;
+  acceptedWeakKdf?: KdfParams;
+}): Promise<void> {
+  const { serverUrl, email, masterPassword, stayDuration, allowHttp, acceptedWeakKdf } = params;
+  const started = visit;
+  const busyTok = startBusy();
+  render(null);
+  const busyMp = document.getElementById('mp') as HTMLInputElement | null;
+  if (busyMp) busyMp.value = masterPassword;
+  try {
+    const res = await send({
+      type: 'connect',
+      serverUrl,
+      email,
+      masterPassword,
+      stayDuration,
+      ...(allowHttp ? { allowHttp: true } : {}),
+      ...(acceptedWeakKdf ? { acceptedWeakKdf } : {}),
+    });
+    if (started !== visit) return;
+    clearBusyForRender(busyTok);
+
+    if (res.ok) {
+      ui.pending2fa = null;
+      ui.pendingHttp = null;
+      ui.pendingWeak = null;
+      ui.reveal = false;
+      saveUi.askOut = false;
+      applySnapshot(res.state);
+      render();
+      if (res.state.screen === 'syncing') {
+        void triggerInitialSync();
+      } else if (res.state.screen === 'unlocked') {
+        void refreshCurrentTab().then(() => syncSaveStatusOnOpen({ fromUnlock: true }));
+      }
+      return;
+    }
+
+    if (res.errorCode === 'http_warning') {
+      ui.pendingHttp = { serverUrl, email, masterPassword, stayDuration };
+      ui.pendingWeak = null;
+      ui.view = 'http';
+      ui.error = '';
+      ui.errorField = '';
+      render('[data-act=httpback]');
+      return;
+    }
+
+    if (res.errorCode === 'weak_kdf' && res.weakKdf) {
+      ui.pendingWeak = {
+        serverUrl,
+        email,
+        masterPassword,
+        stayDuration,
+        kdf: res.weakKdf,
+        ...(allowHttp ? { allowHttp: true } : {}),
+      };
+      ui.pendingHttp = null;
+      ui.view = 'weak';
+      ui.error = '';
+      ui.errorField = '';
+      render('[data-act=weakback]');
+      return;
+    }
+
+    if (res.errorCode === '2fa_required') {
+      ui.pending2fa = {
+        mode: 'connect',
+        serverUrl,
+        email,
+        masterPassword,
+        stayDuration,
+        ...(acceptedWeakKdf ? { acceptedWeakKdf } : {}),
+        ...(allowHttp ? { allowHttp: true } : {}),
+      };
+      ui.pendingHttp = null;
+      ui.pendingWeak = null;
+      ui.view = '2fa';
+      ui.error = '';
+      ui.errorField = '';
+      render('#totp');
+      return;
+    }
+
+    ui.pendingHttp = null;
+    ui.pendingWeak = null;
+    ui.view = 'setup';
+    ui.error = res.error;
+    ui.errorField =
+      res.errorCode === 'invalid_url' || res.errorCode === 'network'
+        ? 'srv'
+        : res.errorCode === 'auth'
+          ? 'mp'
+          : '';
+    render(ui.errorField === 'srv' ? '#srv' : '#mp');
+    // D4: keep master password in the field on non-auth setup errors (field only, never storage).
+    if (res.errorCode !== 'auth') {
+      const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+      if (nextMp) nextMp.value = masterPassword;
+    }
+  } finally {
+    finishBusy(busyTok);
+  }
+}
+
 async function handleSetupSubmit(): Promise<void> {
   const srvInput = document.getElementById('srv') as HTMLInputElement | null;
   const emInput = document.getElementById('em') as HTMLInputElement | null;
@@ -5072,13 +5221,21 @@ async function handleSetupSubmit(): Promise<void> {
 
   let normalizedUrl: string;
   try {
-    normalizedUrl = normalizeServerUrl(rawServer);
+    normalizedUrl = normalizeServerUrl(rawServer, { allowHttp: true });
   } catch (err) {
     ui.error = err instanceof Error ? err.message : 'Enter a valid HTTPS server address.';
     ui.errorField = 'srv';
     render('#srv');
     const nextMp = document.getElementById('mp') as HTMLInputElement | null;
     if (nextMp) nextMp.value = masterPassword;
+    return;
+  }
+
+  // Stop before requesting permission or sending anything for non-localhost plain HTTP.
+  if (isNonLocalHttp(normalizedUrl)) {
+    ui.pendingHttp = { serverUrl: normalizedUrl, email, masterPassword, stayDuration };
+    ui.view = 'http';
+    render('[data-act=httpback]');
     return;
   }
 
@@ -5093,83 +5250,7 @@ async function handleSetupSubmit(): Promise<void> {
     return;
   }
 
-  const started = visit;
-  const busyTok = startBusy();
-  render(null);
-  const busyMp = document.getElementById('mp') as HTMLInputElement | null;
-  if (busyMp) busyMp.value = masterPassword;
-  try {
-    const res = await send({
-      type: 'connect',
-      serverUrl: normalizedUrl,
-      email,
-      masterPassword,
-      stayDuration,
-    });
-    if (started !== visit) return;
-    clearBusyForRender(busyTok);
-
-    if (res.ok) {
-      ui.pending2fa = null;
-      ui.pendingWeak = null;
-      ui.reveal = false;
-      saveUi.askOut = false;
-      applySnapshot(res.state);
-      render();
-      if (res.state.screen === 'syncing') {
-        void triggerInitialSync();
-      } else if (res.state.screen === 'unlocked') {
-        void refreshCurrentTab().then(() => syncSaveStatusOnOpen({ fromUnlock: true }));
-      }
-      return;
-    }
-
-    if (res.errorCode === 'weak_kdf' && res.weakKdf) {
-      ui.pendingWeak = {
-        serverUrl: normalizedUrl,
-        email,
-        masterPassword,
-        stayDuration,
-        kdf: res.weakKdf,
-      };
-      ui.view = 'weak';
-      ui.error = '';
-      ui.errorField = '';
-      render('[data-act=weakback]');
-      return;
-    }
-
-    if (res.errorCode === '2fa_required') {
-      ui.pending2fa = {
-        mode: 'connect',
-        serverUrl: normalizedUrl,
-        email,
-        masterPassword,
-        stayDuration,
-      };
-      ui.view = '2fa';
-      ui.error = '';
-      ui.errorField = '';
-      render('#totp');
-      return;
-    }
-
-    ui.error = res.error;
-    ui.errorField =
-      res.errorCode === 'invalid_url' || res.errorCode === 'network'
-        ? 'srv'
-        : res.errorCode === 'auth'
-          ? 'mp'
-          : '';
-    render(ui.errorField === 'srv' ? '#srv' : '#mp');
-    // D4: keep master password in the field on non-auth setup errors (field only, never storage).
-    if (res.errorCode !== 'auth') {
-      const nextMp = document.getElementById('mp') as HTMLInputElement | null;
-      if (nextMp) nextMp.value = masterPassword;
-    }
-  } finally {
-    finishBusy(busyTok);
-  }
+  await runConnectRequest({ serverUrl: normalizedUrl, email, masterPassword, stayDuration });
 }
 
 async function handleUnlockSubmit(): Promise<void> {
@@ -5268,6 +5349,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
             stayDuration: pending.stayDuration,
             twoFactorCode: code,
             acceptedWeakKdf: pending.acceptedWeakKdf,
+            ...(pending.allowHttp ? { allowHttp: true } : {}),
           })
         : await send({
             type: 'unlock',
@@ -5281,6 +5363,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
 
     if (res.ok) {
       ui.pending2fa = null;
+      ui.pendingHttp = null;
       ui.pendingWeak = null;
       ui.reveal = false;
       saveUi.askOut = false;
@@ -5302,6 +5385,7 @@ async function handleTwoFactorSubmit(): Promise<void> {
         masterPassword: pending.masterPassword,
         stayDuration: pending.stayDuration,
         kdf: res.weakKdf,
+        ...(pending.allowHttp ? { allowHttp: true } : {}),
       };
       ui.pending2fa = null;
       ui.view = 'weak';
@@ -5908,6 +5992,16 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'httpback') {
+    goBackFromHttp();
+    return;
+  }
+
+  if (act === 'httpgo') {
+    void continueFromHttp();
+    return;
+  }
+
   if (act === 'weakback') {
     goBackFromWeak();
     return;
@@ -5963,6 +6057,7 @@ function actSignOutConfirmed(act: 'switchAccount' | 'signOut'): void {
       }
     } else {
       ui.pending2fa = null;
+      ui.pendingHttp = null;
       ui.pendingWeak = null;
       ui.error = '';
       ui.errorField = '';
@@ -5985,10 +6080,55 @@ function goBackFromTwoFactor(): void {
   render();
 }
 
+function goBackFromHttp(): void {
+  leaveSignIn('connect');
+  const savedPw = ui.pendingHttp?.masterPassword ?? '';
+  ui.pendingHttp = null;
+  ui.error = '';
+  ui.errorField = '';
+  ui.view = 'setup';
+  render('#srv');
+  const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+  if (nextMp) nextMp.value = savedPw;
+}
+
+async function continueFromHttp(): Promise<void> {
+  const pending = ui.pendingHttp;
+  if (!pending || ui.busy) return;
+  const started = visit;
+  // Lock out double-clicks before awaiting the OS permission prompt.
+  const busyTok = startBusy();
+  try {
+    const granted = await ensureHostPermission(pending.serverUrl);
+    if (started !== visit) return;
+    if (!granted) {
+      clearBusyForRender(busyTok);
+      ui.pendingHttp = null;
+      ui.view = 'setup';
+      ui.error = 'Permission to connect to that server was not granted.';
+      ui.errorField = 'srv';
+      render('#srv');
+      const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+      if (nextMp) nextMp.value = pending.masterPassword;
+      return;
+    }
+    await runConnectRequest({
+      serverUrl: pending.serverUrl,
+      email: pending.email,
+      masterPassword: pending.masterPassword,
+      stayDuration: pending.stayDuration,
+      allowHttp: true,
+    });
+  } finally {
+    finishBusy(busyTok);
+  }
+}
+
 function goBackFromWeak(): void {
   leaveSignIn('connect');
   const savedPw = ui.pendingWeak?.masterPassword ?? '';
   ui.pendingWeak = null;
+  ui.pendingHttp = null;
   ui.error = '';
   ui.errorField = '';
   ui.view = 'setup';
@@ -6000,75 +6140,14 @@ function goBackFromWeak(): void {
 async function continueFromWeak(): Promise<void> {
   const pending = ui.pendingWeak;
   if (!pending || ui.busy) return;
-  const started = visit;
-  const busyTok = startBusy();
-  render(null);
-  try {
-    const res = await send({
-      type: 'connect',
-      serverUrl: pending.serverUrl,
-      email: pending.email,
-      masterPassword: pending.masterPassword,
-      stayDuration: pending.stayDuration,
-      acceptedWeakKdf: pending.kdf,
-    });
-    if (started !== visit) return;
-    clearBusyForRender(busyTok);
-
-    if (res.ok) {
-      ui.pendingWeak = null;
-      ui.pending2fa = null;
-      ui.reveal = false;
-      applySnapshot(res.state);
-      render();
-      if (res.state.screen === 'syncing') {
-        void triggerInitialSync();
-      }
-      return;
-    }
-
-    if (res.errorCode === 'weak_kdf' && res.weakKdf) {
-      ui.pendingWeak = { ...pending, kdf: res.weakKdf };
-      ui.view = 'weak';
-      render('[data-act=weakback]');
-      return;
-    }
-
-    if (res.errorCode === '2fa_required') {
-      ui.pending2fa = {
-        mode: 'connect',
-        serverUrl: pending.serverUrl,
-        email: pending.email,
-        masterPassword: pending.masterPassword,
-        stayDuration: pending.stayDuration,
-        acceptedWeakKdf: pending.kdf,
-      };
-      ui.pendingWeak = null;
-      ui.view = '2fa';
-      ui.error = '';
-      ui.errorField = '';
-      render('#totp');
-      return;
-    }
-
-    const savedPw = pending.masterPassword;
-    ui.pendingWeak = null;
-    ui.view = 'setup';
-    ui.error = res.error;
-    ui.errorField =
-      res.errorCode === 'invalid_url' || res.errorCode === 'network'
-        ? 'srv'
-        : res.errorCode === 'auth'
-          ? 'mp'
-          : '';
-    render(ui.errorField === 'srv' ? '#srv' : '#mp');
-    if (res.errorCode !== 'auth') {
-      const nextMp = document.getElementById('mp') as HTMLInputElement | null;
-      if (nextMp) nextMp.value = savedPw;
-    }
-  } finally {
-    finishBusy(busyTok);
-  }
+  await runConnectRequest({
+    serverUrl: pending.serverUrl,
+    email: pending.email,
+    masterPassword: pending.masterPassword,
+    stayDuration: pending.stayDuration,
+    acceptedWeakKdf: pending.kdf,
+    allowHttp: pending.allowHttp,
+  });
 }
 
 app.addEventListener('input', (e) => {
@@ -6163,7 +6242,8 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   if (
     e.key === 'Enter' &&
     e.repeat &&
-    (ui.view === 'weak' ||
+    (ui.view === 'http' ||
+      ui.view === 'weak' ||
       ui.view === 'generator' ||
       ui.view === 'form' ||
       (ui.view === 'unreadable' && ui.resetArmed) ||
@@ -6202,6 +6282,11 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     if (fill.busy || fill.message || fill.asking || staysInBar(ui.statusMsg)) {
       e.preventDefault();
       endFill();
+      return;
+    }
+    if (ui.view === 'http') {
+      e.preventDefault();
+      goBackFromHttp();
       return;
     }
     if (ui.view === 'weak') {
@@ -6362,6 +6447,9 @@ async function handleLocalReset(): Promise<void> {
       // Background did not answer at all: clear directly and bump stateEpoch so a later wakeup cannot restore data.
       try {
         await clearLocalFallback(ext);
+        ui.pending2fa = null;
+        ui.pendingHttp = null;
+        ui.pendingWeak = null;
         ui.error = '';
         ui.resetArmed = false;
         ui.resetFailed = false;
@@ -6378,6 +6466,9 @@ async function handleLocalReset(): Promise<void> {
     }
     clearBusyForRender(busyTok);
     if (res.ok) {
+      ui.pending2fa = null;
+      ui.pendingHttp = null;
+      ui.pendingWeak = null;
       ui.error = '';
       ui.readFailedCount = 0;
       ui.resetArmed = false;
@@ -6562,6 +6653,9 @@ async function init(): Promise<void> {
 }
 
 function wipeOnClose(): void {
+  ui.pending2fa = null;
+  ui.pendingHttp = null;
+  ui.pendingWeak = null;
   clearAfterPointerUp();
   earlyTyping.drop();
   genSession.close();

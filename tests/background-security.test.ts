@@ -2662,4 +2662,112 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     );
     assert.doesNotMatch(saveFailRes.error ?? '', /QuotaExceededError|raw browser disk detail/i);
   });
+
+  it('gates non-local plain HTTP behind allowHttp and still refuses HTTPS-to-HTTP redirects', async () => {
+    const fx = await makeFixture('Master-Pass-123!', 'http-opt-in@example.test', {
+      kdf: 0,
+      iterations: 600000,
+    });
+    const calls: string[] = [];
+    const baseFetch = makeServerFetch(fx);
+    const trackingFetch: typeof fetch = async (input, init) => {
+      calls.push(String(input));
+      return baseFetch(input, init);
+    };
+
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.api, trackingFetch);
+
+    // 1. Omitted allowHttp stops before any fetch call.
+    const warnedDefault = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'http://vault.example.test:8080',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(warnedDefault.ok, false);
+    if (!warnedDefault.ok) {
+      assert.equal(warnedDefault.errorCode, 'http_warning');
+      assert.equal(warnedDefault.error, 'This address uses plain HTTP, not HTTPS.');
+    }
+    assert.equal(calls.length, 0);
+
+    // 2. Explicit allowHttp: false also stops before any fetch call.
+    const warnedFalse = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'http://192.0.2.10:8080',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      allowHttp: false,
+    });
+    assert.equal(warnedFalse.ok, false);
+    if (!warnedFalse.ok) assert.equal(warnedFalse.errorCode, 'http_warning');
+    assert.equal(calls.length, 0);
+
+    // 3. Explicit allowHttp: true connects and keeps http:// in stored account.serverUrl.
+    const accepted = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'http://vault.example.test:8080',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+      allowHttp: true,
+    });
+    assert.equal(accepted.ok, true);
+    assert.equal((mock.localData.get('account') as { serverUrl?: string } | undefined)?.serverUrl, 'http://vault.example.test:8080');
+    assert.ok(calls.length > 0);
+    assert.ok(calls.every((u) => u.startsWith('http://vault.example.test:8080/')));
+
+    // 4. Subsequent sync reads stored http:// account.serverUrl without rejecting it.
+    const callsBeforeSync = calls.length;
+    const synced = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(synced.ok, true);
+    assert.ok(calls.length > callsBeforeSync);
+
+    // 5. Lock -> unlock cycle still uses stored http:// account.serverUrl without rejecting it.
+    const locked = await ctrl.handleMessage({ type: 'lock' });
+    assert.equal(locked.ok, true);
+    if (locked.ok) assert.equal(locked.state.screen, 'locked');
+    const unlocked = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(unlocked.ok, true);
+    if (unlocked.ok) {
+      assert.equal(unlocked.state.serverUrl, 'http://vault.example.test:8080');
+      assert.notEqual(unlocked.state.screen, 'locked');
+    }
+
+    // 6. Silent HTTPS-to-HTTP redirect is still refused with redirect: 'manual'.
+    const downgradeTargets: string[] = [];
+    const redirectFetch: typeof fetch = async (input, init) => {
+      downgradeTargets.push(String(input));
+      if (init?.redirect === 'manual') {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'http://vault.example.test/api/accounts/prelogin/password' },
+        });
+      }
+      downgradeTargets.push('http://followed-unexpectedly');
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    };
+    const redirectMock = createMockExt();
+    const redirectCtrl = createBackgroundController(redirectMock.api, redirectFetch);
+    const downgraded = await redirectCtrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(downgraded.ok, false);
+    if (!downgraded.ok) {
+      assert.equal(downgraded.errorCode, 'invalid_url');
+      assert.match(downgraded.error, /redirects/i);
+    }
+    assert.equal(downgradeTargets.length, 1);
+  });
 });

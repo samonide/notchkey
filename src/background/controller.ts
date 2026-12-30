@@ -13,7 +13,7 @@ import {
   SessionEndedError,
   TwoFactorRequiredError,
 } from '../api/client.js';
-import { normalizeServerUrl, serverDisplayHost } from '../api/url.js';
+import { isNonLocalHttp, normalizeServerUrl, serverDisplayHost } from '../api/url.js';
 import { base64ToBytes, bytesToBase64, constantTimeEqual } from '../crypto/bytes.js';
 import {
   assertKdfNotWeakened,
@@ -1909,12 +1909,19 @@ export function createBackgroundController(
     }
     let serverUrl: string;
     try {
-      serverUrl = normalizeServerUrl(req.serverUrl);
+      serverUrl = normalizeServerUrl(req.serverUrl, { allowHttp: true });
     } catch (err) {
       return {
         ok: false,
         error: err instanceof Error ? err.message : 'Invalid server address.',
         errorCode: 'invalid_url',
+      };
+    }
+    if (isNonLocalHttp(serverUrl) && req.allowHttp !== true) {
+      return {
+        ok: false,
+        error: 'This address uses plain HTTP, not HTTPS.',
+        errorCode: 'http_warning',
       };
     }
 

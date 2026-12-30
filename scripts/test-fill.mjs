@@ -24,6 +24,20 @@ const opt = (name, fallback) => {
 const BROWSER = opt('browser', 'chrome');
 const GROUP = opt('group', 'cases');
 const ONLY = opt('only', '');
+const SHARD = (() => {
+  const raw = opt('shard', '');
+  if (!raw) return null;
+  if (GROUP !== 'popup' && GROUP !== 'screens') {
+    throw new Error(`--shard is only supported for --group popup or screens (got ${GROUP})`);
+  }
+  const m = /^([1-9]\d*)\/([1-9]\d*)$/.exec(raw);
+  const index = m ? Number(m[1]) : 0;
+  const total = m ? Number(m[2]) : 0;
+  if (!m || index > total) {
+    throw new Error(`Invalid --shard ${raw} (expected i/n with 1 <= i <= n)`);
+  }
+  return { index, total };
+})();
 const OUT = path.resolve(opt('out', 'out/fill'));
 fs.mkdirSync(OUT, { recursive: true });
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-fill-'));
@@ -564,8 +578,10 @@ async function headed(run) {
       return send({ type: 'open' });
     };
     const values = async (tabId) => JSON.parse(await inPage(tabId, 'JSON.stringify([...document.querySelectorAll("input")].map((i) => i.value))'));
+    let seen = 0;
     const test = async (id, fn) => {
       if (!id.includes(ONLY)) return;
+      if (SHARD && seen++ % SHARD.total !== SHARD.index - 1) return;
       await attempt(id, fn);
       if (failures.includes(id)) {
         execFileSync('import', ['-window', 'root', path.join(OUT, `${BROWSER}-${id.replace(/\W+/g, '-')}.png`)]);

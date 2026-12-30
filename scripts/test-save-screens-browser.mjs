@@ -94,27 +94,36 @@ const pressEsc = () =>
   js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
 const ok = (msg) => console.log(`  [ok] ${browser}: ${msg}`);
 const assertSavedToast = async () => {
-  await waitFor(`document.querySelector('.foot .msg.ok[role="status"]')?.textContent === 'Saved on your server'`, 'green saved toast');
-  const check = await js(`(() => {
-    const foot = document.querySelector('.foot');
-    const msg = foot?.querySelector('.msg.ok');
-    const probe = (v) => {
-      const el = document.createElement('span');
-      el.style.color = v;
-      document.body.append(el);
-      const c = getComputedStyle(el).color;
-      el.remove();
-      return c;
-    };
-    return {
-      bad: Boolean(foot?.querySelector('.msg.bad, [role="alert"]')),
-      hasCheck: msg?.querySelector('svg path')?.getAttribute('d') === 'M5 12l5 5l10 -10',
-      hasAlert: Boolean(foot?.querySelector('path[d="M12 9v4"]')),
-      color: msg ? getComputedStyle(msg).color : '',
-      good: probe('var(--good)'),
-      badColor: probe('var(--bad)'),
-    };
-  })()`);
+  const end = Date.now() + 20_000;
+  let check = null;
+  while (Date.now() < end) {
+    check = await js(`(() => {
+      const foot = document.querySelector('.foot');
+      const msg = foot?.querySelector('.msg.ok[role="status"], .msg.bad, [role="alert"]');
+      if (!msg || msg.textContent !== 'Saved on your server') return null;
+      const probe = (v) => {
+        const el = document.createElement('span');
+        el.style.color = v;
+        document.body.append(el);
+        const c = getComputedStyle(el).color;
+        el.remove();
+        return c;
+      };
+      return {
+        ok: msg.matches('.msg.ok[role="status"]'),
+        bad: Boolean(foot?.querySelector('.msg.bad, [role="alert"]')),
+        hasCheck: msg.querySelector('svg path')?.getAttribute('d') === 'M5 12l5 5l10 -10',
+        hasAlert: Boolean(foot?.querySelector('path[d="M12 9v4"]')),
+        color: getComputedStyle(msg).color,
+        good: probe('var(--good)'),
+        badColor: probe('var(--bad)'),
+      };
+    })()`);
+    if (check) break;
+    await sleep(100);
+  }
+  assert.ok(check, `Timed out waiting for saved toast in ${browser}`);
+  assert.equal(check.ok, true, 'saved toast must render as .msg.ok[role="status"]');
   assert.equal(check.bad, false, 'saved toast must not render as .msg.bad or role="alert"');
   assert.equal(check.hasCheck, true, 'saved toast must render the check icon');
   assert.equal(check.hasAlert, false, 'saved toast must not render the alert-triangle icon');

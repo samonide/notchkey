@@ -340,4 +340,81 @@ describe('save screen helpers: conflicts, drafts, dock, doors, and sign-out copy
     assert.ok(renderDock(emptiedOpt, 'vault.example', true).includes('Ctrl ↵'));
     assert.ok(!renderDock({ ...emptiedOpt, lead: 'back' }, 'vault.example', true).includes('Ctrl ↵'));
   });
+
+  it('keeps username, notes, and uri conflict rows when base already equals the newer server revision', () => {
+    const serverCurrent = {
+      name: 'Alpha',
+      username: 'alice-from-server',
+      notes: 'Updated on server',
+      uris: ['https://alpha.example.test/server'],
+      hasPassword: true,
+      hasTotp: false,
+      reprompt: false,
+      attachments: 0,
+      passkeys: 0,
+      fields: 0,
+    };
+    const draftV = {
+      name: 'Alpha',
+      user: 'alice-local-edit',
+      pw: 'LocalEditPw!1',
+      uris: ['https://alpha.example.test/local'],
+      notes: 'Local note',
+    };
+    // Case A: live form where base is R1 and current is R2
+    const fromOldBase = buildConflicts(
+      makeForm({
+        id: 'alpha-1',
+        base: { name: 'Alpha', user: 'alice', pw: '', uris: ['https://alpha.example.test'], notes: '' },
+        baseUris: ['https://alpha.example.test'],
+        baseHasPw: true,
+        pwTouched: true,
+        v: draftV,
+        uriRows: [{ was: 'https://alpha.example.test', uri: 'https://alpha.example.test/local' }],
+      }),
+      serverCurrent,
+      ['username', 'notes', 'password', 'uris'],
+    );
+    assert.deepEqual(fromOldBase.theirs.user, { v: 'alice-from-server' });
+    assert.deepEqual(fromOldBase.theirs.notes, { v: 'Updated on server' });
+    assert.deepEqual(fromOldBase.theirs.uris, { v: 'https://alpha.example.test/server' });
+    assert.deepEqual(fromOldBase.theirs.pw, { v: '' });
+
+    // Case B: reopen / re-apply where base already equals R2
+    const fromNewBase = buildConflicts(
+      makeForm({
+        id: 'alpha-1',
+        base: { name: 'Alpha', user: 'alice-from-server', pw: '', uris: ['https://alpha.example.test/server'], notes: 'Updated on server' },
+        baseUris: ['https://alpha.example.test/server'],
+        baseHasPw: true,
+        pwTouched: true,
+        v: draftV,
+        uriRows: [{ was: 'https://alpha.example.test', uri: 'https://alpha.example.test/local' }],
+      }),
+      serverCurrent,
+      ['username', 'notes', 'password', 'uris'],
+    );
+    assert.deepEqual(fromNewBase.theirs.user, { v: 'alice-from-server' });
+    assert.deepEqual(fromNewBase.theirs.notes, { v: 'Updated on server' });
+    assert.deepEqual(fromNewBase.theirs.uris, { v: 'https://alpha.example.test/server' });
+    assert.deepEqual(fromNewBase.theirs.pw, { v: '' });
+    assert.equal(fromNewBase.theirs.name, undefined);
+
+    // Case C: changedParts is null (missing seen snapshot) with base === R2
+    const fromNullParts = buildConflicts(
+      makeForm({
+        id: 'alpha-1',
+        base: { name: 'Alpha', user: 'alice-from-server', pw: '', uris: ['https://alpha.example.test/server'], notes: 'Updated on server' },
+        baseUris: ['https://alpha.example.test/server'],
+        baseHasPw: true,
+        pwTouched: true,
+        v: draftV,
+      }),
+      serverCurrent,
+      null,
+    );
+    assert.deepEqual(fromNullParts.theirs.user, { v: 'alice-from-server' });
+    assert.deepEqual(fromNullParts.theirs.notes, { v: 'Updated on server' });
+    assert.deepEqual(fromNullParts.theirs.pw, { v: '' });
+  });
 });

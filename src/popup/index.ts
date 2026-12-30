@@ -913,7 +913,10 @@ function aroundSaveForm(): void {
     el.readOnly = ro;
   });
   const pwInput = document.getElementById('e-pw') as HTMLInputElement | null;
-  if (pwInput) pwInput.type = f.reveal ? 'text' : 'password';
+  if (pwInput) {
+    pwInput.type = f.reveal ? 'text' : 'password';
+    pwInput.placeholder = f.theirs?.pw?.swapped && !f.v.pw ? 'Kept from your server' : '';
+  }
 
   const pwb = document.getElementById('pwb');
   if (pwb) {
@@ -3368,7 +3371,10 @@ function renderItemPage(): string {
     ? `<form class="detail-reprompt" id="erf"><div><label class="lab" for="rmp">Master password</label><div class="box ${er.error ? 'bad' : ''}"><input id="rmp" type="${er.reveal ? 'text' : 'password'}" autocomplete="off" ${er.error ? 'aria-invalid="true" aria-describedby="rmpe"' : ''} ${er.busy ? 'disabled' : ''}><button type="button" class="ib" data-act="editRepromptPeek" aria-label="${er.reveal ? 'Hide' : 'Show'}" title="${er.reveal ? 'Hide' : 'Show'}">${icon(er.reveal ? 'eye-off' : 'eye')}</button></div><p class="hint ${er.error ? 'bad' : ''}" id="rmpe" ${er.error ? 'role="alert"' : ''}>${er.error ? `${icon('alert-triangle', 15)}${esc(er.error)}` : er.mode === 'back' ? SAVE_TXT.dAskBack.t : SAVE_TXT.dAsk.t}</p></div><div class="btns"><button type="submit" class="btn solid" ${er.busy ? 'disabled' : ''}>${er.busy ? 'Checking…' : SAVE_TXT.dAsk.a[0]}</button><button type="button" class="btn bare" data-act="editRepromptCancel" ${er.busy ? 'disabled' : ''}>${SAVE_TXT.dAsk.a[1]}</button></div></form>`
     : '';
   // Reprompt-protected edit/return: reveal zero values before master password verification.
-  const shownBodyHtml = er?.mode === 'back' ? '' : bodyHtml;
+  const shownBodyHtml =
+    er && (er.mode === 'back' || detailState.status === 'loading' || detailState.status === 'idle')
+      ? ''
+      : bodyHtml;
 
   return `<section class="${plateClass}" ${styleAttr}>
     <div class="dh">${ib('back', 'arrow-left', BACK_LABEL)}${editBtnHtml}</div>

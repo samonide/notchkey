@@ -338,13 +338,21 @@ export function buildConflicts(
   const nextV: FormValues = { ...s.v, uris: [...s.v.uris] };
   const nextUriRows: UriRowState[] = s.uriRows.map((r) => ({ ...r }));
 
-  const textMap: Array<['name' | 'user' | 'notes', string, string]> = [
-    ['name', s.base.name, current.name],
-    ['user', s.base.user, current.username],
-    ['notes', s.base.notes, current.notes],
+  const textMap: Array<['name' | 'user' | 'notes', LoginPart, string, string]> = [
+    ['name', 'name', s.base.name, current.name],
+    ['user', 'username', s.base.user, current.username],
+    ['notes', 'notes', s.base.notes, current.notes],
   ];
-  for (const [k, oldVal, curVal] of textMap) {
-    if (oldVal === curVal) continue;
+  for (const [k, part, oldVal, curVal] of textMap) {
+    const partChanged = changedParts === null || changedParts.includes(part);
+    if (oldVal === curVal) {
+      // On reopen or re-apply against the newer server revision (base === current),
+      // keep conflict rows visible for any changed field that differs from the draft.
+      if (partChanged && s.v[k] !== curVal) {
+        theirs[k] = { v: curVal };
+      }
+      continue;
+    }
     if (s.v[k] !== oldVal && s.v[k] !== curVal) {
       theirs[k] = { v: curVal };
     } else if (s.v[k] === oldVal) {
@@ -364,19 +372,24 @@ export function buildConflicts(
 
   const curUris = [...current.uris];
   const urisDiff = !sameList(s.baseUris, curUris);
-  if (urisDiff) {
+  const urisChanged = changedParts === null || changedParts.includes('uris');
+  if (urisDiff || urisChanged) {
     const userCur = cleanUris(s.v.uris);
-    const userTouched = !sameList(userCur, s.baseUris);
-    if (userTouched && !sameList(userCur, curUris)) {
-      theirs.uris = { v: curUris.join('\n') };
-    } else if (!userTouched) {
-      nextV.uris = curUris.length > 0 ? [...curUris] : [''];
-      nextUriRows.splice(
-        0,
-        nextUriRows.length,
-        ...(curUris.length > 0 ? curUris.map((u) => ({ was: u, uri: u })) : [{ was: null, uri: '' }]),
-      );
-      updated.push('uris');
+    if (!urisDiff) {
+      if (!sameList(userCur, curUris)) theirs.uris = { v: curUris.join('\n') };
+    } else {
+      const userTouched = !sameList(userCur, s.baseUris);
+      if (userTouched && !sameList(userCur, curUris)) {
+        theirs.uris = { v: curUris.join('\n') };
+      } else if (!userTouched) {
+        nextV.uris = curUris.length > 0 ? [...curUris] : [''];
+        nextUriRows.splice(
+          0,
+          nextUriRows.length,
+          ...(curUris.length > 0 ? curUris.map((u) => ({ was: u, uri: u })) : [{ was: null, uri: '' }]),
+        );
+        updated.push('uris');
+      }
     }
   }
 

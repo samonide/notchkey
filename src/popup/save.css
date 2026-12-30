@@ -71,3 +71,9 @@ p.after{margin-top:6px!important}
   .dock .fill-msg{margin-bottom:12px}
   #app:has(.dock){scroll-padding-bottom:70px}
 }
+
+/* 200% zoom / narrow viewport: avoid horizontal clipping without changing 400x600 popup layout. */
+@media (max-width:399px){
+  html,body,#app{width:100%!important;max-width:100%}
+  .dock .bar{flex-wrap:wrap;gap:6px}
+}

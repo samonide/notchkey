@@ -359,7 +359,7 @@ export class PendingSearchEnter {
 export function shouldKeepViewOnSync(view: string, nextScreen: string): boolean {
   return (
     nextScreen === 'unlocked' &&
-    (view === 'unlocked' || view === 'item' || view === 'settings' || view === 'generator')
+    (view === 'unlocked' || view === 'item' || view === 'settings' || view === 'generator' || view === 'form')
   );
 }
 
@@ -382,7 +382,8 @@ export function resolveCoreLockedAction(params: {
     currentView === 'unlocked' ||
     currentView === 'item' ||
     currentView === 'settings' ||
-    currentView === 'generator';
+    currentView === 'generator' ||
+    currentView === 'form';
   if (visitChanged) {
     if (stateScreen && stateScreen !== 'unlocked') {
       return { kind: 'apply', screen: stateScreen };

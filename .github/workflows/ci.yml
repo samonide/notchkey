@@ -802,3 +802,6 @@ jobs:
         run: |
           b="${{ matrix.browser }}"
           node scripts/test-save-browser.mjs --browser "${b%-esr}"
+      - name: Add, edit, draft return, double-Enter, 30s re-check, and lost draft screens
+        if: matrix.browser != 'firefox-esr'
+        run: node scripts/test-save-screens-browser.mjs --browser "${{ matrix.browser }}"

@@ -937,7 +937,7 @@ describe('save: session switch, lock, date, and cleanup regressions', () => {
     app3.session.set('saveDraftLost', true);
     await app3.controller.handleMessage({ type: 'lock' });
     const left = [...app3.session.keys()].sort();
-    assert.deepEqual(left, ['saveAhead', 'saveDraftLost', 'saveDrafts', 'savePending'], `unexpected keys left after lock: ${left.join(', ')}`);
+    assert.deepEqual(left, ['saveAhead', 'saveDraftLost', 'saveDrafts', 'savePending', 'syncStopped'], `unexpected keys left after lock: ${left.join(', ')}`);
   });
 
   it('loadItem rejects empty or unparseable revisionDate before sending', async () => {

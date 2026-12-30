@@ -16,11 +16,6 @@ const SCREENSHOT_DIR = ssIdx >= 0 ? path.resolve(args[ssIdx + 1]) : null;
 if (SCREENSHOT_DIR) fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 const browserIdx = args.indexOf('--browser');
 const TARGET_BROWSER = browserIdx >= 0 ? args[browserIdx + 1] : 'all';
-const partIdx = args.indexOf('--part');
-const TARGET_PART = partIdx >= 0 ? args[partIdx + 1] : 'all';
-if (!['all', 'main', 'extra'].includes(TARGET_PART)) {
-  throw new Error(`Invalid --part ${TARGET_PART} (expected all, main, or extra)`);
-}
 
 const IS_MAIN = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 let cryptoHelper = null;
@@ -3269,6 +3264,11 @@ async function runSuites(...suites) {
 
 // Main
 if (IS_MAIN) {
+const partIdx = args.indexOf('--part');
+const TARGET_PART = partIdx >= 0 ? args[partIdx + 1] : 'all';
+if (!['all', 'main', 'extra'].includes(TARGET_PART)) {
+  throw new Error(`Invalid --part ${TARGET_PART} (expected all, main, or extra)`);
+}
 await loadCryptoHelper();
 checkShippedManifests();
 const mock = await startMockServer();

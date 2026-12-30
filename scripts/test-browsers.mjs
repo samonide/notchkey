@@ -3282,6 +3282,11 @@ async function runSuites(...suites) {
 
 // Main
 if (IS_MAIN) {
+const partIdx = args.indexOf('--part');
+const TARGET_PART = partIdx >= 0 ? args[partIdx + 1] : 'all';
+if (!['all', 'main', 'extra'].includes(TARGET_PART)) {
+  throw new Error(`Invalid --part ${TARGET_PART} (expected all, main, or extra)`);
+}
 await loadCryptoHelper();
 checkShippedManifests();
 const mock = await startMockServer();
@@ -3294,6 +3299,19 @@ try {
     const run = ['chrome', launchChrome, chromeExtCopy, mock];
     if (process.env.ONLY_FULL_DISK_SIGNOUT === '1') {
       await runSuites(() => runFullDiskSuite(...run));
+    } else if (TARGET_PART === 'main') {
+      await runSuites(
+        () => runBrowserSuite(...run),
+        () => runInterruptionSuite(...run),
+      );
+    } else if (TARGET_PART === 'extra') {
+      await runSuites(
+        () => runLargeVaultSuite(...run),
+        () => runFullDiskSuite(...run),
+        () => runRecoveryScreenSuite('chrome', launchChrome, chromeExtCopy),
+        () => runSessionClearFailureSuite(...run),
+        () => runCorePerfSuite(...run),
+      );
     } else {
       await runSuites(
         () => runBrowserSuite(...run),
@@ -3311,6 +3329,18 @@ try {
     const run = ['firefox', launchFirefox, firefoxExtCopy, mock];
     if (process.env.ONLY_FULL_DISK_SIGNOUT === '1') {
       await runSuites(() => runFullDiskSuite(...run));
+    } else if (TARGET_PART === 'main') {
+      await runSuites(
+        () => runBrowserSuite(...run),
+        () => runInterruptionSuite(...run),
+      );
+    } else if (TARGET_PART === 'extra') {
+      await runSuites(
+        () => runLargeVaultSuite(...run),
+        () => runFullDiskSuite(...run),
+        () => runSessionClearFailureSuite(...run),
+        () => runCorePerfSuite(...run),
+      );
     } else {
       await runSuites(
         () => runBrowserSuite(...run),
@@ -3322,7 +3352,7 @@ try {
       );
     }
   }
-  console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER})`);
+  console.log(`\nBROWSER TESTS PASSED (${TARGET_BROWSER}, ${TARGET_PART})`);
 } finally {
   mock.server.close();
   mock.other.close();

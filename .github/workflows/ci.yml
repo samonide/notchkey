@@ -2,7 +2,13 @@ name: ci
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -66,60 +72,14 @@ jobs:
           path: dist/
           retention-days: 7
 
-  browser-chrome:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    needs: check
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - name: Install dependencies
-        run: npm ci
-      - name: Download built extensions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dist-extensions
-          path: dist/
-      - name: Make a small disk, to test running out of room
-        run: |
-          sudo mkdir -p /mnt/small
-          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
-      - name: Run Chrome MV3 tests and capture light/dark screenshots
-        env:
-          SMALL_DISK: /mnt/small
-        run: node scripts/test-browsers.mjs --browser chrome --screenshots screenshots
-      - name: Run Chrome Stage A and Step 2c popup home/search tests and screenshots
-        run: node scripts/test-popup-2c.mjs --browser chrome --screenshots screenshots-2c
-      - name: Run Chrome Step 2d1 item detail, 2FA, and reprompt tests and screenshots
-        run: node scripts/test-popup-2d1.mjs --browser chrome --screenshots screenshots-2d1-chrome
-      - name: Upload screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: step1-screenshots
-          path: screenshots/
-          retention-days: 7
-      - name: Upload Step 2c screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: popup-2c-screenshots
-          path: screenshots-2c/
-          retention-days: 7
-      - name: Upload Step 2d1 Chrome screenshots
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: popup-2d1-screenshots-chrome
-          path: screenshots-2d1-chrome/
-          retention-days: 7
-
   browser-firefox:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [main, extra]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,29 +102,185 @@ jobs:
           # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
           sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
       - name: Make a small disk, to test running out of room
+        if: matrix.part == 'extra'
         run: |
           sudo mkdir -p /mnt/small
           sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
-      - name: Run Firefox MV3 tests
+      - name: Run Firefox MV3 tests (${{ matrix.part }})
         env:
           SMALL_DISK: /mnt/small
-        run: node scripts/test-browsers.mjs --browser firefox
-      - name: Run Firefox Stage A and Step 2c popup home/search tests and screenshots
-        run: node scripts/test-popup-2c.mjs --browser firefox --screenshots screenshots-2c-firefox
-      - name: Run Firefox Step 2d1 item detail, 2FA, and reprompt tests and screenshots
-        run: node scripts/test-popup-2d1.mjs --browser firefox --screenshots screenshots-2d1-firefox
-      - name: Upload Firefox Step 2c screenshots
+        run: node scripts/test-browsers.mjs --browser firefox --part ${{ matrix.part }}
+
+  browser-chrome:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [main, extra]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Make a small disk, to test running out of room
+        if: matrix.part == 'extra'
+        run: |
+          sudo mkdir -p /mnt/small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /mnt/small
+      - name: Run Chrome MV3 tests (${{ matrix.part }})
+        env:
+          SMALL_DISK: /mnt/small
+        run: |
+          if [ "${{ matrix.part }}" = "main" ]; then
+            node scripts/test-browsers.mjs --browser chrome --part main --screenshots screenshots
+          else
+            node scripts/test-browsers.mjs --browser chrome --part extra
+          fi
+      - name: Upload screenshots
+        if: matrix.part == 'main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: popup-2c-screenshots-firefox
-          path: screenshots-2c-firefox/
+          name: step1-screenshots
+          path: screenshots/
           retention-days: 7
-      - name: Upload Step 2d1 Firefox screenshots
+
+  browser-2c-2d1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
+      - name: Run ${{ matrix.browser }} Stage A and Step 2c popup home/search tests and screenshots
+        run: |
+          if [ "${{ matrix.browser }}" = "chrome" ]; then
+            node scripts/test-popup-2c.mjs --browser chrome --screenshots screenshots-2c
+          else
+            node scripts/test-popup-2c.mjs --browser firefox --screenshots screenshots-2c-firefox
+          fi
+      - name: Run ${{ matrix.browser }} Step 2d1 item detail, 2FA, and reprompt tests and screenshots
+        run: node scripts/test-popup-2d1.mjs --browser ${{ matrix.browser }} --screenshots screenshots-2d1-${{ matrix.browser }}
+      - name: Upload Step 2c screenshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: popup-2d1-screenshots-firefox
-          path: screenshots-2d1-firefox/
+          name: ${{ matrix.browser == 'chrome' && 'popup-2c-screenshots' || 'popup-2c-screenshots-firefox' }}
+          path: ${{ matrix.browser == 'chrome' && 'screenshots-2c/' || 'screenshots-2c-firefox/' }}
           retention-days: 7
+      - name: Upload Step 2d1 ${{ matrix.browser }} screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: popup-2d1-screenshots-${{ matrix.browser }}
+          path: screenshots-2d1-${{ matrix.browser }}/
+          retention-days: 7
+
+  browser-fill-screens:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: [check, screen-tools]
+    # Without the downloaded packages they still install from the network
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox, firefox-esr]
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Download built extensions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-extensions
+          path: dist/
+      - name: Downloaded screen tools
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: screen-tools
+          path: screen-tools/
+      - name: Virtual screen, real mouse and keyboard
+        timeout-minutes: 3
+        run: |
+          scripts/screen-tools.sh install screen-tools
+          (Xvfb :99 -screen 0 1280x900x24 >/dev/null 2>&1 &)
+          sleep 1
+          (DISPLAY=:99 openbox >/dev/null 2>&1 &)
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+      - name: Let the test pages use ports 80 and 443
+        run: sudo sysctl -q net.ipv4.ip_unprivileged_port_start=80
+      - name: Allow the browser sandbox
+        run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install pinned Firefox 162.0.2
+        if: matrix.browser == 'firefox'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 162.0.2
+          # From https://archive.mozilla.org/pub/firefox/releases/162.0.2/SHA256SUMS
+          sha256: 3d49013a713e8b3d17782bfc691fc1990f8a29b95c6548b6916b9c7a15106a31
+      - name: Firefox 153.9.0 ESR
+        if: matrix.browser == 'firefox-esr'
+        uses: ./.github/actions/install-firefox
+        with:
+          version: 153.9.0esr
+          # From https://archive.mozilla.org/pub/firefox/releases/153.9.0esr/SHA256SUMS
+          sha256: 59d3245692ab4522bac50a8fe06d55e5783f95fe0bae9416bc93b113d3d8bc99
+      - name: Browser version
+        run: |
+          if [ "${{ matrix.browser }}" = "chrome" ]; then google-chrome --version; fi
+      - name: Fill, screens (shard ${{ matrix.shard }}/3)
+        run: |
+          b="${{ matrix.browser }}"
+          node scripts/test-fill.mjs --browser "${b%-esr}" --label "$b-s${{ matrix.shard }}" --group screens --shard "${{ matrix.shard }}/3" --out fill-results
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fill-${{ matrix.browser }}-screens-${{ matrix.shard }}
+          path: fill-results/
+          retention-days: 7
+          if-no-files-found: warn
 
   browser-2d2:
     runs-on: ubuntu-24.04
@@ -416,8 +532,8 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chrome, firefox, firefox-esr]
-        # popup: the real toolbar popup. screens: pressing its buttons, with pictures. mutants: every safety test must fail without its check.
-        group: [cases, popup, screens, mutants]
+        # popup: the real toolbar popup. mutants: every safety test must fail without its check. (screens runs sharded in browser-fill-screens.)
+        group: [cases, popup, mutants]
         exclude:
           - browser: firefox-esr
             group: mutants
@@ -437,14 +553,14 @@ jobs:
           name: dist-extensions
           path: dist/
       - name: Downloaded screen tools
-        if: matrix.group == 'popup' || matrix.group == 'screens'
+        if: matrix.group == 'popup'
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: screen-tools
           path: screen-tools/
       - name: Virtual screen, real mouse and keyboard
-        if: matrix.group == 'popup' || matrix.group == 'screens'
+        if: matrix.group == 'popup'
         timeout-minutes: 3
         run: |
           scripts/screen-tools.sh install screen-tools
@@ -452,9 +568,6 @@ jobs:
           sleep 1
           (DISPLAY=:99 openbox >/dev/null 2>&1 &)
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
-      - name: Let the test pages use ports 80 and 443
-        if: matrix.group == 'screens'
-        run: sudo sysctl -q net.ipv4.ip_unprivileged_port_start=80
       - name: Allow the browser sandbox
         run: sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
       - name: Install pinned Firefox 162.0.2

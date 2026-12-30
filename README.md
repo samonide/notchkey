@@ -30,7 +30,7 @@ Every site gets its own cut key: a colour and a notch pattern made from its doma
 - One-press copy buttons on the home plate (username, password, 2FA code) and item page (username, password, 2FA code without middle space, hidden fields, addresses, notes) using `navigator.clipboard.writeText` with no extra clipboard permissions; copied values stay on the clipboard and never read the clipboard
 - Password generator: random passwords (8 to 64 characters) or word phrases (3 to 8 words), made in the background and kept only in popup memory until you leave the screen
 
-Filling works from the popup. Suggestions on the page and saving new logins are planned for later steps. See [docs/architecture.md](docs/architecture.md) for details.
+Filling works from the popup, and adding or editing personal logins works in the popup. Suggestions on the page, automatic save/update prompts on web form submit, and editing shared logins are not built yet. See [docs/architecture.md](docs/architecture.md) for details.
 
 ## Build and test
 
@@ -61,7 +61,7 @@ Open `design/index.html` in a browser to browse the full clickable UI mockup (in
 - [x] Step 1: project setup, connect to server, unlock, stay unlocked, sync
 - [ ] Step 2: popup home, search, login detail, copy, 2FA codes, generator
 - [ ] Step 3: filling from the popup (done), suggestions on the page
-- [ ] Step 4: save and update prompt
+- [ ] Step 4: adding/editing personal logins in the popup (done), save and update prompts on web form submit
 - [ ] Security review and public release
 
 ## Docs

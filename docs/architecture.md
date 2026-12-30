@@ -100,8 +100,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 ## What is not built yet
 
 - Suggestions on the page itself (Step 3). Filling starts only in the popup.
-- Save and update prompts (Step 4)
-- Screens for adding and editing logins. The part that saves them is there (see [Save engine](#save-engine)), but nothing in the popup calls it yet
+- Automatic save and update prompts on web form submit (Step 4)
 - Deleting items, and changing shared logins, cards, notes, custom fields or address match settings
 - Non-authenticator two-step methods (WebAuthn/passkeys, email, Duo, YubiKey)
 - Legacy `EncType 0` (unauthenticated AES-CBC without HMAC)
@@ -174,7 +173,7 @@ Fills one login into the current page after a press in the popup.
 
 ## Save engine
 
-Saves a new or changed personal login. It has no screens yet.
+Saves a new or changed personal login from the popup add/edit screens. Automatic save/update prompts on web form submit and editing shared logins are not built yet.
 
 - **Parts:** `src/crypto/save.ts` builds the request and checks it. `src/background/save.ts` decides, sends and keeps the drafts. `src/api/client.ts` has the three requests. The messages are in `src/types/messages.ts` (`BgSaveRequest`).
 - **One fixed order:** check the account’s keys on the server, load the login again, stop if it isn’t the version that the user saw, build the request, read it back, write a note to session memory, look that the vault is still open, send once, look at the server, update the local copy, delete the note and the draft.

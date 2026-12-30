@@ -55,7 +55,7 @@ import {
   type UnwrappedUserKey,
   type VaultCoreItem,
 } from '../crypto/vault.js';
-import { computeLockAt, isSessionExpired, resolveSessionStatus } from '../lock/state.js';
+import { computeLockAt, isSessionExpired, isStayDuration, resolveSessionStatus } from '../lock/state.js';
 import {
   LOCAL_ACCOUNT,
   LOCAL_EPOCH,
@@ -2106,6 +2106,9 @@ export function createBackgroundController(
     }
     if (!req.masterPassword) {
       return { ok: false, error: 'Enter your master password.', errorCode: 'auth' };
+    }
+    if (!isStayDuration(req.stayDuration)) {
+      return { ok: false, error: 'Choose a valid auto-lock duration.' };
     }
 
     try {

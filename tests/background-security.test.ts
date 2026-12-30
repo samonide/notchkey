@@ -2493,4 +2493,45 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
       assert.equal(offUnlock.ok, true, `${mode}: must open offline after restart`);
     }
   });
+
+  it('rejects missing or invalid stayDuration in unlock before writing prefs or scheduling alarms', async () => {
+    const fx = await makeFixture();
+    const mock = createMockExt();
+    const realCreate = mock.api.alarms.create;
+    mock.api.alarms.create = async (name, info) => {
+      if (info.when !== undefined && !Number.isFinite(info.when)) {
+        throw new TypeError('Value must not be NaN or Infinity');
+      }
+      return realCreate(name, info);
+    };
+    const ctrl = createBackgroundController(mock.api, makeServerFetch(fx));
+    const connected = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(connected.ok, true);
+    await ctrl.handleMessage({ type: 'lock' });
+
+    for (const badStay of [undefined, '', '1h', 'toString', 42]) {
+      const res = await ctrl.handleMessage({
+        type: 'unlock',
+        masterPassword: fx.pw,
+        ...(badStay === undefined ? {} : { stayDuration: badStay }),
+      } as never);
+      assert.equal(res.ok, false, `expected unlock to reject stayDuration=${String(badStay)}`);
+      assert.doesNotMatch(res.error ?? '', /NaN|Infinity|alarms/i);
+      assert.equal((mock.localData.get('prefs') as { stayDuration?: unknown })?.stayDuration, '12h');
+      assert.equal(mock.sessionData.has('userKeyB64'), false);
+      assert.equal(mock.sessionData.has('lockAt'), false);
+      assert.equal(mock.alarms.has('notchkey-autolock'), false);
+    }
+
+    // Valid unlock still works cleanly afterwards.
+    const ok = await ctrl.handleMessage({ type: 'unlock', masterPassword: fx.pw, stayDuration: '4h' });
+    assert.equal(ok.ok, true);
+    assert.equal((mock.localData.get('prefs') as { stayDuration?: unknown })?.stayDuration, '4h');
+  });
 });

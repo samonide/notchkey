@@ -10,6 +10,7 @@ import {
   initialNewLoginValues,
   isRemovedField,
   keptSummary,
+  mapProblemToFailure,
   shouldArmAutoCheck,
   shouldAutoCheckOnOpen,
   shouldAutoReturnToForm,
@@ -416,5 +417,43 @@ describe('save screen helpers: conflicts, drafts, dock, doors, and sign-out copy
     assert.deepEqual(fromNullParts.theirs.user, { v: 'alice-from-server' });
     assert.deepEqual(fromNullParts.theirs.notes, { v: 'Updated on server' });
     assert.deepEqual(fromNullParts.theirs.pw, { v: '' });
+  });
+});
+
+describe('save regression: pre-filled new login and honest refusal mapping', () => {
+  it('keeps pre-filled name when saving a new login without editing the name field', async () => {
+    const f = makeForm({
+      v: { name: 'app.example.test', user: 'alice', pw: 'secret', uris: ['https://app.example.test'], notes: '' },
+      pwTouched: true,
+    });
+    const changes = buildLoginChanges(f);
+    assert.equal(changes.name, 'app.example.test');
+    const app = await setup(1);
+    const res = await app.save(null, changes);
+    assert.equal(res.kind, 'saved');
+    assert.equal(app.server.calls.filter((c) => c.method === 'POST' && c.path === '/api/ciphers').length, 1);
+  });
+
+  it('never maps local pre-send, policy, session, or server errors to nsRefused', () => {
+    for (const reason of [
+      'no_name',
+      'sync_stopped',
+      'account_check',
+      'self_check',
+      'policy',
+      'session',
+      'server',
+      'failed',
+      'old_format',
+      'bad_address',
+      'unknown_parts',
+    ] as const) {
+      assert.notEqual(mapProblemToFailure(reason), 'nsRefused', `${reason} must not show nsRefused`);
+    }
+    assert.equal(mapProblemToFailure('refused'), 'nsRefused');
+    const refusedHtml = renderDock(makeForm({ phase: 'failed', why: 'nsRefused', httpStatus: 422 }), 'vault.example', false);
+    assert.ok(refusedHtml.includes('HTTP 422'));
+    assert.ok(renderDock(makeForm({ phase: 'failed', why: 'nsNoName' }), 'vault.example', false).includes(SAVE_TXT.nsNoName.t));
+    assert.ok(renderDock(makeForm({ phase: 'failed', why: 'nsCheck' }), 'vault.example', false).includes(SAVE_TXT.nsCheck.t));
   });
 });

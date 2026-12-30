@@ -988,6 +988,7 @@ function settleSaveEditState(f: SaveFormState): void {
   if (f.phase === 'failed' && f.why !== 'nsKeys' && f.why !== 'deleted') {
     f.phase = 'edit';
     f.why = null;
+    f.httpStatus = null;
   }
   f.lead = null;
   f.noName = false;
@@ -1141,6 +1142,7 @@ function buildStateFromOpen(
     } else if (r.kind === 'notSaved') {
       formState.phase = 'failed';
       formState.why = mapProblemToFailure(r.reason);
+      formState.httpStatus = r.httpStatus ?? null;
       formState.lead = null;
     }
   } else if (res.draft && !isNew && res.draft.base !== res.revision) {
@@ -1170,7 +1172,8 @@ function applyChangedResultToState(
 ): void {
   if (!r.current) {
     f.phase = 'failed';
-    f.why = 'nsRefused';
+    f.why = 'nsLocal';
+    f.httpStatus = null;
     return;
   }
   const built = buildConflicts(f, r.current, r.changed);
@@ -1270,6 +1273,7 @@ function applySaveResult(result: SaveResult, auto = false): void {
   }
   f.phase = 'failed';
   f.why = mapProblemToFailure(result.reason);
+  f.httpStatus = result.httpStatus ?? null;
   f.asking = false;
   syncDraftInfoFromForm(f);
   drawSaveUris();
@@ -1297,6 +1301,7 @@ async function submitSaveForm(): Promise<void> {
   f.phase = 'saving';
   f.sentAt = Date.now();
   f.why = null;
+  f.httpStatus = null;
   f.open = false;
   f.lead = null;
   f.theirs = null;
@@ -1436,7 +1441,8 @@ async function saveDeletedAsNew(): Promise<void> {
       openEditReprompt(f.id, 'back', null);
     } else {
       f.phase = 'failed';
-      f.why = 'nsRefused';
+      f.why = 'nsLocal';
+      f.httpStatus = null;
       aroundSaveForm();
     }
     return;

@@ -8,6 +8,14 @@ export type SaveLead = 'back' | 'oneFirst' | null;
 export type SaveFailureKey =
   | 'nsOffline'
   | 'nsRefused'
+  | 'nsPolicy'
+  | 'nsSession'
+  | 'nsServer'
+  | 'nsStop'
+  | 'nsCheck'
+  | 'nsSelfCheck'
+  | 'nsNoName'
+  | 'nsLocal'
   | 'nsLong'
   | 'nsDisk'
   | 'nsKeys'
@@ -74,6 +82,7 @@ export interface SaveFormState {
   keep: string;
   phase: SavePhase;
   why: SaveFailureKey | UnsureKey | null;
+  httpStatus?: number | null;
   lead: SaveLead;
   gen: boolean;
   open: boolean;
@@ -174,6 +183,9 @@ export function buildLoginChanges(s: Pick<SaveFormState, 'id' | 'base' | 'v' | '
   if (changedUris) {
     changes.uris = activeRows;
   }
+  if (s.id === null && changes.name === undefined && s.v.name.trim() !== '' && Object.keys(changes).length > 0) {
+    changes.name = s.v.name;
+  }
   return changes;
 }
 
@@ -269,8 +281,24 @@ export function mapProblemToFailure(reason: SaveProblem): SaveFailureKey {
       return 'deleted';
     case 'never_arrived':
       return 'unsureNo';
-    default:
+    case 'sync_stopped':
+      return 'nsStop';
+    case 'account_check':
+      return 'nsCheck';
+    case 'self_check':
+      return 'nsSelfCheck';
+    case 'no_name':
+      return 'nsNoName';
+    case 'policy':
+      return 'nsPolicy';
+    case 'session':
+      return 'nsSession';
+    case 'server':
+      return 'nsServer';
+    case 'refused':
       return 'nsRefused';
+    default:
+      return 'nsLocal';
   }
 }
 

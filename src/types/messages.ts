@@ -313,7 +313,7 @@ export type SaveProblem =
 export type SaveResult =
   /** `behind`: safe on the server, but not in this device's copy yet (full disk, or no sync so far). `draftLeft`: typed since, under `id`. */
   | { kind: 'saved'; id: string; copy: 'ok' | 'behind'; draftLeft?: true }
-  | { kind: 'notSaved'; reason: SaveProblem; error: string; addresses?: string[]; retryAfterMs?: number }
+  | { kind: 'notSaved'; reason: SaveProblem; error: string; addresses?: string[]; retryAfterMs?: number; httpStatus?: number }
   /**
    * Another device changed it, and the draft is still there. `changed`: the parts that differ from what the user
    * saw. Empty: only something without a box, such as the folder. Null: not known. `current` is null when it
@@ -333,7 +333,7 @@ export type SaveResult =
    */
   | { kind: 'unsure'; checkAfter: number; notThereYet?: true };
 
-type SaveError = { ok: false; reason: SaveProblem; error: string; addresses?: string[]; retryAfterMs?: number };
+type SaveError = { ok: false; reason: SaveProblem; error: string; addresses?: string[]; retryAfterMs?: number; httpStatus?: number };
 
 export type BgOpenFormResponse =
   | {

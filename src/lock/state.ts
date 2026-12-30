@@ -15,6 +15,10 @@ export const STAY_DURATIONS_MS: Record<Exclude<StayDuration, 'browser'>, number>
   '7d': 7 * 24 * 60 * 60 * 1000,
 };
 
+export function isStayDuration(value: unknown): value is StayDuration {
+  return typeof value === 'string' && Object.hasOwn(STAY_LABELS, value);
+}
+
 export function computeLockAt(duration: StayDuration, now: number = Date.now()): number | null {
   if (duration === 'browser') return null;
   return now + STAY_DURATIONS_MS[duration];

@@ -93,6 +93,34 @@ const pressEnter = (sel) =>
 const pressEsc = () =>
   js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
 const ok = (msg) => console.log(`  [ok] ${browser}: ${msg}`);
+const assertSavedToast = async () => {
+  await waitFor(`document.querySelector('.foot .msg.ok[role="status"]')?.textContent === 'Saved on your server'`, 'green saved toast');
+  const check = await js(`(() => {
+    const foot = document.querySelector('.foot');
+    const msg = foot?.querySelector('.msg.ok');
+    const probe = (v) => {
+      const el = document.createElement('span');
+      el.style.color = v;
+      document.body.append(el);
+      const c = getComputedStyle(el).color;
+      el.remove();
+      return c;
+    };
+    return {
+      bad: Boolean(foot?.querySelector('.msg.bad, [role="alert"]')),
+      hasCheck: msg?.querySelector('svg path')?.getAttribute('d') === 'M5 12l5 5l10 -10',
+      hasAlert: Boolean(foot?.querySelector('path[d="M12 9v4"]')),
+      color: msg ? getComputedStyle(msg).color : '',
+      good: probe('var(--good)'),
+      badColor: probe('var(--bad)'),
+    };
+  })()`);
+  assert.equal(check.bad, false, 'saved toast must not render as .msg.bad or role="alert"');
+  assert.equal(check.hasCheck, true, 'saved toast must render the check icon');
+  assert.equal(check.hasAlert, false, 'saved toast must not render the alert-triangle icon');
+  assert.equal(check.color, check.good, 'saved toast must use --good color');
+  assert.notEqual(check.color, check.badColor, 'saved toast must not use --bad color');
+};
 const API = '(globalThis.browser ?? globalThis.chrome).runtime';
 
 try {
@@ -133,6 +161,7 @@ try {
   await click('[data-act="saveDice"]');
   await waitFor(`document.querySelector('#e-pw')?.value.length >= 8`, 'generated password');
   await click('[data-act="saveSubmit"]');
+  await assertSavedToast();
   await waitFor(`document.querySelector('.ttl h1')?.textContent === 'Alpha'`, 'saved login detail page');
   const alphaId = await js(`(async () => {
     const r = await ${API}.sendMessage({ type: 'getState' });
@@ -146,6 +175,7 @@ try {
   await waitFor(`document.querySelector('#e-name')?.value === 'Alpha'`, 'edit form for Alpha');
   await setVal('#e-user', 'alice-edited');
   await click('[data-act="saveSubmit"]');
+  await assertSavedToast();
   await waitFor(`document.querySelector('.ttl h1')?.textContent === 'Alpha' && document.body.innerText.includes('alice-edited')`, 'edited detail page');
   ok('edit login via pencil saves and updates detail page');
 

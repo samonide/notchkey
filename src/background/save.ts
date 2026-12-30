@@ -427,7 +427,7 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
   async function settle(
     ctx: { s: S },
     p: Pending,
-    answer: { id: string | null; refusal: string | null } | null,
+    answer: { id: string | null; refusal: string | null; status?: number } | null,
   ): Promise<SaveResult> {
     const checkAfter = p.sentAt + LATE_MS;
     // Taken first: a look that started too early proves nothing.
@@ -472,8 +472,9 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     if (answer) {
       if (!(await dropPendingIn(ctx.s, p))) return { kind: 'unsure', checkAfter };
       const why = answer.refusal ?? '';
-      if (/restricted from saving items to your personal vault/i.test(why)) return no('policy');
-      return no(/exceeds the maximum encrypted value length/i.test(why) ? 'too_big' : 'refused');
+      const more = typeof answer.status === 'number' ? { httpStatus: answer.status } : {};
+      if (/restricted from saving items to your personal vault/i.test(why)) return no('policy', more);
+      return no(/exceeds the maximum encrypted value length/i.test(why) ? 'too_big' : 'refused', more);
     }
     if (!isLate) return { kind: 'unsure', checkAfter, notThereYet: true };
     await deps.inSession(ctx.s, () =>

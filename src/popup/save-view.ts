@@ -193,12 +193,22 @@ export function renderDock(s: SaveFormState, serverHost: string, notesFocused: b
     return box(k, k === 'unsureWait' ? 'refresh' : 'cloud-off') + bar('', saveBtn('bare', 'saveLeave', 'Close'), go('saveCheck', SAVE_TXT.unsure.a[0]));
   }
   if (p === 'failed' && s.why) {
-    const k = s.why === 'nsOffline' || s.why === 'nsRefused' || s.why === 'nsLong' || s.why === 'nsDisk' || s.why === 'nsKeys' || s.why === 'deleted' || s.why === 'unsureNo'
-      ? s.why
-      : 'nsRefused';
-    const ic: IconName = k === 'nsOffline' ? 'cloud-off' : k === 'nsRefused' ? 'ban' : k === 'unsureNo' ? 'refresh' : 'alert-triangle';
-    const act = k === 'nsKeys' ? 'settings' : k === 'deleted' ? 'saveAsNew' : 'saveSubmit';
-    return box(k, ic, k === 'unsureNo' ? 'calm' : '') + bar('', cancel, go(act, SAVE_TXT[k].a[0]));
+    const k = s.why === 'unsure2' || s.why === 'unsureWait' || s.why === 'unsure' ? 'nsLocal' : s.why;
+    const ic: IconName =
+      k === 'nsOffline' || k === 'nsServer' || k === 'nsSession'
+        ? 'cloud-off'
+        : k === 'nsRefused' || k === 'nsPolicy'
+          ? 'ban'
+          : k === 'unsureNo'
+            ? 'refresh'
+            : 'alert-triangle';
+    const act =
+      k === 'nsKeys' ? 'settings' : k === 'deleted' ? 'saveAsNew' : k === 'nsSession' ? 'lock' : 'saveSubmit';
+    const msg =
+      k === 'nsRefused' && Number.isInteger(s.httpStatus) && (s.httpStatus as number) > 0
+        ? `<div class="fill-msg" role="alert" id="say" tabindex="-1">${icon(ic, 16)}<div><p><b>${SAVE_TXT.nsRefused.t.replace(/\.$/, '')} (HTTP ${esc(String(s.httpStatus))}).</b>${SAVE_TXT.nsRefused.b}</p></div></div>`
+        : box(k, ic, k === 'unsureNo' ? 'calm' : '');
+    return msg + bar('', cancel, go(act, SAVE_TXT[k].a[0]));
   }
   if (p === 'changed') {
     return box('changed', 'refresh') + bar('', cancel, go('saveSubmit', 'Save'));

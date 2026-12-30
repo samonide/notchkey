@@ -514,7 +514,7 @@ export async function sendCipher(
   id: string | null,
   body: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ id: string | null; refusal: string | null }> {
+): Promise<{ id: string | null; refusal: string | null; status: number }> {
   const res = await safeFetch(fetchImpl, `${serverUrl}/api/ciphers${id === null ? '' : `/${encodeURIComponent(id)}`}`, {
     method: id === null ? 'POST' : 'PUT',
     headers: { ...apiHeaders(accessToken), 'Content-Type': 'application/json' },
@@ -526,5 +526,6 @@ export async function sendCipher(
   return {
     id: res.ok && typeof data.id === 'string' ? data.id : null,
     refusal: res.ok ? null : extractServerErrorText(data),
+    status: res.status,
   };
 }

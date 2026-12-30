@@ -8,6 +8,14 @@ export type SaveLead = 'back' | 'oneFirst' | null;
 export type SaveFailureKey =
   | 'nsOffline'
   | 'nsRefused'
+  | 'nsPolicy'
+  | 'nsSession'
+  | 'nsServer'
+  | 'nsStop'
+  | 'nsCheck'
+  | 'nsSelfCheck'
+  | 'nsNoName'
+  | 'nsLocal'
   | 'nsLong'
   | 'nsDisk'
   | 'nsKeys'
@@ -74,6 +82,7 @@ export interface SaveFormState {
   keep: string;
   phase: SavePhase;
   why: SaveFailureKey | UnsureKey | null;
+  httpStatus?: number | null;
   lead: SaveLead;
   gen: boolean;
   open: boolean;
@@ -174,6 +183,14 @@ export function buildLoginChanges(s: Pick<SaveFormState, 'id' | 'base' | 'v' | '
   if (changedUris) {
     changes.uris = activeRows;
   }
+  if (s.id === null && Object.keys(changes).length > 0) {
+    if (changes.name === undefined && s.v.name.trim() !== '') {
+      changes.name = s.v.name;
+    }
+    if (changes.uris === undefined && activeRows.length > 0) {
+      changes.uris = activeRows.map((r) => ({ was: null, uri: r.uri }));
+    }
+  }
   return changes;
 }
 
@@ -269,8 +286,24 @@ export function mapProblemToFailure(reason: SaveProblem): SaveFailureKey {
       return 'deleted';
     case 'never_arrived':
       return 'unsureNo';
-    default:
+    case 'sync_stopped':
+      return 'nsStop';
+    case 'account_check':
+      return 'nsCheck';
+    case 'self_check':
+      return 'nsSelfCheck';
+    case 'no_name':
+      return 'nsNoName';
+    case 'policy':
+      return 'nsPolicy';
+    case 'session':
+      return 'nsSession';
+    case 'server':
+      return 'nsServer';
+    case 'refused':
       return 'nsRefused';
+    default:
+      return 'nsLocal';
   }
 }
 
@@ -278,10 +311,11 @@ export function applyDraftChanges(
   base: FormValues,
   baseUris: string[],
   changes: LoginChanges,
+  isNew = false,
 ): { v: FormValues; uriRows: UriRowState[]; pwTouched: boolean } {
   const uriRows: UriRowState[] = changes.uris
     ? changes.uris.map((r) => ({ was: r.was, uri: r.uri }))
-    : baseUris.map((uri) => ({ was: uri, uri }));
+    : baseUris.map((uri) => ({ was: isNew ? null : uri, uri }));
   const v: FormValues = {
     name: changes.name ?? base.name,
     user: changes.username ?? base.user,

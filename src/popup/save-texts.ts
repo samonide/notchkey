@@ -45,6 +45,46 @@ export const SAVE_TXT = {
     b: 'What you typed is still here. Try again, or ask whoever runs the server.',
     a: ['Try again'],
   },
+  nsPolicy: {
+    t: 'Not saved. Your organisation doesn’t allow personal logins.',
+    b: 'What you typed is still here. Ask whoever runs your server.',
+    a: ['Try again'],
+  },
+  nsSession: {
+    t: 'Not saved. Your session ended.',
+    b: 'What you typed is still here. Nothing was sent. Sign in again to save.',
+    a: ['Sign in again'],
+  },
+  nsServer: {
+    t: 'Not saved. {server} had a problem.',
+    b: 'What you typed is still here. Nothing was sent. Try again in a moment.',
+    a: ['Try again'],
+  },
+  nsStop: {
+    t: 'Not saved. Sync stopped for your safety.',
+    b: 'What you typed is still here. Nothing was sent. Check the note on the home screen first.',
+    a: ['Try again'],
+  },
+  nsCheck: {
+    t: 'Not saved. notchkey couldn’t check your account.',
+    b: 'What you typed is still here. Nothing was sent. Sync, then try again.',
+    a: ['Try again'],
+  },
+  nsSelfCheck: {
+    t: 'Not saved. notchkey stopped before sending.',
+    b: 'What you typed is still here. The login didn’t pass its check on this device, so nothing was sent.',
+    a: ['Try again'],
+  },
+  nsNoName: {
+    t: 'Not saved. Give it a name first.',
+    b: 'What you typed is still here. Enter a name, then save again.',
+    a: ['Save'],
+  },
+  nsLocal: {
+    t: 'Not saved. Something went wrong on this device.',
+    b: 'What you typed is still here. Nothing was sent. Try again.',
+    a: ['Try again'],
+  },
   nsLong: {
     t: 'Not saved. The notes are too long.',
     b: 'What you typed is still here. Shorten the notes, then save again.',

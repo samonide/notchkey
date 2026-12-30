@@ -240,7 +240,16 @@ describe('save screens: each reason by itself', () => {
     const app = await setup(1);
     const message = 'The field Notes exceeds the maximum encrypted value length of 10000 characters.';
     app.server.hook = (c, real) => (c.method === 'POST' && c.path === '/api/ciphers' ? json(400, { message }) : real());
-    assert.equal((await app.save(null, { name: 'x', notes: 'long' })).reason, 'too_big');
+    const res = await app.save(null, { name: 'x', notes: 'long' });
+    assert.equal(res.reason, 'too_big');
+    assert.equal(res.httpStatus, 400);
+  });
+
+  it('keeps the HTTP status when the server refuses a save', async () => {
+    const app = await setup(1);
+    app.server.hook = (c, real) => (c.method === 'POST' && c.path === '/api/ciphers' ? json(422, { message: 'Invalid user cipher' }) : real());
+    const res = await app.save(null, { name: 'x' });
+    assert.deepEqual([res.kind, res.reason, res.httpStatus], ['notSaved', 'refused', 422]);
   });
 
   it('unsure tells whether the server answered that it is not there yet', async () => {

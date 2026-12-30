@@ -139,6 +139,7 @@ function buildManifest(target) {
       minimum_chrome_version: '121',
       optional_host_permissions: [
         'https://*/*',
+        'http://*/*',
         'http://localhost/*',
         'http://127.0.0.1/*',
         'http://[::1]/*',
@@ -154,6 +155,7 @@ function buildManifest(target) {
     ...base,
     optional_permissions: [
       'https://*/*',
+      'http://*/*',
       'http://localhost/*',
       'http://127.0.0.1/*',
       'http://[::1]/*',

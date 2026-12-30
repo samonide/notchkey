@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeServerUrl, serverOriginPattern } from '../src/api/url.js';
+import { isNonLocalHttp, normalizeServerUrl, serverOriginPattern } from '../src/api/url.js';
 import {
   AuthError,
   fetchPrelogin,
@@ -41,9 +41,48 @@ describe('Server URL validation & permission patterns (H2)', () => {
 
   it('rejects plain HTTP for non-localhost hosts and non-HTTP schemes', () => {
     assert.throws(() => normalizeServerUrl('http://vault.example.test'), /HTTPS/i);
-    assert.throws(() => normalizeServerUrl('http://192.168.1.10:8080'), /HTTPS/i);
+    assert.throws(() => normalizeServerUrl('http://192.0.2.10:8080'), /HTTPS/i);
     assert.throws(() => normalizeServerUrl(''), /address/i);
     assert.throws(() => normalizeServerUrl('javascript:alert(1)'), /HTTPS|address/i);
+  });
+
+  it('allows explicit non-local plain HTTP only when allowHttp is true', () => {
+    assert.equal(
+      normalizeServerUrl('http://vault.example.test/', { allowHttp: true }),
+      'http://vault.example.test',
+    );
+    assert.equal(
+      normalizeServerUrl('http://192.0.2.10:8080/sub/', { allowHttp: true }),
+      'http://192.0.2.10:8080/sub',
+    );
+    assert.equal(
+      normalizeServerUrl('http://[2001:db8::1]:8080/', { allowHttp: true }),
+      'http://[2001:db8::1]:8080',
+    );
+    // Bare hostnames still default to HTTPS even when allowHttp is true.
+    assert.equal(
+      normalizeServerUrl('vault.example.test', { allowHttp: true }),
+      'https://vault.example.test',
+    );
+    assert.throws(() => normalizeServerUrl('ftp://vault.example.test', { allowHttp: true }), /HTTPS/i);
+    assert.throws(() => normalizeServerUrl('javascript:alert(1)', { allowHttp: true }), /HTTPS|address/i);
+  });
+
+  it('classifies non-local plain HTTP URLs accurately', () => {
+    assert.equal(isNonLocalHttp('http://vault.example.test'), true);
+    assert.equal(isNonLocalHttp('http://192.0.2.10:8080'), true);
+    assert.equal(isNonLocalHttp('http://[2001:db8::1]:8080'), true);
+    assert.equal(isNonLocalHttp('http://localhost:8080'), false);
+    assert.equal(isNonLocalHttp('http://127.0.0.1:8080'), false);
+    assert.equal(isNonLocalHttp('http://[::1]:8080'), false);
+    assert.equal(isNonLocalHttp('https://vault.example.test'), false);
+    assert.equal(isNonLocalHttp('not-a-url'), false);
+  });
+
+  it('formats HTTP origin patterns without ports for domains, IPv4, and IPv6', () => {
+    assert.equal(serverOriginPattern('http://vault.example.test:8080/sub'), 'http://vault.example.test/*');
+    assert.equal(serverOriginPattern('http://192.0.2.10:8080'), 'http://192.0.2.10/*');
+    assert.equal(serverOriginPattern('http://[2001:db8::1]:8080'), 'http://[2001:db8::1]/*');
   });
 });
 

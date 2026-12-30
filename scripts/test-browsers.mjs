@@ -75,9 +75,13 @@ function checkShippedManifests() {
   assert(!cm.host_permissions, 'Chrome manifest must not declare broad host_permissions');
   assert(!fm.host_permissions, 'Firefox manifest must not declare broad host_permissions');
   assert(Array.isArray(cm.optional_host_permissions), 'Chrome must use optional_host_permissions');
+  assert(cm.optional_host_permissions.includes('http://*/*'), 'Chrome must allow opt-in http://*/*');
   assert(cm.optional_host_permissions.includes('http://[::1]/*'), 'Chrome must allow http://[::1]/*');
   assert(Array.isArray(fm.optional_permissions), 'Firefox must use optional_permissions');
+  assert(fm.optional_permissions.includes('http://*/*'), 'Firefox must allow opt-in http://*/*');
   assert(fm.optional_permissions.includes('http://[::1]/*'), 'Firefox must allow http://[::1]/*');
+  assert(!cm.host_permissions?.includes('http://*/*'), 'Chrome must not declare http://*/* in host_permissions');
+  assert(!fm.host_permissions?.includes('http://*/*'), 'Firefox must not declare http://*/* in host_permissions');
   const expectedCsp = "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none';";
   assert(cm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Chrome CSP: ${cm.content_security_policy?.extension_pages}`);
   assert(fm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Firefox CSP: ${fm.content_security_policy?.extension_pages}`);
@@ -95,6 +99,8 @@ function checkShippedManifests() {
   assert(!fm.web_accessible_resources, 'Firefox manifest must not expose WASM via web_accessible_resources');
   assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);
   assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
+  assert(!cm.permissions.includes('http://*/*'), 'Chrome must not declare http://*/* in permissions');
+  assert(!fm.permissions.includes('http://*/*'), 'Firefox must not declare http://*/* in permissions');
   console.log('  [ok] Shipped manifests use per-server optional host permissions, wasm-unsafe-eval CSP only, and no web_accessible_resources');
 }
 

@@ -84,6 +84,7 @@ export type BgRequest =
       stayDuration: StayDuration;
       twoFactorCode?: string;
       acceptedWeakKdf?: KdfParams;
+      allowHttp?: boolean;
       /** Names this one attempt, so that only it can be cancelled. */
       signInId?: string;
     }
@@ -385,6 +386,7 @@ export type BgResponse =
         | '2fa_unsupported'
         | 'session_ended'
         | 'weak_kdf'
+        | 'http_warning'
         | 'interrupted';
       weakKdf?: KdfParams;
       state?: PopupStateSnapshot;

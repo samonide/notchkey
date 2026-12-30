@@ -1,6 +1,15 @@
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
-export function normalizeServerUrl(raw: string): string {
+export function isNonLocalHttp(serverUrl: string): boolean {
+  try {
+    const parsed = new URL(serverUrl);
+    return parsed.protocol === 'http:' && !LOCAL_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeServerUrl(raw: string, opts?: { allowHttp?: boolean }): string {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error('Enter your server address.');
@@ -21,7 +30,11 @@ export function normalizeServerUrl(raw: string): string {
     throw new Error('Server address must use HTTPS.');
   }
 
-  if (parsed.protocol === 'http:' && !LOCAL_HOSTS.has(parsed.hostname.toLowerCase())) {
+  if (
+    parsed.protocol === 'http:' &&
+    !opts?.allowHttp &&
+    !LOCAL_HOSTS.has(parsed.hostname.toLowerCase())
+  ) {
     throw new Error('Server address must use HTTPS (plain HTTP is only allowed for localhost).');
   }
 

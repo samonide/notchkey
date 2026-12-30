@@ -197,7 +197,7 @@ async function safeFetch(
     return await Promise.race([load(), stopped]);
   } catch (err) {
     if (err instanceof NetworkError || err instanceof ServerError) throw err;
-    throw new NetworkError('No answer. Check the address, or your VPN.');
+    throw new NetworkError('No answer. Check the address, your VPN, or that your browser trusts the server’s HTTPS certificate.');
   } finally {
     finished = true;
     void reader?.cancel().catch(() => {});

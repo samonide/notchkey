@@ -105,7 +105,7 @@ describe('M3 & D3: captive portal / HTML and raw fetch error handling', () => {
       () => fetchPrelogin('https://vault.example.test', 'alice@example.test', failingFetch),
       (err: unknown) =>
         err instanceof Error &&
-        err.message === 'No answer. Check the address, or your VPN.' &&
+        err.message === 'No answer. Check the address, your VPN, or that your browser trusts the server’s HTTPS certificate.' &&
         !err.message.includes('Failed to fetch'),
     );
   });

@@ -16,7 +16,7 @@ Every site gets its own cut key: a colour and a notch pattern made from its doma
 
 ## What works now
 
-- Connect to a self-hosted Vaultwarden server (HTTPS only, except localhost)
+- Connect to a self-hosted Vaultwarden server (HTTPS only, except localhost). Self-signed HTTPS certificates must be trusted by your browser (Chrome blocks extension background requests to untrusted certificates even after clicking past the tab warning).
 - Unlock V2 (COSE/XAES-256-GCM) and V1 (AES-256-CBC + HMAC-SHA256) accounts, with PBKDF2 or Argon2id
 - Authenticator app (TOTP) two-step verification at sign-in; other two-step methods (WebAuthn/passkeys, email, Duo, YubiKey) return “not supported yet”
 - Stay unlocked across Chrome service worker and Firefox event page restarts, with exact auto-lock deadlines (4 hours, 12 hours, 7 days, or until browser closes)

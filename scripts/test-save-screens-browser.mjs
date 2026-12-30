@@ -33,7 +33,14 @@ class SaveScreenProxy extends FaultProxy {
     if (isWrite) this.writes++;
     if (this.dropNextPost && req.method === 'POST' && req.url === '/api/ciphers') {
       this.dropNextPost = false;
-      req.socket.destroy();
+      // Drain the body and send a truncated response so browsers do not treat a
+      // zero-byte close on a reused keep-alive socket as idle and retry POST.
+      for await (const _ of req) { /* drain */ }
+      if (res.socket && !res.socket.destroyed) {
+        res.writeHead(200, { 'Content-Length': '100', 'Content-Type': 'application/json' });
+        res.flushHeaders();
+        res.write('{', () => res.socket?.destroy());
+      }
       return;
     }
     return super.handle(req, res);

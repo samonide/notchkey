@@ -1514,7 +1514,7 @@ async function runPopup2cSuite(browserName, servers) {
       hasCombobox: document.getElementById('q')?.getAttribute('role') === 'combobox',
       hasActiveDesc: Boolean(document.getElementById('q')?.hasAttribute('aria-activedescendant')),
       hasDeadFill: /\\bFill\\b/.test(document.body.innerText),
-      hasDeadAdd: Boolean(document.querySelector('[aria-label="Add a login"]')),
+      hasAdd: Boolean(document.querySelector('[data-act="add"][aria-label="Add a login"]')),
       hasDeadCopy: Boolean(document.querySelector('[aria-label*="Copy"]')),
       hasGen: Boolean(document.querySelector('.foot [data-act="gen"][aria-label="Password generator"]')),
       hasOtherTab: Boolean(document.getElementById('tab-other')),
@@ -1522,7 +1522,7 @@ async function runPopup2cSuite(browserName, servers) {
     assert(initCheck.focusId === 'q', `${browserName}: expected focus on #q, got ${initCheck.focusId}`);
     assert(!initCheck.hasCombobox && !initCheck.hasActiveDesc, `${browserName}: invalid combobox/activedescendant on #q`);
     assert(!initCheck.hasDeadFill, `${browserName}: dead Fill button found`);
-    assert(!initCheck.hasDeadAdd, `${browserName}: dead Add button found`);
+    assert(initCheck.hasAdd, `${browserName}: live Add button missing`);
     assert(!initCheck.hasDeadCopy, `${browserName}: dead Copy button found`);
     assert(initCheck.hasGen, `${browserName}: password generator button missing`);
     assert(initCheck.hasOtherTab, `${browserName}: expected Other tab for identity/SSH key`);

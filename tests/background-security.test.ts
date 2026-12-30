@@ -2534,4 +2534,132 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     assert.equal(ok.ok, true);
     assert.equal((mock.localData.get('prefs') as { stayDuration?: unknown })?.stayDuration, '4h');
   });
+
+  it('rejects missing, invalid, or prototype stayDuration in connect and setStayDuration', async () => {
+    const fx = await makeFixture();
+    const badValues: unknown[] = [undefined, '', '1h', 'toString', '__proto__', 'constructor', 42];
+    const installFiniteAlarmCheck = (mock: ReturnType<typeof createMockExt>) => {
+      const realCreate = mock.api.alarms.create;
+      mock.api.alarms.create = async (name, info) => {
+        if (info.when !== undefined && !Number.isFinite(info.when)) {
+          throw new TypeError('Value must not be NaN or Infinity');
+        }
+        return realCreate(name, info);
+      };
+    };
+
+    const connectMock = createMockExt();
+    installFiniteAlarmCheck(connectMock);
+    let fetchCalls = 0;
+    const baseFetch = makeServerFetch(fx);
+    const countingFetch: typeof fetch = async (input, init) => {
+      fetchCalls++;
+      return baseFetch(input, init);
+    };
+    const connectCtrl = createBackgroundController(connectMock.api, countingFetch);
+
+    for (const badStay of badValues) {
+      const res = await connectCtrl.handleMessage({
+        type: 'connect',
+        serverUrl: 'https://vault.example.test',
+        email: fx.email,
+        masterPassword: fx.pw,
+        ...(badStay === undefined ? {} : { stayDuration: badStay }),
+      } as never);
+      assert.equal(res.ok, false, `expected connect to reject stayDuration=${String(badStay)}`);
+      assert.doesNotMatch(res.error ?? '', /NaN|Infinity|alarms/i);
+      assert.equal(fetchCalls, 0);
+      assert.equal(connectMock.localData.has('account'), false);
+      assert.equal(connectMock.localData.has('prefs'), false);
+      assert.equal(connectMock.sessionData.has('userKeyB64'), false);
+      assert.equal(connectMock.sessionData.has('lockAt'), false);
+      assert.equal(connectMock.alarms.has('notchkey-autolock'), false);
+    }
+
+    const okConnect = await connectCtrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(okConnect.ok, true);
+    assert.equal((connectMock.localData.get('prefs') as { stayDuration?: unknown })?.stayDuration, '4h');
+    assert.equal(Number.isFinite(connectMock.sessionData.get('lockAt')), true);
+
+    const stayMock = createMockExt();
+    installFiniteAlarmCheck(stayMock);
+    const stayCtrl = createBackgroundController(stayMock.api, makeServerFetch(fx));
+    const connected = await stayCtrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '12h',
+    });
+    assert.equal(connected.ok, true);
+    const lockAtBefore = stayMock.sessionData.get('lockAt');
+    const alarmBefore = stayMock.alarms.get('notchkey-autolock');
+
+    for (const badStay of badValues) {
+      const res = await stayCtrl.handleMessage({
+        type: 'setStayDuration',
+        ...(badStay === undefined ? {} : { stayDuration: badStay }),
+      } as never);
+      assert.equal(res.ok, false, `expected setStayDuration to reject stayDuration=${String(badStay)}`);
+      assert.doesNotMatch(res.error ?? '', /NaN|Infinity|alarms/i);
+      assert.equal((stayMock.localData.get('prefs') as { stayDuration?: unknown })?.stayDuration, '12h');
+      assert.equal(stayMock.sessionData.get('lockAt'), lockAtBefore);
+      assert.equal(stayMock.alarms.get('notchkey-autolock'), alarmBefore);
+    }
+
+    const okStay = await stayCtrl.handleMessage({ type: 'setStayDuration', stayDuration: '4h' });
+    assert.equal(okStay.ok, true);
+    assert.equal((stayMock.localData.get('prefs') as { stayDuration?: unknown })?.stayDuration, '4h');
+  });
+
+  it('connect masks unexpected errors and preserves SaveError messages', async () => {
+    const fx = await makeFixture();
+
+    const unexpectedMock = createMockExt({
+      onSessionSet(items) {
+        if ('signInId' in items) {
+          throw new Error('internal secret boom');
+        }
+      },
+    });
+    const unexpectedCtrl = createBackgroundController(unexpectedMock.api, makeServerFetch(fx));
+    const unexpectedRes = await unexpectedCtrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(unexpectedRes.ok, false);
+    assert.equal(unexpectedRes.error, 'Could not connect to the server.');
+    assert.equal(unexpectedRes.errorCode, undefined);
+
+    const saveFailMock = createMockExt({
+      onLocalSet(items) {
+        if ('account' in items) {
+          throw new Error('QuotaExceededError: raw browser disk detail');
+        }
+      },
+    });
+    const saveFailCtrl = createBackgroundController(saveFailMock.api, makeServerFetch(fx));
+    const saveFailRes = await saveFailCtrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(saveFailRes.ok, false);
+    assert.equal(
+      saveFailRes.error,
+      'notchkey couldn’t save to this computer. Free up some disk space, then try again. If that doesn’t help, restart your browser.',
+    );
+    assert.doesNotMatch(saveFailRes.error ?? '', /QuotaExceededError|raw browser disk detail/i);
+  });
 });

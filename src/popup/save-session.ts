@@ -183,8 +183,13 @@ export function buildLoginChanges(s: Pick<SaveFormState, 'id' | 'base' | 'v' | '
   if (changedUris) {
     changes.uris = activeRows;
   }
-  if (s.id === null && changes.name === undefined && s.v.name.trim() !== '' && Object.keys(changes).length > 0) {
-    changes.name = s.v.name;
+  if (s.id === null && Object.keys(changes).length > 0) {
+    if (changes.name === undefined && s.v.name.trim() !== '') {
+      changes.name = s.v.name;
+    }
+    if (changes.uris === undefined && activeRows.length > 0) {
+      changes.uris = activeRows.map((r) => ({ was: null, uri: r.uri }));
+    }
   }
   return changes;
 }
@@ -306,10 +311,11 @@ export function applyDraftChanges(
   base: FormValues,
   baseUris: string[],
   changes: LoginChanges,
+  isNew = false,
 ): { v: FormValues; uriRows: UriRowState[]; pwTouched: boolean } {
   const uriRows: UriRowState[] = changes.uris
     ? changes.uris.map((r) => ({ was: r.was, uri: r.uri }))
-    : baseUris.map((uri) => ({ was: uri, uri }));
+    : baseUris.map((uri) => ({ was: isNew ? null : uri, uri }));
   const v: FormValues = {
     name: changes.name ?? base.name,
     user: changes.username ?? base.user,

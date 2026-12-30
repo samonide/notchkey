@@ -453,7 +453,57 @@ describe('save regression: pre-filled new login and honest refusal mapping', () 
     assert.equal(mapProblemToFailure('refused'), 'nsRefused');
     const refusedHtml = renderDock(makeForm({ phase: 'failed', why: 'nsRefused', httpStatus: 422 }), 'vault.example', false);
     assert.ok(refusedHtml.includes('HTTP 422'));
+    assert.ok(!refusedHtml.includes('..'));
+    assert.ok(!renderDock(makeForm({ phase: 'failed', why: 'nsRefused', httpStatus: 0 }), 'vault.example', false).includes('HTTP '));
+    assert.ok(!renderDock(makeForm({ phase: 'failed', why: 'nsRefused', httpStatus: 422.5 }), 'vault.example', false).includes('HTTP '));
+    const sessionHtml = renderDock(makeForm({ phase: 'failed', why: 'nsSession' }), 'vault.example', false);
+    assert.ok(sessionHtml.includes('data-act="lock"'));
+    assert.ok(sessionHtml.includes('Sign in again'));
     assert.ok(renderDock(makeForm({ phase: 'failed', why: 'nsNoName' }), 'vault.example', false).includes(SAVE_TXT.nsNoName.t));
     assert.ok(renderDock(makeForm({ phase: 'failed', why: 'nsCheck' }), 'vault.example', false).includes(SAVE_TXT.nsCheck.t));
+  });
+
+  it('preserves both name and uris (was: null) on any new login with changes, fresh or reopened from draft', () => {
+    const base = { name: 'app.example.test', user: '', pw: '', uris: ['https://app.example.test'], notes: '' };
+    const baseUris = ['https://app.example.test'];
+
+    // Fresh new login where only username was typed
+    const fresh = makeForm({
+      base,
+      baseUris,
+      v: { ...base, user: 'alice' },
+      uriRows: [{ was: null, uri: 'https://app.example.test' }],
+    });
+    assert.equal(hasChanges(fresh), true);
+    const freshChanges = buildLoginChanges(fresh);
+    assert.equal(freshChanges.name, 'app.example.test');
+    assert.deepEqual(freshChanges.uris, [{ was: null, uri: 'https://app.example.test' }]);
+
+    // Reopened new-login draft whose stored changes omitted uris
+    const applied = applyDraftChanges(base, baseUris, { username: 'alice' }, true);
+    assert.deepEqual(applied.uriRows, [{ was: null, uri: 'https://app.example.test' }]);
+    const reopened = makeForm({
+      base,
+      baseUris,
+      v: applied.v,
+      uriRows: applied.uriRows,
+      pwTouched: applied.pwTouched,
+    });
+    assert.equal(hasChanges(reopened), true);
+    const reopenedChanges = buildLoginChanges(reopened);
+    assert.equal(reopenedChanges.name, 'app.example.test');
+    assert.deepEqual(reopenedChanges.uris, [{ was: null, uri: 'https://app.example.test' }]);
+
+    // Even if a caller passed edit-style uriRows ({ was: uri, uri }) on id === null
+    const legacyRows = makeForm({
+      base,
+      baseUris,
+      v: { ...base, user: 'alice' },
+      uriRows: [{ was: 'https://app.example.test', uri: 'https://app.example.test' }],
+    });
+    assert.equal(hasChanges(legacyRows), true);
+    const legacyChanges = buildLoginChanges(legacyRows);
+    assert.equal(legacyChanges.name, 'app.example.test');
+    assert.deepEqual(legacyChanges.uris, [{ was: null, uri: 'https://app.example.test' }]);
   });
 });

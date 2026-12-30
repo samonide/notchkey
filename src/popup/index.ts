@@ -1080,7 +1080,7 @@ function buildStateFromOpen(
       };
   const baseUris = isNew ? [initNew.uri].filter(Boolean) : [...res.values!.uris];
   const applied = res.draft
-    ? applyDraftChanges(base, baseUris, res.draft.changes)
+    ? applyDraftChanges(base, baseUris, res.draft.changes, isNew)
     : {
         v: { ...base, uris: [...base.uris] },
         uriRows: base.uris.map((u) => ({ was: isNew ? null : u, uri: u })),

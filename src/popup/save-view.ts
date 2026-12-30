@@ -202,10 +202,11 @@ export function renderDock(s: SaveFormState, serverHost: string, notesFocused: b
           : k === 'unsureNo'
             ? 'refresh'
             : 'alert-triangle';
-    const act = k === 'nsKeys' ? 'settings' : k === 'deleted' ? 'saveAsNew' : 'saveSubmit';
+    const act =
+      k === 'nsKeys' ? 'settings' : k === 'deleted' ? 'saveAsNew' : k === 'nsSession' ? 'lock' : 'saveSubmit';
     const msg =
-      k === 'nsRefused' && typeof s.httpStatus === 'number'
-        ? `<div class="fill-msg" role="alert" id="say" tabindex="-1">${icon(ic, 16)}<div><p><b>${SAVE_TXT.nsRefused.t.slice(0, -1)} (HTTP ${esc(String(s.httpStatus))}).</b>${SAVE_TXT.nsRefused.b}</p></div></div>`
+      k === 'nsRefused' && Number.isInteger(s.httpStatus) && (s.httpStatus as number) > 0
+        ? `<div class="fill-msg" role="alert" id="say" tabindex="-1">${icon(ic, 16)}<div><p><b>${SAVE_TXT.nsRefused.t.replace(/\.$/, '')} (HTTP ${esc(String(s.httpStatus))}).</b>${SAVE_TXT.nsRefused.b}</p></div></div>`
         : box(k, ic, k === 'unsureNo' ? 'calm' : '');
     return msg + bar('', cancel, go(act, SAVE_TXT[k].a[0]));
   }

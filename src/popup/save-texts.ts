@@ -53,7 +53,7 @@ export const SAVE_TXT = {
   nsSession: {
     t: 'Not saved. Your session ended.',
     b: 'What you typed is still here. Nothing was sent. Sign in again to save.',
-    a: ['Try again'],
+    a: ['Sign in again'],
   },
   nsServer: {
     t: 'Not saved. {server} had a problem.',

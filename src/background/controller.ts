@@ -3834,7 +3834,21 @@ export function createBackgroundController(
         return copy;
       }),
     hasPasswordAllowance: (id) => hasValidRepromptAllowance(id, sessionGen, coreIndex.getLockWipeGen()),
-    verifyPassword: (masterPassword) => verifyMasterPassword(null, masterPassword, false),
+    verifyPassword: async (masterPassword, itemId) => {
+      const res = await verifyMasterPassword(null, masterPassword, false);
+      if (res.ok && itemId) {
+        const lookup = await loadUnlockedItemInQueue(itemId);
+        if (lookup.status === 'ok') {
+          repromptAllowance = {
+            itemId,
+            expiresAt: res.expiresAt ?? nowFn() + repromptTtlMs,
+            sessionGen: lookup.snap.sessionGen,
+            lockWipeGen: lookup.snap.lockWipeGen,
+          };
+        }
+      }
+      return res;
+    },
     async syncBlock() {
       if (keyRotationWarning) return 'keys_changed';
       const data = await ext.storage.session.get([SESSION_NOTE, SESSION_SYNC_STOPPED]);

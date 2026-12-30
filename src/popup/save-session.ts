@@ -391,6 +391,19 @@ export function buildConflicts(
   };
 }
 
+export function shouldArmAutoCheck(
+  state: Pick<SaveFormState, 'phase' | 'why' | 'checkAfter'>,
+): boolean {
+  return state.phase === 'unsure' && state.why !== 'unsure2' && state.checkAfter > 0;
+}
+
+export function shouldAutoCheckOnOpen(
+  state: Pick<SaveFormState, 'phase' | 'why' | 'checkAfter'>,
+  now: number,
+): boolean {
+  return shouldArmAutoCheck(state) && state.checkAfter <= now;
+}
+
 export function shouldAutoReturnToForm(formHost: string, currentPageUrl: string | null, saving: boolean): boolean {
   if (saving) return true;
   const pageHost = hostOf(currentPageUrl);

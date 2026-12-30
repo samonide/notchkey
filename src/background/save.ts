@@ -129,7 +129,7 @@ export interface SaveDeps<S extends SaveSession> {
   /** Puts the server's item into the local copy. `behind`: the disk refused. Null: locked. */
   storeItem(session: S, item: StoredItem, savedAt: number): Promise<'ok' | 'behind' | null>;
   hasPasswordAllowance(itemId: string): boolean;
-  verifyPassword(masterPassword: string): Promise<BgVerifyRepromptResponse>;
+  verifyPassword(masterPassword: string, itemId?: string): Promise<BgVerifyRepromptResponse>;
   /** What the last sync found wrong with the account. */
   syncBlock(): Promise<'keys_changed' | 'sync_stopped' | null>;
   generate(options: GeneratorOptions): Promise<BgGeneratorResponse>;
@@ -508,7 +508,7 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
   async function checkPassword(s: S, id: string, masterPassword: string | undefined): Promise<NotSaved | null> {
     if (deps.hasPasswordAllowance(id)) return null;
     if (!masterPassword) return no('reprompt_required');
-    const res = await deps.verifyPassword(masterPassword);
+    const res = await deps.verifyPassword(masterPassword, id === NEW_LOGIN ? undefined : id);
     if (res.ok) return null;
     const { retryAfterMs } = res;
     const reason = res.reason === 'wrong_password' || res.reason === 'rate_limited' || res.reason === 'locked' ? res.reason : 'failed';

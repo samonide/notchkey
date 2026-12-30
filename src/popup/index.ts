@@ -76,6 +76,8 @@ import {
   keptSummary,
   mapProblemToDoor,
   mapProblemToFailure,
+  shouldArmAutoCheck,
+  shouldAutoCheckOnOpen,
   shouldAutoReturnToForm,
   type ConflictKey,
   type DoorKey,
@@ -732,6 +734,7 @@ const saveUi = {
   lastSayText: '',
   copiedKey: '' as '' | 'copynew',
   draftSeq: 0,
+  genSeq: 0,
   draftFlushTimer: null as ReturnType<typeof setTimeout> | null,
   draftPutChain: Promise.resolve(),
   slowTimer: null as ReturnType<typeof setTimeout> | null,
@@ -768,6 +771,7 @@ function clearSaveMemory(clearLockedFacts = true): void {
   saveUi.doorItemId = null;
   saveUi.draftInfo = null;
   saveUi.editReprompt = null;
+  saveUi.genSeq++;
   saveUi.lastSayText = '';
   saveUi.copiedKey = '';
   saveUi.askOut = false;
@@ -807,6 +811,23 @@ function focusSave(selector: string): void {
   el?.focus({ preventScroll: window.innerHeight > 480 });
 }
 
+function drawSaveFormAfterPointer(): void {
+  if (!whenPointerUp('save-form', aroundSaveForm)) aroundSaveForm();
+}
+
+function applyLockedDraftFlag(hasDraft: boolean): void {
+  if (hasDraft === saveUi.lockedHasDraft) return;
+  saveUi.lockedHasDraft = hasDraft;
+  if (!saveUi.askOut || ui.view !== 'locked') return;
+  const draw = () => {
+    if (saveUi.askOut && ui.view === 'locked') {
+      render('[data-act=nout]');
+      app.querySelector<HTMLElement>('.ask')?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+  if (!whenPointerUp('locked-ask', draw)) draw();
+}
+
 function armSlowTimer(): void {
   if (saveUi.slowTimer !== null) clearTimeout(saveUi.slowTimer);
   const f = saveUi.form;
@@ -815,7 +836,7 @@ function armSlowTimer(): void {
     saveUi.slowTimer = null;
     if (saveUi.form === f && f.phase === 'saving') {
       f.slow = true;
-      aroundSaveForm();
+      drawSaveFormAfterPointer();
     }
   }, 3000);
 }
@@ -826,13 +847,16 @@ function armAutoCheckTimer(): void {
     saveUi.autoCheckTimer = null;
   }
   const f = saveUi.form;
-  if (!f || f.phase !== 'unsure' || f.why !== 'unsureWait') return;
+  if (!f || !shouldArmAutoCheck(f)) return;
   const waitMs = Math.max(0, f.checkAfter - Date.now());
   saveUi.autoCheckTimer = setTimeout(() => {
     saveUi.autoCheckTimer = null;
-    if (saveUi.form === f && ui.view === 'form' && f.phase === 'unsure') {
-      void checkSaveNow(true);
-    }
+    const run = () => {
+      if (saveUi.form === f && ui.view === 'form' && f.phase === 'unsure') {
+        void checkSaveNow(true);
+      }
+    };
+    if (!whenPointerUp('save-auto-check', run)) run();
   }, waitMs);
 }
 
@@ -1014,6 +1038,7 @@ function mountSaveForm(state: SaveFormState, focusSelector: string): void {
   saveUi.doorAddresses = [];
   saveUi.doorItemId = null;
   saveUi.editReprompt = null;
+  saveUi.genSeq++;
   saveUi.form = state;
   saveUi.lastSayText = '';
   syncDraftInfoFromForm(state);
@@ -1241,7 +1266,10 @@ function applySaveResult(result: SaveResult, auto = false): void {
 async function submitSaveForm(): Promise<void> {
   const f = saveUi.form;
   if (!f || !['edit', 'failed', 'changed'].includes(f.phase) || f.asking) return;
-  if (!hasChanges(f) && f.why !== 'deleted') return;
+  if (!hasChanges(f) && f.why !== 'deleted') {
+    if (f.phase === 'changed' && f.id) void dropSaveForm();
+    return;
+  }
   if (!f.v.name.trim()) {
     f.noName = true;
     aroundSaveForm();
@@ -1298,11 +1326,12 @@ async function checkSaveNow(auto = false): Promise<void> {
   applySaveResult(res, auto);
 }
 
-async function generateIntoSaveForm(): Promise<void> {
+async function generateIntoSaveForm(): Promise<boolean> {
   const f = saveUi.form;
-  if (!f || isReadOnly(f.phase)) return;
+  if (!f || isReadOnly(f.phase)) return false;
+  const seq = ++saveUi.genSeq;
   await flushDraftNow();
-  if (saveUi.form !== f) return;
+  if (saveUi.form !== f || saveUi.genSeq !== seq) return false;
   const { kind, length, words, caps, num, sym } = saveUi.gen;
   const options = kind === 'random' ? { kind, length, caps, num, sym } : { kind, words, caps, num };
   const changes = buildLoginChanges(f);
@@ -1314,18 +1343,18 @@ async function generateIntoSaveForm(): Promise<void> {
     changes,
     options,
   });
-  if (!res || saveUi.form !== f) return;
+  if (!res || saveUi.form !== f || saveUi.genSeq !== seq) return false;
   if (!res.ok) {
     if (res.reason === 'locked') {
       void handleStateChanged();
-      return;
+      return false;
     }
     if (res.reason === 'behind' && typeof res.rev === 'number') {
       f.rev = res.rev;
     }
-    return;
+    return false;
   }
-  if (!res.value) return;
+  if (!res.value) return false;
   // Password is already written to the encrypted draft before we show it or allow Copy.
   f.rev = res.rev;
   f.v.pw = res.value;
@@ -1336,6 +1365,7 @@ async function generateIntoSaveForm(): Promise<void> {
   settleSaveEditState(f);
   syncDraftInfoFromForm(f);
   aroundSaveForm();
+  return true;
 }
 
 function leaveSaveForm(): void {
@@ -1499,7 +1529,9 @@ async function startAddLogin(): Promise<void> {
     updateHomeFooter();
     return;
   }
+  const started = visit;
   const res = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId: null });
+  if (started !== visit) return;
   if (!res) {
     flashStatus('notchkey didn’t answer. Try again.', '[data-act=add]', null);
     ui.statusBad = true;
@@ -1531,7 +1563,7 @@ async function startAddLogin(): Promise<void> {
 async function startEditLogin(itemId: string): Promise<void> {
   if (saveUi.draftInfo) {
     if (saveUi.draftInfo.form === itemId) {
-      await continueExistingDraft(null);
+      await continueExistingDraft('back');
       return;
     }
     await continueExistingDraft('oneFirst');
@@ -1552,8 +1584,10 @@ async function startEditLogin(itemId: string): Promise<void> {
   saveUi.doorAddresses = [];
   saveUi.doorItemId = null;
   updateFooterInPlace();
+  const started = visit;
   const res = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId });
   saveUi.editBusy = false;
+  if (started !== visit) return;
   if (!res) {
     updateFooterInPlace();
     flashStatus('notchkey didn’t answer. Try again.', '[data-act=editItem]', null);
@@ -1597,8 +1631,9 @@ async function continueExistingDraft(lead: SaveLead): Promise<void> {
     openEditReprompt(itemId, 'back', lead);
     return;
   }
+  const started = visit;
   const res = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId });
-  if (!res) return;
+  if (started !== visit || !res) return;
   if (!res.ok) {
     if (res.reason === 'locked') {
       void handleStateChanged();
@@ -1651,6 +1686,7 @@ async function continueExistingDraft(lead: SaveLead): Promise<void> {
     return;
   }
   const statusRes = await sendSave<BgSaveStatusResponse>({ type: 'saveStatus' });
+  if (started !== visit) return;
   const entry = statusRes?.ok ? statusRes.forms.find((x) => x.form === res.form) : undefined;
   const next = buildStateFromOpen(res, {
     lead: entry?.result?.kind === 'unsure' || entry?.saving ? null : lead,
@@ -1665,7 +1701,7 @@ async function continueExistingDraft(lead: SaveLead): Promise<void> {
           ? '#e-user'
           : '#e-name';
   mountSaveForm(next, focusSel);
-  if (next.phase === 'unsure' && next.why === 'unsureWait' && next.checkAfter <= Date.now()) {
+  if (shouldAutoCheckOnOpen(next, Date.now())) {
     void checkSaveNow(true);
   }
 }
@@ -1674,10 +1710,7 @@ async function syncSaveStatusOnOpen(opts: { fromUnlock: boolean }): Promise<void
   const res = await sendSave<BgSaveStatusResponse>({ type: 'saveStatus' });
   if (!res) return;
   if (!res.ok) {
-    if (res.reason === 'locked') {
-      saveUi.lockedHasDraft = Boolean(res.hasDraft);
-      if (saveUi.askOut && ui.view === 'locked') render('[data-act=nout]');
-    }
+    if (res.reason === 'locked') applyLockedDraftFlag(Boolean(res.hasDraft));
     return;
   }
   saveUi.draftLost = res.draftLost;
@@ -1733,7 +1766,7 @@ async function syncSaveStatusOnOpen(opts: { fromUnlock: boolean }): Promise<void
             ? '#e-user'
             : '#e-name';
     mountSaveForm(draftState, focusSel);
-    if (draftState.phase === 'unsure' && draftState.why === 'unsureWait' && draftState.checkAfter <= Date.now()) {
+    if (shouldAutoCheckOnOpen(draftState, Date.now())) {
       void checkSaveNow(true);
     }
   } else if (ui.view === 'unlocked' && ui.homeMounted) {
@@ -1758,6 +1791,7 @@ async function toggleOtherPw(): Promise<void> {
   if (!f || !f.theirs?.pw) return;
   if (f.showO) {
     f.showO = false;
+    saveUi.serverPwText = null;
     aroundSaveForm();
     return;
   }
@@ -5411,7 +5445,7 @@ app.addEventListener('click', (e) => {
         saveUi.copyTimer = null;
         if (saveUi.copiedKey === 'copynew') {
           saveUi.copiedKey = '';
-          aroundSaveForm();
+          drawSaveFormAfterPointer();
         }
       }, 1800);
     })();
@@ -5435,13 +5469,14 @@ app.addEventListener('click', (e) => {
   if (act === 'saveGenKind') {
     const kind = btn.dataset.x === 'words' ? 'words' : 'random';
     saveUi.gen.kind = kind;
-    void generateIntoSaveForm().then(() => focusSave('[aria-checked=true]'));
+    void generateIntoSaveForm().then((ok) => { if (ok) focusSave('[aria-checked=true]'); });
     return;
   }
 
   if (act === 'saveOldPw') {
     const f = saveUi.form;
     if (!f || !f.id) return;
+    saveUi.genSeq++;
     f.v.pw = '';
     f.pwTouched = false;
     f.gen = false;
@@ -5461,6 +5496,8 @@ app.addEventListener('click', (e) => {
     if (!f || !k || !f.theirs?.[k]) return;
     const o = f.theirs[k]!;
     if (k === 'pw') {
+      saveUi.genSeq++;
+      saveUi.serverPwText = null;
       if (!o.swapped) {
         o.v = f.v.pw;
         o.swapped = true;
@@ -5882,11 +5919,7 @@ app.addEventListener('click', (e) => {
       if (ui.view === 'locked') {
         void sendSave<BgSaveStatusResponse>({ type: 'saveStatus' }).then((res) => {
           if (res && !res.ok && res.reason === 'locked') {
-            saveUi.lockedHasDraft = Boolean(res.hasDraft);
-            if (saveUi.askOut && ui.view === 'locked') {
-              render('[data-act=nout]');
-              app.querySelector<HTMLElement>('.ask')?.scrollIntoView({ block: 'nearest' });
-            }
+            applyLockedDraftFlag(Boolean(res.hasDraft));
           }
         });
       }
@@ -6065,6 +6098,7 @@ app.addEventListener('input', (e) => {
       const k = el.id.slice(2) as 'name' | 'user' | 'pw' | 'notes';
       f.v[k] = el.value;
       if (k === 'pw') {
+        saveUi.genSeq++;
         f.pwTouched = true;
         f.gen = false;
         f.copied = false;

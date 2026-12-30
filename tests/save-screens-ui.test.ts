@@ -10,12 +10,14 @@ import {
   initialNewLoginValues,
   isRemovedField,
   keptSummary,
+  shouldArmAutoCheck,
+  shouldAutoCheckOnOpen,
   shouldAutoReturnToForm,
   type SaveFormState,
 } from '../src/popup/save-session.js';
 import { SAVE_TXT, sayHtml } from '../src/popup/save-texts.js';
-import { renderDock, renderDoorNote, renderOtherRow, renderSignOutAsk } from '../src/popup/save-view.js';
-import { setup } from './save-server.js';
+import { renderDock, renderDoorNote, renderOtherRow, renderPwHint, renderSignOutAsk } from '../src/popup/save-view.js';
+import { makeItem, PASSWORD, setup } from './save-server.js';
 
 function makeForm(overrides: Partial<SaveFormState> = {}): SaveFormState {
   return {
@@ -262,5 +264,80 @@ describe('save screen helpers: conflicts, drafts, dock, doors, and sign-out copy
     if (signedOut.ok) {
       assert.equal(signedOut.state.syncStopped, undefined);
     }
+  });
+
+  it('arms and triggers auto-recheck on unsure after SW restart without notThereYet', () => {
+    const now = 100_000;
+    const reconstructedDue = makeForm({ phase: 'unsure', why: 'unsure', checkAfter: now });
+    const reconstructedLater = makeForm({ phase: 'unsure', why: 'unsure', checkAfter: now + 15_000 });
+    const waitDue = makeForm({ phase: 'unsure', why: 'unsureWait', checkAfter: now - 1 });
+    const offline = makeForm({ phase: 'unsure', why: 'unsure2', checkAfter: now - 1 });
+    const zero = makeForm({ phase: 'unsure', why: 'unsure', checkAfter: 0 });
+    assert.equal(shouldArmAutoCheck(reconstructedLater), true);
+    assert.equal(shouldAutoCheckOnOpen(reconstructedLater, now), false);
+    assert.equal(shouldAutoCheckOnOpen(reconstructedDue, now), true);
+    assert.equal(shouldAutoCheckOnOpen(waitDue, now), true);
+    assert.equal(shouldArmAutoCheck(offline), false);
+    assert.equal(shouldAutoCheckOnOpen(offline, now), false);
+    assert.equal(shouldArmAutoCheck(zero), false);
+    assert.equal(shouldAutoCheckOnOpen(zero, now), false);
+  });
+
+  it('grants item reprompt allowance when openForm verifies masterPassword so revealItemSecret works', async () => {
+    const item = await makeItem(1, { patch: (i) => (i.reprompt = 1) });
+    const app = await setup(1, [item]);
+    const itemId = item.id as string;
+
+    const denied = await app.controller.handleItemMessage({
+      type: 'revealItemSecret',
+      itemId,
+      target: { kind: 'password' },
+    });
+    assert.equal(denied.ok, false);
+    if (!denied.ok) assert.equal(denied.reason, 'reprompt_required');
+
+    const wrong = await app.ask({ type: 'openForm', itemId, masterPassword: 'wrong-pass' });
+    assert.equal(wrong.ok, false);
+    const stillDenied = await app.controller.handleItemMessage({
+      type: 'revealItemSecret',
+      itemId,
+      target: { kind: 'password' },
+    });
+    assert.equal(stillDenied.ok, false);
+
+    app.clock.offset += 2_000;
+    const opened = await app.ask({ type: 'openForm', itemId, masterPassword: PASSWORD });
+    assert.equal(opened.ok, true);
+    const revealed = await app.controller.handleItemMessage({
+      type: 'revealItemSecret',
+      itemId,
+      target: { kind: 'password' },
+    });
+    assert.equal(revealed.ok, true);
+  });
+
+  it('uses genNew when editing an item without an old password and keeps Ctrl+Enter hint in Notes', () => {
+    const noOldPw = makeForm({
+      id: 'item-1',
+      baseHasPw: false,
+      gen: true,
+      pwTouched: true,
+      v: { name: 'App', user: 'u', pw: 'Generated-1!', uris: ['https://app.example.test'], notes: '' },
+    });
+    const noOldHtml = renderPwHint(noOldPw, null);
+    assert.ok(noOldHtml.includes(SAVE_TXT.genNew.t));
+    assert.ok(!noOldHtml.includes(SAVE_TXT.genEdit.t));
+
+    const withOldPw = makeForm({ ...noOldPw, baseHasPw: true });
+    assert.ok(renderPwHint(withOldPw, null).includes(SAVE_TXT.genEdit.t));
+
+    const emptiedOpt = makeForm({
+      id: 'item-1',
+      base: { name: 'App', user: 'alice', pw: '', uris: ['https://app.example.test'], notes: '' },
+      v: { name: 'App', user: '', pw: '', uris: ['https://app.example.test'], notes: '' },
+    });
+    assert.equal(canEnterSave(emptiedOpt), false);
+    assert.ok(renderDock(emptiedOpt, 'vault.example', true).includes('Ctrl ↵'));
+    assert.ok(!renderDock({ ...emptiedOpt, lead: 'back' }, 'vault.example', true).includes('Ctrl ↵'));
   });
 });

@@ -137,7 +137,7 @@ export function renderPwHint(s: SaveFormState, serverPwText: string | null): str
   const ro = isReadOnly(s.phase);
   const genNote =
     s.gen && hasNewPassword(s) && !s.theirs && !ro && s.why !== 'nsKeys'
-      ? `<div class="after"><p>${s.id ? SAVE_TXT.genEdit.t : SAVE_TXT.genNew.t}</p>${s.id && s.baseHasPw && !ro ? `<button type="button" class="link" data-act="saveOldPw">${SAVE_TXT.genEdit.a[0]}</button>` : ''}</div>`
+      ? `<div class="after"><p>${s.id && s.baseHasPw ? SAVE_TXT.genEdit.t : SAVE_TXT.genNew.t}</p>${s.id && s.baseHasPw && !ro ? `<button type="button" class="link" data-act="saveOldPw">${SAVE_TXT.genEdit.a[0]}</button>` : ''}</div>`
       : '';
   return genNote + renderFieldHint(s, 'pw', serverPwText);
 }
@@ -152,7 +152,13 @@ export function renderDock(s: SaveFormState, serverHost: string, notesFocused: b
   const cancel = saveBtn('bare', 'saveLeave', 'Cancel');
   const go = (act: string, label: string, extra = '') => saveBtn('solid', act, label, extra);
 
-  const keyHint = canEnterSave(s) ? (notesFocused ? 'Ctrl ↵' : '↵') : '';
+  const keyHint = notesFocused
+    ? s.phase === 'edit' && s.lead !== 'back' && !s.asking && hasChanges(s)
+      ? 'Ctrl ↵'
+      : ''
+    : canEnterSave(s)
+      ? '↵'
+      : '';
   const save = (label = 'Save') =>
     go(
       'saveSubmit',

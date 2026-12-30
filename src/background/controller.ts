@@ -1904,6 +1904,9 @@ export function createBackgroundController(
   }
 
   async function handleConnect(req: Extract<BgRequest, { type: 'connect' }>): Promise<BgResponse> {
+    if (!isStayDuration(req.stayDuration)) {
+      return { ok: false, error: 'Choose a valid auto-lock duration.' };
+    }
     let serverUrl: string;
     try {
       serverUrl = normalizeServerUrl(req.serverUrl);
@@ -2847,6 +2850,9 @@ export function createBackgroundController(
         return handleSync(req.syncOriginId);
 
       case 'setStayDuration':
+        if (!isStayDuration(req.stayDuration)) {
+          return { ok: false, error: 'Choose a valid auto-lock duration.' };
+        }
         return enqueueWrite(async () => {
           const session = await readSessionRaw();
           let loc;

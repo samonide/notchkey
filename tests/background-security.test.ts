@@ -2726,7 +2726,22 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     assert.equal(synced.ok, true);
     assert.ok(calls.length > callsBeforeSync);
 
-    // 5. Silent HTTPS-to-HTTP redirect is still refused with redirect: 'manual'.
+    // 5. Lock -> unlock cycle still uses stored http:// account.serverUrl without rejecting it.
+    const locked = await ctrl.handleMessage({ type: 'lock' });
+    assert.equal(locked.ok, true);
+    if (locked.ok) assert.equal(locked.state.screen, 'locked');
+    const unlocked = await ctrl.handleMessage({
+      type: 'unlock',
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(unlocked.ok, true);
+    if (unlocked.ok) {
+      assert.equal(unlocked.state.serverUrl, 'http://vault.example.test:8080');
+      assert.notEqual(unlocked.state.screen, 'locked');
+    }
+
+    // 6. Silent HTTPS-to-HTTP redirect is still refused with redirect: 'manual'.
     const downgradeTargets: string[] = [];
     const redirectFetch: typeof fetch = async (input, init) => {
       downgradeTargets.push(String(input));

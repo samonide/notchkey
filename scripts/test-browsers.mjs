@@ -1175,19 +1175,50 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     await waitForSelector(popup.evalJs, '#sf');
     await setThemeAndShot(popup, '01-setup');
 
+    mock.state.tokenCalls = 0;
     await popup.evalJs(`
       document.getElementById('srv').value = 'http://vault.example.test';
       document.getElementById('em').value = 'v2user@example.test';
       document.getElementById('mp').value = 'Correct-V2-Password!';
       document.getElementById('sf').requestSubmit();
     `);
-    await waitForSelector(popup.evalJs, '#srve');
-    const httpsErr = await popup.evalJs('document.getElementById("srve").textContent');
-    assert(/HTTPS/i.test(httpsErr), `Expected HTTPS error, got: ${httpsErr}`);
-    // D4: mistyped address error must keep master password in field
-    const keptMp = await popup.evalJs('document.getElementById("mp").value');
-    assert(keptMp === 'Correct-V2-Password!', 'D4: setup URL error cleared master password field');
-    console.log(`  [ok] ${browserName}: plain HTTP non-localhost rejected (D4 password kept)`);
+    await waitForSelector(popup.evalJs, '#ht');
+    const httpGate = JSON.parse(await popup.evalJs(`JSON.stringify({
+      title: document.getElementById('ht')?.textContent || '',
+      subtitle: document.querySelector('.gate p.soft')?.textContent || '',
+      body: document.getElementById('hd')?.textContent || '',
+      focus: document.activeElement?.dataset?.act || '',
+    })`));
+    assert(httpGate.title === 'Unencrypted connection', `Expected HTTP warning title, got: ${JSON.stringify(httpGate)}`);
+    assert(
+      httpGate.subtitle.includes('Stopped before signing in. No password was sent.'),
+      `Expected HTTP warning subtitle, got: ${JSON.stringify(httpGate)}`,
+    );
+    assert(httpGate.body.includes('vault.example.test'), `Expected host in HTTP warning body, got: ${JSON.stringify(httpGate)}`);
+    assert(httpGate.focus === 'httpback', `Expected focus on Go back, got: ${httpGate.focus}`);
+    assert(mock.state.tokenCalls === 0, 'HTTP warning gate must not call /connect/token');
+    const hasHttpPerm = await popup.evalJs(`(async () => {
+      const api = typeof browser !== 'undefined' ? browser : chrome;
+      return api.permissions.contains({ origins: ['http://vault.example.test/*'] });
+    })()`);
+    assert(hasHttpPerm === false, 'HTTP warning gate must not grant permission before Continue anyway');
+    await popup.evalJs('document.querySelector("[data-act=httpback]").click()');
+    await waitForSelector(popup.evalJs, '#sf');
+    const httpBackFields = JSON.parse(await popup.evalJs(`JSON.stringify({
+      srv: document.getElementById('srv').value,
+      em: document.getElementById('em').value,
+      mp: document.getElementById('mp').value,
+    })`));
+    assert(httpBackFields.srv === 'http://vault.example.test', `HTTP Go back lost serverUrl: ${JSON.stringify(httpBackFields)}`);
+    assert(httpBackFields.em === 'v2user@example.test', `HTTP Go back lost email: ${JSON.stringify(httpBackFields)}`);
+    assert(httpBackFields.mp === 'Correct-V2-Password!', 'D4: HTTP Go back cleared master password field');
+    const hasHttpPermAfter = await popup.evalJs(`(async () => {
+      const api = typeof browser !== 'undefined' ? browser : chrome;
+      return api.permissions.contains({ origins: ['http://vault.example.test/*'] });
+    })()`);
+    assert(hasHttpPermAfter === false, 'HTTP Go back must not grant host permission');
+    assert(mock.state.tokenCalls === 0, 'HTTP Go back must not send requests');
+    console.log(`  [ok] ${browserName}: plain HTTP non-localhost gated behind Unencrypted connection warning (no perm/request, D4 password kept)`);
 
     // 1b. R6: Weak older PBKDF2 account stops before sending password hash, ignores held Enter,
     // preserves fields on Go back, and connects on Continue anyway.

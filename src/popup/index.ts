@@ -5029,6 +5029,7 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
   if (!keepView) {
     ui.view = st.screen;
   }
+  if (ui.view !== 'http') ui.pendingHttp = null;
   if (ui.view !== 'generator') genSession.close();
   if (st.screen === 'unlocked' && !wasUnlocked) {
     syncDefaultTabIfNeeded();
@@ -6095,25 +6096,32 @@ async function continueFromHttp(): Promise<void> {
   const pending = ui.pendingHttp;
   if (!pending || ui.busy) return;
   const started = visit;
-  const granted = await ensureHostPermission(pending.serverUrl);
-  if (started !== visit) return;
-  if (!granted) {
-    ui.pendingHttp = null;
-    ui.view = 'setup';
-    ui.error = 'Permission to connect to that server was not granted.';
-    ui.errorField = 'srv';
-    render('#srv');
-    const nextMp = document.getElementById('mp') as HTMLInputElement | null;
-    if (nextMp) nextMp.value = pending.masterPassword;
-    return;
+  // Lock out double-clicks before awaiting the OS permission prompt.
+  const busyTok = startBusy();
+  try {
+    const granted = await ensureHostPermission(pending.serverUrl);
+    if (started !== visit) return;
+    if (!granted) {
+      clearBusyForRender(busyTok);
+      ui.pendingHttp = null;
+      ui.view = 'setup';
+      ui.error = 'Permission to connect to that server was not granted.';
+      ui.errorField = 'srv';
+      render('#srv');
+      const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+      if (nextMp) nextMp.value = pending.masterPassword;
+      return;
+    }
+    await runConnectRequest({
+      serverUrl: pending.serverUrl,
+      email: pending.email,
+      masterPassword: pending.masterPassword,
+      stayDuration: pending.stayDuration,
+      allowHttp: true,
+    });
+  } finally {
+    finishBusy(busyTok);
   }
-  await runConnectRequest({
-    serverUrl: pending.serverUrl,
-    email: pending.email,
-    masterPassword: pending.masterPassword,
-    stayDuration: pending.stayDuration,
-    allowHttp: true,
-  });
 }
 
 function goBackFromWeak(): void {

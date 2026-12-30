@@ -119,9 +119,18 @@ class ChromeSession {
       { width: 400, height: 600, deviceScaleFactor: 1, mobile: false },
       sessionId,
     );
+    try {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      for (const t of targetInfos) {
+        if (t.type === 'page' && t.url.endsWith('/popup.html?onboarding=1')) {
+          await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+        }
+      }
+    } catch {}
     const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 15000);
     await cdp.send('Page.navigate', { url: 'chrome-extension://' + this.extId + '/popup.html' }, sessionId);
     await loaded;
+    await cdp.send('Target.activateTarget', { targetId }).catch(() => {});
 
     const evalJs = async (expr) => {
       const r = await cdp.send(
@@ -279,6 +288,7 @@ class FirefoxSession {
         context: this.contextId,
         viewport: { width: 400, height: 600 },
       });
+      await bidi.send('browsingContext.activate', { context: this.contextId }).catch(() => {});
     } catch {}
     const page = this.makeFirefoxPage();
     await page.waitForSelector('#app');

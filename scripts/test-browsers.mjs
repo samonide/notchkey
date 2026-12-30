@@ -777,11 +777,20 @@ async function launchChrome(extDir, userDataDir, opts = {}) {
       sessionId,
     );
     const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 10000);
+    try {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      for (const t of targetInfos) {
+        if (t.type === 'page' && t.url.endsWith('/popup.html?onboarding=1')) {
+          await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+        }
+      }
+    } catch {}
     await cdp.send(
       'Page.navigate',
       { url: `chrome-extension://${extId}/popup.html` },
       sessionId,
     );
+    await cdp.send('Target.activateTarget', { targetId }).catch(() => {});
     await loaded;
 
     const evalJs = async (expr) => {
@@ -998,15 +1007,16 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
     }
     if (!popupContext) {
       popupContext = await findPopupContext();
-      try {
-        const { contexts } = await bidi.send('browsingContext.getTree', {});
-        for (const c of contexts) {
-          if (c.url && c.url.endsWith('/popup.html?onboarding=1')) {
-            await bidi.send('browsingContext.close', { context: c.context }).catch(() => {});
-          }
-        }
-      } catch {}
     }
+    try {
+      const { contexts } = await bidi.send('browsingContext.getTree', {});
+      for (const c of contexts) {
+        if (c.url && c.url.endsWith('/popup.html?onboarding=1')) {
+          await bidi.send('browsingContext.close', { context: c.context }).catch(() => {});
+        }
+      }
+      await bidi.send('browsingContext.activate', { context: popupContext }).catch(() => {});
+    } catch {}
     return pageIn(popupContext);
   }
 
@@ -2457,6 +2467,8 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
           opened = await popup.evalJs(`${list} ? performance.now() : 0`);
         }
         say(`open popup to full list ${Math.round(opened)} ms`);
+        popup = await inst.openPopup();
+        await until(popup, list, 'the big vault');
         const settings = await timed(popup, () => popup.evalJs(`document.querySelector('[data-act=settings]').click()`), `document.querySelector('#theme')`);
         const back = await timed(popup, () => popup.evalJs(`document.querySelector('[data-act=back]').click()`), list);
         const lock = await timed(popup, () => popup.evalJs(`document.querySelector('[data-act=lock]').click()`), `document.querySelector('#uf')`);

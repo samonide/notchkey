@@ -68,20 +68,22 @@ export const CHROME_BIN = findBrowser(
 );
 export const FIREFOX_BIN = findBrowser(['/usr/bin/firefox', '/usr/bin/firefox-esr'], 'FIREFOX_BIN');
 
-// 1. Verify shipped manifests strictly use optional host permissions
+// 1. Verify shipped manifests use install-time HTTPS/HTTP host permissions (no <all_urls> or unwanted permissions)
 function checkShippedManifests() {
   const cm = JSON.parse(fs.readFileSync(path.join(DIST_CHROME, 'manifest.json'), 'utf8'));
   const fm = JSON.parse(fs.readFileSync(path.join(DIST_FIREFOX, 'manifest.json'), 'utf8'));
-  assert(!cm.host_permissions, 'Chrome manifest must not declare broad host_permissions');
-  assert(!fm.host_permissions, 'Firefox manifest must not declare broad host_permissions');
-  assert(Array.isArray(cm.optional_host_permissions), 'Chrome must use optional_host_permissions');
-  assert(cm.optional_host_permissions.includes('http://*/*'), 'Chrome must allow opt-in http://*/*');
-  assert(cm.optional_host_permissions.includes('http://[::1]/*'), 'Chrome must allow http://[::1]/*');
-  assert(Array.isArray(fm.optional_permissions), 'Firefox must use optional_permissions');
-  assert(fm.optional_permissions.includes('http://*/*'), 'Firefox must allow opt-in http://*/*');
-  assert(fm.optional_permissions.includes('http://[::1]/*'), 'Firefox must allow http://[::1]/*');
-  assert(!cm.host_permissions?.includes('http://*/*'), 'Chrome must not declare http://*/* in host_permissions');
-  assert(!fm.host_permissions?.includes('http://*/*'), 'Firefox must not declare http://*/* in host_permissions');
+  const expectedHosts = JSON.stringify(['https://*/*', 'http://*/*']);
+  assert(JSON.stringify(cm.host_permissions) === expectedHosts, `Unexpected Chrome host_permissions: ${JSON.stringify(cm.host_permissions)}`);
+  assert(JSON.stringify(fm.host_permissions) === expectedHosts, `Unexpected Firefox host_permissions: ${JSON.stringify(fm.host_permissions)}`);
+  assert(!cm.host_permissions.includes('<all_urls>'), 'Chrome manifest must not include <all_urls>');
+  assert(!fm.host_permissions.includes('<all_urls>'), 'Firefox manifest must not include <all_urls>');
+  assert(!cm.optional_host_permissions, 'Chrome manifest should not duplicate optional_host_permissions');
+  assert(!fm.optional_permissions, 'Firefox manifest should not duplicate optional_permissions');
+  assert(!cm.content_scripts, 'Chrome manifest must not declare persistent content_scripts');
+  assert(!fm.content_scripts, 'Firefox manifest must not declare persistent content_scripts');
+  const expectedVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  assert(cm.version === expectedVersion, `Unexpected Chrome version: ${cm.version}`);
+  assert(fm.version === expectedVersion, `Unexpected Firefox version: ${fm.version}`);
   const expectedCsp = "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none';";
   assert(cm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Chrome CSP: ${cm.content_security_policy?.extension_pages}`);
   assert(fm.content_security_policy?.extension_pages === expectedCsp, `Unexpected Firefox CSP: ${fm.content_security_policy?.extension_pages}`);
@@ -101,7 +103,7 @@ function checkShippedManifests() {
   assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
   assert(!cm.permissions.includes('http://*/*'), 'Chrome must not declare http://*/* in permissions');
   assert(!fm.permissions.includes('http://*/*'), 'Firefox must not declare http://*/* in permissions');
-  console.log('  [ok] Shipped manifests use per-server optional host permissions, wasm-unsafe-eval CSP only, and no web_accessible_resources');
+  console.log('  [ok] Shipped manifests use install-time https/http host permissions (no <all_urls>), wasm-unsafe-eval CSP only, and no web_accessible_resources');
 }
 
 // Create a disposable test copy of dist/<target> with http://127.0.0.1/* pre-granted
@@ -750,6 +752,14 @@ async function launchChrome(extDir, userDataDir, opts = {}) {
     await sleep(100);
   }
   assert(swTargetId, `Chrome extension service worker did not register for ${extId}`);
+  try {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    for (const t of targetInfos) {
+      if (t.type === 'page' && t.url.endsWith('/popup.html?onboarding=1')) {
+        await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+      }
+    }
+  } catch {}
 
   async function openPopup() {
     const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -767,11 +777,20 @@ async function launchChrome(extDir, userDataDir, opts = {}) {
       sessionId,
     );
     const loaded = cdp.waitForEvent('Page.loadEventFired', sessionId, 10000);
+    try {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      for (const t of targetInfos) {
+        if (t.type === 'page' && t.url.endsWith('/popup.html?onboarding=1')) {
+          await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+        }
+      }
+    } catch {}
     await cdp.send(
       'Page.navigate',
       { url: `chrome-extension://${extId}/popup.html` },
       sessionId,
     );
+    await cdp.send('Target.activateTarget', { targetId }).catch(() => {});
     await loaded;
 
     const evalJs = async (expr) => {
@@ -989,6 +1008,15 @@ async function launchFirefox(extDir, profileDir, { idleMs = FIREFOX_IDLE_MS } = 
     if (!popupContext) {
       popupContext = await findPopupContext();
     }
+    try {
+      const { contexts } = await bidi.send('browsingContext.getTree', {});
+      for (const c of contexts) {
+        if (c.url && c.url.endsWith('/popup.html?onboarding=1')) {
+          await bidi.send('browsingContext.close', { context: c.context }).catch(() => {});
+        }
+      }
+      await bidi.send('browsingContext.activate', { context: popupContext }).catch(() => {});
+    } catch {}
     return pageIn(popupContext);
   }
 
@@ -2439,6 +2467,8 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
           opened = await popup.evalJs(`${list} ? performance.now() : 0`);
         }
         say(`open popup to full list ${Math.round(opened)} ms`);
+        popup = await inst.openPopup();
+        await until(popup, list, 'the big vault');
         const settings = await timed(popup, () => popup.evalJs(`document.querySelector('[data-act=settings]').click()`), `document.querySelector('#theme')`);
         const back = await timed(popup, () => popup.evalJs(`document.querySelector('[data-act=back]').click()`), list);
         const lock = await timed(popup, () => popup.evalJs(`document.querySelector('[data-act=lock]').click()`), `document.querySelector('#uf')`);

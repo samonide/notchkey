@@ -108,7 +108,7 @@ function buildManifest(target) {
   const base = {
     manifest_version: 3,
     name: 'notchkey',
-    version: '0.1.0',
+    version: '1.0.0',
     description: 'Fast, calm password manager for self-hosted Vaultwarden.',
     icons: {
       '16': 'icons/icon-16.png',
@@ -128,6 +128,9 @@ function buildManifest(target) {
     // activeTab: reads the current tab address only while the user opens the popup from the toolbar. No warning at install.
     // scripting: fills the current tab after a press in the popup. Only together with activeTab. No warning at install.
     permissions: ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'],
+    // Install-time host permissions avoid a separate connect-time permission popup;
+    // plain non-localhost HTTP still stops behind an explicit warning gate.
+    host_permissions: ['https://*/*', 'http://*/*'],
     content_security_policy: {
       extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none';",
     },
@@ -137,13 +140,6 @@ function buildManifest(target) {
     return {
       ...base,
       minimum_chrome_version: '121',
-      optional_host_permissions: [
-        'https://*/*',
-        'http://*/*',
-        'http://localhost/*',
-        'http://127.0.0.1/*',
-        'http://[::1]/*',
-      ],
       background: {
         service_worker: 'background.js',
         type: 'module',
@@ -153,13 +149,6 @@ function buildManifest(target) {
 
   return {
     ...base,
-    optional_permissions: [
-      'https://*/*',
-      'http://*/*',
-      'http://localhost/*',
-      'http://127.0.0.1/*',
-      'http://[::1]/*',
-    ],
     background: {
       scripts: ['background.js'],
       type: 'module',

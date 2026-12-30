@@ -5239,7 +5239,7 @@ async function handleSetupSubmit(): Promise<void> {
     return;
   }
 
-  // Request per-server host permission inside the user gesture before any network call.
+  // Confirm host permission (granted at install, or re-request if user revoked site access).
   const granted = await ensureHostPermission(normalizedUrl);
   if (!granted) {
     ui.error = 'Permission to connect to that server was not granted.';
@@ -6635,6 +6635,9 @@ async function handleStateChanged(): Promise<void> {
 }
 
 async function init(): Promise<void> {
+  if (new URLSearchParams(location.search).get('onboarding') === '1') {
+    document.documentElement.dataset.tab = '1';
+  }
   applyTheme(null);
   ext.tabs?.onActivated?.addListener(handleTabActivated);
   ext.tabs?.onUpdated?.addListener(handleTabUpdated);

@@ -1,8 +1,9 @@
 // Only in the test copy of the extension: added to popup.html and background.js.
 // Takes orders from the local test server, so no debugger is attached to the popup or the page.
-{
+(() => {
   const api = globalThis.browser ?? globalThis.chrome;
   const SERVER = '__SERVER__';
+  if (location.pathname.endsWith('/popup.html') && new URLSearchParams(location.search).get('onboarding') === '1') return;
   const who = !location.pathname.endsWith('/popup.html') ? 'bg' : location.hash ? 'tab' : 'popup';
   const plain = (e) => String(e?.message ?? e);
 
@@ -211,4 +212,4 @@
       }
     }
   })();
-}
+})();

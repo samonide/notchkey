@@ -278,6 +278,11 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
   if (!signedIn.ok) throw new Error(`sign-in: ${signedIn.error}`);
   const synced = await say({ type: 'sync' });
   if (!synced.ok) throw new Error(`sync: ${synced.error}`);
+  for (const t of await call('tabs.query', {})) {
+    if (typeof t.url === 'string' && t.url.endsWith('/popup.html?onboarding=1')) {
+      await call('tabs.remove', t.id).catch(() => {});
+    }
+  }
 
   return {
     ...orders, call, say, sock, ownTab: own.id,

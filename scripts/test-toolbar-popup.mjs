@@ -319,13 +319,24 @@ async function start(server, beforeSignIn) {
         });
         await cdp.send('Target.closeTarget', { targetId });
       };
-      await cdp.send('Target.createTarget', { url: NOTES });
+      const { targetId: notesId } = await cdp.send('Target.createTarget', { url: NOTES });
       await inTab(`chrome://extensions/?id=${id}`, (js) => js(`chrome.developerPrivate.updateExtensionConfiguration({ extensionId: ${JSON.stringify(id)}, pinnedToToolbar: true })`));
       // The browser's own setting "Page zoom", which popups follow too
       if (CASE === 'zoom') await inTab('chrome://settings/', (js) => js(`new Promise((done) => chrome.settingsPrivate.setDefaultZoom(${ZOOM}, done))`));
+      const closeOnboarding = async () => {
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        for (const t of targetInfos) {
+          if (t.type === 'page' && t.url.endsWith('/popup.html?onboarding=1')) {
+            await cdp.send('Target.closeTarget', { targetId: t.targetId }).catch(() => {});
+          }
+        }
+        await cdp.send('Target.activateTarget', { targetId: notesId }).catch(() => {});
+      };
       await sleep(500);
+      await closeOnboarding();
       await beforeSignIn?.();
       await inTab(`chrome-extension://${id}/popup.html`, signIn);
+      await closeOnboarding();
     } else {
       const bidi = new BiDi(`${ws}/session`);
       await bidi.open();
@@ -345,9 +356,20 @@ async function start(server, beforeSignIn) {
         await bidi.send('browsingContext.activate', { context: page });
       };
       x('search', '--onlyvisible', '--name', 'Mozilla Firefox', 'windowmove', 0, 0); // the window manager puts it in the middle
+      const closeOnboarding = async () => {
+        const tree = await bidi.send('browsingContext.getTree', {});
+        for (const c of tree.contexts) {
+          if (c.url?.endsWith('/popup.html?onboarding=1')) {
+            await bidi.send('browsingContext.close', { context: c.context }).catch(() => {});
+          }
+        }
+        await bidi.send('browsingContext.activate', { context: page }).catch(() => {});
+      };
       await sleep(500);
+      await closeOnboarding();
       await beforeSignIn?.();
       await inTab(signIn);
+      await closeOnboarding();
     }
     await sleep(1000);
     return stop;

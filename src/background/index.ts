@@ -9,6 +9,7 @@ import {
 } from '../types/messages.js';
 import { createBackgroundController } from './controller.js';
 import { BackgroundGenerator, createGeneratorAssetLoader } from './generator.js';
+import { handleInstalled } from './install.js';
 import { isAllowedSender } from './security.js';
 
 const ITEM_REQUEST_TYPES = new Set([
@@ -37,6 +38,10 @@ const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
 const controller = createBackgroundController(ext, undefined, { generate: (options) => generator.generate(options) });
 void controller.ensureTrustedSessionAccess();
 void controller.resumeSaves().catch(() => {});
+
+ext.runtime.onInstalled?.addListener((details) => {
+  handleInstalled(ext, details);
+});
 
 ext.runtime.onStartup?.addListener(() => {
   void controller.clearReloadMark();

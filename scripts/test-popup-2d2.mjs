@@ -1628,6 +1628,8 @@ async function runBrowserSuite(bname, server) {
     await popup3.evalJs('document.querySelector(\'[data-act="settings"]\').click()');
     await waitFor(() => popup3.evalJs('Boolean(document.querySelector(\'[data-act="signOut"]\'))'), `${bname}: signOut btn`);
     await popup3.evalJs('document.querySelector(\'[data-act="signOut"]\').click()');
+    await waitFor(() => popup3.evalJs('Boolean(document.querySelector(\'[data-act="out"]\'))'), `${bname}: confirm signOut btn`);
+    await popup3.evalJs('document.querySelector(\'[data-act="out"]\').click()');
     await connectInPopup(popup3, server.url, 'v2@example.test', 'Copy2d2-V2-Password!');
     // Second account must start with empty Recent (default Logins)
     assert(

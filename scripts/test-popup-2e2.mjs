@@ -232,15 +232,15 @@ async function runBrowserSuite(bname, server) {
     await js('window.__gen.delay = () => 0');
     ok('Back during a request leaves nothing behind');
 
-    // From "New password" on a site with no login, from an item and from Settings
+    // From a site with no login (now shows "Add a login"; generator is in the bottom bar), from an item and from Settings
     await js('(() => { const q = document.getElementById("q"); q.value = ""; q.dispatchEvent(new Event("input", { bubbles: true })); window.__nkSetTabUrl("https://nothing-here.example/"); })()');
-    await until('Boolean(document.querySelector(\'#site-slot [data-act="gen"]\'))', 'New password button');
+    await until('Boolean(document.querySelector(\'#site-slot [data-act="add"]\'))', 'Add a login button');
     await shotBothThemes(popup, `${bname}-new-password`);
-    await popup.realClick('#site-slot [data-act="gen"]');
-    await ready('from New password');
+    await popup.realClick('.foot [data-act="gen"]');
+    await ready('from empty site');
     assert((await js('document.getElementById("lenv").textContent')) === '8', `${bname}: options stay while the popup is open`);
     await popup.realClick('[data-act="back"]');
-    await until('Boolean(document.querySelector(\'#site-slot [data-act="gen"]\'))', 'back to the same site');
+    await until('Boolean(document.querySelector(\'#site-slot [data-act="add"]\'))', 'back to the same site');
     await js('window.__nkSetTabUrl("https://atlas.example/login")');
     await until('document.querySelectorAll("#site-accts [data-item-id]").length === 2', 'site logins');
     await js('document.querySelector("#site-accts .more").click()');

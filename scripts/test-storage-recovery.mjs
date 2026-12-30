@@ -459,6 +459,8 @@ async function main() {
       await p.click('.foot [data-act=settings]');
       await p.waitForSelector('[data-act=signOut]', 10000);
       await p.click('[data-act=signOut]');
+      await p.waitForSelector('[data-act=out]', 10000);
+      await p.click('[data-act=out]');
       await p.waitForSelector('#sf', 15000);
       const opfsLeft = IS_FIREFOX ? [] : await listOpfs(p);
       await restartSession(session);
@@ -478,6 +480,8 @@ async function main() {
       let p = await session.openFreshPopup();
       await p.waitForSelector('[data-act=switchAccount]', 15000);
       await p.click('[data-act=switchAccount]');
+      await p.waitForSelector('[data-act=out]', 10000);
+      await p.click('[data-act=out]');
       await p.waitForSelector('#sf', 15000);
       await restartSession(session);
       p = await session.openFreshPopup();

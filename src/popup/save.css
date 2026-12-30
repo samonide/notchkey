@@ -1,0 +1,73 @@
+/* Add, edit and sign-out. Only existing tokens. Load after home.css. */
+
+/* The message sits right above the buttons it talks about, so it is on screen however far the form is scrolled. */
+.dock{flex:none;border-top:1px solid var(--line);background:var(--bg)}
+.dock .bar{border-top:0;align-items:center}
+.dock .fill-msg{margin:10px 12px 0}
+.dock .fill-msg.calm,.scroll .fill-msg.calm{background:var(--sunk)}
+.bar .state{flex:1;min-width:0;padding-left:4px;font-size:var(--t-sm);line-height:1.3;color:var(--ink-2)}
+.bar .state b{color:var(--ink);font-weight:600}
+.bar .btn[aria-disabled=true]{opacity:.45;cursor:default}
+.bar .btn .i.turn{animation:sp .9s linear infinite}
+@media (prefers-reduced-motion:reduce){.bar .btn .i.turn{animation:none}}
+
+.eh{display:flex;align-items:center;gap:8px;margin:0 -4px 2px}
+.eh h1{font-size:19px;font-weight:700;letter-spacing:-.015em}
+.form.ed{gap:13px;padding-bottom:18px}
+.form.ed .box input[readonly]{color:var(--ink-2)}
+.form.ed .box:has(input[readonly]),.form.ed textarea[readonly]{box-shadow:inset 0 0 0 1px var(--line);background:var(--sunk)}
+.box+.box{margin-top:6px}
+.after{display:flex;align-items:flex-start;gap:4px 14px;flex-wrap:wrap;margin-top:6px;font-size:var(--t-sm);line-height:1.38;color:var(--ink-2)}
+p.after{margin-top:6px!important}
+.after p{flex:1 1 auto;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.after .link{flex:none;color:var(--ink)}
+.kept{font-size:var(--t-sm);line-height:1.4;color:var(--ink-2);margin-top:1px!important}
+
+/* Generator inside the password field: the same choices as the generator screen, made small */
+.gin{margin-top:6px;padding:8px 12px 10px;border-radius:var(--r-md);background:var(--sunk);display:grid;gap:8px}
+.gin .r{display:flex;align-items:center;gap:12px}
+.gin .seg{flex:1;padding:0;background:none}
+.gin .seg button{height:30px;font-size:var(--t-sm)}
+.gin .btn{height:32px;padding:0 10px!important;font-size:var(--t-sm);background:var(--sel)}
+.gin .btn:hover{background:color-mix(in oklch,var(--ink) 16%,var(--sunk))}
+.gin output{min-width:2ch;text-align:right;font-weight:700}
+.gin label.t{flex:1;display:flex;align-items:center;gap:7px;min-height:28px;font-size:var(--t-sm);cursor:pointer}
+.gin input[type=checkbox]:not(.sw){appearance:none;flex:none;width:18px;height:18px;border-radius:5px;box-shadow:inset 0 0 0 1.5px var(--line-strong);background:var(--bg);display:grid;place-items:center;cursor:pointer}
+.gin input[type=checkbox]:checked{background:var(--ink);box-shadow:none}
+.gin input[type=checkbox]:checked::after{content:"";width:5px;height:9px;margin-top:-2px;border:solid var(--bg);border-width:0 2px 2px 0;transform:rotate(45deg)}
+
+/* Both changed: the other version stands under the box and can be swapped in */
+.other{display:flex;align-items:center;gap:8px;margin-top:5px;padding:6px 6px 6px 12px;border-radius:var(--r-md);background:var(--warn-bg);font-size:var(--t-sm);line-height:1.35}
+.other p{flex:1;min-width:0;overflow-wrap:anywhere}
+.other p b{display:block;font-weight:600}
+.other .btn{height:30px;padding:0 10px!important;font-size:var(--t-sm);background:color-mix(in oklch,var(--ink) 9%,transparent)}
+.other .btn:hover{background:color-mix(in oklch,var(--ink) 15%,transparent)}
+
+/* A question in the place of the control that asked */
+.ask{display:grid;gap:12px;padding:14px;border-radius:var(--r-md);background:var(--sunk)}
+.ask h2{font-size:15px;font-weight:700;margin-bottom:4px}
+.ask p{font-size:var(--t-md);line-height:1.42}
+.ask p+p{margin-top:8px}
+.ask .warnp{display:flex;gap:9px;padding:9px 11px;border-radius:var(--r-sm);background:var(--warn-bg);font-size:var(--t-sm)}
+.ask .btns{display:flex;gap:8px;flex-wrap:wrap}
+.ask .btn.danger{background:var(--bad-bg)}
+.gform .ask{padding:0;background:none;gap:16px}
+.gform .ask .btn{height:46px;font-size:15px}
+.gform .ask h2{font-size:var(--t-lg)}
+.opt.asks{display:block;padding:14px 0}
+
+.top>.ib{width:40px;height:40px;background:color-mix(in oklch,var(--plate-ink) 10%,transparent)}
+.notes-slot .note+.note{margin-top:22px}
+.door{margin:4px 10px 8px!important}
+.note.tall.door .btn{margin:4px 0 2px 28px}
+#say:focus{outline:0}
+
+/* Fix F. The bottom bar covers the lowest part of a scrolled popup. Tell the browser, so that Tab stops above it. */
+@media (max-height:480px){
+  #app{scroll-padding-bottom:52px}
+  /* Only the buttons stay in place; the message scrolls with the form, or together they fill the window. */
+  .dock{display:contents}
+  .dock .bar{border-top:1px solid var(--line)}
+  .dock .fill-msg{margin-bottom:12px}
+  #app:has(.dock){scroll-padding-bottom:70px}
+}

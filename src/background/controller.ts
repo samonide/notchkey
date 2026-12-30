@@ -122,6 +122,7 @@ const SESSION_ACCESS_TOKEN = 'accessToken';
 const SESSION_LOCK_AT = 'lockAt';
 const SESSION_STAY = 'stayDuration';
 const SESSION_NOTE = 'serverNote';
+const SESSION_SYNC_STOPPED = 'syncStopped';
 const SESSION_SIGN_IN = 'signInId';
 const SESSION_UNSAVED = 'unsaved';
 
@@ -617,9 +618,13 @@ export function createBackgroundController(
   // Single guard before clearing or replacing SESSION_NOTE:
   // a safety note (kind: 'account') is replaced only by another safety note or cleared by a verified sync/connect.
   async function nextServerNote(candidate: ServerNote | null, clearAccount = false): Promise<ServerNote | null> {
-    if (candidate?.kind === 'account') return candidate;
+    if (candidate?.kind === 'account') {
+      await ext.storage.session.set({ [SESSION_SYNC_STOPPED]: true }).catch(() => {});
+      return candidate;
+    }
     const cur = (await ext.storage.session.get(SESSION_NOTE))[SESSION_NOTE] as ServerNote | undefined;
     if (cur?.kind === 'account' && !clearAccount) return cur;
+    if (clearAccount) await ext.storage.session.remove(SESSION_SYNC_STOPPED).catch(() => {});
     return candidate;
   }
 
@@ -770,7 +775,7 @@ export function createBackgroundController(
     SESSION_UNSAVED,
     SAVE_SEEN_KEY,
   ];
-  const SESSION_KEYS = [...NON_SAVE_SESSION_KEYS, ...SAVE_SESSION_KEYS];
+  const SESSION_KEYS = [...NON_SAVE_SESSION_KEYS, ...SAVE_SESSION_KEYS, SESSION_SYNC_STOPPED];
   const SESSION_CLEAR_ERROR = 'Could not lock the open session. Close the browser to clear it.';
 
   async function checkSessionKeyGone(): Promise<boolean | null> {
@@ -1590,6 +1595,10 @@ export function createBackgroundController(
           (hasKeptData(await readUnsaved().catch(() => null)) ? noteFor(new SaveError()) : null))
         : null;
 
+    const storedSyncStopped =
+      (await ext.storage.session.get(SESSION_SYNC_STOPPED))[SESSION_SYNC_STOPPED] === true;
+    const syncStopped = serverNote?.kind === 'account' || storedSyncStopped;
+
     const screen =
       signingOut && !account
         ? 'locked'
@@ -1614,6 +1623,7 @@ export function createBackgroundController(
       signOutNote: signingOut ? signOutNoteFor(signOutReason, Boolean(account)) : null,
       syncing: syncInFlight,
       keyRotationWarning,
+      ...(syncStopped ? { syncStopped: true } : {}),
       theme: prefs.theme,
       items,
       recentIds,
@@ -3824,11 +3834,26 @@ export function createBackgroundController(
         return copy;
       }),
     hasPasswordAllowance: (id) => hasValidRepromptAllowance(id, sessionGen, coreIndex.getLockWipeGen()),
-    verifyPassword: (masterPassword) => verifyMasterPassword(null, masterPassword, false),
+    verifyPassword: async (masterPassword, itemId) => {
+      const res = await verifyMasterPassword(null, masterPassword, false);
+      if (res.ok && itemId) {
+        const lookup = await loadUnlockedItemInQueue(itemId);
+        if (lookup.status === 'ok') {
+          repromptAllowance = {
+            itemId,
+            expiresAt: res.expiresAt ?? nowFn() + repromptTtlMs,
+            sessionGen: lookup.snap.sessionGen,
+            lockWipeGen: lookup.snap.lockWipeGen,
+          };
+        }
+      }
+      return res;
+    },
     async syncBlock() {
       if (keyRotationWarning) return 'keys_changed';
-      const note = (await ext.storage.session.get(SESSION_NOTE))[SESSION_NOTE] as ServerNote | null | undefined;
-      return note?.kind === 'account' ? 'sync_stopped' : null;
+      const data = await ext.storage.session.get([SESSION_NOTE, SESSION_SYNC_STOPPED]);
+      const note = data[SESSION_NOTE] as ServerNote | null | undefined;
+      return note?.kind === 'account' || data[SESSION_SYNC_STOPPED] === true ? 'sync_stopped' : null;
     },
     generate:
       opts?.generate ?? (async () => ({ ok: false, reason: 'core_failed', error: 'Generator failed' })),

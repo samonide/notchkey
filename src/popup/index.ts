@@ -3882,7 +3882,7 @@ function renderSettings(st: PopupStateSnapshot): string {
           : ''
       }
       <div class="opt" style="min-height:56px">
-        <span class="g">Lock when idle<small>${st.idleLockEnabled ? `After ${esc(formatMinutesLabel(st.idleLockMinutes ?? DEFAULT_IDLE_LOCK_MINUTES))} of inactivity` : 'Optional — asks for idle permission'}</small></span>
+        <label class="g" for="idle-lock-enabled">Lock when idle<small>${st.idleLockEnabled ? `After ${esc(formatMinutesLabel(st.idleLockMinutes ?? DEFAULT_IDLE_LOCK_MINUTES))} of inactivity` : 'Optional — asks for idle permission'}</small></label>
         <input type="checkbox" class="sw" id="idle-lock-enabled" ${st.idleLockEnabled ? 'checked' : ''}>
       </div>
       ${

@@ -423,6 +423,11 @@ describe('T2 #7: Expanded auto-lock presets & custom validation', () => {
     const popupSrc = fs.readFileSync(path.join(ROOT, 'src', 'popup', 'index.ts'), 'utf8');
     const stayCalls = [...popupSrc.matchAll(/\$\{staySelect\(/g)];
     assert.equal(stayCalls.length, 1, 'staySelect must be rendered only once (in Settings)');
+    assert.match(
+      popupSrc,
+      /<label class="g" for="idle-lock-enabled">Lock when idle<small>[\s\S]*?<\/label>/,
+      '#idle-lock-enabled must have an explicit label',
+    );
     const buildSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'build.mjs'), 'utf8');
     assert.match(buildSrc, /optional_permissions:\s*\['idle'\]/);
     assert.equal(/(?:^|[\s,{])permissions:\s*\[[^\]]*'idle'/.test(buildSrc), false, 'idle must not be required at install');

@@ -608,6 +608,247 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       host: 'app.example.test',
     });
   });
+
+  it('keeps an already-prompted entry alive across late observe/hello/tabUpdated until choice, TTL expiry, or lock', async () => {
+    let nowMs = 10_000;
+    let unlocked = true;
+    const userKey = makeFakeUserKey();
+    const saveCalls: Array<{ kind: 'create' | 'update'; args: unknown }> = [];
+    const tabUpdatedListeners: Array<
+      (tabId: number, info: { url?: string }, tab: { id?: number; url?: string; active?: boolean }) => void
+    > = [];
+    const mock = makeMockExt(
+      { 1: 'https://app.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+    mock.ext.tabs!.onUpdated = { addListener: (cb) => tabUpdatedListeners.push(cb) };
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => nowMs,
+      getSession: async () =>
+        unlocked
+          ? {
+              userKey,
+              binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+              stamp: '1:1',
+            }
+          : null,
+      isUnlocked: async () => unlocked,
+      listTargetCandidates: async () => [cand()],
+      hasNewLoginDraft: async () => false,
+      saveCreate: async (changes) => {
+        saveCalls.push({ kind: 'create', args: changes });
+        return { kind: 'saved', id: 'new-1', copy: 'ok' };
+      },
+      saveUpdate: async (itemId, baseRevision, changes) => {
+        saveCalls.push({ kind: 'update', args: { itemId, baseRevision, changes } });
+        return { kind: 'saved', id: itemId, copy: 'ok' };
+      },
+    });
+
+    const p = makeFakePort(AUTOSAVE_PORT, {
+      id: 'nk-ext-id',
+      frameId: 0,
+      url: 'https://app.example.test/login',
+      origin: 'https://app.example.test',
+      tab: { id: 1, url: 'https://app.example.test/login', active: true },
+    });
+    handler.handleAutoSavePort(p.port);
+    p.emit({
+      t: 'hello',
+      docId: 'doc-late',
+      origin: 'https://app.example.test',
+      url: 'https://app.example.test/login',
+      hasVisiblePassword: true,
+      hasOtpChallenge: false,
+    });
+    await flush();
+
+    // 1. Late duplicate observe (drop signal) + tabUpdated must NOT clobber prompted update toast.
+    p.emit({
+      t: 'attempt',
+      attemptId: 'att-late',
+      docId: 'doc-late',
+      origin: 'https://app.example.test',
+      url: 'https://app.example.test/login',
+      actionHint: 'login',
+      isSpa: true,
+      username: 'mira@example.test',
+      password: 'UpdatedPassword-1!',
+    });
+    await flush();
+    p.emit({
+      t: 'observe',
+      attemptId: 'att-late',
+      docId: 'doc-late',
+      url: 'https://app.example.test/dashboard',
+      passwordGone: true,
+      hasErrorIndicator: false,
+      hasOtpChallenge: false,
+      urlChanged: true,
+      passwordCleared: false,
+    });
+    await flush();
+    const msgsAfterFirst = p.sent.filter((m) => {
+      const t = (m as BgToAutoSaveMessage).t;
+      return t === 'decision' || t === 'prompt';
+    }) as BgToAutoSaveMessage[];
+    assert.deepEqual(msgsAfterFirst.map((m) => m.t), ['decision', 'prompt']);
+    assert.deepEqual(msgsAfterFirst[1], {
+      t: 'prompt',
+      attemptId: 'att-late',
+      kind: 'update',
+      host: 'app.example.test',
+    });
+
+    // Late 2nd observe that evaluates to drop (error_indicator), plus tabUpdated URL change.
+    p.emit({
+      t: 'observe',
+      attemptId: 'att-late',
+      docId: 'doc-late',
+      url: 'https://app.example.test/login',
+      passwordGone: false,
+      hasErrorIndicator: true,
+      hasOtpChallenge: false,
+      urlChanged: false,
+      passwordCleared: false,
+    });
+    for (const cb of tabUpdatedListeners) {
+      cb(1, { url: 'https://app.example.test/account' }, { id: 1, url: 'https://app.example.test/account', active: true });
+    }
+    await flush();
+
+    // No duplicate decision or prompt emitted after prompted entry is live.
+    const msgsAfterLate = p.sent.filter((m) => {
+      const t = (m as BgToAutoSaveMessage).t;
+      return t === 'decision' || t === 'prompt';
+    }) as BgToAutoSaveMessage[];
+    assert.deepEqual(msgsAfterLate.map((m) => m.t), ['decision', 'prompt']);
+
+    // Clicking Save/Update still updates the item once, posts saved:updated, and cleans up.
+    p.emit({ t: 'choice', attemptId: 'att-late', choice: 'save' });
+    await flush();
+    assert.equal(saveCalls.length, 1);
+    assert.equal(saveCalls[0]?.kind, 'update');
+    assert.deepEqual(p.sent.at(-1), { t: 'saved', attemptId: 'att-late', outcome: 'updated' });
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+
+    // 2. TTL expiry still wipes an already-prompted entry.
+    nowMs += 10_000;
+    p.emit({
+      t: 'attempt',
+      attemptId: 'att-ttl',
+      docId: 'doc-late',
+      origin: 'https://app.example.test',
+      url: 'https://app.example.test/login',
+      actionHint: 'login',
+      isSpa: true,
+      username: 'mira@example.test',
+      password: 'UpdatedPassword-2!',
+    });
+    await flush();
+    p.emit({
+      t: 'observe',
+      attemptId: 'att-ttl',
+      docId: 'doc-late',
+      url: 'https://app.example.test/dashboard',
+      passwordGone: true,
+      hasErrorIndicator: false,
+      hasOtpChallenge: false,
+      urlChanged: true,
+      passwordCleared: false,
+    });
+    await flush();
+    nowMs += 120_000;
+    assert.equal(await handler.sweepExpired(), 1);
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+    p.emit({ t: 'choice', attemptId: 'att-ttl', choice: 'save' });
+    await flush();
+    assert.equal(saveCalls.length, 1);
+
+    // 3. Lock still wipes an already-prompted entry.
+    nowMs += 10_000;
+    p.emit({
+      t: 'attempt',
+      attemptId: 'att-lock',
+      docId: 'doc-late',
+      origin: 'https://app.example.test',
+      url: 'https://app.example.test/login',
+      actionHint: 'login',
+      isSpa: true,
+      username: 'mira@example.test',
+      password: 'UpdatedPassword-3!',
+    });
+    await flush();
+    p.emit({
+      t: 'observe',
+      attemptId: 'att-lock',
+      docId: 'doc-late',
+      url: 'https://app.example.test/dashboard',
+      passwordGone: true,
+      hasErrorIndicator: false,
+      hasOtpChallenge: false,
+      urlChanged: true,
+      passwordCleared: false,
+    });
+    await flush();
+    unlocked = false;
+    await handler.notifyStateChanged();
+    unlocked = true;
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+    p.emit({ t: 'choice', attemptId: 'att-lock', choice: 'save' });
+    await flush();
+    assert.equal(saveCalls.length, 1);
+
+    // 4. Held classic-navigation prompt is not wiped by a late hello on the new document.
+    nowMs += 10_000;
+    p.emit({
+      t: 'attempt',
+      attemptId: 'att-hello',
+      docId: 'doc-late',
+      origin: 'https://app.example.test',
+      url: 'https://app.example.test/login',
+      actionHint: 'login',
+      isSpa: false,
+      username: 'mira@example.test',
+      password: 'UpdatedPassword-4!',
+    });
+    await flush();
+    p.port.disconnect();
+    for (const cb of tabUpdatedListeners) {
+      cb(1, { url: 'https://app.example.test/dashboard' }, { id: 1, url: 'https://app.example.test/dashboard', active: true });
+    }
+    await flush();
+    const p2 = makeFakePort(AUTOSAVE_PORT, {
+      id: 'nk-ext-id',
+      frameId: 0,
+      url: 'https://app.example.test/login',
+      origin: 'https://app.example.test',
+      tab: { id: 1, url: 'https://app.example.test/login', active: true },
+    });
+    handler.handleAutoSavePort(p2.port);
+    p2.emit({
+      t: 'hello',
+      docId: 'doc-hello',
+      origin: 'https://app.example.test',
+      url: 'https://app.example.test/login',
+      hasVisiblePassword: true,
+      hasOtpChallenge: false,
+    });
+    await flush();
+    const p2Events = p2.sent.filter((m) => {
+      const t = (m as BgToAutoSaveMessage).t;
+      return t === 'decision' || t === 'prompt';
+    }) as BgToAutoSaveMessage[];
+    assert.deepEqual(p2Events.map((m) => m.t), ['prompt']);
+    assert.deepEqual(p2Events[0], {
+      t: 'prompt',
+      attemptId: 'att-hello',
+      kind: 'update',
+      host: 'app.example.test',
+    });
+  });
 });
 
 describe('saver autoSaveCreate/autoSaveUpdate integration', () => {

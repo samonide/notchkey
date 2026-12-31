@@ -909,6 +909,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     map: Record<string, AutoSavePendingEntry>,
     ev: SignalEval,
   ): Promise<boolean> {
+    if (prompted.has(attemptId)) return false;
     if (ev.action === 'wait') return false;
     if (ev.action === 'otp-defer') {
       if (entry.state !== 'otp-defer') {
@@ -1359,6 +1360,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
           }
 
           if (msg.t === 'observe') {
+            if (prompted.has(msg.attemptId)) return;
             const map = await readPendingMap();
             const entry = map[msg.attemptId];
             if (!entry || entry.tabId !== session.tabId || entry.docId !== msg.docId) return;

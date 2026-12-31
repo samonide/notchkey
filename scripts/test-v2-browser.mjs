@@ -988,9 +988,19 @@ try {
   };
 
   const clickRowAndWaitFill = async (label, fixture, row, userId, passId) => {
-    await sleep(DWELL_WAIT_MS);
-    const freshCap = await getCaptured().catch(() => null);
-    const freshRow = freshCap?.shadows?.inline?.buttons?.find((b) => b.cls.includes('nk-row')) ?? row;
+    let freshRow = row;
+    const unlockEnd = Date.now() + 3000;
+    while (Date.now() < unlockEnd) {
+      const freshCap = await getCaptured().catch(() => null);
+      const live = freshCap?.shadows?.inline?.buttons?.find((b) => b.cls.includes('nk-row'));
+      if (live) freshRow = live;
+      if (freshRow && freshRow.dwell === false && freshRow.inert === false) break;
+      await sleep(50);
+    }
+    if (freshRow.dwell !== false || freshRow.inert !== false) {
+      await dumpDiag(`dwellTimeout:${label}`, fixture, { row: freshRow, initialRow: row });
+      throw new Error(`Timed out waiting for inline row dwell/inert unlock: ${label}`);
+    }
     await safeClick(fixture, label, freshRow);
     try {
       await fixture.wait(`document.getElementById(${JSON.stringify(userId)}).value === ${JSON.stringify(INLINE_USER)}`);
@@ -1016,7 +1026,7 @@ try {
     while (Date.now() < end) {
       const cap = await getCaptured();
       const btn = cap?.shadows?.autosave?.buttons?.find((b) => b.text === label);
-      if (btn && btn.w > 20 && btn.h > 15) return btn;
+      if (btn && btn.w > 20 && btn.h > 15 && btn.dwell === false && btn.inert === false) return btn;
       await sleep(80);
     }
     await dumpDiag(`waitForPromptBtn:${label}`, fixture);

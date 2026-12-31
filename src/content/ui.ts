@@ -858,12 +858,17 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     }
     if (!menuOpen && !suggestOpen) return;
     setMenuDwellActive(true);
-    dwellTimer = window.setTimeout(() => {
+    const unlock = (): void => {
       dwellTimer = null;
-      if ((menuOpen || suggestOpen) && dwell.isReady()) {
-        setMenuDwellActive(false);
+      if (!menuOpen && !suggestOpen) return;
+      const rem = dwell.remainingMs();
+      if (rem > 0) {
+        dwellTimer = window.setTimeout(unlock, rem);
+        return;
       }
-    }, INLINE_DWELL_MS);
+      setMenuDwellActive(false);
+    };
+    dwellTimer = window.setTimeout(unlock, INLINE_DWELL_MS);
   };
 
   const handleTamper = (): void => {

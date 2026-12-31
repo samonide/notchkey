@@ -407,6 +407,15 @@ function installFakeDom() {
         }
       }
     },
+    fireTimerEarly(elapsedMs: number, scheduledMs: number) {
+      fakeNow += elapsedMs;
+      for (const [id, t] of [...timers]) {
+        if (t.ms === scheduledMs) {
+          timers.delete(id);
+          t.fn();
+        }
+      }
+    },
     emitKeydown(ev: Record<string, unknown>) {
       for (const cb of [...(docListeners.get('keydown') ?? [])]) {
         cb({ preventDefault() {}, stopPropagation() {}, ...ev });
@@ -534,6 +543,43 @@ describe('v3 PR 1B stacked toast DOM behavior', () => {
         { attemptId: 'a-1', choice: 'dismiss' },
         { attemptId: 'a-2', choice: 'edit' },
       ]);
+    } finally {
+      ui.hide();
+      dom.restore();
+    }
+  });
+
+  it('reschedules dwell unlock when setTimeout(300) fires early at 299ms and cancels on hide', () => {
+    const dom = installFakeDom();
+    const ui = createPromptUi(() => {});
+    try {
+      ui.showPrompt('a-early', 'save', 'one.example');
+      const host = dom.docEl.children[0]!;
+      const card = host.shadow!.querySelectorAll('nk-card')[0]!;
+      assert.equal(card.getAttribute('data-dwell'), '1');
+      assert.equal(card.getAttribute('inert'), '');
+
+      // Simulate setTimeout(300) firing 1ms early at 299ms.
+      dom.fireTimerEarly(299, 300);
+      assert.equal(card.getAttribute('data-dwell'), '1', 'must keep 300ms guard active at 299ms');
+      assert.equal(card.getAttribute('inert'), '');
+      assert.equal(
+        [...dom.timers.values()].some((t) => t.ms === 1),
+        true,
+        'must reschedule unlock for remaining 1ms instead of staying permanently inert',
+      );
+
+      // Advancing remaining 1ms unlocks the card cleanly.
+      dom.runTimers(1);
+      assert.equal(card.getAttribute('data-dwell'), null);
+      assert.equal(card.getAttribute('inert'), null);
+
+      // Removing a card cancels any rescheduled early dwell timer cleanly.
+      ui.showPrompt('a-cancel', 'save', 'two.example');
+      dom.fireTimerEarly(299, 300);
+      assert.equal(dom.timers.size > 0, true);
+      ui.hide();
+      assert.equal(dom.timers.size, 0);
     } finally {
       ui.hide();
       dom.restore();

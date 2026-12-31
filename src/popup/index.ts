@@ -5723,14 +5723,32 @@ async function handlePinUnlockSubmit(): Promise<void> {
   }
   const attemptId = crypto.randomUUID();
   signInId = attemptId;
-  ui.busy = true;
-  render();
-  const res = await send({ type: 'unlockWithPin', pin, signInId: attemptId });
-  ui.busy = false;
-  if (res.state) {
-    applySnapshot(res.state);
-  }
-  if (!res.ok) {
+  const started = visit;
+  const busyTok = startBusy();
+  render(null);
+  try {
+    const res = await send({ type: 'unlockWithPin', pin, signInId: attemptId });
+    if (started !== visit) return;
+    clearBusyForRender(busyTok);
+
+    if (res.ok) {
+      pinUi.useMaster = false;
+      ui.pending2fa = null;
+      ui.reveal = false;
+      saveUi.askOut = false;
+      ui.error = '';
+      ui.errorField = '';
+      applySnapshot(res.state);
+      render();
+      if (res.state.screen === 'syncing') {
+        void triggerInitialSync();
+      } else if (res.state.screen === 'unlocked') {
+        void refreshCurrentTab().then(() => syncSaveStatusOnOpen({ fromUnlock: true }));
+      }
+      return;
+    }
+
+    if (res.state) applySnapshot(res.state);
     if (
       res.errorCode === 'pin_wiped' ||
       res.errorCode === 'pin_unavailable' ||
@@ -5746,13 +5764,9 @@ async function handlePinUnlockSubmit(): Promise<void> {
     ui.errorField = 'pin';
     ui.error = res.error;
     render('#pin');
-    return;
+  } finally {
+    finishBusy(busyTok);
   }
-  pinUi.useMaster = false;
-  ui.error = '';
-  ui.errorField = '';
-  ui.reveal = false;
-  render();
 }
 
 async function handlePinSettingsSubmit(): Promise<void> {

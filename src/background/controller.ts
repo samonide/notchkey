@@ -2698,11 +2698,7 @@ export function createBackgroundController(
         };
       }
 
-      const nextMeta: StoredPinMeta = { configured: true, lockMode, updatedAt: now };
-      try {
-        await ext.storage.local.set({ [LOCAL_PIN_META]: nextMeta });
-      } catch {
-        // Roll back the new wrap so placement and metadata stay consistent.
+      const rollbackPinWrite = async () => {
         if (hadPrevTarget) {
           await targetArea.set({ [targetKey]: prevTarget[targetKey] }).catch(() => {});
         } else {
@@ -2710,7 +2706,16 @@ export function createBackgroundController(
         }
         if (hadPrevMeta) {
           await ext.storage.local.set({ [LOCAL_PIN_META]: prevMeta[LOCAL_PIN_META] }).catch(() => {});
+        } else {
+          await ext.storage.local.remove(LOCAL_PIN_META).catch(() => {});
         }
+      };
+
+      const nextMeta: StoredPinMeta = { configured: true, lockMode, updatedAt: now };
+      try {
+        await ext.storage.local.set({ [LOCAL_PIN_META]: nextMeta });
+      } catch {
+        await rollbackPinWrite();
         return {
           ok: false,
           error: 'Could not save your PIN settings. Your previous PIN setting was kept.',
@@ -2719,7 +2724,25 @@ export function createBackgroundController(
         };
       }
 
-      await otherArea.remove(otherKey).catch(() => {});
+      if (req.lockOnRestart) {
+        try {
+          await otherArea.remove(otherKey);
+          const check = await otherArea.get(otherKey);
+          if (otherKey in check) {
+            throw new Error('local pinWrap still present');
+          }
+        } catch {
+          await rollbackPinWrite();
+          return {
+            ok: false,
+            error: 'Could not remove the saved PIN from this computer. Your previous PIN setting was kept.',
+            errorCode: 'pin_storage',
+            state: await buildSnapshotInQueue(),
+          };
+        }
+      } else {
+        await otherArea.remove(otherKey).catch(() => {});
+      }
       pinWipedThisSession = false;
       if (healer.enabled) {
         await clearPinWipeTombstone().catch(() => {});

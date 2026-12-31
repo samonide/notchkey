@@ -106,6 +106,7 @@ async function withMockChromeOpfs<T>(
 
 interface StorageHooks {
   onLocalSet?: (items: Record<string, unknown>) => Promise<void> | void;
+  onLocalRemove?: (keys: string | string[]) => Promise<void> | void;
   onSessionSet?: (items: Record<string, unknown>) => Promise<void> | void;
 }
 
@@ -133,6 +134,7 @@ function createMockExt(hooks: StorageHooks = {}) {
           for (const [k, v] of Object.entries(items)) localData.set(k, structuredClone(v));
         },
         async remove(keys: string | string[]) {
+          await hooks.onLocalRemove?.(keys);
           for (const k of Array.isArray(keys) ? keys : [keys]) localData.delete(k);
         },
         async clear() {
@@ -497,6 +499,54 @@ describe('PIN setup, mode toggle, lock preservation, and sign-out cleanup', () =
       assert.equal(mock.sessionData.has(SESSION_PIN_WRAP), true);
       assert.equal(mock.localData.has(LOCAL_PIN_WRAP), false);
       assert.equal((mock.localData.get(LOCAL_PIN_META) as { lockMode: string }).lockMode, 'session');
+    });
+  });
+
+  it('rolls back session pinWrap and pinMeta and returns pin_storage when removing local pinWrap fails', async () => {
+    const fx = await makeFixture();
+    let failLocalPinRemove = false;
+    const mock = createMockExt({
+      onLocalRemove(keys) {
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (failLocalPinRemove && list.includes(LOCAL_PIN_WRAP)) {
+          throw new Error('QuotaExceededError');
+        }
+      },
+    });
+    const opfs = createMockOpfs();
+    await withMockChromeOpfs(opfs.root, async () => {
+      const ctrl = createBackgroundController(mock.api, makeFetch(fx), {
+        repromptBackoffMs: [0, 0, 0],
+      });
+      await connectUnlocked(ctrl);
+
+      // Start with persistent PIN (stored in storage.local)
+      assert.equal(
+        (await ctrl.handleMessage({
+          type: 'setPin',
+          masterPassword: TEST_PW,
+          pin: TEST_PIN,
+          lockOnRestart: false,
+        })).ok,
+        true,
+      );
+      const prevMeta = structuredClone(mock.localData.get(LOCAL_PIN_META));
+      const prevLocalWrap = structuredClone(mock.localData.get(LOCAL_PIN_WRAP));
+      assert.equal(mock.sessionData.has(SESSION_PIN_WRAP), false);
+
+      failLocalPinRemove = true;
+      const failed = await ctrl.handleMessage({
+        type: 'setPin',
+        masterPassword: TEST_PW,
+        pin: TEST_PIN_2,
+        lockOnRestart: true,
+      });
+      assert.equal(failed.ok, false);
+      if (!failed.ok) assert.equal(failed.errorCode, 'pin_storage');
+      assert.equal(mock.sessionData.has(SESSION_PIN_WRAP), false);
+      assert.deepEqual(mock.localData.get(LOCAL_PIN_WRAP), prevLocalWrap);
+      assert.deepEqual(mock.localData.get(LOCAL_PIN_META), prevMeta);
+      assert.equal(failed.state?.pinLockOnRestart, false);
     });
   });
 

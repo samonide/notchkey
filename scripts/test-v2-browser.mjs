@@ -367,11 +367,23 @@ function makeContentSpy(kind) {
           inert: b.hasAttribute('inert') || Boolean(b.closest('[inert]')),
         };
       });
+      const stackEl = sr.querySelector('.nk-stack');
+      const styleEl = sr.querySelector('style');
+      const stackRect = stackEl ? stackEl.getBoundingClientRect() : null;
+      const stack = stackEl ? {
+        role: stackEl.getAttribute('role') || '',
+        ariaLive: stackEl.getAttribute('aria-live') || '',
+        cardCount: stackEl.querySelectorAll('.nk-card').length,
+        width: stackRect ? Math.round(stackRect.width) : 0,
+        maxWidth: getComputedStyle(stackEl).maxWidth || '',
+      } : null;
       _api.runtime.sendMessage({
         type: '__qaShadowReport',
         kind: ${JSON.stringify(kind)},
         tag: el.tagName.toLowerCase(),
         text: (sr.textContent || '').trim(),
+        styleDisplay: styleEl ? getComputedStyle(styleEl).display : '',
+        stack,
         buttons: btns,
       }).catch(() => {});
     } catch {}
@@ -906,7 +918,17 @@ try {
     while (Date.now() < end) {
       const cap = await getCaptured();
       const btn = cap?.shadows?.inline?.buttons?.find((b) => b.ariaLabel === 'Fill with notchkey');
-      if (btn && btn.w >= 18 && btn.h >= 18) return btn;
+      if (btn && btn.w >= 18 && btn.h >= 18) {
+        const hostCenterY = btn.hostRect.t + btn.hostRect.h / 2;
+        if (Math.abs(btn.y - hostCenterY) > 24 || cap?.shadows?.inline?.styleDisplay === 'inline' || cap?.shadows?.inline?.styleDisplay === 'block') {
+          await dumpDiag('inlineGeometrySanity', fixture, { btn, hostCenterY });
+        }
+        assert(
+          Math.abs(btn.y - hostCenterY) <= 24,
+          `inline icon button center drifted from host center (style leak?): btn.y=${btn.y}, hostRect=${JSON.stringify(btn.hostRect)}`,
+        );
+        return btn;
+      }
       await sleep(80);
     }
     await dumpDiag('waitForInlineIcon', fixture);
@@ -1122,13 +1144,28 @@ try {
   await fixture.waitForSelector('#done');
   const updateBtn = await waitForPromptBtn('Update', fixture);
   await hostClosedCheck(fixture);
+  const updateCap = await getCaptured();
+  const updateShadow = updateCap?.shadows?.autosave;
   const promptRect = await fixture.eval(`(() => {
     const hosts = [...document.documentElement.children].filter((e) => e.tagName.toLowerCase().startsWith('nk-ui-'));
     const r = hosts.at(-1).getBoundingClientRect();
-    return { left: r.left, top: r.top, right: r.right, vw: window.innerWidth };
+    return { left: r.left, top: r.top, right: r.right, height: r.height, width: r.width, vw: window.innerWidth };
   })()`);
   assert(promptRect.top >= 0 && promptRect.top <= 40, `prompt should be at top: ${JSON.stringify(promptRect)}`);
   assert(promptRect.vw - promptRect.right <= 40, `prompt should be at right: ${JSON.stringify(promptRect)}`);
+  assert(promptRect.height <= 400, `toast height too tall (style leak?): ${JSON.stringify(promptRect)}`);
+  assert.equal(updateShadow?.styleDisplay, 'none', 'shadow <style> must stay display:none');
+  assert.equal(updateShadow?.stack?.role, 'region', 'stacked toast container must have role="region"');
+  assert.equal(updateShadow?.stack?.ariaLive, 'polite', 'stacked toast container must have aria-live="polite"');
+  assert(updateShadow?.stack?.cardCount >= 1, 'expected at least one .nk-card inside .nk-stack');
+  assert(
+    updateShadow?.stack?.width >= 300 && updateShadow?.stack?.width <= 340,
+    `expected 300-340px stacked toast width, got ${JSON.stringify(updateShadow?.stack)}`,
+  );
+  const updateBtnTexts = (updateShadow?.buttons ?? []).map((b) => b.text);
+  for (const label of ['Update', 'Edit', 'Never for this site', 'Not now']) {
+    assert(updateBtnTexts.includes(label), `expected autosave toast button "${label}", got ${JSON.stringify(updateBtnTexts)}`);
+  }
   await assertWireAndDomClean('autosave password-change prompt', fixture);
   await sleep(DWELL_WAIT_MS);
   await safeClick(fixture, 'updateBtn', updateBtn);
@@ -1156,6 +1193,12 @@ try {
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
   const saveBtn = await waitForPromptBtn('Save', fixture);
+  const saveShadow = (await getCaptured())?.shadows?.autosave;
+  const saveBtnTexts = (saveShadow?.buttons ?? []).map((b) => b.text);
+  for (const label of ['Save', 'Edit', 'Never for this site', 'Not now']) {
+    assert(saveBtnTexts.includes(label), `expected autosave save toast button "${label}", got ${JSON.stringify(saveBtnTexts)}`);
+  }
+  assert.equal(saveShadow?.stack?.role, 'region', 'stacked save toast container must have role="region"');
   await assertWireAndDomClean('autosave login prompt', fixture);
   await sleep(DWELL_WAIT_MS);
   await safeClick(fixture, 'saveBtn', saveBtn);

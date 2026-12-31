@@ -583,7 +583,7 @@ export interface InlineUiController {
   showSuggest(anchor: HTMLInputElement): void;
   showSuggestFilled(length: number, strength: InlinePasswordStrength, fillCount: number): void;
   showSuggestError(code?: string): void;
-  showResult(kind: InlineResultKind, code?: string): void;
+  showResult(kind: InlineResultKind, code?: string, fallbackAnchor?: HTMLInputElement | null): void;
   hide(): void;
   repositionIfVisible(): void;
   getHost(): HTMLElement | null;
@@ -1384,8 +1384,12 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     renderSuggestCard(anchor, { kind: 'error', code });
   };
 
-  const showResult = (kind: InlineResultKind, code?: string): void => {
-    const savedAnchor = anchor;
+  const showResult = (
+    kind: InlineResultKind,
+    code?: string,
+    fallbackAnchor?: HTMLInputElement | null,
+  ): void => {
+    const savedAnchor = anchor ?? fallbackAnchor ?? null;
     hide();
     if (!savedAnchor || !savedAnchor.isConnected) return;
     anchor = savedAnchor;

@@ -124,6 +124,18 @@ export function parseArgs(argv) {
   if (!opts.base) {
     throw new CliError('Base branch cannot be empty.', 'Pass --base <branch> (default: main).');
   }
+  if (opts.base.startsWith('-')) {
+    throw new CliError(
+      `Invalid --base value "${opts.base}": branch name cannot start with "-".`,
+      'Pass a valid branch name to --base (default: main).',
+    );
+  }
+  if (opts.head !== undefined && opts.head.startsWith('-')) {
+    throw new CliError(
+      `Invalid --head value "${opts.head}": branch name cannot start with "-".`,
+      'Pass a valid branch name to --head (cannot start with "-").',
+    );
+  }
   return opts;
 }
 
@@ -437,7 +449,7 @@ function main() {
     statusOut = execCmd('git', ['status', '--porcelain'], cwd);
     localSha = execCmd('git', ['rev-parse', 'HEAD'], cwd).trim();
     if (head) {
-      remoteSha = parseRemoteHeadSha(execCmd('git', ['ls-remote', '--heads', 'origin', head], cwd));
+      remoteSha = parseRemoteHeadSha(execCmd('git', ['ls-remote', '--heads', 'origin', '--', head], cwd));
     }
   } catch (err) {
     fail(

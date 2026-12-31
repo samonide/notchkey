@@ -90,7 +90,6 @@ jobs:
                   // Docs, non-runtime chores, and unit-only tests run check only.
                   if (
                     file.startsWith("docs/") ||
-                    file.startsWith("design/") ||
                     file.endsWith(".md") ||
                     file === ".gitignore" ||
                     file === ".gitleaks.toml" ||

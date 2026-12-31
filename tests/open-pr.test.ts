@@ -1,5 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   EXPECTED_EMAIL,
   EXPECTED_LOGIN,
@@ -51,6 +55,9 @@ describe('open-pr gate', () => {
     assert.throws(() => parseArgs(['--body', 'a', '--body-file', 'b']), /both --body and --body-file/);
     assert.throws(() => parseArgs(['--bogus']), /Unknown option/);
     assert.throws(() => parseArgs(['--title']), /Missing value/);
+    assert.throws(() => parseArgs(['--head=--upload-pack=x']), /cannot start with "-"/);
+    assert.throws(() => parseArgs(['--head', '-bad']), /cannot start with "-"/);
+    assert.throws(() => parseArgs(['--base=-bad']), /cannot start with "-"/);
   });
 
   it('accepts only the owner User account', () => {
@@ -174,5 +181,70 @@ describe('open-pr gate', () => {
     assert.equal(validatePrAuthor({ author: { login: EXPECTED_LOGIN, is_bot: true } }).ok, false);
     assert.equal(validatePrAuthor({ author: { login: 'other', is_bot: false } }).ok, false);
     assert.equal(validatePrAuthor({ author: { login: EXPECTED_LOGIN } }).ok, false);
+  });
+});
+
+function runCiFilter(eventName: string, changedFiles: string[]): Record<string, string> {
+  const workflowPath = path.resolve(process.cwd(), '.github', 'workflows', 'ci.yml');
+  const workflowText = fs.readFileSync(workflowPath, 'utf8');
+  const startMarker = "node -e '";
+  const start = workflowText.indexOf(startMarker);
+  assert.ok(start !== -1, 'expected node -e classifier in ci.yml');
+  const bodyStart = start + startMarker.length;
+  const end = workflowText.indexOf("'\n", bodyStart);
+  assert.ok(end !== -1, 'expected closing quote for classifier script');
+  const rawScript = workflowText
+    .slice(bodyStart, end)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^ {10}/, ''))
+    .join('\n');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-ci-filter-'));
+  const outputPath = path.join(tmpDir, 'github-output');
+  fs.writeFileSync(outputPath, '', 'utf8');
+  try {
+    const stub = `const _cp = require("child_process"); _cp.execFileSync = (cmd, args, opts) => (cmd === "git" ? ${JSON.stringify(changedFiles.join('\n'))} : "");\n`;
+    execFileSync(process.execPath, ['-e', stub + rawScript], {
+      env: {
+        ...process.env,
+        EVENT_NAME: eventName,
+        BASE_SHA: 'HEAD',
+        HEAD_SHA: 'HEAD',
+        GITHUB_OUTPUT: outputPath,
+      },
+      encoding: 'utf8',
+    });
+    const out: Record<string, string> = {};
+    for (const line of fs.readFileSync(outputPath, 'utf8').trim().split(/\r?\n/)) {
+      if (!line) continue;
+      const [k = '', v = ''] = line.split('=');
+      out[k] = v;
+    }
+    return out;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+describe('ci.yml path filter', () => {
+  it('runs the full browser matrix for shipped design assets and skips only markdown docs', () => {
+    const cssOut = runCiFilter('pull_request', ['design/css/popup.css']);
+    assert.ok(Object.keys(cssOut).length > 0);
+    assert.ok(
+      Object.values(cssOut).every((v) => v === 'true'),
+      `expected full matrix for design/css/popup.css, got ${JSON.stringify(cssOut)}`,
+    );
+
+    const fontOut = runCiFilter('pull_request', ['design/fonts/next.woff2']);
+    assert.ok(
+      Object.values(fontOut).every((v) => v === 'true'),
+      `expected full matrix for design/fonts/next.woff2, got ${JSON.stringify(fontOut)}`,
+    );
+
+    const mdOut = runCiFilter('pull_request', ['design/README.md']);
+    assert.ok(
+      Object.values(mdOut).every((v) => v === 'false'),
+      `expected check-only for design/README.md, got ${JSON.stringify(mdOut)}`,
+    );
   });
 });

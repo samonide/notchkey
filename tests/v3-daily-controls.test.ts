@@ -27,6 +27,9 @@ import {
 import { createFillHandler } from '../src/background/fill.js';
 import { FillSession } from '../src/popup/fill-session.js';
 import { fillMessageHtml } from '../src/popup/fill-view.js';
+import { decryptVaultItems, type RawCipher, type UnwrappedUserKey } from '../src/crypto/vault.js';
+import { encryptV1 } from '../src/crypto/enc-v1.js';
+import { utf8ToBytes } from '../src/crypto/bytes.js';
 import type { ExtPort, WebExtApi } from '../src/platform/ext.js';
 import type {
   CoreMatchResultItem,
@@ -34,7 +37,6 @@ import type {
   FillResponse,
 } from '../src/types/messages.js';
 import type { VaultItemSummary } from '../src/types/vault.js';
-import type { UnwrappedUserKey } from '../src/crypto/vault.js';
 
 const ROOT = process.cwd();
 const WASM_PATH = path.join(ROOT, 'out', 'core', 'notchkey_core.wasm');
@@ -433,5 +435,36 @@ describe('F11: Single-click row copy & viewPassword:false guard', () => {
     assert.match(popupSrc, /data-act="rowCopyPass" data-x="\$\{esc\(item\.id\)\}"/);
     assert.match(popupSrc, /data-act="rowCopyTotp" data-x="\$\{esc\(item\.id\)\}"/);
     assert.match(popupSrc, /act === 'rowCopyPass' && \(item\.viewPassword === false \|\| item\.noPassword\)/);
+  });
+
+  it('decryptVaultItems preserves viewPassword:false (and fail-closes unexpected values) on personal ciphers', async () => {
+    const rawKey = new Uint8Array(64).fill(0x33);
+    const userKey: UnwrappedUserKey = { version: 1, rawKey };
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), rawKey);
+    const makeLogin = async (id: string, extra: Partial<RawCipher> = {}): Promise<RawCipher> => ({
+      id,
+      type: 1,
+      name: await enc(`Item ${id}`),
+      login: {
+        username: await enc(`user-${id}`),
+        password: await enc(`pass-${id}`),
+        uris: [{ uri: await enc('https://billing.example/') }],
+      },
+      ...extra,
+    });
+    const ciphers: RawCipher[] = [
+      await makeLogin('vp-false', { viewPassword: false }),
+      await makeLogin('vp-weird', { viewPassword: 'nope' as unknown as boolean }),
+      await makeLogin('vp-true', { viewPassword: true }),
+      await makeLogin('vp-null', { viewPassword: null }),
+      await makeLogin('vp-undef'),
+    ];
+    const summaries = await decryptVaultItems(ciphers, userKey, userKey.version);
+    const byId = new Map(summaries.map((s) => [s.id, s]));
+    assert.equal(byId.get('vp-false')?.viewPassword, false);
+    assert.equal(byId.get('vp-weird')?.viewPassword, false);
+    assert.equal('viewPassword' in (byId.get('vp-true') ?? {}), false);
+    assert.equal('viewPassword' in (byId.get('vp-null') ?? {}), false);
+    assert.equal('viewPassword' in (byId.get('vp-undef') ?? {}), false);
   });
 });

@@ -4,11 +4,17 @@ export type KdfParams =
   | { kdf: 0; iterations: number }
   | { kdf: 1; iterations: number; memory: number; parallelism: number };
 
-export type StayDuration = 'browser' | '4h' | '12h' | '7d';
+export type StayDuration = 'browser' | '15m' | '1h' | '4h' | '12h' | '24h' | '7d' | 'custom';
 
 export type LockReason =
   | { kind: 'manual'; at: number }
-  | { kind: 'timeout'; at: number; duration: Exclude<StayDuration, 'browser'> }
+  | {
+      kind: 'timeout';
+      at: number;
+      duration: Exclude<StayDuration, 'browser'>;
+      customMinutes?: number;
+    }
+  | { kind: 'idle'; at: number; minutes: number }
   | { kind: 'restart'; at: number }
   | { kind: 'session_ended'; at: number }
   | { kind: 'disabled'; at: number };
@@ -84,6 +90,12 @@ export interface StoredSyncCache {
 
 export interface StoredPrefs {
   stayDuration: StayDuration;
+  /** Custom auto-lock timeout in minutes (1..10080), used when stayDuration === 'custom'. */
+  customLockMinutes?: number;
+  /** Opt-in idle auto-lock (requires optional `idle` permission). */
+  idleLockEnabled?: boolean;
+  /** Idle detection interval in minutes (1..10080). */
+  idleLockMinutes?: number;
   theme: ThemeMode | null;
   sortMode?: VaultSortMode;
 }

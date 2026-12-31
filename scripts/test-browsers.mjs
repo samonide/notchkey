@@ -78,7 +78,14 @@ function checkShippedManifests() {
   assert(!cm.host_permissions.includes('<all_urls>'), 'Chrome manifest must not include <all_urls>');
   assert(!fm.host_permissions.includes('<all_urls>'), 'Firefox manifest must not include <all_urls>');
   assert(!cm.optional_host_permissions, 'Chrome manifest should not duplicate optional_host_permissions');
-  assert(!fm.optional_permissions, 'Firefox manifest should not duplicate optional_permissions');
+  assert(
+    JSON.stringify(cm.optional_permissions) === JSON.stringify(['idle']),
+    `Unexpected Chrome optional_permissions: ${JSON.stringify(cm.optional_permissions)}`,
+  );
+  assert(
+    JSON.stringify(fm.optional_permissions) === JSON.stringify(['idle']),
+    `Unexpected Firefox optional_permissions: ${JSON.stringify(fm.optional_permissions)}`,
+  );
   assert(!cm.content_scripts, 'Chrome manifest must not declare persistent content_scripts');
   assert(!fm.content_scripts, 'Firefox manifest must not declare persistent content_scripts');
   const expectedVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;

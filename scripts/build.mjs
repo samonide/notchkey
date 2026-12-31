@@ -128,6 +128,8 @@ function buildManifest(target) {
     // activeTab: reads the current tab address only while the user opens the popup from the toolbar. No warning at install.
     // scripting: fills the current tab after a press in the popup. Only together with activeTab. No warning at install.
     permissions: ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'],
+    // Opt-in idle detection: requested only if the user enables "Lock when idle" in Settings.
+    optional_permissions: ['idle'],
     // Install-time host permissions avoid a separate connect-time permission popup;
     // plain non-localhost HTTP still stops behind an explicit warning gate.
     host_permissions: ['https://*/*', 'http://*/*'],

@@ -26,6 +26,9 @@ export interface PopupStateSnapshot {
   serverHost: string | null;
   email: string | null;
   stayDuration: StayDuration;
+  customLockMinutes?: number;
+  idleLockEnabled?: boolean;
+  idleLockMinutes?: number;
   lockAt: number | null;
   lockReason: LockReason | null;
   syncedAt: number | null;
@@ -110,7 +113,8 @@ export type BgRequest =
   | { type: 'cancelSignIn'; mode: 'connect' | 'unlock'; signInId: string }
   | { type: 'lock' }
   | { type: 'sync'; syncOriginId?: string }
-  | { type: 'setStayDuration'; stayDuration: StayDuration }
+  | { type: 'setStayDuration'; stayDuration: StayDuration; customLockMinutes?: number }
+  | { type: 'setIdleLock'; enabled: boolean; minutes?: number }
   | { type: 'setTheme'; theme: ThemeMode }
   | { type: 'setSortMode'; sortMode: VaultSortMode }
   | { type: 'setPin'; masterPassword: string; pin: string; lockOnRestart: boolean }

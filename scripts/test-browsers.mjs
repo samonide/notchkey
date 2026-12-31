@@ -2467,6 +2467,7 @@ async function runLargeVaultSuite(browserName, launchFn, extCopy, mock) {
           opened = await popup.evalJs(`${list} ? performance.now() : 0`);
         }
         say(`open popup to full list ${Math.round(opened)} ms`);
+        await popup.close();
         popup = await inst.openPopup();
         await until(popup, list, 'the big vault');
         const settings = await timed(popup, () => popup.evalJs(`document.querySelector('[data-act=settings]').click()`), `document.querySelector('#theme')`);

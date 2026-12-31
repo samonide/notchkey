@@ -677,14 +677,15 @@ async function launchFirefox(extDir, profileDir) {
   };
 }
 
-async function waitFor(fn, msg, timeoutMs = 10000) {
+async function waitFor(fn, msg, timeoutMs = 10000, onTimeout = null) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     const val = await fn();
     if (val) return val;
     await sleep(80);
   }
-  throw new Error(`Timed out waiting for: ${msg}`);
+  const extra = onTimeout ? ` (${await onTimeout().catch((e) => `diag failed: ${e.message}`)})` : '';
+  throw new Error(`Timed out waiting for: ${msg}${extra}`);
 }
 
 async function assertNoSecretsInPageAndStorage(page, forbiddenList, label) {
@@ -748,8 +749,22 @@ async function runSuite(browser, mock) {
     return { ok: Boolean(r?.ok), screen: r?.state?.screen ?? null, error: r?.error ?? null };
   })()`);
   assert(connRes?.ok && connRes.screen === 'unlocked', `${bname} connect failed: ${JSON.stringify(connRes)}`);
-  await popup.evalJs('location.reload()');
-  await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} home unlocked`, 20000);
+  await popup.evalJs('window.__beforeReload = true; location.reload()');
+  await waitFor(
+    () =>
+      popup.evalJs(
+        '!window.__beforeReload && document.readyState === "complete" && Boolean(document.getElementById("q")) && Boolean(document.querySelector(\'[data-x="full-1"]\'))',
+      ),
+    `${bname} home unlocked`,
+    20000,
+  );
+  // Wait for the initial refreshCurrentTab() IPC to settle; otherwise its null -> popup.html
+  // transition calls resetSelectionForSiteChange() and clears ArrowDown's selection before Enter.
+  await popup.evalJs(`(async () => {
+    const api = globalThis.browser || globalThis.chrome;
+    if (api.tabs?.query) await api.tabs.query({ active: true, currentWindow: true }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+  })()`);
 
   // 1. Capture Loading state screenshot & prove late reply for old item is dropped
   await popup.evalJs(`(() => {
@@ -758,7 +773,9 @@ async function runSuite(browser, mock) {
     window.__origSendMessage = orig;
     window.__heldDetail = null;
     window.__holdNextDetail = true;
+    window.__detailMsgs = [];
     api.runtime.sendMessage = (msg, ...rest) => {
+      if (msg?.type) window.__detailMsgs.push({ type: msg.type, itemId: msg.itemId ?? null });
       if (window.__holdNextDetail && msg && msg.type === 'getItemDetail' && msg.itemId === 'full-1') {
         window.__holdNextDetail = false;
         return new Promise((resolve) => {
@@ -768,12 +785,31 @@ async function runSuite(browser, mock) {
       return orig(msg, ...rest);
     };
   })()`);
+  const loadingDiag = () =>
+    popup.evalJs(`JSON.stringify({
+      url: location.href,
+      rs: document.readyState,
+      active: document.activeElement?.id || document.activeElement?.tagName || null,
+      cur: document.querySelector('.row.cur')?.dataset?.itemId || null,
+      hasFull1: Boolean(document.querySelector('[data-x="full-1"]')),
+      hold: window.__holdNextDetail,
+      held: Boolean(window.__heldDetail),
+      msgs: window.__detailMsgs,
+    })`);
   await popup.evalJs('document.getElementById("q").focus()');
   await popup.key('ArrowDown');
+  await waitFor(
+    () => popup.evalJs('document.querySelector(".row.cur")?.dataset?.itemId === "full-1"'),
+    `${bname} full-1 selected after ArrowDown`,
+    10000,
+    loadingDiag,
+  );
   await popup.key('Enter');
   await waitFor(
     () => popup.evalJs('Boolean(document.querySelector(".detail-loading"))'),
     `${bname} loading state visible`,
+    10000,
+    loadingDiag,
   );
   await sleep(300);
   await shotBothThemes(popup, `${bname}-detail-loading`);

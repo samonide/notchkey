@@ -56,6 +56,11 @@
 .vlist-slice .letter{position:static;height:28px;line-height:18px;padding:6px 10px 4px;background:transparent}
 .vlist-slice .row{content-visibility:visible}
 .vlist-slice .row.cur{background:var(--sel)}
+.row .acts .ib{width:28px;height:28px;border-radius:var(--r-sm)}
+.row .acts .ib:focus-visible{outline-offset:-2px}
+.gen-syms{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.gen-syms .box{height:36px}
+.gen-syms input{font-family:var(--mono);font-size:var(--t-sm)}
 
 /* Basic item view subtitle when plain text (not a link yet) */
 .ttl .subhost{display:flex;align-items:center;gap:5px;margin-top:4px;min-width:0}

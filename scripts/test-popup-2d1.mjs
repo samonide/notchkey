@@ -1363,6 +1363,10 @@ async function runSuite(browser, mock) {
   await popup.evalJs('document.getElementById("tab-logins")?.click()');
 
   await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="shared-noview-1"]\'))'), `${bname} shared-noview-1 row`);
+  assert(
+    !(await popup.evalJs('Boolean(document.querySelector(\'[data-act="rowCopyPass"][data-x="shared-noview-1"]\'))')),
+    `${bname}: viewPassword:false row must omit rowCopyPass button`,
+  );
   await popup.evalJs('document.querySelector(\'[data-x="shared-noview-1"]\').click()');
   await waitFor(
     () => popup.evalJs('document.body.textContent.includes("doesn’t let you see or copy it")'),

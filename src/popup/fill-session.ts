@@ -17,6 +17,7 @@ export class FillSession {
   asking = false;
   askError = '';
   reveal = false;
+  force = false;
   done: FillDone | null = null;
 
   private shown: FillMessage | null = null;
@@ -50,12 +51,14 @@ export class FillSession {
   /** Null when this press didn't count or something newer replaced it. */
   async press(
     itemId: string,
-    opts: { repeat?: boolean; masterPassword?: string } = {},
+    opts: { repeat?: boolean; masterPassword?: string; force?: boolean } = {},
   ): Promise<FillResult | null> {
     if (this.busy || this.done) return null;
     if (this.itemId !== itemId) this.wipe();
     const run = ++this.run;
+    const useForce = opts.force ?? this.force;
     this.itemId = itemId;
+    this.force = useForce;
     this.busy = true;
     this.askError = '';
     this.deps.onChange();
@@ -68,6 +71,7 @@ export class FillSession {
       itemId,
       repeat: opts.repeat ?? false,
       ...(opts.masterPassword !== undefined && { masterPassword: opts.masterPassword }),
+      ...(useForce && { force: true }),
     })) ?? { kind: 'error' as const, reason: 'failed' as const, error: 'notchkey didn’t answer. Try again.' };
     if (run !== this.run) {
       if (result.kind === 'warn') this.reset(); // Too late for the screen
@@ -140,6 +144,7 @@ export class FillSession {
     this.asking = false;
     this.askError = '';
     this.reveal = false;
+    this.force = false;
     this.done = null;
     this.stayAwake();
   }

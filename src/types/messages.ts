@@ -8,7 +8,9 @@ import type {
   SharedOrganisationSummary,
   StayDuration,
   ThemeMode,
+  UsageInfo,
   VaultItemSummary,
+  VaultSortMode,
 } from './vault.js';
 
 export type ScreenState = 'setup' | 'locked' | 'syncing' | 'unlocked';
@@ -38,9 +40,12 @@ export interface PopupStateSnapshot {
   /** Bare fact kept across lock, only for the sign-out confirmation. */
   syncStopped?: boolean;
   theme: ThemeMode | null;
+  sortMode?: VaultSortMode;
   items: VaultItemSummary[];
   /** Newest-first IDs of recently used logins on this device (max 20); empty when locked. */
   recentIds?: string[];
+  /** Device-local usage count and last-used timestamp per login ID; empty when locked. */
+  usageById?: Record<string, UsageInfo>;
   /** Organisation names and open/closed states (never keys). */
   organizations?: SharedOrganisationSummary[];
   /** Non-secret PIN status for lock screen and Settings (never contains PIN or wrap ciphertext). */
@@ -107,6 +112,7 @@ export type BgRequest =
   | { type: 'sync'; syncOriginId?: string }
   | { type: 'setStayDuration'; stayDuration: StayDuration }
   | { type: 'setTheme'; theme: ThemeMode }
+  | { type: 'setSortMode'; sortMode: VaultSortMode }
   | { type: 'setPin'; masterPassword: string; pin: string; lockOnRestart: boolean }
   | { type: 'removePin'; masterPassword: string }
   | { type: 'unlockWithPin'; pin: string; signInId?: string }
@@ -194,12 +200,12 @@ export type FillRequest =
   /** Once when the popup shows an unlocked vault, and again after unlocking. */
   | { id: number; type: 'open' }
   /** `repeat` is the key event's own flag: a held Enter is one press. */
-  | { id: number; type: 'press'; itemId: string; repeat: boolean; masterPassword?: string }
+  | { id: number; type: 'press'; itemId: string; repeat: boolean; masterPassword?: string; force?: boolean }
   /** Typing, Esc or choosing another login takes a warning back to the start. */
   | { id: number; type: 'reset' };
 
 /** `to` is a full origin such as `https://example.test:8443`. */
-export type FillWarning = { k: 'http' } | { k: 'saved'; to: string } | { k: 'dest'; to: string };
+export type FillWarning = { k: 'http' } | { k: 'saved'; to: string } | { k: 'dest'; to: string } | { k: 'unmatched'; to: string };
 
 /** What was written: both, or only what the page asks for or the login has. */
 export type FillDone = 'filled' | 'userStep' | 'passStep' | 'noPass' | 'noUser';

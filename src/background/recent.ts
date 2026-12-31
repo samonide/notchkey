@@ -19,6 +19,7 @@ const PURPOSE = 'notchkey:recent-used:v1';
 export interface RecentEntry {
   id: string;
   at: number;
+  count?: number;
 }
 
 function buildAad(binding: TokenBinding): Uint8Array {
@@ -59,12 +60,16 @@ function sanitizeEntries(raw: unknown): RecentEntry[] {
   const valid: RecentEntry[] = [];
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
-    const rec = item as { id?: unknown; at?: unknown };
+    const rec = item as { id?: unknown; at?: unknown; count?: unknown };
     if (typeof rec.id !== 'string' || !rec.id) continue;
     if (typeof rec.at !== 'number' || !Number.isFinite(rec.at)) continue;
     if (seen.has(rec.id)) continue;
     seen.add(rec.id);
-    valid.push({ id: rec.id, at: rec.at });
+    const count =
+      typeof rec.count === 'number' && Number.isInteger(rec.count) && rec.count >= 1
+        ? rec.count
+        : 1;
+    valid.push(rec.count === undefined ? { id: rec.id, at: rec.at } : { id: rec.id, at: rec.at, count });
   }
   valid.sort((a, b) => b.at - a.at);
   return valid.slice(0, MAX_RECENT_ITEMS);
@@ -76,8 +81,21 @@ export function recordRecentEntry(
   at: number,
 ): RecentEntry[] {
   if (!itemId || !Number.isFinite(at)) return sanitizeEntries(list);
+  const existing = list.find((e) => e.id === itemId);
+  const nextCount = (existing?.count && Number.isInteger(existing.count) && existing.count >= 1 ? existing.count : existing ? 1 : 0) + 1;
   const filtered = list.filter((e) => e.id !== itemId);
-  return sanitizeEntries([{ id: itemId, at }, ...filtered]);
+  return sanitizeEntries([{ id: itemId, at, count: nextCount }, ...filtered]);
+}
+
+export function buildUsageMap(
+  list: readonly RecentEntry[],
+): Record<string, { at: number; count: number }> {
+  const out: Record<string, { at: number; count: number }> = {};
+  for (const e of list) {
+    const count = typeof e.count === 'number' && Number.isInteger(e.count) && e.count >= 1 ? e.count : 1;
+    out[e.id] = { at: e.at, count };
+  }
+  return out;
 }
 
 export function pruneRecentEntries(

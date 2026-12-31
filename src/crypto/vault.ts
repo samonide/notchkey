@@ -383,6 +383,19 @@ export async function decryptVaultItems(
   accountVersion: AccountVersion,
 ): Promise<VaultItemSummary[]> {
   const coreItems = await decryptVaultForCore(ciphers, userKey, accountVersion);
+  const noViewIds = new Set<string>();
+  for (const c of ciphers) {
+    if (
+      c &&
+      typeof c === 'object' &&
+      typeof c.id === 'string' &&
+      c.viewPassword !== undefined &&
+      c.viewPassword !== null &&
+      c.viewPassword !== true
+    ) {
+      noViewIds.add(c.id);
+    }
+  }
   const results: VaultItemSummary[] = coreItems.map((it) => {
     if (it.shared) {
       return {
@@ -423,6 +436,7 @@ export async function decryptVaultItems(
       favorite: it.favorite,
       ...(it.hasTotp && { hasTotp: true }),
       ...(it.noPassword && { noPassword: true }),
+      ...(noViewIds.has(it.id) && { viewPassword: false }),
     };
   });
   results.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));

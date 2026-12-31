@@ -637,6 +637,8 @@ export async function screens(t) {
         if (s.page) await click('#site-accts .more');
         if (s.other) {
           await click('#tab-logins');
+          await click('#q');
+          x('type', s.other);
           await click(`#list [data-item-id="${s.other}"] .open`);
         }
         if (s.page || s.other) await until(async () => (await see()).chosen === null, 'the page of the login');

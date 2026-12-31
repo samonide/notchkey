@@ -15,6 +15,13 @@ export type LockReason =
 
 export type ThemeMode = 'light' | 'dark';
 
+export type VaultSortMode = 'name' | 'site' | 'recent' | 'used';
+
+export interface UsageInfo {
+  at: number;
+  count: number;
+}
+
 export type SharedItemState = 'closed';
 
 export interface SharedOrganisationSummary {
@@ -78,4 +85,5 @@ export interface StoredSyncCache {
 export interface StoredPrefs {
   stayDuration: StayDuration;
   theme: ThemeMode | null;
+  sortMode?: VaultSortMode;
 }

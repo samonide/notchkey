@@ -5,6 +5,7 @@ import {
   STAY_LABELS,
 } from '../lock/state.js';
 import {
+  GEN_CHARSET_SYMBOLS,
   GEN_DEFAULT_LENGTH,
   GEN_DEFAULT_WORDS,
   GEN_MAX_LENGTH,
@@ -105,7 +106,7 @@ import {
   renderSaveUris,
   renderSignOutAsk,
 } from './save-view.js';
-import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
+import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary, VaultSortMode } from '../types/vault.js';
 import {
   activeLetterAt,
   buildRecentList,
@@ -128,7 +129,10 @@ import {
   mayShowVaultItems,
   noSeeFieldText,
   noSeeText,
+  normalizeSortMode,
   parseCurrentWebsite,
+  rankSiteMatches,
+  sortVaultItems,
   PendingSearchEnter,
   queryCoreWithRetry,
   readActiveTab,
@@ -1854,7 +1858,7 @@ function indexItemsById(items: VaultItemSummary[]): void {
 
 /** Saves a setting. Always ends showing what is really in force, also after leaving Settings. */
 async function saveSetting(
-  req: Extract<BgRequest, { type: 'setStayDuration' | 'setTheme' }>,
+  req: Extract<BgRequest, { type: 'setStayDuration' | 'setTheme' | 'setSortMode' }>,
   focus: string,
 ): Promise<void> {
   ui.saveError = '';
@@ -2292,8 +2296,14 @@ function isVaultEmpty(st: PopupStateSnapshot): boolean {
 }
 
 function getVisibleSiteMatches(): Array<{ match: CoreMatchResultItem; item: VaultItemSummary }> {
+  const ranked = rankSiteMatches(
+    ui.siteMatches,
+    ui.itemsById,
+    ui.state?.usageById,
+    normalizeSortMode(ui.state?.sortMode),
+  );
   const out: Array<{ match: CoreMatchResultItem; item: VaultItemSummary }> = [];
-  for (const m of ui.siteMatches) {
+  for (const m of ranked) {
     const item = ui.itemsById.get(m.id);
     if (item && !isClosedSharedItem(item)) out.push({ match: m, item });
   }
@@ -2320,9 +2330,15 @@ function syncDefaultTabIfNeeded(): void {
 function recordRecentOptimistic(itemId: string): void {
   if (!ui.state) return;
   const prev = ui.state.recentIds ?? [];
+  const prevUsage = ui.state.usageById ?? {};
+  const existing = prevUsage[itemId];
   ui.state = {
     ...ui.state,
     recentIds: [itemId, ...prev.filter((id) => id !== itemId)].slice(0, 20),
+    usageById: {
+      ...prevUsage,
+      [itemId]: { at: Date.now(), count: (existing?.count ?? 0) + 1 },
+    },
   };
 }
 
@@ -2339,7 +2355,12 @@ function getVisibleListItems(): VaultItemSummary[] {
   if (ui.tab === 'other' && groups.other.length === 0) {
     ui.tab = 'logins';
   }
-  return groups[ui.tab];
+  return sortVaultItems(
+    groups[ui.tab],
+    normalizeSortMode(st.sortMode),
+    st.usageById,
+    parseCurrentWebsite(ui.currentPageUrl),
+  );
 }
 
 function mountHomeShell(): void {
@@ -2694,17 +2715,29 @@ function renderPick(item: VaultItemSummary, i: number, insecure: boolean): strin
   return `<div class="pick"><button type="button" class="fill on" id="site-opt-${i}" data-act="fill" data-x="${esc(item.id)}" data-item-id="${esc(item.id)}" data-site-i="${i}" aria-current="true" ${here?.message ? 'aria-describedby="fill-msg"' : ''} aria-label="${word}: ${esc(name)}${insecure ? ', page is not secure (HTTP)' : ''}"><span class="who"><span class="trunc">${esc(item.username || item.name)}</span><span class="sub2"><span class="trunc">${item.username ? esc(item.name) : 'No username'}</span>${orgTag(item, 12)}</span></span><span class="go">${go}</span></button><button type="button" class="more" data-act="open" data-x="${esc(item.id)}" aria-label="Open ${esc(name)}" title="Details">${icon('chevron-right', 17)}</button></div>`;
 }
 
-/** The same button, message and prompt on the login's own page. */
+/** The same button, message and prompt on the login's own page (plus explicit Fill anyway for non-matching logins). */
 function renderItemFill(item: VaultItemSummary): string {
-  if (!isSiteLogin(item.id)) return '';
+  const matched = isSiteLogin(item.id);
+  const canFillAnyway =
+    !matched &&
+    item.type === 1 &&
+    !item.error &&
+    !isClosedSharedItem(item) &&
+    Boolean(parseCurrentWebsite(ui.currentPageUrl));
+  if (!matched && !canFillAnyway) return '';
   const here = fill.itemId === item.id ? fill : null;
   if (here?.message && staysInBar(ui.statusMsg)) clearStatusBanner(); // As on home. The bar is drawn after this
+  if (canFillAnyway) {
+    const host = parseCurrentWebsite(ui.currentPageUrl) ?? '';
+    const label = here?.done ? fillWord(here) : here?.busy ? 'Filling…' : `Fill anyway on ${host}`;
+    return `<button type="button" class="btn tint wide" style="height:44px" data-act="fillAnyway" data-x="${esc(item.id)}" aria-label="${esc(`Fill anyway on ${host}`)}" ${here?.message ? 'aria-describedby="fill-msg"' : ''}>${here?.done ? icon('check', 17) : ''}<span class="trunc">${esc(label)}</span></button>${here ? fillMessageHtml(here.message, fillPlace(item)) + fillPromptHtml(here) : ''}`;
+  }
   const key = here?.done || here?.asking ? '' : '<span class="key">↵</span>';
   return `<button type="button" class="btn solid wide" style="height:44px" data-act="fill" data-x="${esc(item.id)}" ${here?.message ? 'aria-describedby="fill-msg"' : ''}>${here?.done ? icon('check', 17) : ''}${fillWord(here)}${key}</button>${here ? fillMessageHtml(here.message, fillPlace(item)) + fillPromptHtml(here) : ''}`;
 }
 
-async function pressFill(itemId: string, masterPassword?: string, allowLoading = false): Promise<void> {
-  if (ui.siteCoreStatus !== 'ready' && !(allowLoading && ui.siteCoreStatus === 'loading')) return; // Which logins belong here isn't known yet
+async function pressFill(itemId: string, masterPassword?: string, allowLoading = false, force = false): Promise<void> {
+  if (!force && ui.siteCoreStatus !== 'ready' && !(allowLoading && ui.siteCoreStatus === 'loading')) return; // Which logins belong here isn't known yet
   if (masterPassword === undefined && (fill.asking || ui.homeRepromptOpen)) {
     document.getElementById('hrmp')?.focus({ preventScroll: true });
     return;
@@ -2716,7 +2749,7 @@ async function pressFill(itemId: string, masterPassword?: string, allowLoading =
     ui.copySeq++;
     updateFooterInPlace();
   }
-  const result = await fill.press(itemId, { masterPassword });
+  const result = await fill.press(itemId, { masterPassword, ...(force && { force: true }) });
   if (!result) return;
   if (result.kind === 'stop' && result.stop === 'locked') {
     ui.fillStopped = true;
@@ -2892,7 +2925,28 @@ function renderListRow(item: VaultItemSummary, navIndex: number, query: string):
   const ariaLabel = item.organisation
     ? ` aria-label="${esc(`${item.name}${item.username ? `, ${item.username}` : ''}, shared from ${item.organisation}`)}"`
     : '';
-  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}${ariaLabel}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block">${subHtml}</span></span>${orgTag(item)}</button></div>`;
+  let acts = '';
+  if (item.type === 1 && !item.error && !isClosedSharedItem(item)) {
+    const btns: string[] = [];
+    const nameSuffix = item.name.trim() ? ` for ${item.name.trim()}` : '';
+    if (item.username) {
+      btns.push(
+        `<button type="button" class="ib" data-act="rowCopyUser" data-x="${esc(item.id)}" aria-label="${esc(`Copy username${nameSuffix}`)}" title="Copy username">${icon('user', 15)}</button>`,
+      );
+    }
+    if (item.viewPassword !== false && !item.noPassword) {
+      btns.push(
+        `<button type="button" class="ib" data-act="rowCopyPass" data-x="${esc(item.id)}" aria-label="${esc(`Copy password${nameSuffix}`)}" title="Copy password">${icon('key', 15)}</button>`,
+      );
+    }
+    if (item.hasTotp) {
+      btns.push(
+        `<button type="button" class="ib" data-act="rowCopyTotp" data-x="${esc(item.id)}" aria-label="${esc(`Copy 2FA code${nameSuffix}`)}" title="Copy 2FA code">${icon('clock', 15)}</button>`,
+      );
+    }
+    if (btns.length > 0) acts = `<div class="acts">${btns.join('')}</div>`;
+  }
+  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}${ariaLabel}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block">${subHtml}</span></span>${orgTag(item)}</button>${acts}</div>`;
 }
 
 function renderVirtualSlice(force: boolean): void {
@@ -3082,7 +3136,11 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
     return;
   }
 
-  const showLetters = !searching && ui.tab === 'logins' && items.length >= LETTERS_FROM;
+  const showLetters =
+    !searching &&
+    ui.tab === 'logins' &&
+    normalizeSortMode(st.sortMode) === 'name' &&
+    items.length >= LETTERS_FROM;
   const built = buildVirtualEntries(items, showLetters);
   ui.virtualEntries = built.entries;
   ui.virtualTotalHeight = built.totalHeight;
@@ -3814,6 +3872,18 @@ function renderSettings(st: PopupStateSnapshot): string {
           ${icon('chevron-down', 15)}
         </span>
       </div>
+      <div class="opt" style="min-height:56px">
+        <span class="g">Sort list by</span>
+        <span class="sel">
+          <select id="sort-mode" aria-label="Sort list by">
+            <option value="name" ${normalizeSortMode(st.sortMode) === 'name' ? 'selected' : ''}>Name</option>
+            <option value="site" ${normalizeSortMode(st.sortMode) === 'site' ? 'selected' : ''}>Site</option>
+            <option value="recent" ${normalizeSortMode(st.sortMode) === 'recent' ? 'selected' : ''}>Recent</option>
+            <option value="used" ${normalizeSortMode(st.sortMode) === 'used' ? 'selected' : ''}>Most used</option>
+          </select>
+          ${icon('chevron-down', 15)}
+        </span>
+      </div>
       ${renderInlineSettings()}
       ${renderPinSettings(st)}
       <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
@@ -3836,13 +3906,27 @@ function renderSettings(st: PopupStateSnapshot): string {
 }
 
 function renderGenerator(st: PopupStateSnapshot): string {
-  const { kind, length, words, caps, num, sym } = genSession.choices;
+  const { kind, length, words, caps, num, sym, excludeAmbiguous, symbols, excludeSymbols } =
+    genSession.choices;
   const isWords = kind === 'words';
   const rangeLabel = isWords ? 'Words' : 'Length';
   const kindBtn = (k: 'random' | 'words', label: string) =>
     `<button type="button" role="radio" aria-checked="${kind === k}" tabindex="${kind === k ? 0 : -1}" data-act="genKind" data-x="${k}">${label}</button>`;
-  const toggle = (key: 'caps' | 'num' | 'sym', label: string, on: boolean) =>
+  const toggle = (key: 'caps' | 'num' | 'sym' | 'excludeAmbiguous', label: string, on: boolean) =>
     `<label class="opt"><span class="g">${label}</span><input type="checkbox" class="sw" data-g="${key}" ${on ? 'checked' : ''}></label>`;
+  const symControls =
+    !isWords && sym
+      ? `<div class="gen-syms">
+        <div>
+          <label class="lab" for="gen-sym-set">Symbols</label>
+          <div class="box"><input id="gen-sym-set" type="text" data-g-text="symbols" value="${esc(symbols)}" autocomplete="off" spellcheck="false" maxlength="64"></div>
+        </div>
+        <div>
+          <label class="lab" for="gen-sym-ex">Exclude</label>
+          <div class="box"><input id="gen-sym-ex" type="text" data-g-text="excludeSymbols" value="${esc(excludeSymbols)}" placeholder="None" autocomplete="off" spellcheck="false" maxlength="64"></div>
+        </div>
+      </div>`
+      : '';
   return `<section class="plate hue own gen">
     <div class="dh">
       ${ib('back', 'arrow-left', BACK_LABEL)}
@@ -3860,8 +3944,9 @@ function renderGenerator(st: PopupStateSnapshot): string {
         <div class="opt" style="min-height:34px"><span class="g" style="font-weight:600">${rangeLabel}</span><output id="lenv" class="num" aria-live="off" style="font-weight:700;font-size:17px"></output></div>
         <input type="range" id="len" aria-label="${rangeLabel}" min="${isWords ? GEN_MIN_WORDS : GEN_MIN_LENGTH}" max="${isWords ? GEN_MAX_WORDS : GEN_MAX_LENGTH}" value="${isWords ? words : length}">
       </label>
-      <div>${toggle('caps', 'Capital letters', caps)}${toggle('num', 'Numbers', num)}${isWords ? '' : toggle('sym', 'Symbols', sym)}</div>
-      <p class="fine">${isWords ? 'Easier to type on a TV or phone.' : 'Leaves out look-alikes such as 0, O, 1 and l.'}</p>
+      <div>${toggle('caps', 'Capital letters', caps)}${toggle('num', 'Numbers', num)}${isWords ? '' : toggle('sym', 'Symbols', sym) + toggle('excludeAmbiguous', 'Leave out look-alikes', excludeAmbiguous)}</div>
+      ${symControls}
+      <p class="fine">${isWords ? 'Easier to type on a TV or phone.' : excludeAmbiguous ? 'Leaves out look-alikes such as 0, O, 1, l, I and |.' : 'Includes look-alikes such as 0, O, 1, l, I and |.'}</p>
     </div>
   </div>
   ${renderFooter(st)}`;
@@ -5894,6 +5979,41 @@ app.addEventListener('click', (e) => {
     if (e.detail < 2 && btn.dataset.x && pressedFillMatches(btn)) void pressFill(btn.dataset.x, undefined, wasReady);
     return;
   }
+  if (act === 'fillAnyway') {
+    if (e.detail < 2 && btn.dataset.x) void pressFill(btn.dataset.x, undefined, true, true);
+    return;
+  }
+  if (act === 'rowCopyUser' || act === 'rowCopyPass' || act === 'rowCopyTotp') {
+    const itemId = btn.dataset.x;
+    if (!itemId) return;
+    const item = ui.itemsById.get(itemId);
+    if (!item || item.type !== 1 || item.error || isClosedSharedItem(item)) return;
+    if (act === 'rowCopyPass' && (item.viewPassword === false || item.noPassword)) {
+      flashStatus('Not allowed by the owner of this item.', `[data-act="${act}"][data-x="${CSS.escape(itemId)}"]`, null);
+      return;
+    }
+    const target: CopyTarget =
+      act === 'rowCopyUser'
+        ? { kind: 'username' }
+        : act === 'rowCopyPass'
+          ? { kind: 'password' }
+          : { kind: 'totp' };
+    const copiedLabel =
+      act === 'rowCopyUser'
+        ? 'Username copied'
+        : act === 'rowCopyPass'
+          ? 'Password copied'
+          : '2FA code copied';
+    void performCopy({
+      itemId,
+      target,
+      copyKey: `${act}:${itemId}`,
+      copiedLabel,
+      focusSelector: `[data-act="${act}"][data-x="${CSS.escape(itemId)}"]`,
+      fromDetail: false,
+    });
+    return;
+  }
   if (act === 'fillPeek') {
     fill.reveal = !fill.reveal;
     drawFill();
@@ -6737,7 +6857,12 @@ app.addEventListener('input', (e) => {
     const n = Number(el.value);
     void genSession.choose(genSession.choices.kind === 'words' ? { words: n } : { length: n });
   } else if (el.dataset.g) {
-    void genSession.choose({ [el.dataset.g]: (el as HTMLInputElement).checked });
+    const key = el.dataset.g;
+    const checked = (el as HTMLInputElement).checked;
+    void genSession.choose({ [key]: checked });
+    if (key === 'sym' || key === 'excludeAmbiguous') render(`[data-g="${key}"]`);
+  } else if (el.dataset.gText) {
+    void genSession.choose({ [el.dataset.gText]: el.value });
   }
 });
 
@@ -6763,6 +6888,9 @@ app.addEventListener('change', (e) => {
     const nextTheme = el.value as ThemeMode;
     applyTheme(nextTheme);
     void saveSetting({ type: 'setTheme', theme: nextTheme }, '#theme');
+  } else if (el.id === 'sort-mode') {
+    const nextSort = normalizeSortMode(el.value) as VaultSortMode;
+    void saveSetting({ type: 'setSortMode', sortMode: nextSort }, '#sort-mode');
   } else if (el.id === 'inline-enabled') {
     void toggleInlineEnabled((el as unknown as HTMLInputElement).checked);
   } else if (el.id === 'pin-restart') {

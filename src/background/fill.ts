@@ -124,13 +124,16 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
     destinations: string[],
     uris: DecryptedUriEntry[],
     strength: number,
+    unmatched = false,
   ): FillResult | FillWarning[] | 'stale' {
     const page = parsePageUrl(pageUrl);
     if (!page) return stop('blocked');
     const pageOrigin = originOf(page);
     const warn: FillWarning[] = [];
     if (page.scheme === 1) warn.push({ k: 'http' });
-    if (strength < STRENGTH_EXACT) {
+    if (unmatched) {
+      warn.push({ k: 'unmatched', to: pageOrigin });
+    } else if (strength < STRENGTH_EXACT) {
       const saved = neighbour(page, uris);
       if (saved === 'stale') return 'stale';
       if (saved) warn.push({ k: 'saved', to: saved });
@@ -176,7 +179,7 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
   }
 
   /** One look when the popup opens. It marks the page, so "blocked" and "changed" can be told apart later. */
-  async function open(s: Session<Snap>): Promise<FillResult> {
+  async function open(s: Session<Snap>, allowUnmatched = false): Promise<FillResult> {
     if (s.access === 'ready') return { kind: 'ready' };
     if (s.access === 'blocked') return stop('blocked');
     const tab = await activeTab();
@@ -189,7 +192,7 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
         ? stop('locked')
         : failed('failed', 'Couldn’t check this site. Try again.');
     }
-    if (found.matches.length === 0) return { kind: 'nologin' };
+    if (found.matches.length === 0 && !allowUnmatched) return { kind: 'nologin' };
     s.tabId = tab.id;
     s.url = tab.url;
     s.doc = crypto.randomUUID();
@@ -202,6 +205,7 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
     s: Session<Snap>,
     itemId: string,
     uris: DecryptedUriEntry[],
+    force = false,
   ): Promise<{ page: Look; mark: string; warn: FillWarning[] } | FillResult | 'stale'> {
     const tab = await activeTab();
     if (!tab || tab.id !== s.tabId || !tab.url) return stop('changed');
@@ -213,8 +217,8 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
     const found = await deps.matchPage(tab.url);
     if (!found.coreAvailable) return found.reason === 'locked' ? stop('locked') : 'stale';
     const match = found.matches.find((m) => m.id === itemId);
-    if (!match) return stop('changed');
-    const warn = judge(tab.url, page.destinations, uris, match.siteStrength);
+    if (!match && !force) return stop('changed');
+    const warn = judge(tab.url, page.destinations, uris, match?.siteStrength ?? 0, !match);
     return Array.isArray(warn) ? { page, mark, warn } : warn;
   }
 
@@ -224,7 +228,7 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
     memory: { fingerprint?: string },
   ): Promise<FillResult | 'stale'> {
     if (s.access === 'none') {
-      const opened = await open(s);
+      const opened = await open(s, Boolean(req.force));
       if (opened.kind === 'nologin') return stop('changed');
       if (opened.kind !== 'ready') return opened;
     } else if (s.access === 'blocked') {
@@ -251,7 +255,7 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
     if (!login.ok) return failed(login.reason, login.error);
 
     const check = async () => {
-      const seen = await look(s, req.itemId, login.uris);
+      const seen = await look(s, req.itemId, login.uris, Boolean(req.force));
       if (seen === 'stale') return seen;
       if ('kind' in seen) {
         s.armed = null;

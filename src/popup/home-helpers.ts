@@ -5,7 +5,12 @@ import type {
   BgResponse,
   CoreMatchResultItem,
 } from '../types/messages.js';
-import type { SharedOrganisationSummary, VaultItemSummary } from '../types/vault.js';
+import type {
+  SharedOrganisationSummary,
+  UsageInfo,
+  VaultItemSummary,
+  VaultSortMode,
+} from '../types/vault.js';
 
 export type HomeTab = 'recent' | 'logins' | 'fav' | 'cards' | 'notes' | 'other';
 
@@ -713,4 +718,118 @@ export function formatSearchResultCount(count: number, query: string): string {
   if (count === 0) return `Nothing matches ${trimmed}`;
   if (count === 1) return '1 result';
   return `${count.toLocaleString('en')} results`;
+}
+
+export const SORT_MODE_LABELS: Readonly<Record<VaultSortMode, string>> = {
+  name: 'Name',
+  site: 'Site',
+  recent: 'Recent',
+  used: 'Most used',
+};
+
+export function normalizeSortMode(raw: unknown): VaultSortMode {
+  return raw === 'site' || raw === 'recent' || raw === 'used' ? raw : 'name';
+}
+
+const sortCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+
+function compareByName(a: VaultItemSummary, b: VaultItemSummary): number {
+  const cmp = sortCollator.compare(a.name, b.name);
+  if (cmp !== 0) return cmp;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * Sorts vault items according to the persisted sort mode.
+ * When `currentHost` is provided and `sortMode === 'site'`, exact host matches always rank first.
+ */
+export function sortVaultItems(
+  items: readonly VaultItemSummary[],
+  sortMode: VaultSortMode,
+  usageById?: Readonly<Record<string, UsageInfo>>,
+  currentHost?: string | null,
+): VaultItemSummary[] {
+  const out = [...items];
+  const hostLc = currentHost?.toLowerCase() ?? '';
+  out.sort((a, b) => {
+    if (sortMode === 'site') {
+      const aHost = a.host.toLowerCase();
+      const bHost = b.host.toLowerCase();
+      if (hostLc) {
+        const aExact = aHost === hostLc ? 1 : 0;
+        const bExact = bHost === hostLc ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+      }
+      const aHas = aHost ? 1 : 0;
+      const bHas = bHost ? 1 : 0;
+      if (aHas !== bHas) return bHas - aHas;
+      if (aHost !== bHost) return aHost < bHost ? -1 : 1;
+      return compareByName(a, b);
+    }
+    if (sortMode === 'recent') {
+      const aAt = usageById?.[a.id]?.at ?? 0;
+      const bAt = usageById?.[b.id]?.at ?? 0;
+      if (aAt !== bAt) return bAt - aAt;
+      return compareByName(a, b);
+    }
+    if (sortMode === 'used') {
+      const aCnt = usageById?.[a.id]?.count ?? 0;
+      const bCnt = usageById?.[b.id]?.count ?? 0;
+      if (aCnt !== bCnt) return bCnt - aCnt;
+      const aAt = usageById?.[a.id]?.at ?? 0;
+      const bAt = usageById?.[b.id]?.at ?? 0;
+      if (aAt !== bAt) return bAt - aAt;
+      return compareByName(a, b);
+    }
+    return compareByName(a, b);
+  });
+  return out;
+}
+
+/**
+ * Ranks site match entries so exact-hostname matches (siteStrength === 3) ALWAYS appear first,
+ * followed by host (2), base domain (1), and non-site (0). Within each strength tier, orders by
+ * the selected sort mode (usage count / recent / site / name).
+ */
+export function rankSiteMatches(
+  matches: readonly CoreMatchResultItem[],
+  itemsById: ReadonlyMap<string, VaultItemSummary>,
+  usageById?: Readonly<Record<string, UsageInfo>>,
+  sortMode: VaultSortMode = 'name',
+): CoreMatchResultItem[] {
+  const out = [...matches];
+  out.sort((a, b) => {
+    if (a.siteStrength !== b.siteStrength) return b.siteStrength - a.siteStrength;
+    if (sortMode === 'used') {
+      const aCnt = usageById?.[a.id]?.count ?? 0;
+      const bCnt = usageById?.[b.id]?.count ?? 0;
+      if (aCnt !== bCnt) return bCnt - aCnt;
+      const aAt = usageById?.[a.id]?.at ?? 0;
+      const bAt = usageById?.[b.id]?.at ?? 0;
+      if (aAt !== bAt) return bAt - aAt;
+    } else if (sortMode === 'recent') {
+      const aAt = usageById?.[a.id]?.at ?? 0;
+      const bAt = usageById?.[b.id]?.at ?? 0;
+      if (aAt !== bAt) return bAt - aAt;
+    }
+    const ai = itemsById.get(a.id);
+    const bi = itemsById.get(b.id);
+    if (ai && bi) return compareByName(ai, bi);
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  return out;
+}
+
+/**
+ * Applies a display limit to match results without ever truncating out exact-hostname matches.
+ */
+export function applyLimitPreservingExact(
+  matches: readonly CoreMatchResultItem[],
+  limit: number,
+): CoreMatchResultItem[] {
+  if (!Number.isFinite(limit) || limit <= 0) return [];
+  const exact = matches.filter((m) => m.siteStrength === 3);
+  if (exact.length >= limit) return exact;
+  const rest = matches.filter((m) => m.siteStrength !== 3);
+  return [...exact, ...rest.slice(0, Math.max(0, Math.floor(limit) - exact.length))];
 }

@@ -23,6 +23,7 @@ const WARNING_LINE = {
   http: () => 'This page isn’t secure',
   saved: (to: string) => `Saved for ${to}`,
   dest: (to: string) => `Sends to ${to}`,
+  unmatched: (to: string) => `Not saved for ${to}`,
 };
 
 /** The whole address, never cut. Port and scheme only when they are the difference. */
@@ -65,6 +66,16 @@ export function fillMessageHtml(message: FillMessage | null, place: FillPlace): 
       return box('', 'alert-triangle', text(`${start} This page isn’t secure.`, 'Your password could be read on the way.'));
     }
     if (only) {
+      if (only.k === 'unmatched') {
+        return box(
+          '',
+          'alert-triangle',
+          text(
+            `${start} This login isn’t saved for ${to(only.to)}.`,
+            'Press Fill anyway only if you trust this destination.',
+          ),
+        );
+      }
       const what = only.k === 'saved' ? 'This login is saved for' : 'This form sends to';
       return box('', 'alert-triangle', text(`${start} ${what} ${to(only.to)}`, 'The same site, at another address.'));
     }

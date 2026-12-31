@@ -1,5 +1,6 @@
 export const GEN_MIN_LENGTH = 8;
-export const GEN_MAX_LENGTH = 64;
+export const GEN_MAX_LENGTH = 128;
+export const GEN_WASM_MAX_LENGTH = 64;
 export const GEN_DEFAULT_LENGTH = 20;
 
 export const GEN_MIN_WORDS = 3;
@@ -18,6 +19,13 @@ export const GEN_CHARSET_LOWER = 'abcdefghijkmnopqrstuvwxyz';
 export const GEN_CHARSET_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 export const GEN_CHARSET_DIGITS = '23456789';
 export const GEN_CHARSET_SYMBOLS = '!#$%&*+-=?@_';
+
+export const GEN_CHARSET_LOWER_ALL = 'abcdefghijklmnopqrstuvwxyz';
+export const GEN_CHARSET_UPPER_ALL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+export const GEN_CHARSET_DIGITS_ALL = '0123456789';
+export const GEN_CHARSET_SYMBOLS_EXTENDED = '!#$%&*+-=?@_|';
+export const GEN_AMBIGUOUS_CHARS = '0O1lI|';
+export const GEN_MAX_CUSTOM_SYMBOLS = 64;
 
 export const GEN_ERR_INVALID_OPTIONS = 0x80000001;
 export const GEN_ERR_OUTPUT_TOO_SMALL = 0x80000002;
@@ -53,6 +61,12 @@ export interface RandomPasswordOptions {
   caps?: boolean;
   num?: boolean;
   sym?: boolean;
+  /** Default true (excludes 0, O, 1, l, I, |). Set false to include look-alike characters. */
+  excludeAmbiguous?: boolean;
+  /** Optional custom allowed symbol set (ASCII punctuation/symbols only). */
+  symbols?: string;
+  /** Optional characters removed from the allowed symbol set. */
+  excludeSymbols?: string;
 }
 
 export interface WordPhraseOptions {
@@ -69,6 +83,15 @@ export type RandomBytesProvider = (buf: Uint8Array<ArrayBuffer>) => Uint8Array<A
 export interface NormalizedRandomOptions {
   length: number;
   flags: number;
+}
+
+export interface NormalizedRandomConfig extends NormalizedRandomOptions {
+  excludeAmbiguous: boolean;
+  lowerSet: string;
+  upperSet: string;
+  digitSet: string;
+  symbolSet: string;
+  usesWasm: boolean;
 }
 
 export interface NormalizedWordsOptions {
@@ -147,6 +170,170 @@ export function normalizeRandomOptions(opts: RandomPasswordOptions): NormalizedR
     (sym ? GEN_FLAG_SYMBOLS : 0);
 
   return { length, flags };
+}
+
+function validateSymbolString(raw: string, name: string, allowEmpty: boolean): string {
+  if (typeof raw !== 'string') {
+    throw new GeneratorError('invalid_options', `Invalid symbol option: ${name}`);
+  }
+  if (raw.length > GEN_MAX_CUSTOM_SYMBOLS) {
+    throw new GeneratorError(
+      'invalid_options',
+      `${name} cannot exceed ${GEN_MAX_CUSTOM_SYMBOLS} characters`,
+    );
+  }
+  const seen = new Set<string>();
+  let out = '';
+  for (const ch of raw) {
+    const code = ch.charCodeAt(0);
+    if (ch.length !== 1 || code < 0x21 || code > 0x7e) {
+      throw new GeneratorError('invalid_options', `${name} must use printable ASCII symbols`);
+    }
+    const isAlphaNum =
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a);
+    if (isAlphaNum) {
+      throw new GeneratorError('invalid_options', `${name} cannot include letters or digits`);
+    }
+    if (!seen.has(ch)) {
+      seen.add(ch);
+      out += ch;
+    }
+  }
+  if (!allowEmpty && out.length === 0) {
+    throw new GeneratorError('invalid_options', 'At least one symbol is required when symbols are enabled');
+  }
+  return out;
+}
+
+/**
+ * Validates and resolves all random password options, including F4 controls
+ * (excludeAmbiguous, custom symbols, excludeSymbols, and length up to 128).
+ */
+export function normalizeRandomConfig(opts: RandomPasswordOptions): NormalizedRandomConfig {
+  const { length, flags } = normalizeRandomOptions(opts);
+  const excludeAmbiguous = expectOptionalBool(opts.excludeAmbiguous, true, 'excludeAmbiguous');
+  const hasCustomSymbols = opts.symbols !== undefined;
+  const hasExcludeSymbols = opts.excludeSymbols !== undefined && opts.excludeSymbols !== '';
+
+  if (opts.excludeSymbols !== undefined && typeof opts.excludeSymbols !== 'string') {
+    throw new GeneratorError('invalid_options', 'Invalid symbol option: excludeSymbols');
+  }
+
+  const lowerSet = excludeAmbiguous ? GEN_CHARSET_LOWER : GEN_CHARSET_LOWER_ALL;
+  const upperSet =
+    (flags & GEN_FLAG_UPPER) !== 0
+      ? excludeAmbiguous
+        ? GEN_CHARSET_UPPER
+        : GEN_CHARSET_UPPER_ALL
+      : '';
+  const digitSet =
+    (flags & GEN_FLAG_DIGITS) !== 0
+      ? excludeAmbiguous
+        ? GEN_CHARSET_DIGITS
+        : GEN_CHARSET_DIGITS_ALL
+      : '';
+
+  let symbolSet = '';
+  if ((flags & GEN_FLAG_SYMBOLS) !== 0) {
+    let base = hasCustomSymbols
+      ? validateSymbolString(opts.symbols!, 'symbols', false)
+      : excludeAmbiguous
+        ? GEN_CHARSET_SYMBOLS
+        : GEN_CHARSET_SYMBOLS_EXTENDED;
+    if (excludeAmbiguous && hasCustomSymbols) {
+      base = [...base].filter((c) => !GEN_AMBIGUOUS_CHARS.includes(c)).join('');
+    }
+    if (hasExcludeSymbols) {
+      const excluded = new Set([...opts.excludeSymbols!]);
+      base = [...base].filter((c) => !excluded.has(c)).join('');
+    }
+    if (base.length === 0) {
+      throw new GeneratorError(
+        'invalid_options',
+        'At least one symbol is required when symbols are enabled',
+      );
+    }
+    symbolSet = base;
+  } else if (hasCustomSymbols) {
+    // Still validate format when caller passed a custom string while sym is off.
+    validateSymbolString(opts.symbols!, 'symbols', true);
+  }
+
+  const usesWasm =
+    length <= GEN_WASM_MAX_LENGTH &&
+    excludeAmbiguous &&
+    !hasCustomSymbols &&
+    !hasExcludeSymbols;
+
+  return {
+    length,
+    flags,
+    excludeAmbiguous,
+    lowerSet,
+    upperSet,
+    digitSet,
+    symbolSet,
+    usesWasm,
+  };
+}
+
+/**
+ * Generates a uniform random password for extended F4 options (lengths 65..128,
+ * ambiguous chars included, or custom/excluded symbols) using full-candidate
+ * rejection sampling with zero modulo bias and buffer wiping.
+ */
+export function generateRandomCustomWithBytes(
+  config: NormalizedRandomConfig,
+  randomBytes: Uint8Array,
+): string {
+  if (!(randomBytes instanceof Uint8Array)) {
+    throw new GeneratorError('invalid_options', 'Random bytes must be a Uint8Array');
+  }
+  if (randomBytes.length === 0) {
+    throw new GeneratorError('need_more_bytes', 'Not enough random bytes');
+  }
+  const alphabet = config.lowerSet + config.upperSet + config.digitSet + config.symbolSet;
+  const alphaLen = alphabet.length;
+  if (alphaLen === 0 || alphaLen > 256) {
+    throw new GeneratorError('invalid_options', 'Invalid generator alphabet');
+  }
+  const lowerEnd = config.lowerSet.length;
+  const upperEnd = lowerEnd + config.upperSet.length;
+  const digitsEnd = upperEnd + config.digitSet.length;
+  const limit = Math.floor(256 / alphaLen) * alphaLen;
+
+  const outBytes = new Uint8Array(config.length);
+  let rpos = 0;
+  try {
+    for (let attempt = 0; attempt < 128; attempt++) {
+      let pos = 0;
+      let seen = 0;
+      while (pos < config.length) {
+        if (rpos >= randomBytes.length) {
+          throw new GeneratorError('need_more_bytes', 'Not enough random bytes');
+        }
+        const b = randomBytes[rpos++]!;
+        if (b >= limit) continue;
+        const idx = b % alphaLen;
+        outBytes[pos++] = alphabet.charCodeAt(idx);
+        if (idx < lowerEnd) seen |= GEN_FLAG_LOWER;
+        else if (idx < upperEnd) seen |= GEN_FLAG_UPPER;
+        else if (idx < digitsEnd) seen |= GEN_FLAG_DIGITS;
+        else seen |= GEN_FLAG_SYMBOLS;
+      }
+      if ((seen & config.flags) === config.flags) {
+        return textDecoder.decode(outBytes);
+      }
+    }
+    throw new GeneratorError(
+      'max_attempts',
+      'Could not satisfy all required character kinds within attempt limit',
+    );
+  } finally {
+    outBytes.fill(0);
+  }
 }
 
 export function normalizeWordsOptions(opts: WordPhraseOptions): NormalizedWordsOptions {
@@ -432,13 +619,15 @@ export class GeneratorEngine {
     }
 
     if (opts.kind === 'random') {
-      const { length } = normalizeRandomOptions(opts);
-      let byteCount = Math.max(128, length * 8);
+      const config = normalizeRandomConfig(opts);
+      let byteCount = Math.max(128, config.length * 8);
       for (let round = 0; round < MAX_RANDOM_REFILL_ROUNDS; round++) {
         const randBuf = new Uint8Array(byteCount);
         try {
           getRandomValues(randBuf);
-          return this.generateRandomWithBytes(opts, randBuf);
+          return config.usesWasm
+            ? this.generateRandomWithBytes(opts, randBuf)
+            : generateRandomCustomWithBytes(config, randBuf);
         } catch (err) {
           if (err instanceof GeneratorError && err.code === 'need_more_bytes') {
             byteCount *= 2;

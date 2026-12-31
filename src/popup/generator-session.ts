@@ -1,4 +1,5 @@
 import {
+  GEN_CHARSET_SYMBOLS,
   GEN_DEFAULT_LENGTH,
   GEN_DEFAULT_WORDS,
   type GeneratorOptions,
@@ -13,6 +14,9 @@ export interface GeneratorChoices {
   caps: boolean;
   num: boolean;
   sym: boolean;
+  excludeAmbiguous: boolean;
+  symbols: string;
+  excludeSymbols: string;
 }
 
 export type GeneratorStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -36,6 +40,9 @@ export class GeneratorSession {
     caps: true,
     num: true,
     sym: true,
+    excludeAmbiguous: true,
+    symbols: GEN_CHARSET_SYMBOLS,
+    excludeSymbols: '',
   };
   status: GeneratorStatus = 'idle';
   value = '';
@@ -81,8 +88,19 @@ export class GeneratorSession {
   }
 
   private options(): GeneratorOptions {
-    const { kind, length, words, caps, num, sym } = this.choices;
-    return kind === 'random' ? { kind, length, caps, num, sym } : { kind, words, caps, num };
+    const { kind, length, words, caps, num, sym, excludeAmbiguous, symbols, excludeSymbols } =
+      this.choices;
+    if (kind === 'words') return { kind, words, caps, num };
+    return {
+      kind,
+      length,
+      caps,
+      num,
+      sym,
+      ...(excludeAmbiguous ? {} : { excludeAmbiguous: false }),
+      ...(sym && symbols !== GEN_CHARSET_SYMBOLS ? { symbols } : {}),
+      ...(sym && excludeSymbols ? { excludeSymbols } : {}),
+    };
   }
 
   private async trySend(options: GeneratorOptions): Promise<BgGeneratorResponse | null> {

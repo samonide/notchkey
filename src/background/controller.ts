@@ -91,6 +91,7 @@ import {
   type CoreAssetLoader,
 } from './core-index.js';
 import {
+  buildUsageMap,
   decryptRecentList,
   encryptRecentList,
   pruneRecentEntries,
@@ -989,9 +990,12 @@ export function createBackgroundController(
     const markEpoch = healer.enabled ? healer.getSigningOutEpoch() : 0;
     const epoch = Math.max(saved, kept?.epoch ?? 0, highestEpoch, markEpoch);
     highestEpoch = epoch;
+    const normalizeStoredSort = (raw: unknown): StoredPrefs['sortMode'] =>
+      raw === 'site' || raw === 'recent' || raw === 'used' ? raw : 'name';
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',
       theme: prefsRaw?.theme ?? null,
+      ...(prefsRaw?.sortMode ? { sortMode: normalizeStoredSort(prefsRaw.sortMode) } : {}),
     };
 
     // R2 crash recovery: finish a sign-out that the browser stopped or refused before.
@@ -1253,9 +1257,12 @@ export function createBackgroundController(
           ? { status: 'absent' }
           : { status: 'present', deviceId: typeof acct?.deviceId === 'string' && acct.deviceId ? acct.deviceId : null };
     const prefsRaw = raw?.[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
+    const normalizeStoredSort = (raw: unknown): StoredPrefs['sortMode'] =>
+      raw === 'site' || raw === 'recent' || raw === 'used' ? raw : 'name';
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',
       theme: prefsRaw?.theme ?? null,
+      ...(prefsRaw?.sortMode ? { sortMode: normalizeStoredSort(prefsRaw.sortMode) } : {}),
     };
     const savedEpoch = typeof raw?.[LOCAL_EPOCH] === 'number' ? raw[LOCAL_EPOCH] : 0;
     const markEpoch = healer.enabled ? healer.getSigningOutEpoch() : 0;
@@ -1442,6 +1449,7 @@ export function createBackgroundController(
 
     let items: VaultItemSummary[] = [];
     let recentIds: string[] = [];
+    let usageById: Record<string, { at: number; count: number }> = {};
     let organizations: SharedOrganisationSummary[] | undefined;
     if (resolved.state === 'unlocked' && session.userKey && syncCache?.ciphers) {
       const allCiphers = syncCache.ciphers as RawCipher[];
@@ -1639,9 +1647,12 @@ export function createBackgroundController(
           const validLoginIds = new Set(
             items.filter((i) => i.type === 1 && !i.error).map((i) => i.id),
           );
-          recentIds = pruneRecentEntries(decoded, validLoginIds).map((e) => e.id);
+          const prunedRecent = pruneRecentEntries(decoded, validLoginIds);
+          recentIds = prunedRecent.map((e) => e.id);
+          usageById = buildUsageMap(prunedRecent);
         } catch {
           recentIds = [];
+          usageById = {};
         }
       }
     }
@@ -1692,8 +1703,10 @@ export function createBackgroundController(
       keyRotationWarning,
       ...(syncStopped ? { syncStopped: true } : {}),
       theme: prefs.theme,
+      sortMode: prefs.sortMode ?? 'name',
       items,
       recentIds,
+      usageById,
       ...(organizations ? { organizations } : {}),
       pinAvailable: pinStatus.pinAvailable,
       pinConfigured: pinStatus.pinConfigured,
@@ -3681,6 +3694,18 @@ export function createBackgroundController(
           const s = await readSessionRaw();
           const loc = await readLocalAndRecoverRaw(s.userKey);
           const failed = await savePrefs({ ...loc.prefs, theme: req.theme });
+          return failed ?? { ok: true, state: await buildSnapshotInQueue() };
+        });
+
+      case 'setSortMode':
+        return enqueueWrite(async () => {
+          const nextMode =
+            req.sortMode === 'site' || req.sortMode === 'recent' || req.sortMode === 'used'
+              ? req.sortMode
+              : 'name';
+          const s = await readSessionRaw();
+          const loc = await readLocalAndRecoverRaw(s.userKey);
+          const failed = await savePrefs({ ...loc.prefs, sortMode: nextMode });
           return failed ?? { ok: true, state: await buildSnapshotInQueue() };
         });
 

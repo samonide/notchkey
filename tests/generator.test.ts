@@ -87,7 +87,7 @@ describe('Word list integrity (EFF Large Wordlist)', () => {
 
 describe('Generator option validation (bad cases refused, never silently clamped)', () => {
   it('refuses out-of-range, non-integer, and invalid random options', () => {
-    for (const badLen of [0, -1, 7, 65, 100, 20.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const badLen of [0, -1, 7, 129, 256, 20.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       assert.throws(
         () => normalizeRandomOptions({ kind: 'random', length: badLen }),
         (err: unknown) => err instanceof GeneratorError && err.code === 'invalid_options',

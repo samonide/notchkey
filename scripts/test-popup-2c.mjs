@@ -1518,26 +1518,51 @@ async function runPopup2cSuite(browserName, servers) {
     popup = await inst.openPopupAsTab();
     await waitForSelector(popup.evalJs, '#q');
 
-    // Verify search input focused on open, clean ARIA roles (#10), and no dead buttons
-    const initCheck = await popup.evalJs(`({
-      focusId: document.activeElement?.id || '',
-      placeholder: document.getElementById('q')?.placeholder || '',
-      hasCombobox: document.getElementById('q')?.getAttribute('role') === 'combobox',
-      hasActiveDesc: Boolean(document.getElementById('q')?.hasAttribute('aria-activedescendant')),
-      hasDeadFill: /\\bFill\\b/.test(document.body.innerText),
-      hasAdd: Boolean(document.querySelector('[data-act="add"][aria-label="Add a login"]')),
-      hasDeadCopy: Boolean(document.querySelector('[aria-label*="Copy"]')),
-      hasGen: Boolean(document.querySelector('.foot [data-act="gen"][aria-label="Password generator"]')),
-      hasOtherTab: Boolean(document.getElementById('tab-other')),
-    })`);
+    // Verify search input focused on open, clean ARIA roles (#10), no dead buttons, and wired F11 row-copy controls
+    const initCheck = await popup.evalJs(`(() => {
+      const copyEls = [...document.querySelectorAll('[aria-label*="Copy"]')];
+      const allowedActs = new Set(['rowCopyUser', 'rowCopyPass', 'rowCopyTotp']);
+      const badCopyCount = copyEls.filter((el) => {
+        if (el.tagName !== 'BUTTON') return true;
+        if (!allowedActs.has(el.dataset.act || '')) return true;
+        const row = el.closest('#list .row[data-item-id]');
+        if (!row || !el.closest('.acts')) return true;
+        return !el.dataset.x || el.dataset.x !== row.getAttribute('data-item-id');
+      }).length;
+      const copyAttrSecretLeak = copyEls.some((el) =>
+        [...el.attributes].some((a) =>
+          /Fake-Pass-|Popup-2c-Password!|mira@|ops@|plain@|user\\d*@/.test(a.value),
+        ),
+      );
+      const corruptHasCopy = Boolean(
+        document.querySelector('#list .row[data-item-id="corrupt-1"] [aria-label*="Copy"]'),
+      );
+      return {
+        focusId: document.activeElement?.id || '',
+        placeholder: document.getElementById('q')?.placeholder || '',
+        hasCombobox: document.getElementById('q')?.getAttribute('role') === 'combobox',
+        hasActiveDesc: Boolean(document.getElementById('q')?.hasAttribute('aria-activedescendant')),
+        hasDeadFill: /\\bFill\\b/.test(document.body.innerText),
+        hasAdd: Boolean(document.querySelector('[data-act="add"][aria-label="Add a login"]')),
+        rowCopyCount: copyEls.length,
+        badCopyCount,
+        copyAttrSecretLeak,
+        corruptHasCopy,
+        hasGen: Boolean(document.querySelector('.foot [data-act="gen"][aria-label="Password generator"]')),
+        hasOtherTab: Boolean(document.getElementById('tab-other')),
+      };
+    })()`);
     assert(initCheck.focusId === 'q', `${browserName}: expected focus on #q, got ${initCheck.focusId}`);
     assert(!initCheck.hasCombobox && !initCheck.hasActiveDesc, `${browserName}: invalid combobox/activedescendant on #q`);
     assert(!initCheck.hasDeadFill, `${browserName}: dead Fill button found`);
     assert(initCheck.hasAdd, `${browserName}: live Add button missing`);
-    assert(!initCheck.hasDeadCopy, `${browserName}: dead Copy button found`);
+    assert(initCheck.rowCopyCount > 0, `${browserName}: expected wired F11 rowCopy buttons`);
+    assert(initCheck.badCopyCount === 0, `${browserName}: unexpected or unwired Copy button found`);
+    assert(!initCheck.copyAttrSecretLeak, `${browserName}: secret or username leaked in rowCopy button attributes`);
+    assert(!initCheck.corruptHasCopy, `${browserName}: corrupt row must not show rowCopy buttons`);
     assert(initCheck.hasGen, `${browserName}: password generator button missing`);
     assert(initCheck.hasOtherTab, `${browserName}: expected Other tab for identity/SSH key`);
-    console.log(`  [ok] ${browserName}: #q focused on open, clean ARIA roles, no dead buttons, Other tab visible`);
+    console.log(`  [ok] ${browserName}: #q focused on open, clean ARIA roles, no dead buttons, wired rowCopy controls, Other tab visible`);
 
     // Not a website (about:blank)
     await popup.evalJs(`globalThis.__nk2c.setTab('about:blank')`);

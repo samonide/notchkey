@@ -50,9 +50,10 @@ export interface RegisteredContentScript {
 
 interface ScriptingApi {
   executeScript<A extends unknown[]>(injection: {
-    target: { tabId: number };
+    target: { tabId: number; allFrames?: boolean };
     func: (...args: A) => unknown;
     args: A;
+    world?: 'ISOLATED' | 'MAIN';
     injectImmediately?: boolean;
   }): Promise<Array<{ result?: unknown } | undefined> | undefined>;
   registerContentScripts?(scripts: RegisteredContentScript[]): Promise<void>;

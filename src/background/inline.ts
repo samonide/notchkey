@@ -17,6 +17,7 @@ import {
   INLINE_PAUSED_MAX,
   INLINE_PORT,
   INLINE_RATE_WINDOW_MS,
+  INLINE_REQUEST_TTL_MS,
   INLINE_SCRIPT_FILE,
   INLINE_SCRIPT_ID,
   type BgInlineRequest,
@@ -24,6 +25,8 @@ import {
   type BgInlineStateSnapshot,
   type BgToInlineMessage,
   type InlineFieldKind,
+  type InlineMenuItem,
+  type InlineResultKind,
   type InlineSettings,
   type InlineToBgMessage,
 } from '../types/inline.js';
@@ -43,9 +46,53 @@ export interface InlineDeps {
   ext: WebExtApi;
   now?: () => number;
   isUnlocked(): Promise<boolean>;
+  /** Changes on every lock/wipe/session change so stale menu selections cannot fill. */
+  getLockGen?(): string | number;
   matchPage(pageUrl: string): Promise<BgCoreResponse>;
+  /** Returns non-secret masked menu entries only. */
+  listMenuItems?(pageUrl: string): Promise<InlineMenuItem[] | null>;
+  /** Shared background fill entry (isolated world, top frame, non-secret result code). */
+  fillItem?(
+    tabId: number,
+    expectedUrl: string,
+    itemId: string,
+  ): Promise<{ kind: InlineResultKind; code?: string }>;
   /** Undefined without a live index; null when only exact host counts. */
   registrableDomain(host: string): string | null | undefined;
+}
+
+/** Masks a username so full usernames never cross into content scripts. */
+export function maskUsername(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '';
+  const at = s.lastIndexOf('@');
+  if (at > 0 && at < s.length - 1) {
+    const local = s.slice(0, at);
+    const domain = s.slice(at + 1);
+    const prefix = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+    return `${prefix}…@${domain}`;
+  }
+  if (s.length <= 1) return '…';
+  if (s.length === 2) return `${s.slice(0, 1)}…`;
+  return `${s.slice(0, 2)}…`;
+}
+
+function sanitizeMenuItem(item: InlineMenuItem): InlineMenuItem {
+  return {
+    itemId: String(item.itemId).slice(0, MAX_ITEM_ID_LEN),
+    name: String(item.name ?? '').slice(0, 120),
+    usernameMasked: String(item.usernameMasked ?? '').slice(0, 120),
+  };
+}
+
+interface PendingMenuRequest {
+  port: ExtPort;
+  tabId: number;
+  docId: string;
+  origin: string;
+  lockGen: string | number;
+  createdAt: number;
+  allowedItemIds: Set<string>;
 }
 
 interface PortSession {
@@ -270,6 +317,30 @@ export function createInlineHandler(deps: InlineDeps) {
   const nowFn = deps.now ?? (() => Date.now());
   const limiter = createInlineRateLimiter(nowFn);
   const sessions = new Map<ExtPort, PortSession>();
+  const pendingRequests = new Map<string, PendingMenuRequest>();
+
+  const clearPendingForPort = (port: ExtPort): void => {
+    for (const [id, entry] of pendingRequests) {
+      if (entry.port === port) pendingRequests.delete(id);
+    }
+  };
+
+  const clearPendingForTab = (tabId: number): void => {
+    for (const [id, entry] of pendingRequests) {
+      if (entry.tabId === tabId) pendingRequests.delete(id);
+    }
+  };
+
+  const sweepExpiredRequests = (): void => {
+    const t = nowFn();
+    for (const [id, entry] of pendingRequests) {
+      if (t - entry.createdAt > INLINE_REQUEST_TTL_MS) {
+        pendingRequests.delete(id);
+      }
+    }
+  };
+
+  const currentLockGen = (): string | number => deps.getLockGen?.() ?? 0;
 
   const post = (port: ExtPort, msg: BgToInlineMessage): void => {
     try {
@@ -353,15 +424,19 @@ export function createInlineHandler(deps: InlineDeps) {
   }
 
   async function broadcastState(): Promise<void> {
-    if (sessions.size === 0) return;
+    if (sessions.size === 0 && pendingRequests.size === 0) return;
     const [settings, pausedList, unlocked] = await Promise.all([
       readSettings(),
       readPausedList(),
       deps.isUnlocked().catch(() => false),
     ]);
+    if (!settings.enabled || !unlocked) {
+      pendingRequests.clear();
+    }
     for (const [port, s] of [...sessions]) {
       const siteKey = inlineSiteKeyFromUrl(s.origin, deps.registrableDomain);
       const paused = isSitePaused(siteKey, s.host, pausedList);
+      if (paused) clearPendingForPort(port);
       post(port, {
         t: 'state',
         enabled: settings.enabled,
@@ -377,6 +452,7 @@ export function createInlineHandler(deps: InlineDeps) {
 
   async function handleTabRemoved(tabId: number): Promise<void> {
     limiter.clearTab(tabId);
+    clearPendingForTab(tabId);
     for (const [port, s] of [...sessions]) {
       if (s.tabId === tabId) {
         sessions.delete(port);
@@ -425,6 +501,7 @@ export function createInlineHandler(deps: InlineDeps) {
     const closePort = () => {
       if (closed) return;
       closed = true;
+      clearPendingForPort(port);
       sessions.delete(port);
       try {
         port.disconnect();
@@ -433,6 +510,7 @@ export function createInlineHandler(deps: InlineDeps) {
 
     port.onDisconnect.addListener(() => {
       closed = true;
+      clearPendingForPort(port);
       sessions.delete(port);
     });
 
@@ -561,18 +639,112 @@ export function createInlineHandler(deps: InlineDeps) {
 
           if (msg.t === 'openMenu') {
             if (msg.origin !== session.origin) return;
+            sweepExpiredRequests();
+            clearPendingForPort(port);
             if (!limiter.allowMenuOpen(session.tabId)) {
               post(port, { t: 'menu', requestId: msg.requestId, items: [] });
               return;
             }
-            // PR 1 dark: UI and fill wiring land in PR 2; always return empty list.
-            post(port, { t: 'menu', requestId: msg.requestId, items: [] });
+            const [settings, pausedList, unlocked] = await Promise.all([
+              readSettings(),
+              readPausedList(),
+              deps.isUnlocked().catch(() => false),
+            ]);
+            const preSiteKey = inlineSiteKeyFromUrl(freshUrl, deps.registrableDomain);
+            if (!settings.enabled || !unlocked || isSitePaused(preSiteKey, session.host, pausedList)) {
+              post(port, { t: 'menu', requestId: msg.requestId, items: [] });
+              return;
+            }
+            const matched = await deps.matchPage(freshUrl);
+            if (!matched.coreAvailable || matched.totalMatched === 0) {
+              post(port, { t: 'menu', requestId: msg.requestId, items: [] });
+              return;
+            }
+            const postSiteKey =
+              typeof matched.pageDomain === 'string' && matched.pageDomain.length > 0
+                ? matched.pageDomain.toLowerCase()
+                : session.host;
+            if (isSitePaused(postSiteKey, session.host, pausedList)) {
+              post(port, { t: 'menu', requestId: msg.requestId, items: [] });
+              return;
+            }
+            if (!deps.listMenuItems) {
+              post(port, { t: 'menu', requestId: msg.requestId, items: [] });
+              return;
+            }
+            const lockGenBefore = currentLockGen();
+            const rawItems = await deps.listMenuItems(freshUrl);
+            if (!rawItems || rawItems.length === 0 || currentLockGen() !== lockGenBefore || closed) {
+              post(port, { t: 'menu', requestId: msg.requestId, items: [] });
+              return;
+            }
+            const items = rawItems.slice(0, 50).map(sanitizeMenuItem);
+            pendingRequests.set(msg.requestId, {
+              port,
+              tabId: session.tabId,
+              docId: msg.docId,
+              origin: session.origin,
+              lockGen: lockGenBefore,
+              createdAt: nowFn(),
+              allowedItemIds: new Set(items.map((x) => x.itemId)),
+            });
+            post(port, { t: 'menu', requestId: msg.requestId, items });
             return;
           }
 
           if (msg.t === 'select') {
-            // PR 1 dark: fill wiring lands in PR 2.
-            post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'unavailable' });
+            sweepExpiredRequests();
+            const entry = pendingRequests.get(msg.requestId);
+            // Single-use: consume immediately even before awaiting fill.
+            pendingRequests.delete(msg.requestId);
+            if (!entry) {
+              post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'expired' });
+              return;
+            }
+            if (
+              entry.port !== port ||
+              entry.tabId !== session.tabId ||
+              entry.docId !== msg.docId ||
+              entry.origin !== session.origin ||
+              nowFn() - entry.createdAt > INLINE_REQUEST_TTL_MS ||
+              !entry.allowedItemIds.has(msg.itemId)
+            ) {
+              post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'changed' });
+              return;
+            }
+            if (currentLockGen() !== entry.lockGen) {
+              post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'locked' });
+              return;
+            }
+            const [settings, pausedList, unlocked] = await Promise.all([
+              readSettings(),
+              readPausedList(),
+              deps.isUnlocked().catch(() => false),
+            ]);
+            if (!settings.enabled || !unlocked) {
+              post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'locked' });
+              return;
+            }
+            const preSiteKey = inlineSiteKeyFromUrl(freshUrl, deps.registrableDomain);
+            if (isSitePaused(preSiteKey, session.host, pausedList)) {
+              post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'paused' });
+              return;
+            }
+            if (!deps.fillItem) {
+              post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'unavailable' });
+              return;
+            }
+            if (currentLockGen() !== entry.lockGen) {
+              post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'locked' });
+              return;
+            }
+            const res = await deps.fillItem(session.tabId, freshUrl, msg.itemId);
+            post(port, {
+              t: 'result',
+              requestId: msg.requestId,
+              kind: res.kind,
+              ...(res.code ? { code: res.code } : {}),
+            });
           }
         })
         .catch(() => {
@@ -638,6 +810,7 @@ export function createInlineHandler(deps: InlineDeps) {
 
   /** Called on sign-out/reset so dynamic script and open ports shut down immediately. */
   async function reset(): Promise<void> {
+    pendingRequests.clear();
     await syncScriptRegistration(false);
     for (const port of [...sessions.keys()]) {
       post(port, { t: 'close' });

@@ -587,7 +587,7 @@ describe('createInlineHandler dark integration', () => {
     });
     assert.deepEqual(client.sent.at(-1), { t: 'field', state: 'paused' });
 
-    // Unpause, test dark openMenu & select responses.
+    // Unpause, test openMenu without listMenuItems & unissued select requestId.
     await handler.handleMessage({ type: 'setInlineSitePaused', siteKey: 'example.test', paused: false });
     await client.emitMessage({
       t: 'openMenu',
@@ -608,7 +608,7 @@ describe('createInlineHandler dark integration', () => {
       t: 'result',
       requestId: 'req-1',
       kind: 'stop',
-      code: 'unavailable',
+      code: 'expired',
     });
 
     // Lock state propagates.

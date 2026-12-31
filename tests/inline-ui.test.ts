@@ -1,0 +1,552 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildShadowStyles,
+  computeIconPosition,
+  computeMenuPosition,
+  createDwellGuard,
+  INLINE_DWELL_MS,
+  INLINE_ICON_SIZE,
+  isOpacityValueVisible,
+  isRectInsideViewport,
+  isStyleVisible,
+  isTopmostAtPoint,
+  makeHostTagName,
+  parseFilterOpacity,
+  rectMovedBeyondTolerance,
+  resultMessageFor,
+  shouldAcceptPointerEvent,
+} from '../src/content/ui.js';
+import { createFillHandler } from '../src/background/fill.js';
+import { createInlineHandler, maskUsername } from '../src/background/inline.js';
+import { LOCAL_INLINE_PAUSED, LOCAL_INLINE_SETTINGS } from '../src/platform/storage-keys.js';
+import {
+  INLINE_PORT,
+  INLINE_REQUEST_TTL_MS,
+  type BgToInlineMessage,
+  type InlineMenuItem,
+} from '../src/types/inline.js';
+import type { ExtPort, ExtSender, WebExtApi } from '../src/platform/ext.js';
+import type { PageAnswer, PageArgs } from '../src/fill/page.js';
+import type { BgCoreResponse } from '../src/types/messages.js';
+import { STRENGTH_BASE_DOMAIN, STRENGTH_EXACT, type MatchStrength } from '../src/core/url-parts.js';
+
+function makeFakePort(name: string, sender: ExtSender) {
+  const sent: unknown[] = [];
+  const msgListeners: Array<(msg: unknown) => void> = [];
+  const discListeners: Array<() => void> = [];
+  let disconnected = false;
+  const port: ExtPort = {
+    name,
+    sender,
+    postMessage(m) {
+      sent.push(m);
+    },
+    disconnect() {
+      if (disconnected) return;
+      disconnected = true;
+      for (const cb of discListeners) cb();
+    },
+    onMessage: { addListener: (cb) => msgListeners.push(cb) },
+    onDisconnect: { addListener: (cb) => discListeners.push(cb) },
+  };
+  return {
+    port,
+    sent,
+    isDisconnected: () => disconnected,
+    emit(msg: unknown) {
+      for (const cb of msgListeners) cb(msg);
+    },
+    close() {
+      port.disconnect();
+    },
+  };
+}
+
+function flush(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+function makeInlineTestExt(initialTabUrls: Record<number, string>, initialLocal: Record<string, unknown> = {}) {
+  const local = new Map<string, unknown>(Object.entries(initialLocal));
+  const tabUrls = new Map<number, string>(Object.entries(initialTabUrls).map(([k, v]) => [Number(k), v]));
+  const removedListeners: Array<(tabId: number) => void> = [];
+
+  const ext: WebExtApi = {
+    storage: {
+      local: {
+        async get(keys) {
+          const out: Record<string, unknown> = {};
+          if (!keys) {
+            for (const [k, v] of local) out[k] = structuredClone(v);
+            return out;
+          }
+          for (const k of Array.isArray(keys) ? keys : [keys]) {
+            if (local.has(k)) out[k] = structuredClone(local.get(k));
+          }
+          return out;
+        },
+        async set(items) {
+          for (const [k, v] of Object.entries(items)) local.set(k, structuredClone(v));
+        },
+        async remove(keys) {
+          for (const k of Array.isArray(keys) ? keys : [keys]) local.delete(k);
+        },
+        async clear() {
+          local.clear();
+        },
+      },
+      session: {
+        async get() { return {}; },
+        async set() {},
+        async remove() {},
+        async clear() {},
+      },
+    },
+    alarms: {
+      create() {},
+      async clear() { return true; },
+      onAlarm: { addListener() {} },
+    },
+    permissions: {
+      async contains() { return true; },
+      async request() { return true; },
+    },
+    runtime: {
+      id: 'nk-ext-id',
+      getURL: (p) => `chrome-extension://nk-ext-id/${p}`,
+      async sendMessage() { return undefined as never; },
+      onMessage: { addListener() {} },
+    },
+    tabs: {
+      async query() { return []; },
+      async get(tabId) {
+        const url = tabUrls.get(tabId);
+        return url ? { id: tabId, url, active: true } : { id: tabId, active: false };
+      },
+      onRemoved: { addListener: (cb) => removedListeners.push(cb) },
+    },
+    scripting: {
+      async executeScript() { return []; },
+      async registerContentScripts() {},
+      async unregisterContentScripts() {},
+      async getRegisteredContentScripts() { return []; },
+    },
+  };
+
+  return { ext, local, tabUrls, removedListeners };
+}
+
+describe('v2 inline UI guards (pure)', () => {
+  it('generates valid randomized custom element tag names', () => {
+    const a = makeHostTagName();
+    const b = makeHostTagName();
+    assert.match(a, /^nk-ui-[a-z0-9]+$/);
+    assert.match(b, /^nk-ui-[a-z0-9]+$/);
+    assert.notEqual(a, b);
+    assert.equal(makeHostTagName('AB-12!'), 'nk-ui-ab12');
+  });
+
+  it('enforces trusted events and 300ms minimum dwell with reset on move', () => {
+    let t = 1000;
+    const dwell = createDwellGuard(() => t, INLINE_DWELL_MS);
+
+    assert.deepEqual(shouldAcceptPointerEvent({ isTrusted: false }, dwell, false), {
+      ok: false,
+      reason: 'untrusted',
+    });
+    assert.deepEqual(shouldAcceptPointerEvent({ isTrusted: true }, dwell, false), { ok: true });
+    assert.deepEqual(shouldAcceptPointerEvent({ isTrusted: true }, dwell, true), {
+      ok: false,
+      reason: 'dwell',
+    });
+
+    t = 1299;
+    assert.equal(dwell.isReady(), false);
+    assert.equal(dwell.remainingMs(), 1);
+
+    t = 1300;
+    assert.deepEqual(shouldAcceptPointerEvent({ isTrusted: true }, dwell, true), { ok: true });
+
+    dwell.reset();
+    t = 1500;
+    assert.equal(dwell.isReady(), false);
+    t = 1600;
+    assert.equal(dwell.isReady(), true);
+  });
+
+  it('rejects hidden, transparent, or filter-opacity ancestors', () => {
+    assert.equal(isStyleVisible({ display: 'block', visibility: 'visible', opacity: '1' }), true);
+    assert.equal(isStyleVisible({ display: 'none' }), false);
+    assert.equal(isStyleVisible({ visibility: 'hidden' }), false);
+    assert.equal(isStyleVisible({ visibility: 'collapse' }), false);
+    assert.equal(isStyleVisible({ contentVisibility: 'hidden' }), false);
+    assert.equal(isStyleVisible({ opacity: '0.89' }), false);
+    assert.equal(isOpacityValueVisible('0.9'), true);
+    assert.equal(parseFilterOpacity('opacity(0.5)'), 0.5);
+    assert.equal(parseFilterOpacity('blur(1px) opacity(50%)'), 0.5);
+    assert.equal(isStyleVisible({ filter: 'opacity(0.5)' }), false);
+    assert.equal(isStyleVisible({ filter: 'opacity(95%)' }), true);
+  });
+
+  it('enforces 2px movement tolerance, viewport containment, and topmost hit test', () => {
+    const base = { left: 100, top: 200, width: 240, height: 80 };
+    assert.equal(rectMovedBeyondTolerance(base, { ...base, left: 102, top: 198 }), false);
+    assert.equal(rectMovedBeyondTolerance(base, { ...base, left: 103 }), true);
+    assert.equal(rectMovedBeyondTolerance(base, { ...base, height: 83 }), true);
+
+    const vp = { width: 800, height: 600, offsetLeft: 0, offsetTop: 0 };
+    assert.equal(isRectInsideViewport(base, vp, 180, 44), true);
+    assert.equal(isRectInsideViewport({ ...base, width: 10 }, vp, 180, 44), false);
+    assert.equal(isRectInsideViewport({ ...base, left: 700 }, vp, 180, 44), false);
+
+    const host = { tag: 'nk-ui-a' };
+    const overlay = { tag: 'div' };
+    assert.equal(isTopmostAtPoint([host, overlay], host), true);
+    assert.equal(isTopmostAtPoint([overlay, host], host), false);
+    assert.equal(isTopmostAtPoint([], host), false);
+  });
+
+  it('keeps shadow styles fully isolated with zero external fetches', () => {
+    const css = buildShadowStyles();
+    assert.match(css, /all:\s*initial/);
+    assert.equal(/url\s*\(/i.test(css), false);
+    assert.equal(/@import/i.test(css), false);
+  });
+
+  it('positions icon/menu inside visualViewport and flips near bottom edge', () => {
+    const vp = { width: 400, height: 300, offsetLeft: 10, offsetTop: 20 };
+    const icon = computeIconPosition({ left: 50, top: 100, width: 200, height: 36 }, vp, INLINE_ICON_SIZE);
+    assert.equal(icon.left, 222);
+    assert.equal(icon.top, 107);
+
+    const flipped = computeMenuPosition({ left: 20, top: 260, width: 200, height: 36 }, vp, 220, 120);
+    assert.equal(flipped.top, 136);
+
+    assert.equal(resultMessageFor('filled'), 'Filled');
+    assert.equal(resultMessageFor('stop', 'confirm_in_popup'), 'Open notchkey to confirm');
+    assert.equal(resultMessageFor('stop', 'locked'), 'Unlock notchkey to fill');
+    assert.equal(resultMessageFor('stop', 'reprompt'), 'Enter master password in notchkey');
+  });
+});
+
+describe('v2 inline background protocol (openMenu, select, pause)', () => {
+  it('masks usernames so full usernames never cross to content script', () => {
+    assert.equal(maskUsername(''), '');
+    assert.equal(maskUsername('alice@example.test'), 'al…@example.test');
+    assert.equal(maskUsername('ab@example.test'), 'a…@example.test');
+    assert.equal(maskUsername('a@example.test'), 'a…@example.test');
+    assert.equal(maskUsername('myuser'), 'my…');
+    assert.equal(maskUsername('ab'), 'a…');
+    assert.equal(maskUsername('a'), '…');
+  });
+
+  it('strips unexpected secret fields from openMenu responses and enforces single-use/TTL/origin/lockGen', async () => {
+    let nowMs = 10_000;
+    let lockGen = 1;
+    let unlocked = true;
+    const fillCalls: Array<{ tabId: number; url: string; itemId: string }> = [];
+
+    const { ext } = makeInlineTestExt(
+      { 1: 'https://app.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+
+    const handler = createInlineHandler({
+      ext,
+      now: () => nowMs,
+      isUnlocked: async () => unlocked,
+      getLockGen: () => lockGen,
+      matchPage: async () => ({
+        ok: true,
+        coreAvailable: true,
+        totalMatched: 1,
+        pageDomain: 'example.test',
+        matches: [{ id: 'item-1', siteStrength: STRENGTH_EXACT, httpDowngrade: false, unsupportedRegex: false, searchScore: 1 }],
+      }),
+      listMenuItems: async () =>
+        [
+          {
+            itemId: 'item-1',
+            name: 'App Login',
+            usernameMasked: 'al…@example.test',
+            password: 'SUPER-SECRET-VALUE',
+            totp: '123456',
+            notes: 'private',
+            username: 'alice@example.test',
+          } as unknown as InlineMenuItem,
+        ],
+      fillItem: async (tabId, url, itemId) => {
+        fillCalls.push({ tabId, url, itemId });
+        return { kind: 'filled' };
+      },
+      registrableDomain: (h) => (h.endsWith('example.test') ? 'example.test' : h),
+    });
+
+    const fp = makeFakePort(INLINE_PORT, {
+      id: 'nk-ext-id',
+      url: 'https://app.example.test/login',
+      origin: 'https://app.example.test',
+      frameId: 0,
+      tab: { id: 1, url: 'https://app.example.test/login', active: true },
+    });
+    handler.handleInlinePort(fp.port);
+    fp.emit({ t: 'hello', docId: 'doc-1', origin: 'https://app.example.test' });
+    await flush();
+
+    // openMenu returns ONLY { itemId, name, usernameMasked }.
+    fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-1' });
+    await flush();
+    const menuMsg = fp.sent.find((m) => (m as BgToInlineMessage).t === 'menu') as Extract<BgToInlineMessage, { t: 'menu' }>;
+    assert.ok(menuMsg);
+    assert.deepEqual(menuMsg.items, [
+      { itemId: 'item-1', name: 'App Login', usernameMasked: 'al…@example.test' },
+    ]);
+    assert.equal(JSON.stringify(menuMsg).includes('SUPER-SECRET-VALUE'), false);
+    assert.equal(JSON.stringify(menuMsg).includes('alice@example.test'), false);
+
+    // Wrong itemId rejected.
+    fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-1', itemId: 'other-item' });
+    await flush();
+    assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-1', kind: 'stop', code: 'changed' });
+    assert.equal(fillCalls.length, 0);
+
+    // Reusing consumed requestId fails (single-use).
+    fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-1', itemId: 'item-1' });
+    await flush();
+    assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-1', kind: 'stop', code: 'expired' });
+    assert.equal(fillCalls.length, 0);
+
+    // Expired requestId (> 30s) fails.
+    fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-2' });
+    await flush();
+    nowMs += INLINE_REQUEST_TTL_MS + 1;
+    fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-2', itemId: 'item-1' });
+    await flush();
+    assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-2', kind: 'stop', code: 'expired' });
+    assert.equal(fillCalls.length, 0);
+
+    // lockGen change between openMenu and select blocks fill.
+    fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-3' });
+    await flush();
+    lockGen++;
+    fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-3', itemId: 'item-1' });
+    await flush();
+    assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-3', kind: 'stop', code: 'locked' });
+    assert.equal(fillCalls.length, 0);
+
+    // Valid select executes fill once; second attempt fails single-use.
+    fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-4' });
+    await flush();
+    fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-4', itemId: 'item-1' });
+    await flush();
+    assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-4', kind: 'filled' });
+    assert.equal(fillCalls.length, 1);
+    assert.deepEqual(fillCalls[0], { tabId: 1, url: 'https://app.example.test/login', itemId: 'item-1' });
+
+    fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-4', itemId: 'item-1' });
+    await flush();
+    assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-4', kind: 'stop', code: 'expired' });
+    assert.equal(fillCalls.length, 1);
+
+    // Pausing site blocks openMenu/select and notifies open port.
+    const pauseRes = await handler.handleMessage({
+      type: 'setInlineSitePaused',
+      pageUrl: 'https://app.example.test/login',
+      paused: true,
+    });
+    assert.equal(pauseRes.ok, true);
+    if (pauseRes.ok) {
+      assert.equal(pauseRes.paused, true);
+      assert.deepEqual(pauseRes.pausedList, ['example.test']);
+    }
+    const lastState = [...fp.sent].reverse().find((m) => (m as BgToInlineMessage).t === 'state') as Extract<
+      BgToInlineMessage,
+      { t: 'state' }
+    >;
+    assert.equal(lastState.paused, true);
+
+    fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-5' });
+    await flush();
+    assert.deepEqual(fp.sent.at(-1), { t: 'menu', requestId: 'req-5', items: [] });
+
+    // Unpause removes entry from paused list.
+    const unpauseRes = await handler.handleMessage({
+      type: 'setInlineSitePaused',
+      siteKey: 'example.test',
+      paused: false,
+    });
+    assert.equal(unpauseRes.ok, true);
+    if (unpauseRes.ok) assert.deepEqual(unpauseRes.pausedList, []);
+
+    // Lock clears unlocked state.
+    unlocked = false;
+    await handler.notifyStateChanged();
+    const lockedMenuReq = 'req-6';
+    fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: lockedMenuReq });
+    await flush();
+    assert.deepEqual(fp.sent.at(-1), { t: 'menu', requestId: lockedMenuReq, items: [] });
+    assert.deepEqual(
+      (await ext.storage.local.get(LOCAL_INLINE_PAUSED))[LOCAL_INLINE_PAUSED],
+      [],
+    );
+  });
+});
+
+describe('fillFromInline guards', () => {
+  function setupFill(opts: {
+    tabUrl: string;
+    destinations?: string[];
+    strength?: MatchStrength;
+    reprompt?: boolean;
+    savedUri?: string;
+    checkStatus?: 'ok' | 'locked' | 'stale';
+  }) {
+    const calls: Array<{ world?: string; allFrames?: boolean; mode: string }> = [];
+    const ext: WebExtApi = {
+      storage: {
+        local: { async get() { return {}; }, async set() {}, async remove() {}, async clear() {} },
+        session: { async get() { return {}; }, async set() {}, async remove() {}, async clear() {} },
+      },
+      alarms: { create() {}, async clear() { return true; }, onAlarm: { addListener() {} } },
+      permissions: { async contains() { return true; }, async request() { return true; } },
+      runtime: {
+        id: 'nk-ext-id',
+        getURL: (p) => `chrome-extension://nk-ext-id/${p}`,
+        async sendMessage() { return undefined as never; },
+        onMessage: { addListener() {} },
+      },
+      tabs: {
+        async query() { return [{ id: 7, url: opts.tabUrl, active: true }]; },
+        async get(tabId) { return { id: tabId, url: opts.tabUrl, active: true }; },
+      },
+      scripting: {
+        async executeScript(inj) {
+          const arg = inj.args[0] as PageArgs;
+          calls.push({ world: inj.world, allFrames: inj.target.allFrames, mode: arg.mode });
+          let result: PageAnswer;
+          if (arg.mode === 'open') {
+            result = { ok: true };
+          } else if (arg.mode === 'look') {
+            result = {
+              url: opts.tabUrl,
+              destinations: opts.destinations ?? [new URL(opts.tabUrl).origin],
+              hasUser: true,
+              hasPassword: true,
+            };
+          } else if (arg.mode === 'fill') {
+            result = { ok: true };
+          } else {
+            result = { kept: true };
+          }
+          return [{ result }];
+        },
+      },
+    };
+
+    const matchPage = async (): Promise<BgCoreResponse> => ({
+      ok: true,
+      coreAvailable: true,
+      totalMatched: 1,
+      pageDomain: 'site.test',
+      matches: [
+        {
+          id: 'item-1',
+          siteStrength: opts.strength ?? STRENGTH_EXACT,
+          httpDowngrade: false,
+          unsupportedRegex: false,
+          searchScore: 1,
+        },
+      ],
+    });
+
+    const { fillFromInline } = createFillHandler({
+      ext,
+      now: () => 1000,
+      async loadItem() {
+        return { ok: true, snap: {}, reprompt: opts.reprompt ?? false, fingerprint: 'fp-1' };
+      },
+      checkSnapshot: () => opts.checkStatus ?? 'ok',
+      async openLogin() {
+        return {
+          ok: true,
+          username: 'mira',
+          password: 'secret-password',
+          uris: [{ uri: opts.savedUri ?? 'https://app.site.test/login', match: 0 }],
+        };
+      },
+      matchPage,
+      registrableDomain: (h) => (h.endsWith('site.test') ? 'site.test' : h),
+      async verifyPassword() {
+        return { ok: false, reason: 'reprompt_required', error: 'Password required' };
+      },
+    });
+
+    return { fillFromInline, calls };
+  }
+
+  it('fills valid HTTPS exact match in ISOLATED world with allFrames: false', async () => {
+    const { fillFromInline, calls } = setupFill({ tabUrl: 'https://app.site.test/login' });
+    const res = await fillFromInline(7, 'https://app.site.test/login', 'item-1');
+    assert.deepEqual(res, { kind: 'filled' });
+    assert.equal(calls.some((c) => c.mode === 'fill'), true);
+    for (const c of calls) {
+      assert.equal(c.world, 'ISOLATED');
+      assert.equal(c.allFrames, false);
+    }
+  });
+
+  it('refuses HTTP warning, HTTPS-to-HTTP downgrade, neighbour domain, cross-site action, reprompt, and locked snap', async () => {
+    const http = setupFill({ tabUrl: 'http://app.site.test/login', savedUri: 'http://app.site.test/login' });
+    assert.deepEqual(await http.fillFromInline(7, 'http://app.site.test/login', 'item-1'), {
+      kind: 'stop',
+      code: 'confirm_in_popup',
+    });
+    assert.equal(http.calls.some((c) => c.mode === 'fill'), false);
+
+    const downgrade = setupFill({
+      tabUrl: 'https://app.site.test/login',
+      destinations: ['http://app.site.test/submit'],
+    });
+    assert.deepEqual(await downgrade.fillFromInline(7, 'https://app.site.test/login', 'item-1'), {
+      kind: 'stop',
+      code: 'tohttp',
+    });
+    assert.equal(downgrade.calls.some((c) => c.mode === 'fill'), false);
+
+    const neighbour = setupFill({
+      tabUrl: 'https://login.site.test/',
+      savedUri: 'https://app.site.test/login',
+      strength: STRENGTH_BASE_DOMAIN,
+    });
+    assert.deepEqual(await neighbour.fillFromInline(7, 'https://login.site.test/', 'item-1'), {
+      kind: 'stop',
+      code: 'confirm_in_popup',
+    });
+    assert.equal(neighbour.calls.some((c) => c.mode === 'fill'), false);
+
+    const crossSite = setupFill({
+      tabUrl: 'https://app.site.test/login',
+      destinations: ['https://evil.other.test/steal'],
+    });
+    assert.deepEqual(await crossSite.fillFromInline(7, 'https://app.site.test/login', 'item-1'), {
+      kind: 'stop',
+      code: 'refused',
+    });
+    assert.equal(crossSite.calls.some((c) => c.mode === 'fill'), false);
+
+    const reprompt = setupFill({ tabUrl: 'https://app.site.test/login', reprompt: true });
+    assert.deepEqual(await reprompt.fillFromInline(7, 'https://app.site.test/login', 'item-1'), {
+      kind: 'stop',
+      code: 'reprompt',
+    });
+    assert.equal(reprompt.calls.some((c) => c.mode === 'fill'), false);
+
+    const lockedSnap = setupFill({ tabUrl: 'https://app.site.test/login', checkStatus: 'locked' });
+    assert.deepEqual(await lockedSnap.fillFromInline(7, 'https://app.site.test/login', 'item-1'), {
+      kind: 'stop',
+      code: 'locked',
+    });
+    assert.equal(lockedSnap.calls.some((c) => c.mode === 'fill'), false);
+  });
+});

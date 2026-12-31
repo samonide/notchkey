@@ -45,13 +45,16 @@ const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
 const controller = createBackgroundController(ext, undefined, { generate: (options) => generator.generate(options) });
 void controller.ensureTrustedSessionAccess();
 void controller.resumeSaves().catch(() => {});
+void controller.reconcileInlineRegistration().catch(() => {});
 
 ext.runtime.onInstalled?.addListener((details) => {
   handleInstalled(ext, details);
+  void controller.reconcileInlineRegistration().catch(() => {});
 });
 
 ext.runtime.onStartup?.addListener(() => {
   void controller.clearReloadMark();
+  void controller.reconcileInlineRegistration().catch(() => {});
 });
 
 ext.alarms.onAlarm.addListener((alarm) => {

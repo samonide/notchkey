@@ -1348,6 +1348,7 @@ export function createBackgroundController(
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR };
     }
+    void inlineReset?.().catch(() => {});
     notifyStateChanged();
     let state: PopupStateSnapshot;
     try {
@@ -3916,6 +3917,7 @@ export function createBackgroundController(
     handleFillPort,
     handleInlinePort: inline.handleInlinePort,
     handleInlineMessage: inline.handleMessage,
+    reconcileInlineRegistration: inline.reconcileScriptRegistration,
     handleAlarm,
     coreIndex,
   };

@@ -2,8 +2,10 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyField,
+  snapshotInputElement,
   type FieldSnapshot,
 } from '../src/content/field-policy.js';
+import { createBackgroundController } from '../src/background/controller.js';
 import {
   isAllowedContentSender,
   isAllowedSender,
@@ -666,5 +668,178 @@ describe('createInlineHandler dark integration', () => {
     await handler.reset();
     assert.equal(mock.registered.size, 0);
     assert.equal(throttled.isDisconnected(), true);
+  });
+
+  it('reconciles script registration against stored settings on restart/install', async () => {
+    const mock = makeMockExt();
+    const handler = createInlineHandler({
+      ext: mock.api,
+      isUnlocked: async () => true,
+      matchPage: async () => ({
+        ok: true,
+        coreAvailable: false,
+        reason: 'locked',
+        totalMatched: 0,
+        matches: [],
+      }),
+      registrableDomain: () => undefined,
+    });
+
+    // Simulate reset-fallback.ts clearing storage.local while nk-inline remained registered.
+    await mock.api.scripting!.registerContentScripts!([
+      {
+        id: INLINE_SCRIPT_ID,
+        matches: ['https://*/*', 'http://*/*'],
+        js: [INLINE_SCRIPT_FILE],
+        runAt: 'document_idle',
+        allFrames: false,
+        world: 'ISOLATED',
+        persistAcrossSessions: true,
+      },
+    ]);
+    assert.equal(mock.registered.size, 1);
+
+    assert.equal(await handler.reconcileScriptRegistration(), true);
+    assert.equal(mock.registered.size, 0);
+    assert.equal(mock.getCounts().unregisterCalls, 1);
+
+    // Already clean + disabled: no redundant unregister call.
+    assert.equal(await handler.reconcileScriptRegistration(), true);
+    assert.equal(mock.getCounts().unregisterCalls, 1);
+
+    // Enabled in storage but missing registration: re-registers nk-inline.
+    await mock.api.storage.local.set({ inlineSettings: { enabled: true, honorBwIgnore: false } });
+    assert.equal(await handler.reconcileScriptRegistration(), true);
+    assert.equal(mock.registered.has(INLINE_SCRIPT_ID), true);
+  });
+
+  it('clean resetLocal unregisters nk-inline and closes open inline ports', async () => {
+    const mock = makeMockExt({ 7: 'https://app.example.test/login' });
+    let stateChangedCount = 0;
+    mock.api.runtime.sendMessage = async (msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+        stateChangedCount++;
+      }
+      return undefined as never;
+    };
+    const ctrl = createBackgroundController(mock.api);
+
+    const enabled = await ctrl.handleInlineMessage({ type: 'setInlineSettings', enabled: true });
+    assert.equal(enabled.ok, true);
+    assert.equal(mock.registered.has(INLINE_SCRIPT_ID), true);
+
+    const client = makeMockPort(INLINE_PORT, {
+      id: 'ext-own-id',
+      frameId: 0,
+      url: 'https://app.example.test/login',
+      origin: 'https://app.example.test',
+      tab: { id: 7 },
+    });
+    ctrl.handleInlinePort(client.port);
+    await client.emitMessage({ t: 'hello', docId: 'doc-1', origin: 'https://app.example.test' });
+    assert.equal(client.isDisconnected(), false);
+
+    const beforeUnregister = mock.getCounts().unregisterCalls;
+    const res = await ctrl.handleMessage({ type: 'resetLocal' });
+    assert.equal(res.ok, true);
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(stateChangedCount, 1);
+    assert.equal(mock.getCounts().unregisterCalls, beforeUnregister + 1);
+    assert.equal(mock.registered.size, 0);
+    assert.equal(client.isDisconnected(), true);
+  });
+
+  it('snapshotInputElement resists DOM clobbering of form.querySelector and form.elements', () => {
+    const g = globalThis as Record<string, unknown>;
+    const prev = {
+      Element: g.Element,
+      HTMLInputElement: g.HTMLInputElement,
+      HTMLFormElement: g.HTMLFormElement,
+      getComputedStyle: g.getComputedStyle,
+    };
+
+    class FakeElement {
+      tagName = 'DIV';
+      parentElement: FakeElement | null = null;
+      attrs = new Map<string, string>();
+      getAttribute(name: string): string | null {
+        return this.attrs.get(name) ?? null;
+      }
+      hasAttribute(name: string): boolean {
+        return this.attrs.has(name);
+      }
+      querySelector(_selector: string): FakeElement | null {
+        return { tagName: 'DIV' } as FakeElement;
+      }
+      querySelectorAll(_selector: string): FakeElement[] {
+        return [];
+      }
+      matches(_selector: string): boolean {
+        return false;
+      }
+      getBoundingClientRect() {
+        return { width: 120, height: 32 };
+      }
+    }
+
+    class FakeInput extends FakeElement {
+      override tagName = 'INPUT';
+      type = 'text';
+      name = 'username';
+      id = 'user';
+      placeholder = '';
+      disabled = false;
+      readOnly = false;
+      hidden = false;
+      form: FakeForm | null = null;
+    }
+
+    const passwordInput = new FakeInput();
+    passwordInput.type = 'password';
+    passwordInput.name = 'password';
+    passwordInput.id = 'pass';
+
+    const userInput = new FakeInput();
+    const realElements: FakeElement[] = [userInput, passwordInput];
+
+    class FakeForm extends FakeElement {
+      override tagName = 'FORM';
+      override querySelector(_selector: string): never {
+        throw new TypeError('form.querySelector is not a function');
+      }
+    }
+
+    Object.defineProperty(FakeForm.prototype, 'elements', {
+      configurable: true,
+      get() {
+        return realElements;
+      },
+    });
+
+    const form = new FakeForm();
+    // Instance properties simulate named <input name="elements"> / <input name="querySelector"> clobbering.
+    Object.defineProperty(form, 'elements', { configurable: true, value: userInput });
+    Object.defineProperty(form, 'querySelector', { configurable: true, value: userInput });
+    userInput.form = form;
+    passwordInput.form = form;
+
+    g.Element = FakeElement;
+    g.HTMLInputElement = FakeInput;
+    g.HTMLFormElement = FakeForm;
+    g.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+
+    try {
+      const snap = snapshotInputElement(userInput as unknown as EventTarget);
+      assert.ok(snap);
+      assert.equal(snap.hasPassword, true);
+      assert.equal(snap.isLoginForm, true);
+      assert.equal(snap.hasCaptchaWrapper, true);
+    } finally {
+      g.Element = prev.Element;
+      g.HTMLInputElement = prev.HTMLInputElement;
+      g.HTMLFormElement = prev.HTMLFormElement;
+      g.getComputedStyle = prev.getComputedStyle;
+    }
   });
 });

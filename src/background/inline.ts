@@ -319,12 +319,22 @@ export function createInlineHandler(deps: InlineDeps) {
           ]);
         }
       } else {
-        await scripting.unregisterContentScripts({ ids: [INLINE_SCRIPT_ID] }).catch(() => {});
+        const existing = await scripting
+          .getRegisteredContentScripts?.({ ids: [INLINE_SCRIPT_ID] })
+          .catch(() => undefined);
+        if (!scripting.getRegisteredContentScripts || !existing || existing.length > 0) {
+          await scripting.unregisterContentScripts({ ids: [INLINE_SCRIPT_ID] }).catch(() => {});
+        }
       }
       return true;
     } catch {
       return false;
     }
+  }
+
+  async function reconcileScriptRegistration(): Promise<boolean> {
+    const settings = await readSettings();
+    return syncScriptRegistration(settings.enabled);
   }
 
   async function buildSnapshot(pageUrl?: string): Promise<BgInlineStateSnapshot> {
@@ -643,6 +653,7 @@ export function createInlineHandler(deps: InlineDeps) {
     handleMessage,
     notifyStateChanged: broadcastState,
     syncScriptRegistration,
+    reconcileScriptRegistration,
     reset,
     /** Exposed for tests. */
     rateLimiter: limiter,

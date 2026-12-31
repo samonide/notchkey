@@ -171,6 +171,15 @@ function hasAttr(el: Element, name: string): boolean {
   return Element.prototype.hasAttribute.call(el, name);
 }
 
+function getFormElements(form: HTMLFormElement): ArrayLike<Element> {
+  const getter =
+    typeof HTMLFormElement !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')?.get
+      : undefined;
+  if (getter) return getter.call(form) as ArrayLike<Element>;
+  return Element.prototype.querySelectorAll.call(form, 'input');
+}
+
 function isElementVisible(el: HTMLElement): boolean {
   if (el.hidden) return false;
   const style = getComputedStyle(el);
@@ -198,8 +207,9 @@ function collectScopedInputs(input: HTMLInputElement): HTMLInputElement[] {
   const form = input.form;
   if (form) {
     const out: HTMLInputElement[] = [];
-    for (let i = 0; i < form.elements.length && out.length < MAX_INPUTS; i++) {
-      const node = form.elements[i];
+    const elements = getFormElements(form);
+    for (let i = 0; i < elements.length && out.length < MAX_INPUTS; i++) {
+      const node = elements[i];
       if (node && node.tagName.toLowerCase() === 'input') {
         out.push(node as HTMLInputElement);
       }
@@ -252,7 +262,10 @@ export function snapshotInputElement(target: EventTarget | null): FieldSnapshot 
     steps++;
   }
   if (!hasCaptchaWrapper && form) {
-    const captchaChild = form.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]');
+    const captchaChild = Element.prototype.querySelector.call(
+      form,
+      '.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]',
+    );
     if (captchaChild) hasCaptchaWrapper = true;
   }
 

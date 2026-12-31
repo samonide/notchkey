@@ -1,6 +1,5 @@
 import { isNonLocalHttp, normalizeServerUrl, serverOriginPattern } from '../api/url.js';
 import {
-  computeLockAt,
   formatLockReason,
   formatUntilLabel,
   STAY_LABELS,
@@ -197,7 +196,7 @@ const ui = {
   copiedKey: null as string | null,
   copySeq: 0,
   saveError: '',
-  setupDraft: { serverUrl: '', email: '', stayDuration: '12h' as StayDuration },
+  setupDraft: { serverUrl: '', email: '' },
   unlockStay: '12h' as StayDuration,
   pending2fa: null as PendingTwoFactor | null,
   pendingHttp: null as PendingHttp | null,
@@ -1923,14 +1922,6 @@ function staySelect(selected: StayDuration): string {
   return `<span class="sel"><select id="stay" aria-label="Stay unlocked for">${options}</select>${icon('chevron-down', 15)}</span>`;
 }
 
-function stayHintText(duration: StayDuration): string {
-  if (duration === 'browser') {
-    return 'You’ll be asked again next time you open the browser.';
-  }
-  const lockAt = computeLockAt(duration);
-  return `You won’t be asked again until ${formatUntilLabel(duration, lockAt)}.`;
-}
-
 function formatSyncClock(ts: number | null): string {
   if (!ts) return '';
   const d = new Date(ts);
@@ -2016,7 +2007,6 @@ function renderSetup(): string {
       </div>
       ${badMp ? `<p class="hint bad" id="mpe" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     </div>
-    <div class="stay"><span>Stay unlocked for</span>${staySelect(ui.setupDraft.stayDuration)}</div>
     ${otherErr ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>` : ''}
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Connecting…' : 'Connect and unlock'}</button>
   </form>`;
@@ -2146,8 +2136,6 @@ function renderLocked(st: PopupStateSnapshot): string {
       }
     </div>
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Unlocking…' : 'Unlock'}<span class="key">↵</span></button>
-    <div class="stay"><span>Stay unlocked for</span>${staySelect(ui.unlockStay)}</div>
-    <p class="fine" style="margin-top:-10px" id="untl">${esc(stayHintText(ui.unlockStay))}</p>
     <div style="margin-top:auto" class="fine">
       <button type="button" class="link" data-act="switchAccount">Use another account or server</button>
     </div>
@@ -5215,14 +5203,13 @@ async function handleSetupSubmit(): Promise<void> {
   const srvInput = document.getElementById('srv') as HTMLInputElement | null;
   const emInput = document.getElementById('em') as HTMLInputElement | null;
   const mpInput = document.getElementById('mp') as HTMLInputElement | null;
-  const stayInput = document.getElementById('stay') as HTMLSelectElement | null;
 
   const rawServer = srvInput?.value ?? '';
   const email = emInput?.value ?? '';
   const masterPassword = mpInput?.value ?? '';
-  const stayDuration = (stayInput?.value as StayDuration) || '12h';
+  const stayDuration: StayDuration = '12h';
 
-  ui.setupDraft = { serverUrl: rawServer, email, stayDuration };
+  ui.setupDraft = { serverUrl: rawServer, email };
   ui.error = '';
   ui.errorField = '';
 
@@ -5262,10 +5249,8 @@ async function handleSetupSubmit(): Promise<void> {
 
 async function handleUnlockSubmit(): Promise<void> {
   const mpInput = document.getElementById('mp') as HTMLInputElement | null;
-  const stayInput = document.getElementById('stay') as HTMLSelectElement | null;
   const masterPassword = mpInput?.value ?? '';
-  const stayDuration = (stayInput?.value as StayDuration) || ui.unlockStay;
-  ui.unlockStay = stayDuration;
+  const stayDuration = ui.unlockStay;
   ui.error = '';
   ui.errorField = '';
   const started = visit;
@@ -6070,7 +6055,7 @@ function actSignOutConfirmed(act: 'switchAccount' | 'signOut'): void {
       ui.errorField = '';
       ui.saveError = '';
       ui.reveal = false;
-      ui.setupDraft = { serverUrl: '', email: '', stayDuration: '12h' };
+      ui.setupDraft = { serverUrl: '', email: '' };
       applySnapshot(res.state);
       render();
     }
@@ -6228,13 +6213,7 @@ app.addEventListener('change', (e) => {
   const el = e.target as HTMLSelectElement;
   if (el.id === 'stay') {
     const nextStay = el.value as StayDuration;
-    if (ui.view === 'setup') {
-      ui.setupDraft.stayDuration = nextStay;
-    } else if (ui.view === 'locked') {
-      ui.unlockStay = nextStay;
-      const hint = document.getElementById('untl');
-      if (hint) hint.textContent = stayHintText(nextStay);
-    } else if (ui.view === 'settings') {
+    if (ui.view === 'settings') {
       void saveSetting({ type: 'setStayDuration', stayDuration: nextStay }, '#stay');
     }
   } else if (el.id === 'theme') {

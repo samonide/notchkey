@@ -20,6 +20,7 @@ import {
   type BgInlineResponse,
   type BgInlineStateSnapshot,
 } from '../types/inline.js';
+import type { BgAutoSaveRequest, BgAutoSaveResponse } from '../types/autosave.js';
 import { FILL_PORT, NEW_LOGIN } from '../types/messages.js';
 import type {
   BgCopyValueResponse,
@@ -3453,6 +3454,7 @@ function renderItemPage(): string {
 
 const inlineUi = {
   state: null as BgInlineStateSnapshot | null,
+  neverList: [] as string[],
   busy: false,
   error: '',
   seq: 0,
@@ -3461,6 +3463,7 @@ const inlineUi = {
 function clearInlineUiMemory(): void {
   inlineUi.seq++;
   inlineUi.state = null;
+  inlineUi.neverList = [];
   inlineUi.busy = false;
   inlineUi.error = '';
 }
@@ -3468,6 +3471,14 @@ function clearInlineUiMemory(): void {
 async function sendInlineRequest(req: BgInlineRequest): Promise<BgInlineResponse | null> {
   try {
     return (await ext.runtime.sendMessage<BgInlineResponse | undefined>(req)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function sendAutoSaveRequest(req: BgAutoSaveRequest): Promise<BgAutoSaveResponse | null> {
+  try {
+    return (await ext.runtime.sendMessage<BgAutoSaveResponse | undefined>(req)) ?? null;
   } catch {
     return null;
   }
@@ -3488,16 +3499,48 @@ function inlineErrorText(code: string): string {
 
 async function loadInlineState(): Promise<void> {
   const seq = ++inlineUi.seq;
-  const res = await sendInlineRequest({
-    type: 'getInlineState',
-    pageUrl: ui.currentPageUrl ?? undefined,
-  });
-  if (seq !== inlineUi.seq || !res) return;
-  if (res.ok) {
+  const [res, neverRes] = await Promise.all([
+    sendInlineRequest({
+      type: 'getInlineState',
+      pageUrl: ui.currentPageUrl ?? undefined,
+    }),
+    sendAutoSaveRequest({
+      type: 'getSaveNever',
+      pageUrl: ui.currentPageUrl ?? undefined,
+    }),
+  ]);
+  if (seq !== inlineUi.seq) return;
+  let updated = false;
+  if (res?.ok) {
     inlineUi.state = res;
-    if (ui.view === 'settings') {
-      if (!whenPointerUp('settings-render', () => render())) render();
-    }
+    updated = true;
+  }
+  if (neverRes?.ok) {
+    inlineUi.neverList = neverRes.neverList;
+    updated = true;
+  }
+  if (updated && ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render())) render();
+  }
+}
+
+async function removeSaveNeverSite(siteKey: string): Promise<void> {
+  if (inlineUi.busy) return;
+  inlineUi.busy = true;
+  inlineUi.error = '';
+  const started = visit;
+  const res = await sendAutoSaveRequest({ type: 'removeSaveNever', siteKey });
+  inlineUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    inlineUi.error = 'Couldn’t update never-save sites right now.';
+  } else if (!res.ok) {
+    inlineUi.error = inlineErrorText(res.error);
+  } else {
+    inlineUi.neverList = res.neverList;
+  }
+  if (ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render('#inline-enabled'))) render('#inline-enabled');
   }
 }
 
@@ -3630,11 +3673,21 @@ function renderInlineSettings(): string {
           )
           .join('')
       : '';
+  const neverListHtml =
+    inlineUi.neverList.length > 0
+      ? `<p class="fine" style="margin:10px 0 4px">Never offer to save on</p>` +
+        inlineUi.neverList
+          .map(
+            (site) =>
+              `<div class="opt" style="min-height:44px"><span class="g trunc">${esc(site)}</span><button type="button" class="btn bare" data-act="removeSaveNever" data-x="${esc(site)}"${disabledAttr}>Remove</button></div>`,
+          )
+          .join('')
+      : '';
 
   return `<label class="opt" style="min-height:56px">
         <span class="g">Show inline autofill icon (beta)<small>Off by default</small></span>
         <input type="checkbox" class="sw" id="inline-enabled" ${enabled ? 'checked' : ''}${disabledAttr}>
-      </label>${errHtml}${bwHtml}${siteHtml}${listHtml}`;
+      </label>${errHtml}${bwHtml}${siteHtml}${listHtml}${neverListHtml}`;
 }
 
 const pinUi = {
@@ -6409,6 +6462,14 @@ app.addEventListener('click', (e) => {
     const siteKey = btn.dataset.x;
     if (siteKey) {
       void setInlineSitePausedState({ siteKey }, false, '#inline-enabled');
+    }
+    return;
+  }
+
+  if (act === 'removeSaveNever') {
+    const siteKey = btn.dataset.x;
+    if (siteKey) {
+      void removeSaveNeverSite(siteKey);
     }
     return;
   }

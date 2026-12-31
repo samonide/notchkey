@@ -1,16 +1,18 @@
-// Background state machine and encrypted temp storage for v2 auto-save (dark in PR 3).
+// Background state machine, encrypted temp drafts, and prompt/choice protocol for v2 auto-save.
 // Invariants:
 // - Strict sender check (top frame, HTTP(S), tab origin match, port === 'nk-autosave').
 // - Candidate credentials encrypted immediately with sealForDevice('notchkey:autosave:v1:' + attemptId, ...)
 //   and stored ONLY in storage.session under autoSavePending (never storage.local or OPFS).
-// - Zero plaintext credentials at rest, in logs, or in decision messages.
-// - No prompt UI in PR 3: decisions emit only via optional internal onDecision hook.
+// - Zero plaintext credentials at rest, in logs, in prompts, or in decision/result messages.
+// - All saves go through save.ts's serialized autoSaveCreate / autoSaveUpdate path.
 
 import { parsePageUrl } from '../core/url-parts.js';
+import { toArrayBuffer, utf8ToBytes } from '../crypto/bytes.js';
+import type { LoginChanges } from '../crypto/save.js';
 import { openForDevice, sealForDevice, type TokenBinding } from '../crypto/token.js';
 import type { UnwrappedUserKey } from '../crypto/vault.js';
 import type { ExtPort, TabChangeInfo, TabInfo, WebExtApi } from '../platform/ext.js';
-import { LOCAL_INLINE_SETTINGS } from '../platform/storage-keys.js';
+import { LOCAL_INLINE_SETTINGS, LOCAL_SAVE_NEVER } from '../platform/storage-keys.js';
 import {
   ALARM_AUTOSAVE_SWEEP,
   AUTOSAVE_DOC_COOLDOWN_MS,
@@ -26,22 +28,156 @@ import {
   CONFIRM_CLASSIC_MS,
   CONFIRM_SPA_MS,
   OTP_DEFER_MS,
+  SAVE_NEVER_MAX,
   SESSION_AUTOSAVE_PENDING,
   TEMP_TTL_MS,
   type AutoSaveActionHint,
   type AutoSaveCandidate,
+  type AutoSaveChoice,
   type AutoSaveDecision,
   type AutoSavePendingEntry,
+  type AutoSaveSaveOutcome,
   type AutoSaveToBgMessage,
+  type BgAutoSaveRequest,
+  type BgAutoSaveResponse,
   type BgToAutoSaveMessage,
 } from '../types/autosave.js';
-import { normalizeInlineSettings } from './inline.js';
+import type { SaveResult } from '../types/messages.js';
+import { inlineSiteKeyFromUrl, isSitePaused, normalizeInlineSettings, normalizeRawSiteKey } from './inline.js';
 import { isAllowedContentSender } from './security.js';
 
 const MAX_ID_LEN = 128;
 const MAX_ORIGIN_LEN = 512;
+const MAX_SITE_KEY_LEN = 253;
 const ACTION_HINTS = new Set<AutoSaveActionHint>(['login', 'signup', 'password-change']);
+const CHOICES = new Set<AutoSaveChoice>(['save', 'never', 'dismiss']);
 const OTP_URL_RE = /\/(?:2fa|mfa|verify|challenge)(?:\/|$|\?|#)/i;
+
+export interface AutoSaveTargetCandidate {
+  id: string;
+  username: string;
+  revisionDate: string | null;
+  isShared: boolean;
+  deleted: boolean;
+  viewPassword: boolean;
+  reprompt: boolean;
+}
+
+export type AutoSaveTargetDecision =
+  | { kind: 'save' }
+  | { kind: 'update'; itemId: string; baseRevision: string; existingUsername: string }
+  | { kind: 'skip'; reason: 'not_editable' | 'ambiguous' | 'no_revision' };
+
+export async function hashFillCredentials(
+  origin: string,
+  username: string,
+  password: string,
+): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    toArrayBuffer(utf8ToBytes(`${origin}\0${username}\0${password}`)),
+  );
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function normalizeSaveNeverList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const key = entry.trim().toLowerCase();
+    if (!key || key.length > MAX_SITE_KEY_LEN || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+    if (out.length >= SAVE_NEVER_MAX) break;
+  }
+  return out;
+}
+
+export function chooseAutoSaveTarget(
+  actionHint: AutoSaveActionHint,
+  submittedUsername: string,
+  candidates: readonly AutoSaveTargetCandidate[],
+): AutoSaveTargetDecision {
+  const active = candidates.filter((c) => !c.deleted);
+  const editable = active.filter((c) => !c.isShared && c.viewPassword !== false && !c.reprompt);
+  const norm = (s: string) => s.trim().toLowerCase();
+  const userNorm = norm(submittedUsername);
+
+  if (actionHint === 'password-change') {
+    if (userNorm) {
+      const allExact = active.filter((c) => norm(c.username) === userNorm);
+      const editableExact = editable.filter((c) => norm(c.username) === userNorm);
+      if (allExact.length > 0 && editableExact.length === 0) return { kind: 'skip', reason: 'not_editable' };
+      if (editableExact.length === 1) {
+        const t = editableExact[0]!;
+        if (!t.revisionDate) return { kind: 'skip', reason: 'no_revision' };
+        return { kind: 'update', itemId: t.id, baseRevision: t.revisionDate, existingUsername: t.username };
+      }
+      if (editableExact.length > 1) return { kind: 'skip', reason: 'ambiguous' };
+    }
+    if (active.length === 1 && editable.length === 0) return { kind: 'skip', reason: 'not_editable' };
+    if (editable.length === 1) {
+      const t = editable[0]!;
+      if (!t.revisionDate) return { kind: 'skip', reason: 'no_revision' };
+      return { kind: 'update', itemId: t.id, baseRevision: t.revisionDate, existingUsername: t.username };
+    }
+    return { kind: 'skip', reason: 'ambiguous' };
+  }
+
+  if (userNorm) {
+    const allExact = active.filter((c) => norm(c.username) === userNorm);
+    const editableExact = editable.filter((c) => norm(c.username) === userNorm);
+    if (allExact.some((c) => c.isShared || c.viewPassword === false || c.reprompt)) {
+      return { kind: 'skip', reason: 'not_editable' };
+    }
+    if (editableExact.length > 1) return { kind: 'skip', reason: 'ambiguous' };
+    if (editableExact.length === 1) {
+      const t = editableExact[0]!;
+      if (!t.revisionDate) return { kind: 'skip', reason: 'no_revision' };
+      return { kind: 'update', itemId: t.id, baseRevision: t.revisionDate, existingUsername: t.username };
+    }
+  }
+  return { kind: 'save' };
+}
+
+export function buildAutoSaveCreateChanges(
+  origin: string,
+  candidate: AutoSaveCandidate,
+): LoginChanges {
+  const parsed = new URL(origin);
+  const password = candidate.newPassword || candidate.password;
+  return {
+    name: parsed.hostname,
+    username: candidate.username,
+    password,
+    uris: [{ was: null, uri: `${parsed.origin}/` }],
+  };
+}
+
+export function buildAutoSaveUpdateChanges(
+  actionHint: AutoSaveActionHint,
+  existingUsername: string,
+  candidate: AutoSaveCandidate,
+): LoginChanges {
+  const password = candidate.newPassword || candidate.password;
+  const changes: LoginChanges = { password };
+  if (actionHint === 'login' && !existingUsername && candidate.username) {
+    changes.username = candidate.username;
+  }
+  return changes;
+}
+
+export function mapSaveResultToOutcome(
+  targetKind: 'save' | 'update',
+  result: SaveResult,
+): AutoSaveSaveOutcome {
+  if (result.kind === 'saved') return targetKind === 'update' ? 'updated' : 'saved';
+  if (result.kind === 'changed') return 'conflict';
+  if (result.kind === 'unsure') return 'pending';
+  return 'failed';
+}
 
 export function autoSavePurpose(attemptId: string): string {
   return `notchkey:autosave:v1:${attemptId}`;
@@ -171,6 +307,16 @@ export function parseAutoSaveMessage(raw: unknown): AutoSaveToBgMessage | null {
         return null;
       }
       return { t: 'pagehide', docId: m.docId, url: m.url };
+
+    case 'choice':
+      if (
+        !isBoundedNonEmpty(m.attemptId, MAX_ID_LEN) ||
+        typeof m.choice !== 'string' ||
+        !CHOICES.has(m.choice as AutoSaveChoice)
+      ) {
+        return null;
+      }
+      return { t: 'choice', attemptId: m.attemptId, choice: m.choice as AutoSaveChoice };
 
     default:
       return null;
@@ -343,7 +489,15 @@ export interface AutoSaveDeps {
   getSession(): Promise<AutoSaveSessionContext | null>;
   isEnabled?(): Promise<boolean>;
   isNeverSave?(pageUrl: string): Promise<boolean>;
-  /** Internal PR 3 hook (zero UI yet). Wired to prompt UI in PR 4. */
+  /** Returns PSL registrable domain (or null/undefined for exact host). */
+  registrableDomain?(host: string): string | null | undefined;
+  /** Lists vault logins matching pageUrl for save/update targeting. */
+  listTargetCandidates?(pageUrl: string): Promise<AutoSaveTargetCandidate[] | null>;
+  /** Checks whether a popup draft already exists for NEW_LOGIN. */
+  hasNewLoginDraft?(): Promise<boolean>;
+  saveCreate?(changes: LoginChanges): Promise<SaveResult>;
+  saveUpdate?(itemId: string, baseRevision: string, changes: LoginChanges): Promise<SaveResult>;
+  /** Internal hook for decisions (tests / observers). */
   onDecision?(decision: AutoSaveDecision): void;
 }
 
@@ -354,11 +508,67 @@ interface PortSession {
   docId: string | null;
 }
 
+interface PromptEntry {
+  attemptId: string;
+  tabId: number;
+  docId: string | null;
+  origin: string;
+  host: string;
+  siteKey: string;
+  actionHint: AutoSaveActionHint;
+  target: Exclude<AutoSaveTargetDecision, { kind: 'skip' }>;
+  delivered: boolean;
+}
+
 export function createAutoSaveHandler(deps: AutoSaveDeps) {
   const { ext } = deps;
   const nowFn = deps.now ?? (() => Date.now());
   const limiter = createAutoSaveRateLimiter(nowFn);
   const sessions = new Map<ExtPort, PortSession>();
+  const lastFills = new Map<number, { origin: string; digest: string }>();
+  const prompted = new Map<string, PromptEntry>();
+  const regDomain = deps.registrableDomain ?? (() => null);
+
+  async function readNeverList(): Promise<string[]> {
+    try {
+      const raw = await ext.storage.local.get(LOCAL_SAVE_NEVER);
+      return normalizeSaveNeverList(raw[LOCAL_SAVE_NEVER]);
+    } catch {
+      return [];
+    }
+  }
+
+  async function checkNeverSave(pageUrl: string): Promise<boolean> {
+    if (deps.isNeverSave) return deps.isNeverSave(pageUrl).catch(() => false);
+    const parsed = parsePageUrl(pageUrl);
+    if (!parsed) return true;
+    const siteKey = inlineSiteKeyFromUrl(pageUrl, regDomain);
+    const list = await readNeverList();
+    return isSitePaused(siteKey, parsed.host, list);
+  }
+
+  async function recordFill(info: {
+    tabId: number;
+    url: string;
+    username: string;
+    password: string | null;
+  }): Promise<void> {
+    const clean = stripFragment(info.url);
+    const origin = clean ? originOfUrl(clean) : null;
+    if (!origin) return;
+    try {
+      const digest = await hashFillCredentials(origin, info.username, info.password ?? '');
+      lastFills.set(info.tabId, { origin, digest });
+    } catch {
+      // Best effort: never block fill on digest failure.
+    }
+  }
+
+  function clearPromptedForTab(tabId: number): void {
+    for (const [id, p] of prompted) {
+      if (p.tabId === tabId) prompted.delete(id);
+    }
+  }
 
   const post = (port: ExtPort, msg: BgToAutoSaveMessage): void => {
     try {
@@ -438,6 +648,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       const entry = map[k]!;
       if (now >= entry.expiresAt) {
         removed++;
+        prompted.delete(k);
         emitDecision(k, entry, 'drop', 'ttl_expired');
       } else {
         next[k] = entry;
@@ -471,12 +682,16 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   }
 
   async function wipeAll(): Promise<void> {
+    prompted.clear();
+    lastFills.clear();
     await ext.storage.session.remove(SESSION_AUTOSAVE_PENDING).catch(() => {});
     await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
   }
 
   async function wipeTab(tabId: number): Promise<void> {
     limiter.clearTab(tabId);
+    lastFills.delete(tabId);
+    clearPromptedForTab(tabId);
     const map = await readPendingMap();
     let changed = false;
     const next: Record<string, AutoSavePendingEntry> = {};
@@ -485,6 +700,112 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       else next[id] = entry;
     }
     if (changed) await writePendingMap(next);
+  }
+
+  async function deletePendingEntry(attemptId: string): Promise<void> {
+    prompted.delete(attemptId);
+    const map = await readPendingMap();
+    if (attemptId in map) {
+      delete map[attemptId];
+      await writePendingMap(map);
+    }
+  }
+
+  async function prepareAndPrompt(attemptId: string, entry: AutoSavePendingEntry): Promise<void> {
+    // Emit non-secret internal decision first.
+    emitDecision(attemptId, entry, 'confirm', 'ready');
+
+    if (!deps.listTargetCandidates || !deps.saveCreate || !deps.saveUpdate) {
+      // No save wiring provided (e.g. PR 3 dark unit tests): drop entry immediately.
+      await deletePendingEntry(attemptId);
+      return;
+    }
+
+    const [enabled, neverSave, session] = await Promise.all([
+      readEnabled(),
+      checkNeverSave(entry.url),
+      deps.getSession().catch(() => null),
+    ]);
+    if (!enabled || neverSave || !session || session.stamp !== entry.stamp) {
+      await deletePendingEntry(attemptId);
+      return;
+    }
+
+    const candidate = await openCandidate(attemptId);
+    if (!candidate) {
+      await deletePendingEntry(attemptId);
+      return;
+    }
+
+    // Suppress prompt when submitted credentials equal the last notchkey fill digest.
+    const lastFill = lastFills.get(entry.tabId);
+    if (lastFill && lastFill.origin === entry.origin) {
+      try {
+        const subDigest = await hashFillCredentials(
+          entry.origin,
+          candidate.username,
+          candidate.newPassword ?? candidate.password,
+        );
+        if (subDigest === lastFill.digest) {
+          await deletePendingEntry(attemptId);
+          return;
+        }
+      } catch {
+        // Proceed if hashing fails unexpectedly.
+      }
+    }
+
+    const candidates = await deps.listTargetCandidates(entry.url).catch(() => null);
+    if (!candidates) {
+      await deletePendingEntry(attemptId);
+      return;
+    }
+    const target = chooseAutoSaveTarget(entry.actionHint, candidate.username, candidates);
+    if (target.kind === 'skip') {
+      await deletePendingEntry(attemptId);
+      return;
+    }
+    if (target.kind === 'save' && deps.hasNewLoginDraft) {
+      const hasDraft = await deps.hasNewLoginDraft().catch(() => false);
+      if (hasDraft) {
+        await deletePendingEntry(attemptId);
+        return;
+      }
+    }
+
+    let host = '';
+    try {
+      host = new URL(entry.origin).hostname;
+    } catch {
+      await deletePendingEntry(attemptId);
+      return;
+    }
+    const siteKey = inlineSiteKeyFromUrl(entry.origin, regDomain) ?? host.toLowerCase();
+
+    const pEntry: PromptEntry = {
+      attemptId,
+      tabId: entry.tabId,
+      docId: null,
+      origin: entry.origin,
+      host,
+      siteKey,
+      actionHint: entry.actionHint,
+      target,
+      delivered: false,
+    };
+
+    // Deliver immediately if a matching live port is already open on this tab.
+    for (const [port, s] of sessions) {
+      if (s.tabId === entry.tabId && s.docId && s.origin === entry.origin) {
+        pEntry.docId = s.docId;
+        pEntry.delivered = true;
+        prompted.set(attemptId, pEntry);
+        post(port, { t: 'prompt', attemptId, kind: target.kind, host });
+        return;
+      }
+    }
+    // Classic navigation in flight: hold until the destination document sends hello.
+    prompted.set(attemptId, pEntry);
   }
 
   async function applyEvalToEntry(
@@ -502,7 +823,14 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       postToTab(entry.tabId, { t: 'decision', attemptId, outcome: 'otp-defer', reason: ev.reason });
       return true;
     }
+    if (ev.action === 'confirm') {
+      if (deps.listTargetCandidates && deps.saveCreate && deps.saveUpdate) {
+        await prepareAndPrompt(attemptId, entry);
+        return true;
+      }
+    }
     delete map[attemptId];
+    prompted.delete(attemptId);
     await writePendingMap(map);
     emitDecision(attemptId, entry, ev.action, ev.reason);
     return true;
@@ -606,7 +934,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     }
     if (sessions.size === 0) return;
     for (const [port, s] of [...sessions]) {
-      const neverSave = deps.isNeverSave ? await deps.isNeverSave(s.origin).catch(() => false) : false;
+      const neverSave = await checkNeverSave(s.origin);
       post(port, { t: 'state', enabled, neverSave, locked });
       if (!enabled) {
         post(port, { t: 'close' });
@@ -769,13 +1097,78 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
             const [enabled, auth, neverSave] = await Promise.all([
               readEnabled(),
               deps.getSession().catch(() => null),
-              deps.isNeverSave ? deps.isNeverSave(freshUrl).catch(() => false) : Promise.resolve(false),
+              checkNeverSave(freshUrl),
             ]);
             post(port, { t: 'state', enabled, neverSave, locked: !auth });
+
+            // Deliver any confirmed classic-navigation prompt waiting for this tab's new document.
+            if (enabled && auth && !neverSave) {
+              const docSiteKey = inlineSiteKeyFromUrl(freshUrl, regDomain) ?? '';
+              for (const p of prompted.values()) {
+                if (
+                  !p.delivered &&
+                  p.tabId === session.tabId &&
+                  (p.origin === session.origin || (docSiteKey && docSiteKey === p.siteKey))
+                ) {
+                  p.docId = msg.docId;
+                  p.origin = session.origin;
+                  p.delivered = true;
+                  post(port, { t: 'prompt', attemptId: p.attemptId, kind: p.target.kind, host: p.host });
+                }
+              }
+            }
             return;
           }
 
-          if (!session.docId || msg.docId !== session.docId) return;
+          if (!session.docId) return;
+
+          if (msg.t === 'choice') {
+            const p = prompted.get(msg.attemptId);
+            // Single-use consume immediately.
+            prompted.delete(msg.attemptId);
+            if (!p || p.tabId !== session.tabId || p.docId !== session.docId || p.origin !== session.origin) {
+              return;
+            }
+            if (msg.choice === 'dismiss') {
+              await deletePendingEntry(msg.attemptId);
+              return;
+            }
+            if (msg.choice === 'never') {
+              const current = await readNeverList();
+              const key = inlineSiteKeyFromUrl(p.origin, regDomain) ?? p.siteKey;
+              if (!current.includes(key) && current.length < SAVE_NEVER_MAX) {
+                await ext.storage.local
+                  .set({ [LOCAL_SAVE_NEVER]: [...current, key] })
+                  .catch(() => {});
+              }
+              await deletePendingEntry(msg.attemptId);
+              await broadcastState();
+              return;
+            }
+            // choice === 'save'
+            const candidate = await openCandidate(msg.attemptId);
+            await deletePendingEntry(msg.attemptId);
+            if (!candidate || !deps.saveCreate || !deps.saveUpdate) {
+              post(port, { t: 'saved', attemptId: msg.attemptId, outcome: 'failed' });
+              return;
+            }
+            const res =
+              p.target.kind === 'save'
+                ? await deps.saveCreate(buildAutoSaveCreateChanges(p.origin, candidate))
+                : await deps.saveUpdate(
+                    p.target.itemId,
+                    p.target.baseRevision,
+                    buildAutoSaveUpdateChanges(p.actionHint, p.target.existingUsername, candidate),
+                  );
+            post(port, {
+              t: 'saved',
+              attemptId: msg.attemptId,
+              outcome: mapSaveResultToOutcome(p.target.kind, res),
+            });
+            return;
+          }
+
+          if (msg.docId !== session.docId) return;
 
           if (msg.t === 'pagehide') {
             // Keep pending entries alive across classic navigation; TTL/hello/tabUpdated settle them.
@@ -791,7 +1184,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
             const [enabled, auth, neverSave] = await Promise.all([
               readEnabled(),
               deps.getSession().catch(() => null),
-              deps.isNeverSave ? deps.isNeverSave(freshUrl).catch(() => false) : Promise.resolve(false),
+              checkNeverSave(freshUrl),
             ]);
             if (!enabled || !auth || neverSave) return;
 
@@ -847,6 +1240,29 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     });
   }
 
+  async function handleMessage(req: BgAutoSaveRequest): Promise<BgAutoSaveResponse> {
+    if (req.type === 'getSaveNever') {
+      const neverList = await readNeverList();
+      const parsed = parsePageUrl(req.pageUrl);
+      const siteKey = parsed ? inlineSiteKeyFromUrl(req.pageUrl, regDomain) : null;
+      const neverSave = parsed ? isSitePaused(siteKey, parsed.host, neverList) : false;
+      return { ok: true, neverList, neverCount: neverList.length, siteKey, neverSave };
+    }
+    if (req.type === 'removeSaveNever') {
+      const key = normalizeRawSiteKey(req.siteKey);
+      if (!key) return { ok: false, error: 'invalid_site' };
+      const next = (await readNeverList()).filter((e) => e !== key);
+      try {
+        await ext.storage.local.set({ [LOCAL_SAVE_NEVER]: next });
+      } catch {
+        return { ok: false, error: 'storage_failed' };
+      }
+      await broadcastState();
+      return { ok: true, neverList: next, neverCount: next.length, siteKey: null, neverSave: false };
+    }
+    return { ok: false, error: 'invalid_site' };
+  }
+
   async function reset(): Promise<void> {
     await wipeAll();
     await syncScriptRegistration(false);
@@ -861,6 +1277,8 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
 
   return {
     handleAutoSavePort,
+    handleMessage,
+    recordFill,
     openCandidate,
     sweepExpired,
     wipeAll,

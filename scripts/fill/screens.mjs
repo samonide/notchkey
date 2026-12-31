@@ -103,7 +103,7 @@ const PICTURES = [
   { id: 'unsaved', at: 'https://nouser.test', html: step, says: ['Nothing filled. No username saved in this login. That’s all this page asks for.'], fields: [''] },
   { id: 'signup', at: code, html: form(`${U}${P}<input type=password name=again><button>Create account</button>`), says: ['Nothing filled. This isn’t a login form. It looks like a sign-up or password change.'], fields: ['', '', ''] },
   { id: 'several', at: code, html: LOGIN + LOGIN.replaceAll(/id=(\w)/g, 'id=$12'), by: 'key', says: ['Nothing filled. There are several login forms. Click into the one you want, then press Fill again.'], fields: ['', '', '', ''] },
-  { id: 'sealed', at: code, html: '<iframe width=500 height=300 src="/frame"></iframe>', says: ['Nothing filled. notchkey can’t reach the form. Part of this page is closed off, such as a frame. Copy the password instead.'], fields: [] },
+  { id: 'sealed', at: code, html: '<iframe width=500 height=300 src="https://evil.test/frame"></iframe>', says: ['Nothing filled. notchkey can’t reach the form. Part of this page is closed off, such as a frame. Copy the password instead.'], fields: [] },
   { id: 'blocked', at: code, path: '/doc.pdf', says: ['Nothing filled. notchkey can’t fill this page. Copy the password instead.'] },
   { id: 'half', at: code, html: HALF, says: ['Only the username was filled. The page changed after that. Check the address, then close and reopen notchkey.'], fields: [ME, ''] },
   { id: 'stale', at: code, html: LOGIN, meanwhile: 'edit', says: ['Nothing filled. This login was just updated. Press Fill again to use the new one.'], ...NOPE },

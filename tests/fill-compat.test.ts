@@ -837,6 +837,15 @@ describe('B4: Bounded click-time Shadow DOM & same-origin iframe traversal', () 
     const topDoc = new FakeDocument('https://portal.example.test', '/');
     const iframe = topDoc.appendChild(new FakeElement('iframe'));
     const frameDoc = new FakeDocument('https://portal.example.test', '/embed/login');
+    const frameView = frameDoc.defaultView as { getComputedStyle(el: unknown): unknown };
+    const origGetComputedStyle = frameView.getComputedStyle.bind(frameView);
+    // Firefox WebIDL throws TypeError when defaultView.getComputedStyle is detached and called without Window receiver.
+    frameView.getComputedStyle = function (this: unknown, el: unknown) {
+      if (this !== frameView) {
+        throw new TypeError("'getComputedStyle' called on an object that does not implement interface Window.");
+      }
+      return origGetComputedStyle(el);
+    };
     const form = frameDoc.appendChild(new FakeElement('form', { action: 'submit' }));
     const user = form.appendChild(new FakeInput({ type: 'text', name: 'username' }));
     user.form = form;

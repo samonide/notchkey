@@ -201,8 +201,8 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     if (!el.checkVisibility(options)) return false;
     let opacity = 1;
     for (let e: Element | null = el; e; e = read(Node.prototype, 'parentElement', e)) {
-      const styleFn = e.ownerDocument?.defaultView?.getComputedStyle ?? getComputedStyle;
-      const style = styleFn(e);
+      const win = e.ownerDocument?.defaultView;
+      const style = win ? win.getComputedStyle(e) : getComputedStyle(e);
       opacity *= Number(style.opacity);
       for (const m of style.filter.matchAll(/opacity\(([\d.]+)\)/g)) opacity *= Number(m[1]);
     }
@@ -217,7 +217,9 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
       const cy = box.y + box.height / 2;
       const root = typeof el.getRootNode === 'function' ? el.getRootNode() : el.ownerDocument;
       const top =
-        root && typeof (root as ShadowRoot).elementFromPoint === 'function'
+        root &&
+        (root as { nodeType?: number }).nodeType === 11 &&
+        typeof (root as ShadowRoot).elementFromPoint === 'function'
           ? (root as ShadowRoot).elementFromPoint(cx, cy)
           : Document.prototype.elementFromPoint.call(el.ownerDocument ?? document, cx, cy);
       if (!top) return false;

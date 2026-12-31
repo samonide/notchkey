@@ -762,4 +762,117 @@ describe('autosave background encrypted drafts & lifecycle', () => {
     assert.equal(JSON.stringify(decisions).includes('VeryPrivatePassword!'), false);
     assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
   });
+
+  it('wipes pending drafts on broadcastState when disabled even with zero open ports', async () => {
+    const mock = makeMockExt(
+      { 10: 'https://classic.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      isUnlocked: async () => true,
+      getSession: async () => ({
+        userKey: makeFakeUserKey(),
+        binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+        stamp: '1:1',
+      }),
+    });
+
+    const p = makeFakePort(AUTOSAVE_PORT, {
+      id: 'nk-ext-id',
+      frameId: 0,
+      url: 'https://classic.example.test/login',
+      origin: 'https://classic.example.test',
+      tab: { id: 10, url: 'https://classic.example.test/login', active: true },
+    });
+    handler.handleAutoSavePort(p.port);
+    p.emit({
+      t: 'hello',
+      docId: 'doc-10',
+      origin: 'https://classic.example.test',
+      url: 'https://classic.example.test/login',
+      hasVisiblePassword: true,
+      hasOtpChallenge: false,
+    });
+    await flush();
+    p.emit({
+      t: 'attempt',
+      attemptId: 'att-dis',
+      docId: 'doc-10',
+      origin: 'https://classic.example.test',
+      url: 'https://classic.example.test/login',
+      actionHint: 'login',
+      username: 'mira@example.test',
+      password: 'ClassicPassword!',
+    });
+    await flush();
+    assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
+
+    // Simulate classic-nav disconnect (zero open ports) followed by disabling the feature.
+    p.port.disconnect();
+    await flush();
+    assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
+
+    await mock.ext.storage.local.set({ [LOCAL_INLINE_SETTINGS]: { enabled: false, honorBwIgnore: false } });
+    await handler.notifyStateChanged();
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+    assert.equal(mock.alarms.has(ALARM_AUTOSAVE_SWEEP), false);
+  });
+
+  it('wipes pending drafts on broadcastState when locked even with zero open ports', async () => {
+    let unlocked = true;
+    const mock = makeMockExt(
+      { 11: 'https://classic.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      isUnlocked: async () => unlocked,
+      getSession: async () => ({
+        userKey: makeFakeUserKey(),
+        binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+        stamp: '1:1',
+      }),
+    });
+
+    const p = makeFakePort(AUTOSAVE_PORT, {
+      id: 'nk-ext-id',
+      frameId: 0,
+      url: 'https://classic.example.test/login',
+      origin: 'https://classic.example.test',
+      tab: { id: 11, url: 'https://classic.example.test/login', active: true },
+    });
+    handler.handleAutoSavePort(p.port);
+    p.emit({
+      t: 'hello',
+      docId: 'doc-11',
+      origin: 'https://classic.example.test',
+      url: 'https://classic.example.test/login',
+      hasVisiblePassword: true,
+      hasOtpChallenge: false,
+    });
+    await flush();
+    p.emit({
+      t: 'attempt',
+      attemptId: 'att-lck',
+      docId: 'doc-11',
+      origin: 'https://classic.example.test',
+      url: 'https://classic.example.test/login',
+      actionHint: 'login',
+      username: 'mira@example.test',
+      password: 'ClassicPassword!',
+    });
+    await flush();
+    assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
+
+    // Simulate classic-nav disconnect (zero open ports) followed by vault lock.
+    p.port.disconnect();
+    await flush();
+    assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
+
+    unlocked = false;
+    await handler.notifyStateChanged();
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+    assert.equal(mock.alarms.has(ALARM_AUTOSAVE_SWEEP), false);
+  });
 });

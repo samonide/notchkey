@@ -3542,13 +3542,19 @@ export function createBackgroundController(
 
       case 'connect': {
         const res = await trackSignIn(req.signInId, () => handleConnect(req));
-        if (res.ok) inlineNotify?.();
+        if (res.ok) {
+          inlineNotify?.();
+          autoSaveNotify?.();
+        }
         return res;
       }
 
       case 'unlock': {
         const res = await trackSignIn(req.signInId, () => handleUnlock(req));
-        if (res.ok) inlineNotify?.();
+        if (res.ok) {
+          inlineNotify?.();
+          autoSaveNotify?.();
+        }
         return res;
       }
 

@@ -591,7 +591,6 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   }
 
   async function broadcastState(): Promise<void> {
-    if (sessions.size === 0) return;
     const [enabled, unlocked] = await Promise.all([
       readEnabled(),
       deps.isUnlocked
@@ -600,8 +599,12 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     ]);
     const locked = !unlocked;
     if (!enabled || locked) {
-      await wipeAll();
+      const map = await readPendingMap();
+      if (Object.keys(map).length > 0) {
+        await wipeAll();
+      }
     }
+    if (sessions.size === 0) return;
     for (const [port, s] of [...sessions]) {
       const neverSave = deps.isNeverSave ? await deps.isNeverSave(s.origin).catch(() => false) : false;
       post(port, { t: 'state', enabled, neverSave, locked });

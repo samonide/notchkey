@@ -1201,6 +1201,10 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
 
     // 1. Setup screen: HTTPS-only check + screenshot
     await waitForSelector(popup.evalJs, '#sf');
+    assert(
+      await popup.evalJs(`!document.getElementById('stay') && !document.getElementById('untl')`),
+      `${browserName}: setup screen must not show Stay unlocked selector`,
+    );
     await setThemeAndShot(popup, '01-setup');
 
     mock.state.tokenCalls = 0;
@@ -1412,6 +1416,20 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     await popup.evalJs('document.querySelector("[data-act=settings]").click()');
     await waitForSelector(popup.evalJs, '#theme');
     await setThemeAndShot(popup, '08-settings');
+    const stayValue = await popup.evalJs('document.getElementById("stay")?.value || ""');
+    assert(stayValue === '12h', `${browserName}: expected Settings #stay default 12h, got ${stayValue}`);
+    await popup.evalJs(`{ const el = document.getElementById('stay'); el.value = '4h'; el.dispatchEvent(new Event('change', { bubbles: true })); }`);
+    let staySaved = false;
+    for (let i = 0; i < 60; i++) {
+      staySaved = await popup.evalJs(`(async () => {
+        const api = globalThis.browser ?? globalThis.chrome;
+        const [{ prefs }, sess] = await Promise.all([api.storage.local.get('prefs'), api.storage.session.get('stayDuration')]);
+        return prefs?.stayDuration === '4h' && sess?.stayDuration === '4h';
+      })()`);
+      if (staySaved) break;
+      await sleep(50);
+    }
+    assert(staySaved, `${browserName}: Settings #stay change to 4h did not persist`);
     await popup.evalJs('window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))');
     await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
     console.log(`  [ok] ${browserName}: Settings and Escape keyboard navigation`);
@@ -1429,6 +1447,10 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     // 7. Manual Lock -> Wrong Password -> Offline Unlock
     await popup.evalJs('document.querySelector("[data-act=lock]").click()');
     await waitForSelector(popup.evalJs, '#uf');
+    assert(
+      await popup.evalJs(`!document.getElementById('stay') && !document.getElementById('untl')`),
+      `${browserName}: locked screen must not show Stay unlocked selector`,
+    );
     const manualReason = await popup.evalJs('document.getElementById("lock-reason").textContent');
     assert(/You locked the vault/i.test(manualReason), `Unexpected lock reason: ${manualReason}`);
     await setThemeAndShot(popup, '05-locked');
@@ -1452,6 +1474,8 @@ async function runBrowserSuite(browserName, launchFn, extCopy, mock) {
     `);
     await waitForSelector(popup.evalJs, '[data-item-id="item-v2-1"]');
     await waitForSelector(popup.evalJs, '.note');
+    const unlockedStay = await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).storage.session.get('stayDuration').then((r) => r.stayDuration)`);
+    assert(unlockedStay === '4h', `${browserName}: unlock did not preserve saved stayDuration 4h (got ${unlockedStay})`);
     const offlineBanner = await popup.evalJs('document.querySelector(".note").textContent');
     assert(/Can’t reach/i.test(offlineBanner), `Expected offline banner, got: ${offlineBanner}`);
     await setThemeAndShot(popup, '07-offline');
@@ -2610,17 +2634,16 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
       see: (sel) => waitForSelector(js, sel, 15000),
       choose: (id, value) =>
         js(`{ const el = document.getElementById('${id}'); el.value = '${value}'; el.dispatchEvent(new Event('change', { bubbles: true })); }`),
-      connect: (stay) =>
+      connect: () =>
         js(`
           document.getElementById('srv').value = ${JSON.stringify(mock.url)};
           document.getElementById('em').value = 'v1argon@example.test';
           document.getElementById('mp').value = '${password}';
-          document.getElementById('stay').value = '${stay}';
           document.getElementById('sf').requestSubmit();
         `),
       unlock: () => js(`document.getElementById('mp').value = '${password}'; document.getElementById('uf').requestSubmit();`),
-      open: async (stay = '7d') => {
-        await t.connect(stay);
+      open: async () => {
+        await t.connect();
         await t.see(item);
         await sleep(300);
         await t.fill();
@@ -2785,7 +2808,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
 
   // Chrome manages to wipe everything on a full disk, so here it is told that it could not
   await check('sign-out that could not finish: the Locked screen says so', async (t) => {
-    await t.connect('12h');
+    await t.connect();
     await t.see(item);
     await t.click('settings');
     await t.see('#theme');
@@ -2812,7 +2835,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
 
   await check('full disk: sign-in says why and keeps nothing', async (t) => {
     await t.fill();
-    await t.connect('12h');
+    await t.connect();
     await t.refused('form [role=alert]', `document.querySelector('${item}')`);
     assert((await t.text('form [role=alert]')) === NO_ROOM, `alert: ${await t.text('form [role=alert]')}`);
     assert((await t.disk()) === '' && !(await t.memory()).key, 'something was kept');
@@ -2835,7 +2858,7 @@ async function runFullDiskSuite(browserName, launchFn, extCopy, mock) {
 
   await check('full disk: a shorter time counts at once, a longer one does not, and the screen says so', async (t) => {
     const HOUR = 3600 * 1000;
-    await t.open('12h');
+    await t.open();
     const before = (await t.memory()).lockAt;
     await t.click('settings');
     await t.see('#theme');

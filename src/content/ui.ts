@@ -294,11 +294,14 @@ export function buildShadowStyles(): string {
   --nk-chip-ink: #fbfaf7;
   --nk-btn-bg: #f6f4ef;
 }
-:host, *, *::before, *::after {
+:host, *:not(style), *::before, *::after {
   all: initial;
   box-sizing: border-box;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+style {
+  display: none !important;
 }
 .nk-btn {
   display: inline-flex;

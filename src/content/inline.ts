@@ -286,7 +286,12 @@ function start(): void {
   };
 
   const onVisibilityChange = (): void => {
-    if (document.hidden) clearActiveUi();
+    if (document.hidden) {
+      clearActiveUi();
+    } else if (enabled && !paused && !locked && document.activeElement instanceof HTMLInputElement) {
+      lastTarget = document.activeElement;
+      scheduleEval();
+    }
   };
 
   const onRouteChange = (): void => {

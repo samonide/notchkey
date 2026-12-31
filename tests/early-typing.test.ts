@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import { EarlyTyping } from '../src/popup/early-typing.js';
 
@@ -173,5 +175,35 @@ describe('EarlyTyping', () => {
     et.onKey({ key: 'ArrowDown' });
     et.onKey({ key: 'b' });
     assert.equal(et.drain('unlocked', 'q'), 'ab');
+  });
+
+  it('replays slow-paint BODY keys (238ms < fieldDrawn 264ms) into #q, never leaks into password/other fields, and emits input only for #q', () => {
+    const et = new EarlyTyping();
+    for (const key of ['a', 't', 'l', 'a', 's', '7']) {
+      et.onKey({ key });
+    }
+    assert.equal(et.drain('unlocked', 'q'), 'atlas7');
+
+    // Never drain buffered keys into non-#q / non-#mp fields (e.g., edit/password/pin inputs).
+    for (const [view, fieldId] of [
+      ['form', 'e-pw'],
+      ['form', 'e-name'],
+      ['settings', 'pinf'],
+      ['unlocked', 'other'],
+      ['locked', 'other'],
+    ] as const) {
+      const guarded = new EarlyTyping();
+      guarded.onKey({ key: 'a' });
+      guarded.onKey({ key: '7' });
+      assert.equal(guarded.drain(view, fieldId), '', `${view}#${fieldId} must never receive buffered keys`);
+      assert.equal(guarded.isActive, false);
+    }
+
+    // applyEarlyTyping must notify #q input listeners (without emitting synthetic input events for #mp).
+    const popupSrc = fs.readFileSync(path.join(process.cwd(), 'src/popup/index.ts'), 'utf8');
+    const fnMatch = popupSrc.match(/function applyEarlyTyping\([\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'expected applyEarlyTyping in src/popup/index.ts');
+    assert.match(fnMatch[0], /target\.dispatchEvent\(new Event\('input',\s*\{\s*bubbles:\s*true\s*\}\)\)/);
+    assert.match(fnMatch[0], /ui\.view === 'unlocked' && target\.id === 'q'/);
   });
 });

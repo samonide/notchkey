@@ -28,7 +28,8 @@ const SELF_TEST = process.argv.includes('--self-test');
  */
 function classifyShownOpen({ sent, value, typedAt, cursorReady, missed, keysInPage }) {
   const missedAfterFocus = missed.filter((e) => e.hasFocus !== false);
-  const fullMatch = value.length > 0 && !missed.length && keysInPage === '' && value === sent;
+  const allMissedBeforeField = missed.length > 0 && missed.every((e) => e.active === 'BODY' && e.field === false);
+  const fullMatch = value.length > 0 && (!missed.length || allMissedBeforeField) && keysInPage === '' && value === sent;
   if (fullMatch) return { ok: true, preFocusLoss: false, preFocusLostLetters: '' };
   const sentBeforeFocus = cursorReady !== null && typedAt < cursorReady;
   const onlyLeadingDrop = value.length > 0 && sent.endsWith(value);
@@ -79,6 +80,27 @@ if (SELF_TEST) {
 
   const leaked = classifyShownOpen({ sent: 'atlas7', value: 'tlas7', typedAt: 143, cursorReady: 184, missed: [], keysInPage: 'a' });
   eq(leaked.preFocusLoss, false, 'key leaked to page must fail');
+
+  const bodyBeforeFieldAllCaptured = classifyShownOpen({
+    sent: 'atlas7', value: 'atlas7', typedAt: 157, cursorReady: 264,
+    missed: ['a', 't', 'l', 'a', 's', '7'].map((key) => ({ key, active: 'BODY', hasFocus: true, field: false })),
+    keysInPage: '',
+  });
+  eq(bodyBeforeFieldAllCaptured.ok, true, 'slow-paint BODY keys fully captured before field mount pass');
+
+  const bodyAfterFieldMustFail = classifyShownOpen({
+    sent: 'atlas7', value: 'atlas7', typedAt: 157, cursorReady: 264,
+    missed: [{ key: 'a', active: 'BODY', hasFocus: true, field: true }],
+    keysInPage: '',
+  });
+  eq(bodyAfterFieldMustFail.ok, false, 'BODY key after field mount must fail');
+
+  const bodyBeforeFieldDroppedMustFail = classifyShownOpen({
+    sent: 'atlas7', value: '', typedAt: 157, cursorReady: 264,
+    missed: [{ key: 'a', active: 'BODY', hasFocus: true, field: false }],
+    keysInPage: '',
+  });
+  eq(bodyBeforeFieldDroppedMustFail.ok, false, 'slow-paint BODY keys actually dropped must fail');
 
   const good = { ok: true, preFocusLoss: false };
   const ok19 = [...Array(19).fill(good), preAs7];
@@ -238,7 +260,7 @@ const PROBE = `(() => { // Only watches
     if (JSON.stringify(now) !== last) { last = JSON.stringify(now); say('state', now); }
     if (${DELAY_GET_STATE} > 0 && fieldEl && fieldEl.value !== lastVal) { lastVal = fieldEl.value; say('fieldVal', { value: lastVal }); }
   }, 10);
-  addEventListener('keydown', (e) => { if (e.key.length === 1) say('key', { key: e.key, active: active(), hasFocus: document.hasFocus() }); }, true);
+  addEventListener('keydown', (e) => { if (e.key.length === 1) say('key', { key: e.key, active: active(), hasFocus: document.hasFocus(), field: Boolean(document.getElementById('${FIELD}')) }); }, true);
   addEventListener('input', (e) => say('input', { id: e.target.id, value: e.target.value }), true);
 })();`;
 

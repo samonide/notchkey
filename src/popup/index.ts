@@ -4001,7 +4001,9 @@ function applyEarlyTyping(target: HTMLElement): void {
   target.value = text;
   target.setSelectionRange(text.length, text.length);
   if (ui.view === 'unlocked' && target.id === 'q') {
-    handleSearchInput(text);
+    // Dispatch a real input event so listeners (and search) observe drained early typing once.
+    // Never emit synthetic input events for #mp (master password).
+    target.dispatchEvent(new Event('input', { bubbles: true }));
   }
 }
 

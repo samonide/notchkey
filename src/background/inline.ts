@@ -322,6 +322,8 @@ export async function fillGeneratedPasswordInTab(
           }
           let cur: Element | null = active.parentElement;
           for (let i = 0; i < 3 && cur; i++) {
+            const tag = cur.tagName.toUpperCase();
+            if (tag === 'BODY' || tag === 'HTML') break;
             const pws = Array.from(cur.querySelectorAll('input[type="password"]')) as HTMLInputElement[];
             if (pws.some((p) => p !== active && isVisible(p))) return pws;
             if (cur.getAttribute('role')?.toLowerCase() === 'form') return pws;
@@ -331,17 +333,26 @@ export async function fillGeneratedPasswordInTab(
         };
 
         const CONFIRM_RE = /confirm|repeat|re-?enter|retype|verify|again|match|pass2|pw2|pwd2/i;
+        const CURRENT_OR_OLD_RE = /\b(current|old|existing|prev(?:ious)?)\b/i;
+        const fieldMeta = (el: HTMLInputElement) =>
+          `${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') ?? ''}`;
         const candidates = scopeInputs().filter(
-          (el) => el !== active && isVisible(el) && !acTokens(el).includes('current-password'),
+          (el) =>
+            el !== active &&
+            isVisible(el) &&
+            !acTokens(el).includes('current-password') &&
+            !CURRENT_OR_OLD_RE.test(fieldMeta(el)),
         );
         const confirmTargets = candidates.filter((el) => {
-          const meta = `${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') ?? ''}`;
-          return acTokens(el).includes('new-password') || CONFIRM_RE.test(meta);
+          return acTokens(el).includes('new-password') || CONFIRM_RE.test(fieldMeta(el));
         });
         const targets = [active];
         if (confirmTargets.length > 0) {
           targets.push(confirmTargets[0]!);
-        } else if (candidates.length === 1) {
+        } else if (
+          candidates.length === 1 &&
+          (active.compareDocumentPosition(candidates[0]!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+        ) {
           targets.push(candidates[0]!);
         }
 

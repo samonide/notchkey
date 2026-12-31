@@ -544,7 +544,8 @@ export function buildShadowStyles(): string {
   font-weight: 600;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
   pointer-events: none;
-  white-space: nowrap;
+  max-width: calc(100vw - 16px);
+  white-space: normal;
 }
 @media (prefers-color-scheme: dark) {
   :host {
@@ -765,8 +766,19 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     if (!host || !ev.isTrusted) return;
     if (ev.key === 'Escape') {
       ev.preventDefault();
+      const prevAnchor = anchor;
+      const prevHost = host;
+      const focusWasInside =
+        document.activeElement === prevHost ||
+        document.activeElement === document.body ||
+        document.activeElement === null;
       hide();
       callbacks.onClose();
+      if (focusWasInside && prevAnchor?.isConnected) {
+        try {
+          prevAnchor.focus({ preventScroll: true });
+        } catch {}
+      }
     }
   };
 
@@ -1324,9 +1336,9 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       card.appendChild(msg);
     }
 
-    const acts = document.createElement('div');
-    acts.className = 'nk-chip-acts';
     if (state.kind !== 'error') {
+      const acts = document.createElement('div');
+      acts.className = 'nk-chip-acts';
       const regen = document.createElement('button');
       regen.type = 'button';
       regen.className = 'nk-regen';
@@ -1337,12 +1349,12 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       regen.addEventListener('pointerdown', guardDown);
       regen.addEventListener('click', (ev) => triggerSuggest(ev, true));
       acts.appendChild(regen);
+      const meta = document.createElement('span');
+      meta.className = 'nk-meta';
+      meta.textContent = state.kind === 'filled' ? 'Ready to save when you submit' : 'Applies to matching confirm field';
+      acts.appendChild(meta);
+      card.appendChild(acts);
     }
-    const meta = document.createElement('span');
-    meta.className = 'nk-meta';
-    meta.textContent = state.kind === 'filled' ? 'Ready to save when you submit' : 'Applies to matching confirm field';
-    acts.appendChild(meta);
-    card.appendChild(acts);
 
     shadow.appendChild(card);
     suggestEl = card;

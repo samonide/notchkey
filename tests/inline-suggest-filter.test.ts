@@ -4,6 +4,7 @@ import {
   classifyPasswordStrength,
   computeSuggestLength,
   createInlineHandler,
+  fillGeneratedPasswordInTab,
   parseInlineMessage,
 } from '../src/background/inline.js';
 import {
@@ -298,12 +299,170 @@ describe('F3 inline type-to-filter & PR #71 contrast/font polish', () => {
     assert.equal(moveActiveIndex(0, 1, 0), -1);
   });
 
-  it('keeps dark-mode .ok-dot contrast token-based (never #fff) and badge font >= 12px', () => {
+  it('keeps dark-mode .ok-dot contrast token-based (never #fff), badge font >= 12px, and toast wrapping', () => {
     const css = buildShadowStyles();
     const okDotMatch = css.match(/\.ok-dot\s*\{[^}]*\}/);
     assert.ok(okDotMatch, 'missing .ok-dot rule');
     assert.match(okDotMatch[0], /color:\s*var\(--nk-bg\)/);
     assert.equal(/#fff\b/i.test(okDotMatch[0]), false);
     assert.equal(/font-size:\s*1[01]px/.test(css), false, 'no font-size below 12px allowed');
+    const toastMatch = css.match(/\.nk-toast\s*\{[^}]*\}/);
+    assert.ok(toastMatch, 'missing .nk-toast rule');
+    assert.match(toastMatch[0], /max-width:\s*calc\(100vw\s*-\s*16px\)/);
+    assert.match(toastMatch[0], /white-space:\s*normal/);
+  });
+});
+
+describe('T1 #1 fillGeneratedPasswordInTab confirm-password safety guards', () => {
+  async function runInjectedFill(setup: () => {
+    url: string;
+    active: unknown;
+    inputs: Array<{ id: string; value: string }>;
+    FakeInput: new (...args: never[]) => unknown;
+  }) {
+    const env = setup();
+    let capturedFunc: ((pw: string, expected: string) => unknown) | null = null;
+    let capturedArgs: [string, string] | null = null;
+    const { ext } = makeMockExt();
+    ext.scripting = {
+      async executeScript(injection) {
+        capturedFunc = injection.func as unknown as (pw: string, expected: string) => unknown;
+        capturedArgs = injection.args as unknown as [string, string];
+        const prevWindow = (globalThis as Record<string, unknown>).window;
+        const prevDoc = (globalThis as Record<string, unknown>).document;
+        const prevInput = (globalThis as Record<string, unknown>).HTMLInputElement;
+        const prevNode = (globalThis as Record<string, unknown>).Node;
+        const prevEvent = (globalThis as Record<string, unknown>).Event;
+        try {
+          (globalThis as Record<string, unknown>).window = {
+            location: { href: env.url },
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+          };
+          (globalThis as Record<string, unknown>).document = { activeElement: env.active };
+          (globalThis as Record<string, unknown>).HTMLInputElement = env.FakeInput;
+          (globalThis as Record<string, unknown>).Node = { DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_PRECEDING: 2 };
+          (globalThis as Record<string, unknown>).Event = class FakeEvent { constructor(public type: string) {} };
+          return [{ result: capturedFunc!(capturedArgs![0], capturedArgs![1]) }];
+        } finally {
+          (globalThis as Record<string, unknown>).window = prevWindow;
+          (globalThis as Record<string, unknown>).document = prevDoc;
+          (globalThis as Record<string, unknown>).HTMLInputElement = prevInput;
+          (globalThis as Record<string, unknown>).Node = prevNode;
+          (globalThis as Record<string, unknown>).Event = prevEvent;
+        }
+      },
+    };
+    const res = await fillGeneratedPasswordInTab(ext, 1, env.url, 'NewStrongPw-2027!@#');
+    return { res, inputs: env.inputs };
+  }
+
+  function makeFakeDom() {
+    const order: FakeInput[] = [];
+    class FakeEl {
+      tagName: string;
+      parentElement: FakeEl | null = null;
+      children: FakeEl[] = [];
+      attrs: Record<string, string>;
+      constructor(tag: string, attrs: Record<string, string> = {}) {
+        this.tagName = tag;
+        this.attrs = attrs;
+      }
+      appendChild<T extends FakeEl>(child: T): T {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      }
+      getAttribute(k: string): string | null { return this.attrs[k] ?? null; }
+      hasAttribute(k: string): boolean { return k in this.attrs; }
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        const walk = (n: FakeEl) => {
+          for (const c of n.children) {
+            if (sel === 'input[type="password"]' && c.tagName === 'INPUT' && (c.attrs.type ?? '').toLowerCase() === 'password') {
+              out.push(c);
+            }
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+    }
+    class FakeInput extends FakeEl {
+      type = 'password';
+      name = '';
+      id = '';
+      placeholder = '';
+      value = '';
+      disabled = false;
+      readOnly = false;
+      hidden = false;
+      maxLength = -1;
+      form: FakeEl | null = null;
+      constructor(attrs: Record<string, string> = {}) {
+        super('INPUT', { type: 'password', ...attrs });
+        this.name = attrs.name ?? '';
+        this.id = attrs.id ?? '';
+        this.placeholder = attrs.placeholder ?? '';
+        this.value = attrs.value ?? '';
+        order.push(this);
+      }
+      getBoundingClientRect() { return { width: 200, height: 36, left: 0, top: 0 }; }
+      dispatchEvent() { return true; }
+      compareDocumentPosition(other: FakeInput): number {
+        const a = order.indexOf(this);
+        const b = order.indexOf(other);
+        if (a < b) return 4;
+        if (a > b) return 2;
+        return 0;
+      }
+    }
+    return { FakeEl, FakeInput };
+  }
+
+  it('does not overwrite an old_password field (or preceding unlabeled password) before new_password', async () => {
+    const { res, inputs } = await runInjectedFill(() => {
+      const { FakeEl, FakeInput } = makeFakeDom();
+      const form = new FakeEl('FORM');
+      const oldPw = form.appendChild(new FakeInput({ name: 'old_password', id: 'old_pw', value: 'ExistingOld!' }));
+      const newPw = form.appendChild(new FakeInput({ name: 'new_password', id: 'new_pw', autocomplete: 'new-password' }));
+      oldPw.form = form;
+      newPw.form = form;
+      return { url: 'https://app.example.test/signup', active: newPw, inputs: [oldPw, newPw], FakeInput };
+    });
+    assert.deepEqual(res, { ok: true, fillCount: 1 });
+    assert.equal(inputs[0]!.value, 'ExistingOld!');
+    assert.equal(inputs[1]!.value, 'NewStrongPw-2027!@#');
+
+    // Also prove an unlabeled password preceding active is never chosen by the single-candidate fallback.
+    const resPrev = await runInjectedFill(() => {
+      const { FakeEl, FakeInput } = makeFakeDom();
+      const form = new FakeEl('FORM');
+      const prevPw = form.appendChild(new FakeInput({ name: 'pw_a', id: 'pw_a', value: 'KeepMe!' }));
+      const newPw = form.appendChild(new FakeInput({ name: 'new_password', id: 'new_pw', autocomplete: 'new-password' }));
+      prevPw.form = form;
+      newPw.form = form;
+      return { url: 'https://app.example.test/signup', active: newPw, inputs: [prevPw, newPw], FakeInput };
+    });
+    assert.deepEqual(resPrev.res, { ok: true, fillCount: 1 });
+    assert.equal(resPrev.inputs[0]!.value, 'KeepMe!');
+    assert.equal(resPrev.inputs[1]!.value, 'NewStrongPw-2027!@#');
+  });
+
+  it('stops before BODY/HTML on form-less 2-col Login+Signup and never overwrites sibling login password', async () => {
+    const { res, inputs } = await runInjectedFill(() => {
+      const { FakeEl, FakeInput } = makeFakeDom();
+      const body = new FakeEl('BODY');
+      const cols = body.appendChild(new FakeEl('DIV'));
+      const loginCol = cols.appendChild(new FakeEl('DIV'));
+      const loginPw = loginCol.appendChild(new FakeInput({ name: 'login_pw', id: 'login_pw', value: 'LoginPass!' }));
+      const signupCol = cols.appendChild(new FakeEl('DIV'));
+      const signupWrap = signupCol.appendChild(new FakeEl('DIV'));
+      const signupPw = signupWrap.appendChild(new FakeInput({ name: 'signup_pw', id: 'signup_pw', autocomplete: 'new-password' }));
+      return { url: 'https://app.example.test/signup', active: signupPw, inputs: [loginPw, signupPw], FakeInput };
+    });
+    assert.deepEqual(res, { ok: true, fillCount: 1 });
+    assert.equal(inputs[0]!.value, 'LoginPass!');
+    assert.equal(inputs[1]!.value, 'NewStrongPw-2027!@#');
   });
 });

@@ -467,6 +467,45 @@ export function createInlineHandler(deps: InlineDeps) {
     void handleTabRemoved(tabId);
   });
 
+  async function handlePermissionsRemoved(perms: { origins?: string[] }): Promise<void> {
+    const origins = perms?.origins;
+    if (!Array.isArray(origins) || origins.length === 0) return;
+    const revoked = origins.some((o) =>
+      (INLINE_MATCHES as readonly string[]).includes(o),
+    );
+    if (!revoked) return;
+    pendingRequests.clear();
+    const current = await readSettings();
+    if (current.enabled) {
+      await ext.storage.local
+        .set({ [LOCAL_INLINE_SETTINGS]: { ...current, enabled: false } })
+        .catch(() => {});
+    }
+    await syncScriptRegistration(false);
+    // Broadcast disabled state + close even if storage.local.set failed (fail closed).
+    const pausedList = await readPausedList();
+    for (const [port, s] of [...sessions]) {
+      const siteKey = inlineSiteKeyFromUrl(s.origin, deps.registrableDomain);
+      const paused = isSitePaused(siteKey, s.host, pausedList);
+      post(port, {
+        t: 'state',
+        enabled: false,
+        paused,
+        locked: true,
+        honorBwIgnore: current.honorBwIgnore,
+      });
+      post(port, { t: 'close' });
+      sessions.delete(port);
+      try {
+        port.disconnect();
+      } catch {}
+    }
+  }
+
+  ext.permissions?.onRemoved?.addListener((perms) => {
+    void handlePermissionsRemoved(perms);
+  });
+
   async function verifyTabUrl(port: ExtPort, tabId: number): Promise<string | null> {
     if (!ext.tabs?.get) return null;
     let tabUrl: string | undefined;

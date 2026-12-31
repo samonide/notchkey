@@ -3477,7 +3477,6 @@ async function loadInlineState(): Promise<void> {
 async function requestInlineHostPermission(): Promise<boolean> {
   const origins = [...INLINE_MATCHES];
   try {
-    if (await ext.permissions.contains({ origins })) return true;
     return await ext.permissions.request({ origins });
   } catch {
     return false;

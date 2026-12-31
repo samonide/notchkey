@@ -19,6 +19,9 @@ interface AlarmsApi {
 interface PermissionsApi {
   contains(perms: { origins?: string[] }): Promise<boolean>;
   request(perms: { origins?: string[] }): Promise<boolean>;
+  onRemoved?: {
+    addListener(cb: (perms: { origins?: string[] }) => void): void;
+  };
 }
 
 export interface ExtSender {

@@ -71,6 +71,10 @@ function makeInlineTestExt(initialTabUrls: Record<number, string>, initialLocal:
   const local = new Map<string, unknown>(Object.entries(initialLocal));
   const tabUrls = new Map<number, string>(Object.entries(initialTabUrls).map(([k, v]) => [Number(k), v]));
   const removedListeners: Array<(tabId: number) => void> = [];
+  const permRemovedListeners: Array<(perms: { origins?: string[] }) => void> = [];
+  let registerCalls = 0;
+  let unregisterCalls = 0;
+  const registeredIds = new Set<string>();
 
   const ext: WebExtApi = {
     storage: {
@@ -111,6 +115,7 @@ function makeInlineTestExt(initialTabUrls: Record<number, string>, initialLocal:
     permissions: {
       async contains() { return true; },
       async request() { return true; },
+      onRemoved: { addListener: (cb) => permRemovedListeners.push(cb) },
     },
     runtime: {
       id: 'nk-ext-id',
@@ -128,13 +133,31 @@ function makeInlineTestExt(initialTabUrls: Record<number, string>, initialLocal:
     },
     scripting: {
       async executeScript() { return []; },
-      async registerContentScripts() {},
-      async unregisterContentScripts() {},
-      async getRegisteredContentScripts() { return []; },
+      async registerContentScripts(scripts) {
+        registerCalls++;
+        for (const s of scripts) registeredIds.add(s.id);
+      },
+      async unregisterContentScripts(filter) {
+        unregisterCalls++;
+        for (const id of filter?.ids ?? []) registeredIds.delete(id);
+      },
+      async getRegisteredContentScripts(filter) {
+        const ids = filter?.ids ?? [...registeredIds];
+        return ids.filter((id) => registeredIds.has(id)).map((id) => ({ id }));
+      },
     },
   };
 
-  return { ext, local, tabUrls, removedListeners };
+  return {
+    ext,
+    local,
+    tabUrls,
+    removedListeners,
+    permRemovedListeners,
+    registeredIds,
+    getRegisterCalls: () => registerCalls,
+    getUnregisterCalls: () => unregisterCalls,
+  };
 }
 
 describe('v2 inline UI guards (pure)', () => {
@@ -390,6 +413,96 @@ describe('v2 inline background protocol (openMenu, select, pause)', () => {
       (await ext.storage.local.get(LOCAL_INLINE_PAUSED))[LOCAL_INLINE_PAUSED],
       [],
     );
+  });
+
+  it('force-disables inline autofill, unregisters nk-inline, wipes pending requests, and closes ports on host permission revocation', async () => {
+    const fillCalls: string[] = [];
+    const mock = makeInlineTestExt(
+      { 1: 'https://app.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: false, honorBwIgnore: true } },
+    );
+    const handler = createInlineHandler({
+      ext: mock.ext,
+      isUnlocked: async () => true,
+      matchPage: async () => ({
+        ok: true,
+        coreAvailable: true,
+        totalMatched: 1,
+        pageDomain: 'example.test',
+        matches: [{ id: 'item-1', siteStrength: STRENGTH_EXACT, httpDowngrade: false, unsupportedRegex: false, searchScore: 1 }],
+      }),
+      listMenuItems: async () => [
+        { itemId: 'item-1', name: 'App', usernameMasked: 'al…@example.test' },
+      ],
+      fillItem: async (_tabId, _url, itemId) => {
+        fillCalls.push(itemId);
+        return { kind: 'filled' };
+      },
+      registrableDomain: (h) => (h.endsWith('example.test') ? 'example.test' : h),
+    });
+
+    await handler.handleMessage({ type: 'setInlineSettings', enabled: true });
+    assert.equal(mock.registeredIds.has('nk-inline'), true);
+
+    const fp = makeFakePort(INLINE_PORT, {
+      id: 'nk-ext-id',
+      url: 'https://app.example.test/login',
+      origin: 'https://app.example.test',
+      frameId: 0,
+      tab: { id: 1, url: 'https://app.example.test/login', active: true },
+    });
+    handler.handleInlinePort(fp.port);
+    fp.emit({ t: 'hello', docId: 'doc-1', origin: 'https://app.example.test' });
+    await flush();
+    fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-rev' });
+    await flush();
+
+    // Unrelated origin revocation must leave inline autofill enabled.
+    for (const cb of mock.permRemovedListeners) cb({ origins: ['https://unrelated.example.test/*'] });
+    await flush();
+    assert.equal(mock.registeredIds.has('nk-inline'), true);
+    assert.equal((mock.local.get(LOCAL_INLINE_SETTINGS) as { enabled: boolean }).enabled, true);
+    assert.equal(fp.isDisconnected(), false);
+
+    // Revoking https://*/* force-disables, preserves honorBwIgnore, unregisters nk-inline, and closes open ports.
+    for (const cb of mock.permRemovedListeners) cb({ origins: ['https://*/*'] });
+    await flush();
+    assert.equal(mock.registeredIds.has('nk-inline'), false);
+    assert.deepEqual(mock.local.get(LOCAL_INLINE_SETTINGS), { enabled: false, honorBwIgnore: true });
+    assert.equal(fp.isDisconnected(), true);
+    assert.equal(
+      fp.sent.some((m) => (m as BgToInlineMessage).t === 'state' && (m as Extract<BgToInlineMessage, { t: 'state' }>).enabled === false),
+      true,
+    );
+    assert.equal(fp.sent.some((m) => (m as BgToInlineMessage).t === 'close'), true);
+    assert.equal(fillCalls.length, 0);
+  });
+
+  it('also force-disables and unregisters nk-inline when http://*/* is revoked', async () => {
+    const mock = makeInlineTestExt(
+      {},
+      { [LOCAL_INLINE_SETTINGS]: { enabled: false, honorBwIgnore: false } },
+    );
+    const handler = createInlineHandler({
+      ext: mock.ext,
+      isUnlocked: async () => true,
+      matchPage: async () => ({
+        ok: true,
+        coreAvailable: true,
+        totalMatched: 0,
+        matches: [],
+      }),
+      registrableDomain: (h) => h,
+    });
+
+    await handler.handleMessage({ type: 'setInlineSettings', enabled: true });
+    assert.equal(mock.registeredIds.has('nk-inline'), true);
+
+    for (const cb of mock.permRemovedListeners) cb({ origins: ['http://*/*'] });
+    await flush();
+    assert.equal(mock.registeredIds.has('nk-inline'), false);
+    assert.equal((mock.local.get(LOCAL_INLINE_SETTINGS) as { enabled: boolean }).enabled, false);
+    assert.ok(mock.getUnregisterCalls() >= 1);
   });
 });
 

@@ -272,6 +272,7 @@ const BG_SPY_PREFIX = `
   if (!_api?.runtime) return;
   const _rt = _api.runtime;
   const _captured = [];
+  const _inbound = [];
   const _shadows = { inline: null, autosave: null };
   const _extBase = _rt.getURL('');
   const _isExt = (s) => typeof s?.url === 'string' && s.url.startsWith(_extBase);
@@ -279,12 +280,25 @@ const BG_SPY_PREFIX = `
   if (_rt.onConnect?.addListener) {
     const _origOnConnect = _rt.onConnect.addListener.bind(_rt.onConnect);
     _rt.onConnect.addListener = (cb) => _origOnConnect((port) => {
-      if (port && (port.name === 'nk-inline' || port.name === 'nk-autosave') && typeof port.postMessage === 'function') {
-        const origPost = port.postMessage.bind(port);
-        port.postMessage = (msg) => {
-          try { _captured.push({ port: port.name, msg: JSON.parse(JSON.stringify(msg)) }); } catch {}
-          return origPost(msg);
-        };
+      if (port && (port.name === 'nk-inline' || port.name === 'nk-autosave')) {
+        if (typeof port.postMessage === 'function') {
+          const origPost = port.postMessage.bind(port);
+          port.postMessage = (msg) => {
+            try { _captured.push({ port: port.name, msg: JSON.parse(JSON.stringify(msg)) }); } catch {}
+            return origPost(msg);
+          };
+        }
+        if (port.onMessage?.addListener) {
+          const origOnMsg = port.onMessage.addListener.bind(port.onMessage);
+          port.onMessage.addListener = (msgCb) => origOnMsg((msg) => {
+            try {
+              if (msg && typeof msg === 'object' && typeof msg.t === 'string') {
+                _inbound.push({ port: port.name, t: msg.t });
+              }
+            } catch {}
+            return msgCb(msg);
+          });
+        }
       }
       return cb(port);
     });
@@ -295,18 +309,26 @@ const BG_SPY_PREFIX = `
     if (msg && typeof msg === 'object' && typeof msg.type === 'string' && msg.type.startsWith('__qa')) {
       if (msg.type === '__qaShadowReport' && sender?.frameId === 0 && typeof sender?.tab?.url === 'string') {
         if (msg.kind === 'inline' || msg.kind === 'autosave') {
-          _shadows[msg.kind] = { tag: msg.tag, text: msg.text, buttons: msg.buttons, at: Date.now() };
+          _shadows[msg.kind] = {
+            tag: msg.tag,
+            text: msg.text,
+            styleDisplay: msg.styleDisplay || '',
+            stack: msg.stack ?? null,
+            buttons: msg.buttons,
+            at: Date.now(),
+          };
         }
         sendResponse({ ok: true });
         return true;
       }
       if (!_isExt(sender)) return false;
       if (msg.type === '__qaGetCaptured') {
-        sendResponse({ ok: true, msgs: _captured.slice(), shadows: { ..._shadows } });
+        sendResponse({ ok: true, msgs: _captured.slice(), inbound: _inbound.slice(), shadows: { ..._shadows } });
         return true;
       }
       if (msg.type === '__qaClearCaptured') {
         _captured.length = 0;
+        _inbound.length = 0;
         _shadows.inline = null;
         _shadows.autosave = null;
         sendResponse({ ok: true });
@@ -908,9 +930,18 @@ try {
         : Promise.resolve(null),
     ]);
     const msgSummary = Array.isArray(cap?.msgs)
-      ? cap.msgs.map((m) => ({ port: m.port, t: m.msg?.t, state: m.msg?.state, enabled: m.msg?.enabled, paused: m.msg?.paused, locked: m.msg?.locked }))
+      ? cap.msgs.map((m) => ({
+          port: m.port,
+          t: m.msg?.t,
+          state: m.msg?.state,
+          kind: m.msg?.kind,
+          code: m.msg?.code,
+          enabled: m.msg?.enabled,
+          paused: m.msg?.paused,
+          locked: m.msg?.locked,
+        }))
       : null;
-    console.error(`[diag:${browser}:${label}]`, JSON.stringify({ inlineState, msgSummary, shadows: cap?.shadows, fixInfo, extra }));
+    console.error(`[diag:${browser}:${label}]`, JSON.stringify({ inlineState, msgSummary, inbound: cap?.inbound ?? null, shadows: cap?.shadows, fixInfo, extra }));
   };
 
   const waitForInlineIcon = async (fixture, timeoutMs = 6000) => {
@@ -954,6 +985,30 @@ try {
     }
     await dumpDiag('waitForInlineRow', fixture);
     throw new Error('Timed out waiting for inline dropdown row');
+  };
+
+  const clickRowAndWaitFill = async (label, fixture, row, userId, passId) => {
+    await sleep(DWELL_WAIT_MS);
+    const freshCap = await getCaptured().catch(() => null);
+    const freshRow = freshCap?.shadows?.inline?.buttons?.find((b) => b.cls.includes('nk-row')) ?? row;
+    await safeClick(fixture, label, freshRow);
+    try {
+      await fixture.wait(`document.getElementById(${JSON.stringify(userId)}).value === ${JSON.stringify(INLINE_USER)}`);
+    } catch (err) {
+      const fillDiag = await fixture
+        .eval(`(() => {
+          const u = document.getElementById(${JSON.stringify(userId)});
+          const p = document.getElementById(${JSON.stringify(passId)});
+          const hit = typeof document.elementsFromPoint === 'function'
+            ? document.elementsFromPoint(${Math.round(freshRow.x)}, ${Math.round(freshRow.y)}).slice(0, 6).map((e) => e.tagName.toLowerCase() + (e.id ? '#' + e.id : ''))
+            : [];
+          return { uLen: u?.value?.length ?? -1, pLen: p?.value?.length ?? -1, elementsAtRow: hit };
+        })()`)
+        .catch((e) => ({ evalError: String(e) }));
+      await dumpDiag(`waitForFill:${label}`, fixture, { row: freshRow, initialRow: row, fillDiag });
+      throw err;
+    }
+    assert.equal(await fixture.eval(`document.getElementById(${JSON.stringify(passId)}).value`), INLINE_PASS);
   };
 
   const waitForPromptBtn = async (label, fixture, timeoutMs = 8000) => {
@@ -1049,10 +1104,7 @@ try {
   await safeClick(fixture, 'inlineIcon0', inlineIcon0);
   const row0 = await waitForInlineRow(fixture);
   await assertWireAndDomClean('inline standard login', fixture);
-  await sleep(DWELL_WAIT_MS);
-  await safeClick(fixture, 'row0', row0);
-  await fixture.wait(`document.getElementById('u').value === ${JSON.stringify(INLINE_USER)}`);
-  assert.equal(await fixture.eval("document.getElementById('p').value"), INLINE_PASS);
+  await clickRowAndWaitFill('row0', fixture, row0, 'u', 'p');
   ok('inline: already-open tab without reload (host_permissions fallback), autofocused input, closed shadow, click-to-fill');
 
   // Autofill-unchanged login suppresses auto-save prompt.
@@ -1075,10 +1127,7 @@ try {
   const capIcon = await waitForInlineIcon(fixture);
   await safeClick(fixture, 'capIcon', capIcon);
   const capRow = await waitForInlineRow(fixture);
-  await sleep(DWELL_WAIT_MS);
-  await safeClick(fixture, 'capRow', capRow);
-  await fixture.wait(`document.getElementById('u').value === ${JSON.stringify(INLINE_USER)}`);
-  assert.equal(await fixture.eval("document.getElementById('p').value"), INLINE_PASS);
+  await clickRowAndWaitFill('capRow', fixture, capRow, 'u', 'p');
   await assertWireAndDomClean('inline captcha sibling', fixture);
   ok('inline: reCAPTCHA/Turnstile sibling does not poison login inputs');
 
@@ -1089,10 +1138,7 @@ try {
   const acIcon = await waitForInlineIcon(fixture);
   await safeClick(fixture, 'acIcon', acIcon);
   const acRow = await waitForInlineRow(fixture);
-  await sleep(DWELL_WAIT_MS);
-  await safeClick(fixture, 'acRow', acRow);
-  await fixture.wait(`document.getElementById('u').value === ${JSON.stringify(INLINE_USER)}`);
-  assert.equal(await fixture.eval("document.getElementById('p').value"), INLINE_PASS);
+  await clickRowAndWaitFill('acRow', fixture, acRow, 'u', 'p');
   await assertWireAndDomClean('inline autocomplete=off', fixture);
   ok('inline: autocomplete="off" username with visible password fills cleanly');
 
@@ -1103,10 +1149,7 @@ try {
   const tcIcon = await waitForInlineIcon(fixture);
   await safeClick(fixture, 'tcIcon', tcIcon);
   const tcRow = await waitForInlineRow(fixture);
-  await sleep(DWELL_WAIT_MS);
-  await safeClick(fixture, 'tcRow', tcRow);
-  await fixture.wait(`document.getElementById('lu').value === ${JSON.stringify(INLINE_USER)}`);
-  assert.equal(await fixture.eval("document.getElementById('lp').value"), INLINE_PASS);
+  await clickRowAndWaitFill('tcRow', fixture, tcRow, 'lu', 'lp');
   assert.equal(await fixture.eval("document.getElementById('su').value"), '', 'must not bleed into signup email');
   assert.equal(await fixture.eval("document.getElementById('sp1').value"), '', 'must not bleed into signup password');
   assert.equal(await fixture.eval("document.getElementById('sp2').value"), '', 'must not bleed into signup confirm');

@@ -26,6 +26,7 @@ import {
   type BgToInlineMessage,
   type InlineFieldKind,
   type InlineMenuItem,
+  type InlinePasswordStrength,
   type InlineResultKind,
   type InlineSettings,
   type InlineToBgMessage,
@@ -57,6 +58,15 @@ export interface InlineDeps {
     expectedUrl: string,
     itemId: string,
   ): Promise<{ kind: InlineResultKind; code?: string }>;
+  /** Generates + fills a password in background; NEVER returns password plaintext. */
+  suggestPassword?(
+    tabId: number,
+    expectedUrl: string,
+    bounds: { minLength?: number; maxLength?: number },
+  ): Promise<
+    | { ok: true; length: number; strength: InlinePasswordStrength; fillCount: number }
+    | { ok: false; code: string }
+  >;
   /** Undefined without a live index; null when only exact host counts. */
   registrableDomain(host: string): string | null | undefined;
   /** Optional hook notified when inline settings change (e.g. v2 dark auto-save script). */
@@ -211,6 +221,154 @@ export function updatePausedList(
   return { ok: true, list: [...base, key] };
 }
 
+const SUGGEST_MIN_ENTROPY_LENGTH = 8;
+const SUGGEST_DEFAULT_LENGTH = 20;
+const SUGGEST_MAX_LENGTH = 64;
+
+/**
+ * Computes a safe generated password length respecting field minlength/maxlength
+ * without silently weakening entropy below 8 characters.
+ */
+export function computeSuggestLength(
+  minLength?: number,
+  maxLength?: number,
+  defaultLength = SUGGEST_DEFAULT_LENGTH,
+): { ok: true; length: number } | { ok: false; code: 'length_too_short' } {
+  const validMax =
+    typeof maxLength === 'number' && Number.isInteger(maxLength) && maxLength > 0 ? maxLength : undefined;
+  const validMin =
+    typeof minLength === 'number' && Number.isInteger(minLength) && minLength > 0 ? minLength : undefined;
+  if (validMax !== undefined && validMax < SUGGEST_MIN_ENTROPY_LENGTH) {
+    return { ok: false, code: 'length_too_short' };
+  }
+  const base = Math.max(SUGGEST_MIN_ENTROPY_LENGTH, Math.min(defaultLength, SUGGEST_MAX_LENGTH));
+  let target = validMin !== undefined ? Math.max(base, Math.min(validMin, SUGGEST_MAX_LENGTH)) : base;
+  if (validMax !== undefined && validMax < target) {
+    target = validMax;
+  }
+  return { ok: true, length: target };
+}
+
+export function classifyPasswordStrength(length: number): InlinePasswordStrength {
+  if (length >= 16) return 'strong';
+  if (length >= 12) return 'good';
+  return 'fair';
+}
+
+function cleanPageUrlForCompare(raw: string | undefined): string {
+  if (typeof raw !== 'string') return '';
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Fills a freshly generated password into the focused new-password field (+ matching confirm field)
+ * via isolated-world top-frame scripting. Never echoes the generated value back.
+ */
+export async function fillGeneratedPasswordInTab(
+  extApi: WebExtApi,
+  tabId: number,
+  expectedUrl: string,
+  password: string,
+): Promise<{ ok: true; fillCount: number } | { ok: false; code: string }> {
+  const cleanExpected = cleanPageUrlForCompare(expectedUrl);
+  if (!cleanExpected || !password) return { ok: false, code: 'blocked' };
+  const tab = await extApi.tabs?.get?.(tabId).catch(() => null);
+  if (!tab || tab.active === false || cleanPageUrlForCompare(tab.url) !== cleanExpected) {
+    return { ok: false, code: 'changed' };
+  }
+  if (!extApi.scripting?.executeScript) return { ok: false, code: 'unavailable' };
+  try {
+    const results = await extApi.scripting.executeScript({
+      target: { tabId, allFrames: false },
+      world: 'ISOLATED',
+      args: [password, cleanExpected],
+      func: (pw: string, expected: string): { ok: true; count: number } | { ok: false; code: string } => {
+        try {
+          const curUrl = new URL(window.location.href);
+          curUrl.hash = '';
+          if (curUrl.toString() !== expected) return { ok: false, code: 'changed' };
+        } catch {
+          return { ok: false, code: 'blocked' };
+        }
+        const active = document.activeElement;
+        if (!(active instanceof HTMLInputElement)) return { ok: false, code: 'no_field' };
+        if (active.type.toLowerCase() !== 'password') return { ok: false, code: 'no_field' };
+        if (active.disabled || active.readOnly || active.hidden || active.hasAttribute('data-nkignore')) {
+          return { ok: false, code: 'no_field' };
+        }
+        const acTokens = (el: HTMLInputElement) =>
+          (el.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+        const activeAc = acTokens(active);
+        if (activeAc.includes('current-password')) return { ok: false, code: 'no_field' };
+        const isVisible = (el: HTMLInputElement) => {
+          if (el.hidden || el.disabled || el.readOnly || el.hasAttribute('data-nkignore')) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        if (!isVisible(active)) return { ok: false, code: 'no_field' };
+
+        const scopeInputs = (): HTMLInputElement[] => {
+          if (active.form) {
+            return Array.from(active.form.querySelectorAll('input[type="password"]')) as HTMLInputElement[];
+          }
+          let cur: Element | null = active.parentElement;
+          for (let i = 0; i < 3 && cur; i++) {
+            const pws = Array.from(cur.querySelectorAll('input[type="password"]')) as HTMLInputElement[];
+            if (pws.some((p) => p !== active && isVisible(p))) return pws;
+            if (cur.getAttribute('role')?.toLowerCase() === 'form') return pws;
+            cur = cur.parentElement;
+          }
+          return [active];
+        };
+
+        const CONFIRM_RE = /confirm|repeat|re-?enter|retype|verify|again|match|pass2|pw2|pwd2/i;
+        const candidates = scopeInputs().filter(
+          (el) => el !== active && isVisible(el) && !acTokens(el).includes('current-password'),
+        );
+        const confirmTargets = candidates.filter((el) => {
+          const meta = `${el.name} ${el.id} ${el.placeholder} ${el.getAttribute('aria-label') ?? ''}`;
+          return acTokens(el).includes('new-password') || CONFIRM_RE.test(meta);
+        });
+        const targets = [active];
+        if (confirmTargets.length > 0) {
+          targets.push(confirmTargets[0]!);
+        } else if (candidates.length === 1) {
+          targets.push(candidates[0]!);
+        }
+
+        const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        let filled = 0;
+        for (const el of targets) {
+          if (el.maxLength > 0 && pw.length > el.maxLength) continue;
+          if (nativeSetter) {
+            nativeSetter.call(el, pw);
+          } else {
+            el.value = pw;
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          filled++;
+        }
+        return filled > 0 ? { ok: true, count: filled } : { ok: false, code: 'no_field' };
+      },
+    });
+    const out = results?.[0]?.result as { ok: true; count: number } | { ok: false; code: string } | undefined;
+    if (!out || !out.ok) return { ok: false, code: out?.code ?? 'blocked' };
+    return { ok: true, fillCount: out.count };
+  } catch {
+    return { ok: false, code: 'blocked' };
+  }
+}
+
 export function parseInlineMessage(raw: unknown): InlineToBgMessage | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const m = raw as Record<string, unknown>;
@@ -241,6 +399,7 @@ export function parseInlineMessage(raw: unknown): InlineToBgMessage | null {
         hasPassword: m.hasPassword,
         isSignup: m.isSignup,
         isPasswordChange: m.isPasswordChange,
+        ...(typeof m.isSuggest === 'boolean' ? { isSuggest: m.isSuggest } : {}),
       };
 
     case 'openMenu':
@@ -274,6 +433,30 @@ export function parseInlineMessage(raw: unknown): InlineToBgMessage | null {
         requestId: m.requestId,
         itemId: m.itemId,
       };
+
+    case 'suggest': {
+      if (
+        !isBoundedString(m.docId, MAX_DOC_ID_LEN) ||
+        !isBoundedString(m.formNonce, MAX_NONCE_LEN) ||
+        !isBoundedString(m.origin, MAX_ORIGIN_LEN) ||
+        !isBoundedString(m.requestId, MAX_REQUEST_ID_LEN)
+      ) {
+        return null;
+      }
+      const parseBound = (v: unknown): number | undefined =>
+        typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 512 ? v : undefined;
+      const minLength = parseBound(m.minLength);
+      const maxLength = parseBound(m.maxLength);
+      return {
+        t: 'suggest',
+        docId: m.docId,
+        formNonce: m.formNonce,
+        origin: m.origin,
+        requestId: m.requestId,
+        ...(minLength !== undefined ? { minLength } : {}),
+        ...(maxLength !== undefined ? { maxLength } : {}),
+      };
+    }
 
     default:
       return null;
@@ -679,7 +862,10 @@ export function createInlineHandler(deps: InlineDeps) {
               return;
             }
             if (msg.isSignup || msg.isPasswordChange) {
-              post(port, { t: 'field', state: 'nologin' });
+              post(port, {
+                t: 'field',
+                state: msg.isSuggest === true && msg.kind === 'password' && deps.suggestPassword ? 'suggest' : 'nologin',
+              });
               return;
             }
             const matched = await deps.matchPage(freshUrl);
@@ -814,6 +1000,55 @@ export function createInlineHandler(deps: InlineDeps) {
               requestId: msg.requestId,
               kind: res.kind,
               ...(res.code ? { code: res.code } : {}),
+            });
+            return;
+          }
+
+          if (msg.t === 'suggest') {
+            if (msg.origin !== session.origin) return;
+            if (!limiter.allowMenuOpen(session.tabId)) {
+              post(port, { t: 'suggested', requestId: msg.requestId, ok: false, code: 'rate_limited' });
+              return;
+            }
+            const [settings, pausedList, unlocked] = await Promise.all([
+              readSettings(),
+              readPausedList(),
+              deps.isUnlocked().catch(() => false),
+            ]);
+            const preSiteKey = inlineSiteKeyFromUrl(freshUrl, deps.registrableDomain);
+            if (!settings.enabled || !unlocked) {
+              post(port, { t: 'suggested', requestId: msg.requestId, ok: false, code: 'locked' });
+              return;
+            }
+            if (isSitePaused(preSiteKey, session.host, pausedList)) {
+              post(port, { t: 'suggested', requestId: msg.requestId, ok: false, code: 'paused' });
+              return;
+            }
+            if (!deps.suggestPassword) {
+              post(port, { t: 'suggested', requestId: msg.requestId, ok: false, code: 'unavailable' });
+              return;
+            }
+            const lockGenBefore = currentLockGen();
+            const res = await deps.suggestPassword(session.tabId, freshUrl, {
+              ...(msg.minLength !== undefined ? { minLength: msg.minLength } : {}),
+              ...(msg.maxLength !== undefined ? { maxLength: msg.maxLength } : {}),
+            });
+            if (closed || currentLockGen() !== lockGenBefore) {
+              post(port, { t: 'suggested', requestId: msg.requestId, ok: false, code: 'locked' });
+              return;
+            }
+            if (!res.ok) {
+              post(port, { t: 'suggested', requestId: msg.requestId, ok: false, code: res.code });
+              return;
+            }
+            // Non-secret confirmation only: NEVER send generated password plaintext to content scripts.
+            post(port, {
+              t: 'suggested',
+              requestId: msg.requestId,
+              ok: true,
+              length: res.length,
+              strength: res.strength,
+              fillCount: res.fillCount,
             });
           }
         })

@@ -7,7 +7,7 @@
 //   rect-stability tolerance (2px), and host attribute MutationObserver.
 // - Renders only non-secret { itemId, name, usernameMasked } via textContent.
 
-import type { InlineMenuItem, InlineResultKind } from '../types/inline.js';
+import type { InlineMenuItem, InlinePasswordStrength, InlineResultKind } from '../types/inline.js';
 
 export const INLINE_DWELL_MS = 300;
 export const INLINE_MOVE_TOLERANCE_PX = 2;
@@ -243,8 +243,57 @@ export function resultMessageFor(kind: InlineResultKind, code?: string): string 
   }
 }
 
+export function filterMenuItems(
+  items: readonly InlineMenuItem[],
+  query: string,
+): InlineMenuItem[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...items];
+  return items.filter(
+    (item) =>
+      (item.name || '').toLowerCase().includes(q) ||
+      (item.usernameMasked || '').toLowerCase().includes(q),
+  );
+}
+
+export function moveActiveIndex(current: number, delta: number, count: number): number {
+  if (count <= 0) return -1;
+  if (current < 0) return delta >= 0 ? 0 : count - 1;
+  return (current + delta + count) % count;
+}
+
+export function suggestErrorMessageFor(code?: string): string {
+  switch (code) {
+    case 'length_too_short':
+      return 'Max length is too short for a strong password';
+    case 'locked':
+      return 'Unlock notchkey to suggest passwords';
+    case 'paused':
+      return 'Paused on this site';
+    case 'rate_limited':
+      return 'Too many tries. Wait a moment.';
+    case 'no_field':
+    case 'changed':
+      return 'Page changed. Focus the password field again.';
+    default:
+      return 'Open notchkey generator to create a password';
+  }
+}
+
 export function buildShadowStyles(): string {
   return `
+:host {
+  --nk-bg: #fbfaf7;
+  --nk-ink: #1e1d19;
+  --nk-ink-2: rgba(30, 29, 25, 0.72);
+  --nk-edge: rgba(30, 29, 25, 0.2);
+  --nk-sunk: rgba(30, 29, 25, 0.08);
+  --nk-hover: rgba(30, 29, 25, 0.11);
+  --nk-good: #1f6b47;
+  --nk-chip-bg: #1e1d19;
+  --nk-chip-ink: #fbfaf7;
+  --nk-btn-bg: #f6f4ef;
+}
 :host, *, *::before, *::after {
   all: initial;
   box-sizing: border-box;
@@ -258,9 +307,9 @@ export function buildShadowStyles(): string {
   width: ${INLINE_ICON_SIZE}px;
   height: ${INLINE_ICON_SIZE}px;
   border-radius: 5px;
-  border: 1px solid rgba(30, 29, 25, 0.22);
-  background: #f6f4ef;
-  color: #1e1d19;
+  border: 1px solid var(--nk-edge);
+  background: var(--nk-btn-bg);
+  color: var(--nk-ink);
   cursor: pointer;
   padding: 0;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
@@ -269,7 +318,7 @@ export function buildShadowStyles(): string {
   background: #ebe7de;
 }
 .nk-btn:focus-visible {
-  outline: 2px solid #1e1d19;
+  outline: 2px solid var(--nk-ink);
   outline-offset: 1px;
 }
 .nk-menu {
@@ -278,16 +327,64 @@ export function buildShadowStyles(): string {
   flex-direction: column;
   min-width: ${INLINE_MENU_MIN_WIDTH}px;
   max-width: ${INLINE_MENU_MAX_WIDTH}px;
-  max-height: 240px;
-  overflow-y: auto;
-  border-radius: 8px;
-  border: 1px solid rgba(30, 29, 25, 0.2);
-  background: #fbfaf7;
-  color: #1e1d19;
+  max-height: 280px;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid var(--nk-edge);
+  background: var(--nk-bg);
+  color: var(--nk-ink);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
-  padding: 4px;
+  padding: 6px;
   margin: 0;
+  gap: 4px;
+}
+.nk-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--nk-sunk);
+  color: var(--nk-ink);
+}
+.nk-filter:focus-within {
+  box-shadow: inset 0 0 0 1.5px var(--nk-ink);
+}
+.nk-filter-inp {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--nk-ink);
+  font-size: 13px;
+  line-height: 18px;
+  outline: none;
+}
+.nk-filter-inp::placeholder {
+  color: var(--nk-ink-2);
+}
+.nk-badge {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--nk-ink-2);
+  white-space: nowrap;
+}
+.nk-list {
+  display: flex;
+  flex-direction: column;
   gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.nk-empty {
+  padding: 10px 8px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--nk-ink-2);
 }
 .nk-row {
   display: flex;
@@ -297,19 +394,20 @@ export function buildShadowStyles(): string {
   padding: 7px 10px;
   border-radius: 6px;
   background: transparent;
-  color: #1e1d19;
+  color: var(--nk-ink);
   cursor: pointer;
   text-align: left;
   gap: 1px;
 }
-.nk-row:hover {
-  background: rgba(30, 29, 25, 0.08);
+.nk-row:hover, .nk-row.on {
+  background: var(--nk-sunk);
 }
 .nk-row:focus-visible {
-  outline: 2px solid #1e1d19;
+  outline: 2px solid var(--nk-ink);
   outline-offset: -2px;
 }
-.nk-menu[data-dwell="1"] .nk-row {
+.nk-menu[data-dwell="1"] .nk-row,
+.nk-suggest[data-dwell="1"] button {
   pointer-events: none;
   opacity: 0.72;
   cursor: default;
@@ -324,21 +422,123 @@ export function buildShadowStyles(): string {
   white-space: nowrap;
 }
 .nk-user {
-  font-size: 11px;
-  line-height: 15px;
-  color: rgba(30, 29, 25, 0.72);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--nk-ink-2);
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.nk-suggest {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  width: 280px;
+  border-radius: 10px;
+  border: 1px solid var(--nk-edge);
+  background: var(--nk-bg);
+  color: var(--nk-ink);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  padding: 8px;
+  gap: 7px;
+}
+.nk-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--nk-chip-bg);
+  color: var(--nk-chip-ink);
+  cursor: pointer;
+  text-align: left;
+}
+.nk-chip-row:hover {
+  opacity: 0.92;
+}
+.nk-chip-row:focus-visible {
+  outline: 2px solid var(--nk-ink);
+  outline-offset: 2px;
+}
+.nk-filled-bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--nk-sunk);
+  color: var(--nk-ink);
+}
+.ok-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--nk-good);
+  color: var(--nk-bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.nk-tx {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.nk-tx b {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 17px;
+}
+.nk-tx small {
+  font-size: 12px;
+  line-height: 16px;
+  opacity: 0.82;
+}
+.nk-chip-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.nk-regen {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--nk-edge);
+  background: var(--nk-sunk);
+  color: var(--nk-ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.nk-regen:hover {
+  background: var(--nk-hover);
+}
+.nk-regen:focus-visible {
+  outline: 2px solid var(--nk-ink);
+  outline-offset: 1px;
+}
+.nk-meta {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 15px;
+  color: var(--nk-ink-2);
+}
 .nk-toast {
   position: fixed;
   padding: 6px 10px;
   border-radius: 6px;
-  border: 1px solid rgba(30, 29, 25, 0.2);
-  background: #1e1d19;
-  color: #fbfaf7;
+  border: 1px solid var(--nk-edge);
+  background: var(--nk-chip-bg);
+  color: var(--nk-chip-ink);
   font-size: 12px;
   line-height: 16px;
   font-weight: 600;
@@ -347,38 +547,20 @@ export function buildShadowStyles(): string {
   white-space: nowrap;
 }
 @media (prefers-color-scheme: dark) {
-  .nk-btn {
-    background: #23221f;
-    color: #f4f2ec;
-    border-color: rgba(244, 242, 236, 0.24);
+  :host {
+    --nk-bg: #1f1e1b;
+    --nk-ink: #f4f2ec;
+    --nk-ink-2: rgba(244, 242, 236, 0.72);
+    --nk-edge: rgba(244, 242, 236, 0.22);
+    --nk-sunk: rgba(244, 242, 236, 0.12);
+    --nk-hover: rgba(244, 242, 236, 0.18);
+    --nk-good: #5ad197;
+    --nk-chip-bg: #f4f2ec;
+    --nk-chip-ink: #1e1d19;
+    --nk-btn-bg: #23221f;
   }
   .nk-btn:hover {
     background: #2f2d29;
-  }
-  .nk-btn:focus-visible {
-    outline-color: #f4f2ec;
-  }
-  .nk-menu {
-    background: #1f1e1b;
-    color: #f4f2ec;
-    border-color: rgba(244, 242, 236, 0.2);
-  }
-  .nk-row {
-    color: #f4f2ec;
-  }
-  .nk-row:hover {
-    background: rgba(244, 242, 236, 0.12);
-  }
-  .nk-row:focus-visible {
-    outline-color: #f4f2ec;
-  }
-  .nk-user {
-    color: rgba(244, 242, 236, 0.72);
-  }
-  .nk-toast {
-    background: #f4f2ec;
-    color: #1e1d19;
-    border-color: rgba(30, 29, 25, 0.2);
   }
 }
 `.trim();
@@ -387,18 +569,23 @@ export function buildShadowStyles(): string {
 export interface InlineUiCallbacks {
   onOpenMenu(): void;
   onSelect(itemId: string): void;
+  onSuggest?(regen: boolean): void;
   onClose(): void;
 }
 
 export interface InlineUiController {
   showIcon(anchor: HTMLInputElement): void;
   showMenu(items: InlineMenuItem[]): void;
+  showSuggest(anchor: HTMLInputElement): void;
+  showSuggestFilled(length: number, strength: InlinePasswordStrength, fillCount: number): void;
+  showSuggestError(code?: string): void;
   showResult(kind: InlineResultKind, code?: string): void;
   hide(): void;
   repositionIfVisible(): void;
   getHost(): HTMLElement | null;
   getAnchor(): HTMLInputElement | null;
   isMenuOpen(): boolean;
+  isSuggestOpen(): boolean;
   isVisible(): boolean;
 }
 
@@ -472,11 +659,54 @@ function createKeyIconSvg(): SVGSVGElement {
   return svg;
 }
 
+function createInlineSvg(size: number, paths: readonly string[]): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const p = document.createElementNS(ns, 'path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+function createCheckSvg(): SVGSVGElement {
+  return createInlineSvg(13, ['M20 6 9 17l-5-5']);
+}
+
+function createSparkleSvg(): SVGSVGElement {
+  return createInlineSvg(15, ['M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z']);
+}
+
+function createRefreshSvg(): SVGSVGElement {
+  return createInlineSvg(13, ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6']);
+}
+
+function createSearchSvg(): SVGSVGElement {
+  const svg = createInlineSvg(14, ['m21 21-4.3-4.3']);
+  const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  c.setAttribute('cx', '11');
+  c.setAttribute('cy', '11');
+  c.setAttribute('r', '7');
+  svg.appendChild(c);
+  return svg;
+}
+
 export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController {
   let host: HTMLElement | null = null;
   let shadow: ShadowRoot | null = null;
   let iconBtn: HTMLButtonElement | null = null;
   let menuEl: HTMLDivElement | null = null;
+  let suggestEl: HTMLDivElement | null = null;
   let toastEl: HTMLDivElement | null = null;
   let anchor: HTMLInputElement | null = null;
   let hostObserver: MutationObserver | null = null;
@@ -484,6 +714,9 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
   let capturedRect: RectLike | null = null;
   let lastAnchorRect: RectLike | null = null;
   let menuOpen = false;
+  let suggestOpen = false;
+  let activeMenuIndex = -1;
+  let filteredItems: InlineMenuItem[] = [];
   let dwellTimer: number | null = null;
   let toastTimer: number | null = null;
   let posRaf = 0;
@@ -572,6 +805,7 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     shadow = null;
     iconBtn = null;
     menuEl = null;
+    suggestEl = null;
     toastEl = null;
     capturedRect = null;
   };
@@ -580,6 +814,9 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     clearTimers();
     detachViewportListeners();
     menuOpen = false;
+    suggestOpen = false;
+    activeMenuIndex = -1;
+    filteredItems = [];
     menuItems = [];
     anchor = null;
     lastAnchorRect = null;
@@ -587,13 +824,14 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
   };
 
   const setMenuDwellActive = (waiting: boolean): void => {
-    if (!menuEl) return;
+    const target = menuEl ?? suggestEl;
+    if (!target) return;
     if (waiting) {
-      menuEl.setAttribute('data-dwell', '1');
-      menuEl.setAttribute('inert', '');
+      target.setAttribute('data-dwell', '1');
+      target.setAttribute('inert', '');
     } else {
-      menuEl.removeAttribute('data-dwell');
-      menuEl.removeAttribute('inert');
+      target.removeAttribute('data-dwell');
+      target.removeAttribute('inert');
     }
   };
 
@@ -603,11 +841,11 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       window.clearTimeout(dwellTimer);
       dwellTimer = null;
     }
-    if (!menuOpen) return;
+    if (!menuOpen && !suggestOpen) return;
     setMenuDwellActive(true);
     dwellTimer = window.setTimeout(() => {
       dwellTimer = null;
-      if (menuOpen && dwell.isReady()) {
+      if ((menuOpen || suggestOpen) && dwell.isReady()) {
         setMenuDwellActive(false);
       }
     }, INLINE_DWELL_MS);
@@ -693,10 +931,11 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       return false;
     }
     const vp = currentViewport();
-    const targetEl = menuOpen && menuEl ? menuEl : host;
+    const overlayEl = menuOpen ? menuEl : suggestOpen ? suggestEl : null;
+    const targetEl = overlayEl ?? host;
     const rect = targetEl.getBoundingClientRect();
-    const minW = menuOpen ? INLINE_MENU_MIN_WIDTH : INLINE_ICON_SIZE;
-    const minH = menuOpen ? INLINE_MENU_MIN_HEIGHT : INLINE_ICON_SIZE;
+    const minW = overlayEl ? INLINE_MENU_MIN_WIDTH : INLINE_ICON_SIZE;
+    const minH = overlayEl ? INLINE_MENU_MIN_HEIGHT : INLINE_ICON_SIZE;
     if (!isRectInsideViewport(rect, vp, minW, minH)) {
       handleTamper();
       return false;
@@ -721,7 +960,7 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     }
     const nextAnchorRect = anchor.getBoundingClientRect();
     if (lastAnchorRect && rectMovedBeyondTolerance(nextAnchorRect, lastAnchorRect)) {
-      if (menuOpen) {
+      if (menuOpen || suggestOpen) {
         resetDwell();
         hide();
         callbacks.onClose();
@@ -731,8 +970,9 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       positionIcon(nextAnchorRect);
       return;
     }
-    if (menuOpen && menuEl && capturedRect) {
-      const cur = menuEl.getBoundingClientRect();
+    const overlayEl = menuOpen ? menuEl : suggestOpen ? suggestEl : null;
+    if (overlayEl && capturedRect) {
+      const cur = overlayEl.getBoundingClientRect();
       if (rectMovedBeyondTolerance(cur, capturedRect)) {
         handleTamper();
       }
@@ -819,6 +1059,9 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       toastEl = null;
     }
     menuItems = items.slice(0, 50);
+    filteredItems = [...menuItems];
+    activeMenuIndex = filteredItems.length > 0 ? 0 : -1;
+
     const list = document.createElement('div');
     list.className = 'nk-menu';
     list.setAttribute('role', 'listbox');
@@ -827,43 +1070,130 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       list.setAttribute('popover', 'manual');
     }
 
-    for (const item of menuItems) {
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'nk-row';
-      row.setAttribute('role', 'option');
-      const nameEl = document.createElement('span');
-      nameEl.className = 'nk-name';
-      nameEl.textContent = item.name || 'Login';
-      row.appendChild(nameEl);
-      if (item.usernameMasked) {
-        const userEl = document.createElement('span');
-        userEl.className = 'nk-user';
-        userEl.textContent = item.usernameMasked;
-        row.appendChild(userEl);
+    const rowsWrap = document.createElement('div');
+    rowsWrap.className = 'nk-list';
+
+    let badgeEl: HTMLSpanElement | null = null;
+    const syncMenuGeometry = (): void => {
+      if (!anchor || !host) return;
+      const fieldRect = anchor.getBoundingClientRect();
+      lastAnchorRect = fieldRect;
+      const vp = currentViewport();
+      const measured = list.getBoundingClientRect();
+      const menuW = Math.max(INLINE_MENU_MIN_WIDTH, Math.min(measured.width || INLINE_MENU_MIN_WIDTH, INLINE_MENU_MAX_WIDTH));
+      const menuH = Math.max(INLINE_MENU_MIN_HEIGHT, measured.height || INLINE_MENU_MIN_HEIGHT);
+      const pos = computeMenuPosition(fieldRect, vp, menuW, menuH);
+      list.style.setProperty('width', `${menuW}px`, 'important');
+      list.style.setProperty('left', `${pos.left}px`, 'important');
+      list.style.setProperty('top', `${pos.top}px`, 'important');
+      setHostBox(pos.left, pos.top, menuW, menuH);
+      capturedRect = list.getBoundingClientRect();
+    };
+
+    const renderRows = (query: string): void => {
+      filteredItems = filterMenuItems(menuItems, query);
+      if (badgeEl) {
+        badgeEl.textContent = `${filteredItems.length}/${menuItems.length}`;
       }
-      row.addEventListener('pointerdown', (ev) => {
-        if (!ev.isTrusted || !dwell.isReady()) {
+      activeMenuIndex = filteredItems.length > 0 ? Math.min(Math.max(0, activeMenuIndex), filteredItems.length - 1) : -1;
+      rowsWrap.textContent = '';
+      if (filteredItems.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'nk-empty';
+        empty.textContent = `No logins match \u201c${query.trim()}\u201d.`;
+        rowsWrap.appendChild(empty);
+        syncMenuGeometry();
+        return;
+      }
+      filteredItems.forEach((item, idx) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = idx === activeMenuIndex ? 'nk-row on' : 'nk-row';
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', idx === activeMenuIndex ? 'true' : 'false');
+        const nameEl = document.createElement('span');
+        nameEl.className = 'nk-name';
+        nameEl.textContent = item.name || 'Login';
+        row.appendChild(nameEl);
+        if (item.usernameMasked) {
+          const userEl = document.createElement('span');
+          userEl.className = 'nk-user';
+          userEl.textContent = item.usernameMasked;
+          row.appendChild(userEl);
+        }
+        row.addEventListener('pointerdown', (ev) => {
+          if (!ev.isTrusted || !dwell.isReady()) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            return;
+          }
+          ev.preventDefault();
+        });
+        row.addEventListener('pointerup', (ev) => {
+          if (!ev.isTrusted || !dwell.isReady()) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+        });
+        row.addEventListener('click', (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
+          if (!verifySafeAtEvent(ev, true)) return;
+          callbacks.onSelect(item.itemId);
+        });
+        rowsWrap.appendChild(row);
+      });
+      if (menuOpen) syncMenuGeometry();
+    };
+
+    const handleMenuKey = (ev: KeyboardEvent): void => {
+      if (!ev.isTrusted) return;
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        activeMenuIndex = moveActiveIndex(activeMenuIndex, ev.key === 'ArrowDown' ? 1 : -1, filteredItems.length);
+        const rows = rowsWrap.querySelectorAll('.nk-row');
+        rows.forEach((node, idx) => {
+          node.classList.toggle('on', idx === activeMenuIndex);
+          node.setAttribute('aria-selected', idx === activeMenuIndex ? 'true' : 'false');
+        });
+      } else if (ev.key === 'Enter' && activeMenuIndex >= 0 && activeMenuIndex < filteredItems.length) {
+        if (!dwell.isReady()) {
+          ev.preventDefault();
           return;
         }
         ev.preventDefault();
-      });
-      row.addEventListener('pointerup', (ev) => {
-        if (!ev.isTrusted || !dwell.isReady()) {
-          ev.preventDefault();
-          ev.stopPropagation();
-        }
-      });
-      row.addEventListener('click', (ev) => {
-        ev.preventDefault();
         ev.stopPropagation();
-        if (!verifySafeAtEvent(ev, true)) return;
-        callbacks.onSelect(item.itemId);
+        callbacks.onSelect(filteredItems[activeMenuIndex]!.itemId);
+      }
+    };
+
+    let filterInp: HTMLInputElement | null = null;
+    if (menuItems.length > 1) {
+      const filterBar = document.createElement('div');
+      filterBar.className = 'nk-filter';
+      filterBar.appendChild(createSearchSvg());
+      filterInp = document.createElement('input');
+      filterInp.type = 'text';
+      filterInp.className = 'nk-filter-inp';
+      filterInp.placeholder = 'Type to filter logins\u2026';
+      filterInp.setAttribute('aria-label', 'Filter logins');
+      filterInp.setAttribute('autocomplete', 'off');
+      filterInp.addEventListener('input', () => {
+        activeMenuIndex = 0;
+        renderRows(filterInp?.value ?? '');
       });
-      list.appendChild(row);
+      filterInp.addEventListener('keydown', handleMenuKey);
+      filterBar.appendChild(filterInp);
+      badgeEl = document.createElement('span');
+      badgeEl.className = 'nk-badge';
+      badgeEl.textContent = `${menuItems.length}/${menuItems.length}`;
+      filterBar.appendChild(badgeEl);
+      list.appendChild(filterBar);
     }
+    list.addEventListener('keydown', handleMenuKey);
+    list.appendChild(rowsWrap);
+    renderRows('');
 
     shadow.appendChild(list);
     menuEl = list;
@@ -879,23 +1209,12 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       }
     }
 
-    const fieldRect = anchor.getBoundingClientRect();
-    lastAnchorRect = fieldRect;
+    syncMenuGeometry();
     const vp = currentViewport();
-    const measured = list.getBoundingClientRect();
-    const menuW = Math.max(INLINE_MENU_MIN_WIDTH, Math.min(measured.width || INLINE_MENU_MIN_WIDTH, INLINE_MENU_MAX_WIDTH));
-    const menuH = Math.max(INLINE_MENU_MIN_HEIGHT, measured.height || INLINE_MENU_MIN_HEIGHT);
-    const pos = computeMenuPosition(fieldRect, vp, menuW, menuH);
-    list.style.setProperty('width', `${menuW}px`, 'important');
-    list.style.setProperty('left', `${pos.left}px`, 'important');
-    list.style.setProperty('top', `${pos.top}px`, 'important');
-    // Expand host box to cover the menu when popover isn't active (and keep hit test honest).
-    setHostBox(pos.left, pos.top, menuW, menuH);
-    if (!checkHostAncestorsVisible(host)) {
+    if (!checkHostAncestorsVisible(host) || !capturedRect) {
       handleTamper();
       return;
     }
-    capturedRect = list.getBoundingClientRect();
     if (!isRectInsideViewport(capturedRect, vp, INLINE_MENU_MIN_WIDTH, INLINE_MENU_MIN_HEIGHT)) {
       handleTamper();
       return;
@@ -904,6 +1223,150 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       iconBtn.style.setProperty('display', 'none', 'important');
     }
     attachViewportListeners();
+  };
+
+  const positionSuggestCard = (card: HTMLDivElement): boolean => {
+    if (!anchor || !host) return false;
+    const fieldRect = anchor.getBoundingClientRect();
+    lastAnchorRect = fieldRect;
+    const vp = currentViewport();
+    const measured = card.getBoundingClientRect();
+    const cardW = Math.max(INLINE_MENU_MIN_WIDTH, Math.min(measured.width || 280, 320));
+    const cardH = Math.max(INLINE_MENU_MIN_HEIGHT, measured.height || 88);
+    const pos = computeMenuPosition(fieldRect, vp, cardW, cardH);
+    card.style.setProperty('width', `${cardW}px`, 'important');
+    card.style.setProperty('left', `${pos.left}px`, 'important');
+    card.style.setProperty('top', `${pos.top}px`, 'important');
+    setHostBox(pos.left, pos.top, cardW, cardH);
+    capturedRect = card.getBoundingClientRect();
+    return checkHostAncestorsVisible(host) && isRectInsideViewport(capturedRect, vp, INLINE_MENU_MIN_WIDTH, INLINE_MENU_MIN_HEIGHT);
+  };
+
+  const renderSuggestCard = (
+    target: HTMLInputElement,
+    state:
+      | { kind: 'prompt' }
+      | { kind: 'filled'; length: number; strength: InlinePasswordStrength; fillCount: number }
+      | { kind: 'error'; code?: string },
+  ): void => {
+    hide();
+    if (!target.isConnected) return;
+    anchor = target;
+    if (!ensureHost() || !shadow || !host) return;
+
+    const card = document.createElement('div');
+    card.className = 'nk-suggest';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-label', 'Suggest strong password');
+
+    const triggerSuggest = (ev: MouseEvent, regen: boolean): void => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!verifySafeAtEvent(ev, true)) return;
+      if (anchor && document.activeElement !== anchor) {
+        try {
+          anchor.focus();
+        } catch {}
+      }
+      callbacks.onSuggest?.(regen);
+    };
+
+    const guardDown = (ev: PointerEvent) => {
+      if (!ev.isTrusted || !dwell.isReady()) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        return;
+      }
+      ev.preventDefault();
+    };
+
+    if (state.kind === 'prompt') {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'nk-chip-row';
+      chip.appendChild(createSparkleSvg());
+      const tx = document.createElement('span');
+      tx.className = 'nk-tx';
+      const title = document.createElement('b');
+      title.textContent = 'Suggest strong password';
+      const sub = document.createElement('small');
+      sub.textContent = 'Generates in background; never exposed to page JS';
+      tx.appendChild(title);
+      tx.appendChild(sub);
+      chip.appendChild(tx);
+      chip.addEventListener('pointerdown', guardDown);
+      chip.addEventListener('click', (ev) => triggerSuggest(ev, false));
+      card.appendChild(chip);
+    } else if (state.kind === 'filled') {
+      const bar = document.createElement('div');
+      bar.className = 'nk-filled-bar';
+      bar.setAttribute('role', 'status');
+      const dot = document.createElement('span');
+      dot.className = 'ok-dot';
+      dot.appendChild(createCheckSvg());
+      bar.appendChild(dot);
+      const tx = document.createElement('span');
+      tx.className = 'nk-tx';
+      const title = document.createElement('b');
+      title.textContent = 'Strong password filled';
+      const sub = document.createElement('small');
+      const fieldNote = state.fillCount > 1 ? `${state.fillCount} fields filled` : 'filled';
+      sub.textContent = `${state.length} chars \u00b7 ${state.strength} \u00b7 ${fieldNote}`;
+      tx.appendChild(title);
+      tx.appendChild(sub);
+      bar.appendChild(tx);
+      card.appendChild(bar);
+    } else {
+      const msg = document.createElement('div');
+      msg.className = 'nk-empty';
+      msg.setAttribute('role', 'status');
+      msg.textContent = suggestErrorMessageFor(state.code);
+      card.appendChild(msg);
+    }
+
+    const acts = document.createElement('div');
+    acts.className = 'nk-chip-acts';
+    if (state.kind !== 'error') {
+      const regen = document.createElement('button');
+      regen.type = 'button';
+      regen.className = 'nk-regen';
+      regen.appendChild(createRefreshSvg());
+      const lbl = document.createElement('span');
+      lbl.textContent = 'Regenerate';
+      regen.appendChild(lbl);
+      regen.addEventListener('pointerdown', guardDown);
+      regen.addEventListener('click', (ev) => triggerSuggest(ev, true));
+      acts.appendChild(regen);
+    }
+    const meta = document.createElement('span');
+    meta.className = 'nk-meta';
+    meta.textContent = state.kind === 'filled' ? 'Ready to save when you submit' : 'Applies to matching confirm field';
+    acts.appendChild(meta);
+    card.appendChild(acts);
+
+    shadow.appendChild(card);
+    suggestEl = card;
+    suggestOpen = true;
+    resetDwell();
+    if (!positionSuggestCard(card)) {
+      handleTamper();
+      return;
+    }
+    attachViewportListeners();
+  };
+
+  const showSuggest = (target: HTMLInputElement): void => {
+    renderSuggestCard(target, { kind: 'prompt' });
+  };
+
+  const showSuggestFilled = (length: number, strength: InlinePasswordStrength, fillCount: number): void => {
+    if (!anchor || !anchor.isConnected) return;
+    renderSuggestCard(anchor, { kind: 'filled', length, strength, fillCount });
+  };
+
+  const showSuggestError = (code?: string): void => {
+    if (!anchor || !anchor.isConnected) return;
+    renderSuggestCard(anchor, { kind: 'error', code });
   };
 
   const showResult = (kind: InlineResultKind, code?: string): void => {
@@ -932,12 +1395,16 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
   return {
     showIcon,
     showMenu,
+    showSuggest,
+    showSuggestFilled,
+    showSuggestError,
     showResult,
     hide,
     repositionIfVisible: handleReposition,
     getHost: () => host,
     getAnchor: () => anchor,
     isMenuOpen: () => menuOpen,
+    isSuggestOpen: () => suggestOpen,
     isVisible: () => host !== null && host.isConnected,
   };
 }

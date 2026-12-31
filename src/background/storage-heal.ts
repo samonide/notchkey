@@ -33,11 +33,13 @@ import {
   OPFS_BACKUP_TMP,
   OPFS_CLEAN_FILE,
   OPFS_GEN_FILE,
+  OPFS_PIN_WIPE_FILE,
   OPFS_SHORT_TIMEOUT_MS,
   OPFS_SIGNING_OUT_FILE,
   OPFS_V2_NOTE_FILE,
   OpfsTimeoutError,
   opfsFileExists,
+  parsePinWipeTombstone,
   parseSigningOutMark,
   removeOpfsFileChecked,
   withOpfsTimeout,
@@ -47,6 +49,8 @@ import {
 import {
   LOCAL_ACCOUNT,
   LOCAL_EPOCH,
+  LOCAL_PIN_META,
+  LOCAL_PIN_WRAP,
   LOCAL_SIGNING_OUT,
   LOCAL_STORAGE_GEN,
 } from '../platform/storage-keys.js';
@@ -274,6 +278,14 @@ function cleanupQuiet(root: FileSystemDirectoryHandle, name: string): void {
   void root.removeEntry(name).catch(() => {});
 }
 
+function stripPinKeys(data: Record<string, unknown>): Record<string, unknown> {
+  if (!(LOCAL_PIN_WRAP in data) && !(LOCAL_PIN_META in data)) return data;
+  const next = { ...data };
+  delete next[LOCAL_PIN_WRAP];
+  delete next[LOCAL_PIN_META];
+  return next;
+}
+
 export function createStorageHealer(ext: WebExtApi): StorageHealer {
   const enabled = isChromeOpfsAvailable(ext);
   let damaged = false;
@@ -488,6 +500,25 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     return true;
   }
 
+  async function clearPinWipeTombstoneAfterStrip(root: FileSystemDirectoryHandle): Promise<void> {
+    if (opfsDisabledThisSession) return;
+    await removeOpfsFileChecked(root, OPFS_PIN_WIPE_FILE, { onTimeout: tripTimeout });
+  }
+
+  async function stripLocalPinAndClearTombstone(root: FileSystemDirectoryHandle): Promise<void> {
+    try {
+      const existing = await ext.storage.local.get([LOCAL_PIN_WRAP, LOCAL_PIN_META]);
+      if (LOCAL_PIN_WRAP in existing || LOCAL_PIN_META in existing) {
+        await ext.storage.local.remove([LOCAL_PIN_WRAP, LOCAL_PIN_META]);
+        const check = await ext.storage.local.get([LOCAL_PIN_WRAP, LOCAL_PIN_META]);
+        if (LOCAL_PIN_WRAP in check || LOCAL_PIN_META in check) return;
+      }
+      await clearPinWipeTombstoneAfterStrip(root);
+    } catch {
+      // Leave nk-pin-wipe in place so the next start retries stripping.
+    }
+  }
+
   async function clearBackupsChecked(): Promise<OpfsClearStatus> {
     if (opfsDisabledThisSession) return 'unavailable';
     const status = await clearOpfsFilesChecked(OPFS_BACKUP_FILES, { onTimeout: tripTimeout });
@@ -596,6 +627,16 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       localDeviceId !== null &&
       !markDeviceIds.has(localDeviceId);
 
+    // Read the OPFS PIN-wipe tombstone so restoring an older backup can never resurrect a wiped PIN wrap.
+    let hasPinWipe = false;
+    const pinWipeRead = await readText(root, OPFS_PIN_WIPE_FILE, OPFS_SHORT_TIMEOUT_MS, tripTimeout);
+    if (opfsDisabledThisSession) {
+      return canProceedWithoutOpfs ? 'ok' : 'error';
+    }
+    if (pinWipeRead.ok && pinWipeRead.text !== null && parsePinWipeTombstone(pinWipeRead.text) !== null) {
+      hasPinWipe = true;
+    }
+
     // Never restore a leftover staging file; storage.local was not cleared before move().
     await removeOpfsFileChecked(root, OPFS_BACKUP_TMP, { onTimeout: tripTimeout });
     if (opfsDisabledThisSession) {
@@ -609,6 +650,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       return canProceedWithoutOpfs ? 'ok' : 'error';
     }
     if (read.text === null) {
+      if (hasPinWipe) {
+        await stripLocalPinAndClearTombstone(root);
+      }
       if (markState === 'valid') {
         if (isDifferentAccount) {
           await preserveNewAccountAndCleanMark(root, localEpoch, markEpoch);
@@ -631,6 +675,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     if (!env) {
       // Broken/truncated backup: keep a complete healthy account usable and retry deleting later.
       if (completeAccount) {
+        if (hasPinWipe) {
+          await stripLocalPinAndClearTombstone(root);
+        }
         const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
           onTimeout: tripTimeout,
         });
@@ -663,6 +710,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
     if (markState === 'valid' && env.epoch < markEpoch && !isBackupOfDifferentAccount) {
       const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, { onTimeout: tripTimeout });
       if (isDifferentAccount) {
+        if (hasPinWipe) {
+          await stripLocalPinAndClearTombstone(root);
+        }
         if (removed) {
           await preserveNewAccountAndCleanMark(root, localEpoch, markEpoch);
         }
@@ -679,6 +729,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       localGen > env.gen ||
       (localDeviceId !== null && localDeviceId !== env.deviceId);
     if (isOlder) {
+      if (hasPinWipe) {
+        await stripLocalPinAndClearTombstone(root);
+      }
       const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
         onTimeout: tripTimeout,
       });
@@ -697,15 +750,20 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       return completeAccount ? 'ok' : 'error';
     }
 
+    const restoredData = hasPinWipe ? stripPinKeys(env.data) : env.data;
+
     // Killed after restore completed but before nk-backup.json was removed: skip redundant clear().
     if (localGen === env.gen && localEpoch === env.epoch) {
       try {
         const curAll = await ext.storage.local.get(null);
-        if (verifyFullContent(env.data, curAll)) {
+        if (verifyFullContent(restoredData, curAll)) {
           const removed = await removeOpfsFileChecked(root, OPFS_BACKUP_FILE, {
             onTimeout: tripTimeout,
           });
           if (removed) {
+            if (hasPinWipe) {
+              await clearPinWipeTombstoneAfterStrip(root);
+            }
             let clean = true;
             if (isBackupOfDifferentAccount) {
               clean = await preserveNewAccountAndCleanMark(root, localEpoch, markEpoch);
@@ -724,10 +782,10 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
 
     // Restore from backup, verify full content per key against an unshared snapshot, and confirm backup removal.
     try {
-      const expected = structuredClone(env.data);
+      const expected = structuredClone(restoredData);
       await ext.storage.local.clear();
-      if (Object.keys(env.data).length > 0) {
-        await ext.storage.local.set(env.data);
+      if (Object.keys(restoredData).length > 0) {
+        await ext.storage.local.set(restoredData);
       }
       const actual = await ext.storage.local.get(null);
       if (!verifyFullContent(expected, actual)) {
@@ -738,6 +796,9 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       });
       if (!removed) {
         return 'error';
+      }
+      if (hasPinWipe) {
+        await clearPinWipeTombstoneAfterStrip(root);
       }
       let clean = true;
       if (isBackupOfDifferentAccount) {

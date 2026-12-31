@@ -5,6 +5,7 @@ import type { WebExtApi } from './ext.js';
 export const OPFS_CLEAN_FILE = 'nk-clean';
 export const OPFS_GEN_FILE = 'nk-gen';
 export const OPFS_SIGNING_OUT_FILE = 'nk-signing-out';
+export const OPFS_PIN_WIPE_FILE = 'nk-pin-wipe';
 export const OPFS_BACKUP_TMP = 'nk-backup.tmp';
 export const OPFS_BACKUP_FILE = 'nk-backup.json';
 /** Second copy of the V2 account note, which must outlive storage.local losing its last writes. */
@@ -419,4 +420,167 @@ export async function mergeAndWriteSigningOutMark(opts: {
     }
   }
   return merged;
+}
+
+export interface PinWipeTombstone {
+  v: 1;
+  accountBindHash: string;
+  wipedAt: number;
+  epoch: number;
+}
+
+const PIN_WIPE_KEYS = new Set(['v', 'accountBindHash', 'wipedAt', 'epoch']);
+
+export function isValidPinWipeTombstone(value: unknown): value is PinWipeTombstone {
+  if (!isPlainObj(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== PIN_WIPE_KEYS.size) return false;
+  for (const key of keys) {
+    if (!PIN_WIPE_KEYS.has(key)) return false;
+  }
+  if (value.v !== 1) return false;
+  if (
+    typeof value.accountBindHash !== 'string' ||
+    value.accountBindHash.length === 0 ||
+    value.accountBindHash.length > 256
+  ) {
+    return false;
+  }
+  if (typeof value.wipedAt !== 'number' || !Number.isSafeInteger(value.wipedAt) || value.wipedAt < 0) {
+    return false;
+  }
+  if (typeof value.epoch !== 'number' || !Number.isSafeInteger(value.epoch) || value.epoch < 0) {
+    return false;
+  }
+  return true;
+}
+
+export function parsePinWipeTombstone(raw: string): PinWipeTombstone | null {
+  try {
+    const parsed: unknown = JSON.parse(raw.trim());
+    return isValidPinWipeTombstone(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export type PinWipeTombstoneRead =
+  | { status: 'absent' }
+  | { status: 'present'; tombstone: PinWipeTombstone }
+  | { status: 'broken' }
+  | { status: 'unavailable' };
+
+/**
+ * Writes the bounded OPFS marker recording a 5-failure PIN wipe so an older
+ * OPFS backup restore cannot resurrect a wiped PIN wrap. Never throws.
+ */
+export async function writePinWipeTombstone(
+  tombstone: PinWipeTombstone,
+  opts?: { skipOpfs?: boolean; onTimeout?: () => void },
+): Promise<boolean> {
+  if (!isValidPinWipeTombstone(tombstone) || opts?.skipOpfs) return false;
+  let root: FileSystemDirectoryHandle;
+  try {
+    root = await withOpfsTimeout(
+      navigator.storage.getDirectory(),
+      OPFS_SHORT_TIMEOUT_MS,
+      'getDirectory',
+    );
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) opts?.onTimeout?.();
+    return false;
+  }
+
+  let w: AbortableWritable | null = null;
+  try {
+    const fh = await withOpfsTimeout(
+      root.getFileHandle(OPFS_PIN_WIPE_FILE, { create: true }),
+      OPFS_SHORT_TIMEOUT_MS,
+      `getFileHandle:${OPFS_PIN_WIPE_FILE}`,
+    );
+    w = (await withOpfsTimeout(
+      fh.createWritable(),
+      OPFS_SHORT_TIMEOUT_MS,
+      `createWritable:${OPFS_PIN_WIPE_FILE}`,
+      (lateW) => {
+        const aw = lateW as AbortableWritable;
+        if (typeof aw.abort === 'function') void aw.abort().catch(() => {});
+      },
+    )) as AbortableWritable;
+    const abortLate = () => {
+      if (w && typeof w.abort === 'function') void w.abort().catch(() => {});
+    };
+    await withOpfsTimeout(
+      w.write(JSON.stringify(tombstone)),
+      OPFS_SHORT_TIMEOUT_MS,
+      `write:${OPFS_PIN_WIPE_FILE}`,
+      abortLate,
+    );
+    await withOpfsTimeout(
+      w.close(),
+      OPFS_SHORT_TIMEOUT_MS,
+      `close:${OPFS_PIN_WIPE_FILE}`,
+      abortLate,
+    );
+    return true;
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) {
+      opts?.onTimeout?.();
+      if (w && typeof w.abort === 'function') void w.abort().catch(() => {});
+    } else if (w && typeof w.abort === 'function') {
+      await withOpfsTimeout(w.abort(), OPFS_SHORT_TIMEOUT_MS, `abort:${OPFS_PIN_WIPE_FILE}`).catch(
+        () => {},
+      );
+    }
+    return false;
+  }
+}
+
+/** Reads and validates the OPFS PIN-wipe tombstone with bounded timeouts. Never throws. */
+export async function readPinWipeTombstone(opts?: {
+  skipOpfs?: boolean;
+  onTimeout?: () => void;
+}): Promise<PinWipeTombstoneRead> {
+  if (opts?.skipOpfs) return { status: 'unavailable' };
+  let root: FileSystemDirectoryHandle;
+  try {
+    root = await withOpfsTimeout(
+      navigator.storage.getDirectory(),
+      OPFS_SHORT_TIMEOUT_MS,
+      'getDirectory',
+    );
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) opts?.onTimeout?.();
+    return { status: 'unavailable' };
+  }
+  const read = await readOpfsTextWithRoot(
+    root,
+    OPFS_PIN_WIPE_FILE,
+    OPFS_SHORT_TIMEOUT_MS,
+    opts?.onTimeout,
+  );
+  if (!read.ok) return { status: read.exists ? 'broken' : 'unavailable' };
+  if (read.text === null) return { status: 'absent' };
+  const tombstone = parsePinWipeTombstone(read.text);
+  return tombstone ? { status: 'present', tombstone } : { status: 'broken' };
+}
+
+/** Deletes the OPFS PIN-wipe tombstone and confirms it is gone. Never throws. */
+export async function clearPinWipeTombstone(opts?: {
+  skipOpfs?: boolean;
+  onTimeout?: () => void;
+}): Promise<boolean> {
+  if (opts?.skipOpfs) return false;
+  let root: FileSystemDirectoryHandle;
+  try {
+    root = await withOpfsTimeout(
+      navigator.storage.getDirectory(),
+      OPFS_SHORT_TIMEOUT_MS,
+      'getDirectory',
+    );
+  } catch (err) {
+    if (err instanceof OpfsTimeoutError) opts?.onTimeout?.();
+    return false;
+  }
+  return removeOpfsFileChecked(root, OPFS_PIN_WIPE_FILE, { onTimeout: opts?.onTimeout });
 }

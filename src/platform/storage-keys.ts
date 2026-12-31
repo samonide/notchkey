@@ -10,3 +10,5 @@ export const LOCAL_RELOAD_ATTEMPT = 'reloadAttempted';
 export const LOCAL_RECENT = 'recentUsed';
 export const LOCAL_INLINE_PAUSED = 'inlinePaused';
 export const LOCAL_INLINE_SETTINGS = 'inlineSettings';
+export const LOCAL_PIN_WRAP = 'pinWrap';
+export const LOCAL_PIN_META = 'pinMeta';

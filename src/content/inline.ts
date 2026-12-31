@@ -320,6 +320,10 @@ function start(): void {
       honorBwIgnore = Boolean(msg.honorBwIgnore);
       if (enabled && !paused && !locked) {
         installListeners();
+        if (!document.hidden && document.activeElement instanceof HTMLInputElement) {
+          lastTarget = document.activeElement;
+          scheduleEval();
+        }
       } else {
         removeListeners();
         clearActiveUi();

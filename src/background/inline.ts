@@ -314,6 +314,35 @@ export function createInlineRateLimiter(now: () => number = () => Date.now()): I
   };
 }
 
+/**
+ * Best-effort injection of an isolated top-frame content script into the currently active HTTP(S) tab
+ * so enabling inline autofill / auto-save works immediately without a page reload.
+ */
+export async function injectScriptIntoActiveTab(extApi: WebExtApi, file: string): Promise<void> {
+  if (!extApi.tabs?.query || !extApi.scripting?.executeScript) return;
+  try {
+    let tabs = await extApi.tabs.query({ active: true, lastFocusedWindow: true });
+    if (tabs.length === 0) {
+      tabs = await extApi.tabs.query({ active: true, currentWindow: true });
+    }
+    const active = tabs[0];
+    if (!active || typeof active.id !== 'number' || typeof active.url !== 'string') return;
+    if (!/^https?:\/\//i.test(active.url)) return;
+    const exec = extApi.scripting.executeScript as unknown as (injection: {
+      target: { tabId: number; allFrames?: boolean };
+      files: string[];
+      world?: 'ISOLATED' | 'MAIN';
+    }) => Promise<unknown>;
+    await exec({
+      target: { tabId: active.id, allFrames: false },
+      files: [file],
+      world: 'ISOLATED',
+    });
+  } catch {
+    // Restricted pages fail closed; already-injected tabs skip via their global guard symbol.
+  }
+}
+
 export function createInlineHandler(deps: InlineDeps) {
   const { ext } = deps;
   const nowFn = deps.now ?? (() => Date.now());
@@ -821,6 +850,9 @@ export function createInlineHandler(deps: InlineDeps) {
         return { ok: false, error: 'storage_failed' };
       }
       if (next.enabled !== current.enabled) {
+        if (next.enabled) {
+          await injectScriptIntoActiveTab(ext, INLINE_SCRIPT_FILE);
+        }
         await deps.onSettingsChanged?.(next);
       }
       await broadcastState();

@@ -152,8 +152,8 @@ export function classifyField(
     return { eligible: false, reason: 'not_username' };
   }
 
-  if (isAutocompleteOff && !hasExplicitUserToken) {
-    // Honor autocomplete=off on username-only (and non-password fields without explicit username/email token).
+  if (isAutocompleteOff && !hasExplicitUserToken && !snap.hasPassword && !snap.isLoginForm) {
+    // Honor autocomplete=off on username-only (and non-login fields without explicit username/email token).
     return { eligible: false, reason: 'autocomplete_off' };
   }
 
@@ -216,10 +216,20 @@ function collectScopedInputs(input: HTMLInputElement): HTMLInputElement[] {
     }
     return out;
   }
-  // No <form>: walk up at most 3 ancestors and take inputs capped at 32.
+  // No <form>: walk up at most 3 ancestors, stopping once the container holds a visible password input.
   let container: Element | null = input.parentElement;
   for (let i = 0; i < 3 && container; i++) {
     if (getAttr(container, 'role').toLowerCase() === 'form') break;
+    const pwNodes = container.querySelectorAll('input[type="password"]');
+    let hasVisiblePw = false;
+    for (let j = 0; j < pwNodes.length; j++) {
+      const pw = pwNodes[j];
+      if (pw && isElementVisible(pw as HTMLElement)) {
+        hasVisiblePw = true;
+        break;
+      }
+    }
+    if (hasVisiblePw) break;
     container = container.parentElement;
   }
   if (!container) container = input.parentElement;
@@ -260,13 +270,6 @@ export function snapshotInputElement(target: EventTarget | null): FieldSnapshot 
     if (!hasCaptchaWrapper && checkCaptchaNode(cur)) hasCaptchaWrapper = true;
     cur = cur.parentElement;
     steps++;
-  }
-  if (!hasCaptchaWrapper && form) {
-    const captchaChild = Element.prototype.querySelector.call(
-      form,
-      '.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]',
-    );
-    if (captchaChild) hasCaptchaWrapper = true;
   }
 
   const scoped = collectScopedInputs(target);

@@ -94,7 +94,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
             : INLINE_REQUEST_TYPES.has(req.type)
               ? controller.handleInlineMessage(req as unknown as BgInlineRequest)
               : controller.handleMessage(req as BgRequest);
-  if (req.type === 'unlock') void pending.then(() => controller.resumeSaves()).catch(() => {});
+  if (req.type === 'unlock' || req.type === 'unlockWithPin') {
+    void pending.then(() => controller.resumeSaves()).catch(() => {});
+  }
   void pending.then(sendResponse, () => sendResponse(undefined));
   return true;
 });

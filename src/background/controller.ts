@@ -24,6 +24,18 @@ import {
   stretchMasterKey,
 } from '../crypto/kdf.js';
 import {
+  hashPinAccountBind,
+  isValidPinWrapRecord,
+  PIN_MAX_FAILS,
+  PIN_MAX_LENGTH,
+  PinWrapError,
+  unwrapUserKeyWithPin,
+  validatePin,
+  wrapUserKeyWithPin,
+  type PinLockMode,
+  type PinWrapRecord,
+} from '../crypto/pin.js';
+import {
   decryptRefreshToken,
   encryptRefreshToken,
   type TokenBinding,
@@ -60,6 +72,8 @@ import {
   LOCAL_ACCOUNT,
   LOCAL_EPOCH,
   LOCAL_LOCK_REASON,
+  LOCAL_PIN_META,
+  LOCAL_PIN_WRAP,
   LOCAL_PREFS,
   LOCAL_RECENT,
   LOCAL_RELOAD_ATTEMPT,
@@ -67,6 +81,7 @@ import {
   LOCAL_STORAGE_GEN,
   LOCAL_SYNC_CACHE,
   LOCAL_SYNC_STAMP,
+  SESSION_PIN_WRAP,
 } from '../platform/storage-keys.js';
 import {
   BackgroundCoreIndex,
@@ -85,7 +100,11 @@ import { createFillHandler } from './fill.js';
 import { createInlineHandler, maskUsername } from './inline.js';
 import { createSaver, layOver, readAhead, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
-import type { StorageAccountHint } from '../platform/opfs.js';
+import {
+  clearPinWipeTombstone,
+  writePinWipeTombstone,
+  type StorageAccountHint,
+} from '../platform/opfs.js';
 import type { WebExtApi } from '../platform/ext.js';
 import type {
   BgCopyValueResponse,
@@ -509,6 +528,8 @@ export function createBackgroundController(
   let highestEpoch = 0;
   let disabledLockSeq = 0;
   let sessionGen = 0;
+  let pinWipedThisSession = false;
+  let pinInFlight = false;
 
   // In-memory-only master password reprompt allowance (never stored on disk or in session storage).
   let repromptAllowance: {
@@ -709,6 +730,9 @@ export function createBackgroundController(
       syncing: false,
       theme: null,
       items: [],
+      pinAvailable: false,
+      pinConfigured: false,
+      pinLockOnRestart: true,
       ...extra,
     };
   }
@@ -779,7 +803,12 @@ export function createBackgroundController(
     SESSION_UNSAVED,
     SAVE_SEEN_KEY,
   ];
-  const SESSION_KEYS = [...NON_SAVE_SESSION_KEYS, ...SAVE_SESSION_KEYS, SESSION_SYNC_STOPPED];
+  const SESSION_KEYS = [
+    ...NON_SAVE_SESSION_KEYS,
+    ...SAVE_SESSION_KEYS,
+    SESSION_SYNC_STOPPED,
+    SESSION_PIN_WRAP,
+  ];
   const SESSION_CLEAR_ERROR = 'Could not lock the open session. Close the browser to clear it.';
 
   async function checkSessionKeyGone(): Promise<boolean | null> {
@@ -1095,9 +1124,15 @@ export function createBackgroundController(
     storageAccount: StorageAccountHint = { status: 'absent' },
   ): Promise<{ status: 'ok' | 'storage' | 'backup' | 'opfs'; epoch: number }> {
     const isGone = async () => {
-      const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
+      const left = await ext.storage.local.get([
+        LOCAL_ACCOUNT,
+        LOCAL_SYNC_CACHE,
+        LOCAL_PIN_WRAP,
+        LOCAL_PIN_META,
+      ]);
       return Object.keys(left).length === 0;
     };
+    pinWipedThisSession = false;
     let effectiveEpoch = epoch;
     // Write a tiny signingOut marker before touching OPFS or clearing storage so a kill finishes sign-out.
     await writeSigningOutMark(effectiveEpoch);
@@ -1270,6 +1305,7 @@ export function createBackgroundController(
     highestEpoch = nextEpoch;
     lastSyncOffline = false;
     keyRotationWarning = false;
+    pinWipedThisSession = false;
 
     const prevReloaded = await readReloadAttempted();
     let resetStorageAccount: StorageAccountHint;
@@ -1298,7 +1334,12 @@ export function createBackgroundController(
     let storageGone = false;
     try {
       await ext.storage.local.clear();
-      const left = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_SYNC_CACHE]);
+      const left = await ext.storage.local.get([
+        LOCAL_ACCOUNT,
+        LOCAL_SYNC_CACHE,
+        LOCAL_PIN_WRAP,
+        LOCAL_PIN_META,
+      ]);
       storageGone = Object.keys(left).length === 0;
     } catch {
       if (healer.enabled) await healer.markDamaged();
@@ -1613,6 +1654,9 @@ export function createBackgroundController(
           ? 'syncing'
           : resolved.state;
 
+    const effectiveLockReason = signingOut ? null : resolved.lockReason;
+    const pinStatus = await readPinStatus(account, effectiveLockReason, signingOut, syncStopped);
+
     return {
       screen,
       serverUrl: account?.serverUrl ?? null,
@@ -1621,7 +1665,7 @@ export function createBackgroundController(
       // What is in force now. It can be shorter than what could be saved.
       stayDuration: resolved.state === 'unlocked' ? stayDuration : prefs.stayDuration,
       lockAt: resolved.state === 'unlocked' ? session.lockAt : null,
-      lockReason: signingOut ? null : resolved.lockReason,
+      lockReason: effectiveLockReason,
       syncedAt: syncCache?.syncedAt ?? null,
       offline: resolved.state === 'unlocked' ? serverNote?.kind === 'offline' : lastSyncOffline,
       serverNote,
@@ -1635,6 +1679,9 @@ export function createBackgroundController(
       items,
       recentIds,
       ...(organizations ? { organizations } : {}),
+      pinAvailable: pinStatus.pinAvailable,
+      pinConfigured: pinStatus.pinConfigured,
+      pinLockOnRestart: pinStatus.pinLockOnRestart,
     };
   }
 
@@ -2105,6 +2152,856 @@ export function createBackgroundController(
     return { ok: false, error: isChanged ? NEW_PASSWORD_REFUSED : `${err.message} ${OLD_PASSWORD_WORKS}` };
   }
 
+  interface StoredPinMeta {
+    configured: true;
+    lockMode: PinLockMode;
+    updatedAt: number;
+  }
+
+  function parsePinMeta(value: unknown): StoredPinMeta | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const v = value as Record<string, unknown>;
+    if (v.configured !== true) return null;
+    if (v.lockMode !== 'session' && v.lockMode !== 'persistent') return null;
+    if (typeof v.updatedAt !== 'number' || !Number.isSafeInteger(v.updatedAt) || v.updatedAt < 0) {
+      return null;
+    }
+    return { configured: true, lockMode: v.lockMode, updatedAt: v.updatedAt };
+  }
+
+  async function readStoredPinWrap(): Promise<
+    | { area: 'none' }
+    | { area: 'wiped'; raw: Record<string, unknown> }
+    | { area: 'session' | 'local'; record: PinWrapRecord }
+  > {
+    const sess = await ext.storage.session.get(SESSION_PIN_WRAP).catch(() => ({} as Record<string, unknown>));
+    const sessRaw = sess[SESSION_PIN_WRAP];
+    if (sessRaw !== undefined) {
+      if (
+        sessRaw &&
+        typeof sessRaw === 'object' &&
+        !Array.isArray(sessRaw) &&
+        typeof (sessRaw as Record<string, unknown>).failCount === 'number' &&
+        ((sessRaw as Record<string, unknown>).failCount as number) >= PIN_MAX_FAILS
+      ) {
+        return { area: 'wiped', raw: sessRaw as Record<string, unknown> };
+      }
+      if (isValidPinWrapRecord(sessRaw)) {
+        return { area: 'session', record: sessRaw };
+      }
+    }
+    const local = await ext.storage.local.get(LOCAL_PIN_WRAP).catch(() => ({} as Record<string, unknown>));
+    const localRaw = local[LOCAL_PIN_WRAP];
+    if (localRaw !== undefined) {
+      if (
+        localRaw &&
+        typeof localRaw === 'object' &&
+        !Array.isArray(localRaw) &&
+        typeof (localRaw as Record<string, unknown>).failCount === 'number' &&
+        ((localRaw as Record<string, unknown>).failCount as number) >= PIN_MAX_FAILS
+      ) {
+        return { area: 'wiped', raw: localRaw as Record<string, unknown> };
+      }
+      if (isValidPinWrapRecord(localRaw) && localRaw.lockMode === 'persistent') {
+        return { area: 'local', record: localRaw };
+      }
+    }
+    return { area: 'none' };
+  }
+
+  async function readPinStatus(
+    account: StoredAccount | null,
+    lockReason: LockReason | null,
+    signingOut: boolean,
+    syncStopped: boolean,
+  ): Promise<{ pinAvailable: boolean; pinConfigured: boolean; pinLockOnRestart: boolean }> {
+    const local = await ext.storage.local
+      .get(LOCAL_PIN_META)
+      .catch(() => ({} as Record<string, unknown>));
+    const meta = parsePinMeta(local[LOCAL_PIN_META]);
+    const wrap = await readStoredPinWrap();
+    const hasValidWrap = wrap.area === 'session' || wrap.area === 'local';
+    const pinConfigured = Boolean(meta || hasValidWrap);
+    const pinLockOnRestart = meta
+      ? meta.lockMode === 'session'
+      : wrap.area === 'session'
+        ? true
+        : wrap.area === 'local'
+          ? false
+          : true;
+    const blockedReason =
+      lockReason?.kind === 'disabled' || lockReason?.kind === 'session_ended' || syncStopped;
+    const pinAvailable =
+      Boolean(account) && !signingOut && !pinWipedThisSession && hasValidWrap && !blockedReason;
+    return { pinAvailable, pinConfigured, pinLockOnRestart };
+  }
+
+  async function wipePinInQueue(opts?: {
+    writeTombstone?: boolean;
+    accountBind?: string | null;
+    epoch?: number;
+  }): Promise<void> {
+    if (opts?.writeTombstone) {
+      pinWipedThisSession = true;
+    }
+    await ext.storage.session.remove(SESSION_PIN_WRAP).catch(() => {});
+    await ext.storage.local.remove([LOCAL_PIN_WRAP, LOCAL_PIN_META]).catch(async () => {
+      if (healer.enabled) await healer.markDamaged();
+    });
+    if (opts?.writeTombstone && healer.enabled && typeof opts.accountBind === 'string') {
+      try {
+        const accountBindHash = await hashPinAccountBind(opts.accountBind);
+        await writePinWipeTombstone({
+          v: 1,
+          accountBindHash,
+          wipedAt: nowFn(),
+          epoch: Math.max(0, opts.epoch ?? highestEpoch),
+        });
+      } catch {
+        // Keep pinWipedThisSession = true fail-closed.
+      }
+    }
+  }
+
+  type RefreshResult = Awaited<ReturnType<typeof refreshAccessToken>>;
+
+  async function completeUnlock(params: {
+    account: StoredAccount;
+    startEpoch: number;
+    userKey: UnwrappedUserKey;
+    accessToken: string | null;
+    stayDuration: StayDuration;
+    updatedAccount?: StoredAccount;
+    serverNote: ServerNote | null;
+    deferredRefresh: Promise<RefreshResult> | null;
+    signInId?: string;
+    expectedSessionGen?: number;
+    persistPrefs?: boolean;
+    prepareCommit?: (
+      cur: Awaited<ReturnType<typeof readLocalAndRecoverRaw>>,
+    ) => Promise<
+      | { ok: true; userKey: UnwrappedUserKey; accessToken: string | null; updatedAccount: StoredAccount; serverNote: ServerNote | null }
+      | { ok: false; response: BgResponse }
+    >;
+    onCommit?: () => Promise<void>;
+  }): Promise<BgResponse> {
+    const committed = await enqueueWrite(async () => {
+      const cur = await readLocalAndRecoverRaw(null);
+      // Another tab has it open already. Its lock time, token and sign-in stay as they are.
+      const open = await readSessionRaw();
+      const alreadyOpen = open.userKey && (open.lockAt === null || open.lockAt > Date.now());
+      if (
+        alreadyOpen ||
+        cur.epoch !== params.startEpoch ||
+        (params.expectedSessionGen !== undefined && sessionGen !== params.expectedSessionGen) ||
+        isCancelled(params.signInId) ||
+        !cur.account ||
+        cur.signingOut ||
+        cur.account.deviceId !== params.account.deviceId
+      ) {
+        return { aborted: true as const, snapshot: await buildSnapshotInQueue() };
+      }
+
+      let finalUserKey = params.userKey;
+      let finalAccessToken = params.accessToken;
+      let finalAccount = params.updatedAccount ?? cur.account;
+      let finalServerNote = params.serverNote;
+      if (params.prepareCommit) {
+        const prepared = await params.prepareCommit(cur);
+        if (!prepared.ok) {
+          return { aborted: true as const, refused: prepared.response };
+        }
+        finalUserKey = prepared.userKey;
+        finalAccessToken = prepared.accessToken;
+        finalAccount = prepared.updatedAccount;
+        finalServerNote = prepared.serverNote;
+      }
+
+      const nextEpoch = cur.epoch + 1;
+      const nextPrefs: StoredPrefs = { ...cur.prefs, stayDuration: params.stayDuration };
+      const lockAt = computeLockAt(params.stayDuration);
+
+      try {
+        await saveLocal({
+          [LOCAL_EPOCH]: nextEpoch,
+          [LOCAL_ACCOUNT]: finalAccount,
+          ...(params.persistPrefs !== false ? { [LOCAL_PREFS]: nextPrefs } : {}),
+        });
+        // Clear any old lock reason (such as a stale disabled reason); if the disk refuses, the next read retries.
+        await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
+          if (healer.enabled) await healer.markDamaged();
+        });
+        await forgetUnsaved();
+      } catch (err) {
+        if (!(err instanceof SaveError)) throw err;
+        // Full disk must not lock the user out of their saved vault: open from memory with the disk note.
+        // Still try removing any stale lockReason (such as an old disabled reason) best-effort.
+        await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
+          if (healer.enabled) await healer.markDamaged();
+        });
+        await saveOrRemember({ epoch: nextEpoch });
+        // Refused keys matter more than a full disk; kept writes derive their disk note in buildSnapshotInQueue.
+        if (finalServerNote?.kind !== 'account') {
+          finalServerNote = hasKeptData(await readUnsaved().catch(() => null)) ? null : noteFor(err);
+        }
+      }
+      if (params.onCommit) {
+        await params.onCommit();
+      }
+      await ext.storage.session.set({
+        [SESSION_NOTE]: await nextServerNote(finalServerNote),
+        [SESSION_SIGN_IN]: params.signInId ?? null,
+      });
+      sessionGen++;
+      closeShared();
+      stuckDisabledReason = null;
+      await writeSessionRaw(finalUserKey, finalAccessToken, params.stayDuration, lockAt);
+      coreIndex.markSessionUnlocked();
+      return {
+        aborted: false as const,
+        nextEpoch,
+        openedSessionGen: sessionGen,
+        updatedAccount: finalAccount,
+        userKey: finalUserKey,
+        accessToken: finalAccessToken,
+      };
+    });
+
+    if (committed.aborted) {
+      return committed.refused ?? { ok: true, state: committed.snapshot };
+    }
+
+    if (params.deferredRefresh) {
+      const openedEpoch = committed.nextEpoch;
+      const openedSessionGen = committed.openedSessionGen;
+      const openedKey = committed.userKey;
+      void params.deferredRefresh.then(
+        async (refreshed) => {
+          const nextEncRefresh = refreshed.refreshToken
+            ? await encryptRefreshToken(refreshed.refreshToken, openedKey, bindingFor(params.account))
+            : committed.updatedAccount.encryptedRefreshToken;
+          const nextAction = await enqueueWrite(async () => {
+            const curSession = await readSessionRaw();
+            const cur = await readLocalAndRecoverRaw(curSession.userKey);
+            if (!cur.account || cur.signingOut || cur.account.deviceId !== params.account.deviceId) {
+              return null;
+            }
+            const resolved = resolveSessionStatus({
+              hasAccount: true,
+              hasSessionKey: Boolean(curSession.userKey),
+              lockAt: curSession.lockAt,
+              stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
+              storedLockReason: cur.lockReason,
+            });
+            if (cur.epoch !== openedEpoch || resolved.state !== 'unlocked') return null;
+            const nextAccount: StoredAccount = {
+              ...cur.account,
+              encryptedRefreshToken: nextEncRefresh,
+            };
+            let noteAfter: ServerNote | null = null;
+            try {
+              await saveLocal({ [LOCAL_ACCOUNT]: nextAccount });
+            } catch (err) {
+              if (err instanceof SaveError && !hasKeptData(await readUnsaved().catch(() => null))) {
+                noteAfter = noteFor(err);
+              }
+            }
+            await ext.storage.session.set({
+              [SESSION_ACCESS_TOKEN]: refreshed.accessToken,
+              [SESSION_NOTE]: await nextServerNote(noteAfter),
+            });
+            lastSyncOffline = false;
+            return nextAccount;
+          });
+          if (nextAction) {
+            await performSync(nextAction, openedKey, refreshed.accessToken, openedEpoch);
+            notifyStateChanged();
+          }
+        },
+        async (err) => {
+          let changed = false;
+          await enqueueWrite(async () => {
+            const curSession = await readSessionRaw();
+            const cur = await readLocalAndRecoverRaw(curSession.userKey);
+            if (!cur.account || cur.signingOut || cur.account.deviceId !== params.account.deviceId) {
+              return;
+            }
+            const resolved = resolveSessionStatus({
+              hasAccount: true,
+              hasSessionKey: Boolean(curSession.userKey),
+              lockAt: curSession.lockAt,
+              stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
+              storedLockReason: cur.lockReason,
+            });
+            const sameSession =
+              err instanceof AccountDisabledError
+                ? sessionGen === openedSessionGen
+                : cur.epoch === openedEpoch && resolved.state === 'unlocked';
+            if (!sameSession) return;
+            if (err instanceof AccountDisabledError) {
+              lastSyncOffline = false;
+              await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+            } else if (err instanceof SessionEndedError) {
+              lastSyncOffline = false;
+              await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+              // Strip dead refresh token best-effort after locking.
+              await saveLocal({
+                [LOCAL_ACCOUNT]: { ...cur.account, encryptedRefreshToken: null },
+              }).catch(() => {});
+            } else if (err instanceof ServerError) {
+              lastSyncOffline = false;
+              await setOrClearServerNote(noteFor(err));
+              changed = true;
+            } else if (err instanceof NetworkError) {
+              lastSyncOffline = true;
+              await setOrClearServerNote(noteFor(err));
+              changed = true;
+            }
+          });
+          if (changed) notifyStateChanged();
+        },
+      ).catch(() => {});
+    } else if (committed.accessToken) {
+      const syncStatus = await performSync(
+        committed.updatedAccount,
+        committed.userKey,
+        committed.accessToken,
+        committed.nextEpoch,
+      );
+      if (syncStatus === 'session_ended') {
+        const snap = await enqueueWrite(() => buildSnapshotInQueue());
+        return {
+          ok: false,
+          error: 'Your server ended the session. Enter your master password to sign in again.',
+          errorCode: 'session_ended',
+          state: snap,
+        };
+      }
+    }
+
+    const snap = await enqueueWrite(() => buildSnapshotInQueue());
+    return { ok: true, state: snap };
+  }
+
+  async function checkRefreshForUnlock(
+    account: StoredAccount,
+    userKey: UnwrappedUserKey,
+  ): Promise<
+    | {
+        kind: 'ok';
+        accessToken: string | null;
+        encryptedRefreshToken: string | null;
+        serverNote: ServerNote | null;
+        deferredRefresh: Promise<RefreshResult> | null;
+      }
+    | { kind: 'needs_auth' }
+    | { kind: 'disabled'; response: BgResponse }
+  > {
+    if (!account.encryptedRefreshToken) {
+      return { kind: 'needs_auth' };
+    }
+    let plainRefreshToken: string | null = null;
+    try {
+      plainRefreshToken = await decryptRefreshToken(
+        account.encryptedRefreshToken,
+        userKey,
+        bindingFor(account),
+      );
+    } catch {
+      plainRefreshToken = null;
+    }
+    if (!plainRefreshToken) {
+      return { kind: 'needs_auth' };
+    }
+    const refreshP = refreshAccessToken(
+      { serverUrl: account.serverUrl, refreshToken: plainRefreshToken },
+      fetchImpl,
+    );
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const raced = await Promise.race<
+      | { done: true; ok: true; value: RefreshResult }
+      | { done: true; ok: false; error: unknown }
+      | { done: false }
+    >([
+      refreshP.then(
+        (value) => ({ done: true as const, ok: true as const, value }),
+        (error) => ({ done: true as const, ok: false as const, error }),
+      ),
+      new Promise<{ done: false }>((resolve) => {
+        timer = setTimeout(() => resolve({ done: false }), fastCheckMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+
+    if (!raced.done) {
+      lastSyncOffline = true;
+      return {
+        kind: 'ok',
+        accessToken: null,
+        encryptedRefreshToken: account.encryptedRefreshToken,
+        serverNote: { kind: 'offline' },
+        deferredRefresh: refreshP,
+      };
+    }
+    if (raced.ok) {
+      lastSyncOffline = false;
+      const nextEnc = raced.value.refreshToken
+        ? await encryptRefreshToken(raced.value.refreshToken, userKey, bindingFor(account))
+        : account.encryptedRefreshToken;
+      return {
+        kind: 'ok',
+        accessToken: raced.value.accessToken,
+        encryptedRefreshToken: nextEnc,
+        serverNote: null,
+        deferredRefresh: null,
+      };
+    }
+    const err = raced.error;
+    if (err instanceof SessionEndedError) {
+      return { kind: 'needs_auth' };
+    }
+    if (err instanceof AccountDisabledError) {
+      const res = await enqueueWrite(async () => {
+        const cleared = await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
+        if (!cleared) return { cleared: false as const };
+        return { cleared: true as const, snap: await buildSnapshotInQueue() };
+      });
+      return {
+        kind: 'disabled',
+        response: res.cleared
+          ? { ok: false, error: err.message, state: res.snap }
+          : { ok: false, error: SESSION_CLEAR_ERROR },
+      };
+    }
+    if (err instanceof ServerError) {
+      lastSyncOffline = false;
+      return {
+        kind: 'ok',
+        accessToken: null,
+        encryptedRefreshToken: account.encryptedRefreshToken,
+        serverNote: noteFor(err),
+        deferredRefresh: null,
+      };
+    }
+    if (err instanceof NetworkError) {
+      lastSyncOffline = true;
+      return {
+        kind: 'ok',
+        accessToken: null,
+        encryptedRefreshToken: account.encryptedRefreshToken,
+        serverNote: noteFor(err),
+        deferredRefresh: null,
+      };
+    }
+    throw err;
+  }
+
+  async function handleSetPin(req: Extract<BgRequest, { type: 'setPin' }>): Promise<BgResponse> {
+    const checkedPin = validatePin(req.pin);
+    if (!checkedPin.ok) {
+      const msg =
+        checkedPin.code === 'pin_too_short'
+          ? 'Use a PIN with at least 6 characters.'
+          : checkedPin.code === 'pin_too_long'
+            ? 'Use a PIN with 64 characters or fewer.'
+            : checkedPin.code === 'pin_whitespace'
+              ? 'PIN can’t be only spaces.'
+              : 'Enter a valid PIN.';
+      return { ok: false, error: msg, errorCode: checkedPin.code };
+    }
+    if (typeof req.lockOnRestart !== 'boolean') {
+      return { ok: false, error: 'Choose whether to require your master password on restart.', errorCode: 'pin_invalid' };
+    }
+
+    const verified = await verifyMasterPassword(null, req.masterPassword, false);
+    if (!verified.ok) {
+      return {
+        ok: false,
+        error: verified.error,
+        errorCode:
+          verified.reason === 'wrong_password'
+            ? 'wrong_password'
+            : verified.reason === 'rate_limited'
+              ? 'rate_limited'
+              : 'locked',
+      };
+    }
+
+    const prep = await enqueueWrite(async () => {
+      const session = await readSessionRaw();
+      const loc = await readLocalOrLockExpired(session, { skipSyncCache: true }).catch(() => null);
+      if (!loc || !loc.account || !session.userKey) return null;
+      const resolved = resolveSessionStatus({
+        hasAccount: true,
+        hasSessionKey: true,
+        lockAt: session.lockAt,
+        stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+        storedLockReason: loc.lockReason,
+        now: nowFn(),
+      });
+      if (resolved.state !== 'unlocked') return null;
+      return {
+        account: loc.account,
+        userKey: session.userKey,
+        startSessionGen: sessionGen,
+      };
+    });
+    if (!prep) {
+      return { ok: false, error: 'Vault is locked.', errorCode: 'locked' };
+    }
+
+    const lockMode: PinLockMode = req.lockOnRestart ? 'session' : 'persistent';
+    const now = nowFn();
+    const record = await wrapUserKeyWithPin({
+      pin: checkedPin.pin,
+      userKey: prep.userKey,
+      binding: { ...bindingFor(prep.account), wrappedUserKey: prep.account.wrappedUserKey },
+      lockMode,
+      now,
+    });
+
+    const saved = await enqueueWrite(async (): Promise<BgResponse> => {
+      const session = await readSessionRaw();
+      const loc = await readLocalOrLockExpired(session, { skipSyncCache: true }).catch(() => null);
+      if (
+        !loc ||
+        !loc.account ||
+        !session.userKey ||
+        loc.signingOut ||
+        sessionGen !== prep.startSessionGen ||
+        loc.account.deviceId !== prep.account.deviceId ||
+        loc.account.wrappedUserKey !== prep.account.wrappedUserKey
+      ) {
+        return { ok: false, error: 'Vault is locked.', errorCode: 'locked' };
+      }
+
+      const targetArea = req.lockOnRestart ? ext.storage.session : ext.storage.local;
+      const otherArea = req.lockOnRestart ? ext.storage.local : ext.storage.session;
+      const targetKey = req.lockOnRestart ? SESSION_PIN_WRAP : LOCAL_PIN_WRAP;
+      const otherKey = req.lockOnRestart ? LOCAL_PIN_WRAP : SESSION_PIN_WRAP;
+
+      const prevTarget = await targetArea.get(targetKey).catch(() => ({} as Record<string, unknown>));
+      const hadPrevTarget = targetKey in prevTarget;
+      const prevMeta = await ext.storage.local
+        .get(LOCAL_PIN_META)
+        .catch(() => ({} as Record<string, unknown>));
+      const hadPrevMeta = LOCAL_PIN_META in prevMeta;
+
+      try {
+        await targetArea.set({ [targetKey]: record });
+      } catch {
+        return {
+          ok: false,
+          error: 'Could not save your PIN. Your previous PIN setting was kept.',
+          errorCode: 'pin_storage',
+          state: await buildSnapshotInQueue(),
+        };
+      }
+
+      const nextMeta: StoredPinMeta = { configured: true, lockMode, updatedAt: now };
+      try {
+        await ext.storage.local.set({ [LOCAL_PIN_META]: nextMeta });
+      } catch {
+        // Roll back the new wrap so placement and metadata stay consistent.
+        if (hadPrevTarget) {
+          await targetArea.set({ [targetKey]: prevTarget[targetKey] }).catch(() => {});
+        } else {
+          await targetArea.remove(targetKey).catch(() => {});
+        }
+        if (hadPrevMeta) {
+          await ext.storage.local.set({ [LOCAL_PIN_META]: prevMeta[LOCAL_PIN_META] }).catch(() => {});
+        }
+        return {
+          ok: false,
+          error: 'Could not save your PIN settings. Your previous PIN setting was kept.',
+          errorCode: 'pin_storage',
+          state: await buildSnapshotInQueue(),
+        };
+      }
+
+      await otherArea.remove(otherKey).catch(() => {});
+      pinWipedThisSession = false;
+      if (healer.enabled) {
+        await clearPinWipeTombstone().catch(() => {});
+      }
+      return { ok: true, state: await buildSnapshotInQueue() };
+    });
+
+    return saved;
+  }
+
+  async function handleRemovePin(req: Extract<BgRequest, { type: 'removePin' }>): Promise<BgResponse> {
+    const verified = await verifyMasterPassword(null, req.masterPassword, false);
+    if (!verified.ok) {
+      return {
+        ok: false,
+        error: verified.error,
+        errorCode:
+          verified.reason === 'wrong_password'
+            ? 'wrong_password'
+            : verified.reason === 'rate_limited'
+              ? 'rate_limited'
+              : 'locked',
+      };
+    }
+
+    return enqueueWrite(async (): Promise<BgResponse> => {
+      const session = await readSessionRaw();
+      if (!session.userKey) {
+        return { ok: false, error: 'Vault is locked.', errorCode: 'locked' };
+      }
+      await wipePinInQueue({ writeTombstone: false });
+      pinWipedThisSession = false;
+      if (healer.enabled) {
+        await clearPinWipeTombstone().catch(() => {});
+      }
+      return { ok: true, state: await buildSnapshotInQueue() };
+    });
+  }
+
+  async function handleUnlockWithPin(
+    req: Extract<BgRequest, { type: 'unlockWithPin' }>,
+  ): Promise<BgResponse> {
+    if (
+      typeof req.pin !== 'string' ||
+      req.pin.length === 0 ||
+      req.pin.length > PIN_MAX_LENGTH ||
+      req.pin.trim().length === 0
+    ) {
+      return { ok: false, error: 'Enter your PIN.', errorCode: 'pin_invalid' };
+    }
+    if (pinInFlight) {
+      return {
+        ok: false,
+        error: 'Already checking your PIN. Wait a moment.',
+        errorCode: 'rate_limited',
+      };
+    }
+
+    pinInFlight = true;
+    try {
+      const start = await enqueueWrite(async () => {
+        const s = await readSessionRaw();
+        const loc = await readLocalAndRecoverRaw(s.userKey);
+        const alreadyOpen = Boolean(s.userKey) && (s.lockAt === null || s.lockAt > Date.now());
+        if (alreadyOpen) {
+          return { kind: 'done' as const, response: { ok: true as const, state: await buildSnapshotInQueue() } };
+        }
+        if (!loc.account) {
+          return {
+            kind: 'done' as const,
+            response: { ok: false as const, error: 'No account configured.', state: await buildSnapshotInQueue() },
+          };
+        }
+        if (loc.signingOut) {
+          return {
+            kind: 'done' as const,
+            response: { ok: false as const, error: STILL_HERE, state: await buildSnapshotInQueue() },
+          };
+        }
+        const storedSyncStopped =
+          (await ext.storage.session.get(SESSION_SYNC_STOPPED))[SESSION_SYNC_STOPPED] === true;
+        if (
+          pinWipedThisSession ||
+          loc.lockReason?.kind === 'disabled' ||
+          loc.lockReason?.kind === 'session_ended' ||
+          storedSyncStopped
+        ) {
+          return {
+            kind: 'done' as const,
+            response: {
+              ok: false as const,
+              error: pinWipedThisSession
+                ? 'Too many PIN tries. Enter your master password.'
+                : 'Enter your master password to unlock.',
+              errorCode: (pinWipedThisSession ? 'pin_wiped' : 'pin_unavailable') as 'pin_wiped' | 'pin_unavailable',
+              state: await buildSnapshotInQueue(),
+            },
+          };
+        }
+
+        const stored = await readStoredPinWrap();
+        if (stored.area === 'wiped') {
+          const bind = typeof stored.raw.accountBind === 'string' ? stored.raw.accountBind : null;
+          await wipePinInQueue({ writeTombstone: true, accountBind: bind, epoch: loc.epoch });
+          return {
+            kind: 'done' as const,
+            response: {
+              ok: false as const,
+              error: 'Too many PIN tries. Enter your master password.',
+              errorCode: 'pin_wiped' as const,
+              state: await buildSnapshotInQueue(),
+            },
+          };
+        }
+        if (stored.area === 'none') {
+          return {
+            kind: 'done' as const,
+            response: {
+              ok: false as const,
+              error: 'PIN unlock isn’t available. Enter your master password.',
+              errorCode: 'pin_unavailable' as const,
+              state: await buildSnapshotInQueue(),
+            },
+          };
+        }
+
+        const area = stored.area === 'session' ? ext.storage.session : ext.storage.local;
+        const key = stored.area === 'session' ? SESSION_PIN_WRAP : LOCAL_PIN_WRAP;
+        const newCount = stored.record.failCount + 1;
+        // Persist incremented failCount BEFORE running PBKDF2/AES-GCM; fail closed if write or read-back fails.
+        const incremented = { ...stored.record, failCount: newCount };
+        try {
+          await area.set({ [key]: incremented });
+          const verify = await area.get(key);
+          const got = verify[key] as { failCount?: unknown } | undefined;
+          if (!got || got.failCount !== newCount) {
+            throw new Error('failCount verify mismatch');
+          }
+        } catch {
+          return {
+            kind: 'done' as const,
+            response: {
+              ok: false as const,
+              error: 'Can’t check PIN safely. Use your master password.',
+              errorCode: 'pin_storage' as const,
+              state: await buildSnapshotInQueue(),
+            },
+          };
+        }
+
+        return {
+          kind: 'try' as const,
+          area: stored.area,
+          record: stored.record,
+          newCount,
+          account: loc.account,
+          prefs: loc.prefs,
+          startEpoch: loc.epoch,
+          startSessionGen: sessionGen,
+        };
+      });
+
+      if (start.kind === 'done') return start.response;
+
+      let userKey: UnwrappedUserKey;
+      try {
+        userKey = await unwrapUserKeyWithPin({
+          pin: req.pin,
+          record: start.record,
+          binding: { ...bindingFor(start.account), wrappedUserKey: start.account.wrappedUserKey },
+        });
+      } catch (err) {
+        if (err instanceof PinWrapError && (err.code === 'pin_binding_mismatch' || err.code === 'pin_key_invalid')) {
+          return enqueueWrite(async (): Promise<BgResponse> => {
+            await wipePinInQueue({ writeTombstone: false });
+            return {
+              ok: false,
+              error: 'Your account keys changed. Enter your master password.',
+              errorCode: 'pin_unavailable',
+              state: await buildSnapshotInQueue(),
+            };
+          });
+        }
+        return enqueueWrite(async (): Promise<BgResponse> => {
+          if (start.newCount >= PIN_MAX_FAILS) {
+            await wipePinInQueue({
+              writeTombstone: true,
+              accountBind: start.record.accountBind,
+              epoch: start.startEpoch,
+            });
+            return {
+              ok: false,
+              error: 'Too many PIN tries. Enter your master password.',
+              errorCode: 'pin_wiped',
+              state: await buildSnapshotInQueue(),
+            };
+          }
+          const triesLeft = PIN_MAX_FAILS - start.newCount;
+          return {
+            ok: false,
+            error: `Wrong PIN. ${triesLeft} ${triesLeft === 1 ? 'try' : 'tries'} left.`,
+            errorCode: 'pin_wrong',
+            triesLeft,
+            state: await buildSnapshotInQueue(),
+          };
+        });
+      }
+
+      // Guard against lock/sign-out/wipe racing with PBKDF2 before touching refresh/session.
+      const stillValid = await enqueueWrite(async () => {
+        const cur = await readLocalAndRecoverRaw(null);
+        const storedSyncStopped =
+          (await ext.storage.session.get(SESSION_SYNC_STOPPED))[SESSION_SYNC_STOPPED] === true;
+        return (
+          sessionGen === start.startSessionGen &&
+          cur.epoch === start.startEpoch &&
+          !cur.signingOut &&
+          !pinWipedThisSession &&
+          !storedSyncStopped &&
+          cur.lockReason?.kind !== 'disabled' &&
+          cur.lockReason?.kind !== 'session_ended' &&
+          Boolean(cur.account) &&
+          cur.account!.deviceId === start.account.deviceId &&
+          cur.account!.wrappedUserKey === start.account.wrappedUserKey
+        );
+      });
+      if (!stillValid) {
+        return { ok: true, state: await enqueueWrite(() => buildSnapshotInQueue()) };
+      }
+
+      // Verify refresh token / server status; PIN unlock NEVER falls back to server password sign-in.
+      let accessToken: string | null = null;
+      let freshEncryptedRefreshToken = start.account.encryptedRefreshToken;
+      let serverNote: ServerNote | null = null;
+      let deferredRefresh: Promise<RefreshResult> | null = null;
+      const checked = await checkRefreshForUnlock(start.account, userKey);
+      if (checked.kind === 'disabled') {
+        return checked.response;
+      }
+      if (checked.kind === 'needs_auth') {
+        const res = await enqueueWrite(async () => {
+          const cleared = await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
+          if (!cleared) return { cleared: false as const };
+          return { cleared: true as const, snap: await buildSnapshotInQueue() };
+        });
+        return res.cleared
+          ? {
+              ok: false,
+              error: 'Your server ended the session. Enter your master password to sign in again.',
+              errorCode: 'session_ended',
+              state: res.snap,
+            }
+          : { ok: false, error: SESSION_CLEAR_ERROR };
+      }
+      accessToken = checked.accessToken;
+      freshEncryptedRefreshToken = checked.encryptedRefreshToken;
+      serverNote = checked.serverNote;
+      deferredRefresh = checked.deferredRefresh;
+
+      return completeUnlock({
+        account: start.account,
+        startEpoch: start.startEpoch,
+        userKey,
+        accessToken,
+        stayDuration: start.prefs.stayDuration,
+        updatedAccount: { ...start.account, encryptedRefreshToken: freshEncryptedRefreshToken },
+        serverNote,
+        deferredRefresh,
+        signInId: req.signInId,
+        expectedSessionGen: start.startSessionGen,
+        persistPrefs: false,
+        onCommit: async () => {
+          const area = start.area === 'session' ? ext.storage.session : ext.storage.local;
+          const key = start.area === 'session' ? SESSION_PIN_WRAP : LOCAL_PIN_WRAP;
+          await area.set({ [key]: { ...start.record, failCount: 0 } }).catch(() => {});
+        },
+      });
+    } finally {
+      pinInFlight = false;
+    }
+  }
+
   async function handleUnlock(req: Extract<BgRequest, { type: 'unlock' }>): Promise<BgResponse> {
     const initial = await enqueueWrite(async () => {
       const s = await readSessionRaw();
@@ -2166,84 +3063,23 @@ export function createBackgroundController(
         lockReason?.kind === 'session_ended' ||
         !account.encryptedRefreshToken;
 
-      type RefreshResult = Awaited<ReturnType<typeof refreshAccessToken>>;
       let deferredRefresh: Promise<RefreshResult> | null = null;
 
       // If we have a saved refresh token, check it BEFORE opening the vault, waiting at most
       // fastCheckMs (3 s) so a silent server does not hold up the saved vault.
       if (!needsServerAuth && userKey && account.encryptedRefreshToken) {
-        let plainRefreshToken: string | null = null;
-        try {
-          plainRefreshToken = await decryptRefreshToken(
-            account.encryptedRefreshToken,
-            userKey,
-            bindingFor(account),
-          );
-        } catch {
-          plainRefreshToken = null;
+        const checked = await checkRefreshForUnlock(account, userKey);
+        if (checked.kind === 'disabled') {
+          return checked.response;
         }
-        if (!plainRefreshToken) {
+        if (checked.kind === 'needs_auth') {
           needsServerAuth = true;
           freshEncryptedRefreshToken = null;
         } else {
-          const refreshP = refreshAccessToken(
-            { serverUrl: account.serverUrl, refreshToken: plainRefreshToken },
-            fetchImpl,
-          );
-          let timer: ReturnType<typeof setTimeout> | null = null;
-          const raced = await Promise.race<
-            | { done: true; ok: true; value: RefreshResult }
-            | { done: true; ok: false; error: unknown }
-            | { done: false }
-          >([
-            refreshP.then(
-              (value) => ({ done: true as const, ok: true as const, value }),
-              (error) => ({ done: true as const, ok: false as const, error }),
-            ),
-            new Promise<{ done: false }>((resolve) => {
-              timer = setTimeout(() => resolve({ done: false }), fastCheckMs);
-            }),
-          ]);
-          if (timer) clearTimeout(timer);
-
-          if (!raced.done) {
-            deferredRefresh = refreshP;
-            serverNote = { kind: 'offline' };
-            lastSyncOffline = true;
-          } else if (raced.ok) {
-            accessToken = raced.value.accessToken;
-            if (raced.value.refreshToken) {
-              freshEncryptedRefreshToken = await encryptRefreshToken(
-                raced.value.refreshToken,
-                userKey,
-                bindingFor(account),
-              );
-            }
-            lastSyncOffline = false;
-          } else {
-            const err = raced.error;
-            if (err instanceof SessionEndedError) {
-              needsServerAuth = true;
-              freshEncryptedRefreshToken = null;
-            } else if (err instanceof AccountDisabledError) {
-              const res = await enqueueWrite(async () => {
-                const cleared = await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
-                if (!cleared) return { cleared: false as const };
-                return { cleared: true as const, snap: await buildSnapshotInQueue() };
-              });
-              return res.cleared
-                ? { ok: false, error: err.message, state: res.snap }
-                : { ok: false, error: SESSION_CLEAR_ERROR };
-            } else if (err instanceof ServerError) {
-              serverNote = noteFor(err);
-              lastSyncOffline = false;
-            } else if (err instanceof NetworkError) {
-              serverNote = noteFor(err);
-              lastSyncOffline = true;
-            } else {
-              throw err;
-            }
-          }
+          accessToken = checked.accessToken;
+          freshEncryptedRefreshToken = checked.encryptedRefreshToken;
+          serverNote = checked.serverNote;
+          deferredRefresh = checked.deferredRefresh;
         }
       }
 
@@ -2382,207 +3218,69 @@ export function createBackgroundController(
         };
       }
 
-      // R2: check persistent epoch and commit session atomically inside enqueueWrite!
-      const committed = await enqueueWrite(async () => {
-        const cur = await readLocalAndRecoverRaw(null);
-        // Another tab has it open already. Its lock time, token and sign-in stay as they are.
-        const open = await readSessionRaw();
-        const alreadyOpen = open.userKey && (open.lockAt === null || open.lockAt > Date.now());
-        if (
-          alreadyOpen ||
-          cur.epoch !== startEpoch ||
-          isCancelled(req.signInId) ||
-          !cur.account ||
-          cur.signingOut ||
-          cur.account.deviceId !== account.deviceId
-        ) {
-          return { aborted: true as const, snapshot: await buildSnapshotInQueue() };
-        }
-        let v2: VerifiedV2Account | null = null;
-        if (signedIn) {
-          try {
-            await checkAgainstSaved(cur.account, cur.syncCache, signedIn.v2, signedIn.userKey.version, userKey?.version);
-            v2 = signedIn.v2;
-            userKey = signedIn.userKey;
-            updatedKdf = signedIn.kdf;
-            updatedWrappedUserKey = signedIn.wrappedUserKey;
-            accessToken = signedIn.accessToken;
-            freshEncryptedRefreshToken = signedIn.encryptedRefreshToken;
-            keyRotationWarning = false;
-          } catch (err) {
-            const isRefusal =
-              err instanceof AccountSignatureError ||
-              err instanceof NoteUnreadableError ||
-              err instanceof SaveError;
-            if (!isRefusal) throw err;
-            // Nothing from this sign-in is used, so there is no sync either.
-            if (!localMatched || knownDisabled) {
-              return { aborted: true as const, refused: refusedSignIn(err, localMatched) };
+      // R2: check persistent epoch and commit session atomically via shared completeUnlock!
+      return completeUnlock({
+        account,
+        startEpoch,
+        userKey: userKey ?? signedIn!.userKey,
+        accessToken,
+        stayDuration: req.stayDuration,
+        serverNote,
+        deferredRefresh,
+        signInId: req.signInId,
+        persistPrefs: true,
+        prepareCommit: async (cur) => {
+          let nextUserKey = userKey;
+          let nextAccessToken = accessToken;
+          let nextKdf = updatedKdf;
+          let nextWrapped = updatedWrappedUserKey;
+          let nextRefresh = freshEncryptedRefreshToken;
+          let nextNote = serverNote;
+          let v2: VerifiedV2Account | null = null;
+          if (signedIn) {
+            try {
+              await checkAgainstSaved(
+                cur.account!,
+                cur.syncCache,
+                signedIn.v2,
+                signedIn.userKey.version,
+                userKey?.version,
+              );
+              v2 = signedIn.v2;
+              nextUserKey = signedIn.userKey;
+              nextKdf = signedIn.kdf;
+              nextWrapped = signedIn.wrappedUserKey;
+              nextAccessToken = signedIn.accessToken;
+              nextRefresh = signedIn.encryptedRefreshToken;
+              keyRotationWarning = false;
+            } catch (err) {
+              const isRefusal =
+                err instanceof AccountSignatureError ||
+                err instanceof NoteUnreadableError ||
+                err instanceof SaveError;
+              if (!isRefusal) throw err;
+              if (!localMatched || knownDisabled) {
+                return { ok: false, response: refusedSignIn(err, localMatched) };
+              }
+              nextNote = noteFor(err);
             }
-            serverNote = noteFor(err);
           }
-        }
-        const nextEpoch = cur.epoch + 1;
-        const updatedAccount: StoredAccount = {
-          ...cur.account,
-          kdf: updatedKdf,
-          wrappedUserKey: updatedWrappedUserKey,
-          encryptedRefreshToken: freshEncryptedRefreshToken,
-          ...(v2 && { v2 }),
-        };
-        const nextPrefs: StoredPrefs = { ...cur.prefs, stayDuration: req.stayDuration };
-        const lockAt = computeLockAt(req.stayDuration);
-
-        try {
-          await saveLocal({
-            [LOCAL_EPOCH]: nextEpoch,
-            [LOCAL_ACCOUNT]: updatedAccount,
-            [LOCAL_PREFS]: nextPrefs,
-          });
-          // Clear any old lock reason (such as a stale disabled reason); if the disk refuses, the next read retries.
-          await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
-            if (healer.enabled) await healer.markDamaged();
-          });
-          await forgetUnsaved();
-        } catch (err) {
-          if (!(err instanceof SaveError)) throw err;
-          // Full disk must not lock the user out of their saved vault: open from memory with the disk note.
-          // Still try removing any stale lockReason (such as an old disabled reason) best-effort.
-          await ext.storage.local.remove(LOCAL_LOCK_REASON).catch(async () => {
-            if (healer.enabled) await healer.markDamaged();
-          });
-          await saveOrRemember({ epoch: nextEpoch });
-          // Refused keys matter more than a full disk; kept writes derive their disk note in buildSnapshotInQueue.
-          if (serverNote?.kind !== 'account') {
-            serverNote = hasKeptData(await readUnsaved().catch(() => null)) ? null : noteFor(err);
-          }
-        }
-        await ext.storage.session.set({
-          [SESSION_NOTE]: await nextServerNote(serverNote),
-          [SESSION_SIGN_IN]: req.signInId ?? null,
-        });
-        sessionGen++;
-        closeShared();
-        stuckDisabledReason = null;
-        await writeSessionRaw(userKey!, accessToken, req.stayDuration, lockAt);
-        coreIndex.markSessionUnlocked();
-        return { aborted: false as const, nextEpoch, openedSessionGen: sessionGen, updatedAccount };
-      });
-
-      if (committed.aborted) {
-        return committed.refused ?? { ok: true, state: committed.snapshot };
-      }
-
-      if (deferredRefresh) {
-        const openedEpoch = committed.nextEpoch;
-        const openedSessionGen = committed.openedSessionGen;
-        const openedKey = userKey!;
-        void deferredRefresh.then(
-          async (refreshed) => {
-            const nextEncRefresh = refreshed.refreshToken
-              ? await encryptRefreshToken(refreshed.refreshToken, openedKey, bindingFor(account))
-              : committed.updatedAccount.encryptedRefreshToken;
-            const nextAction = await enqueueWrite(async () => {
-              const curSession = await readSessionRaw();
-              const cur = await readLocalAndRecoverRaw(curSession.userKey);
-              if (!cur.account || cur.signingOut || cur.account.deviceId !== account.deviceId) {
-                return null;
-              }
-              const resolved = resolveSessionStatus({
-                hasAccount: true,
-                hasSessionKey: Boolean(curSession.userKey),
-                lockAt: curSession.lockAt,
-                stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
-                storedLockReason: cur.lockReason,
-              });
-              if (cur.epoch !== openedEpoch || resolved.state !== 'unlocked') return null;
-              const nextAccount: StoredAccount = {
-                ...cur.account,
-                encryptedRefreshToken: nextEncRefresh,
-              };
-              let noteAfter: ServerNote | null = null;
-              try {
-                await saveLocal({ [LOCAL_ACCOUNT]: nextAccount });
-              } catch (err) {
-                if (err instanceof SaveError && !hasKeptData(await readUnsaved().catch(() => null))) {
-                  noteAfter = noteFor(err);
-                }
-              }
-              await ext.storage.session.set({
-                [SESSION_ACCESS_TOKEN]: refreshed.accessToken,
-                [SESSION_NOTE]: await nextServerNote(noteAfter),
-              });
-              lastSyncOffline = false;
-              return nextAccount;
-            });
-            if (nextAction) {
-              await performSync(nextAction, openedKey, refreshed.accessToken, openedEpoch);
-              notifyStateChanged();
-            }
-          },
-          async (err) => {
-            let changed = false;
-            await enqueueWrite(async () => {
-              const curSession = await readSessionRaw();
-              const cur = await readLocalAndRecoverRaw(curSession.userKey);
-              if (!cur.account || cur.signingOut || cur.account.deviceId !== account.deviceId) {
-                return;
-              }
-              const resolved = resolveSessionStatus({
-                hasAccount: true,
-                hasSessionKey: Boolean(curSession.userKey),
-                lockAt: curSession.lockAt,
-                stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
-                storedLockReason: cur.lockReason,
-              });
-              const sameSession =
-                err instanceof AccountDisabledError
-                  ? sessionGen === openedSessionGen
-                  : cur.epoch === openedEpoch && resolved.state === 'unlocked';
-              if (!sameSession) return;
-              if (err instanceof AccountDisabledError) {
-                lastSyncOffline = false;
-                await lockWithReasonInQueue({ kind: 'disabled', at: Date.now() });
-              } else if (err instanceof SessionEndedError) {
-                lastSyncOffline = false;
-                await lockWithReasonInQueue({ kind: 'session_ended', at: Date.now() });
-                // Strip dead refresh token best-effort after locking.
-                await saveLocal({
-                  [LOCAL_ACCOUNT]: { ...cur.account, encryptedRefreshToken: null },
-                }).catch(() => {});
-              } else if (err instanceof ServerError) {
-                lastSyncOffline = false;
-                await setOrClearServerNote(noteFor(err));
-                changed = true;
-              } else if (err instanceof NetworkError) {
-                lastSyncOffline = true;
-                await setOrClearServerNote(noteFor(err));
-                changed = true;
-              }
-            });
-            if (changed) notifyStateChanged();
-          },
-        ).catch(() => {});
-      } else if (accessToken) {
-        const syncStatus = await performSync(
-          committed.updatedAccount,
-          userKey!,
-          accessToken,
-          committed.nextEpoch,
-        );
-        if (syncStatus === 'session_ended') {
-          const snap = await enqueueWrite(() => buildSnapshotInQueue());
-          return {
-            ok: false,
-            error: 'Your server ended the session. Enter your master password to sign in again.',
-            errorCode: 'session_ended',
-            state: snap,
+          const updatedAccount: StoredAccount = {
+            ...cur.account!,
+            kdf: nextKdf,
+            wrappedUserKey: nextWrapped,
+            encryptedRefreshToken: nextRefresh,
+            ...(v2 && { v2 }),
           };
-        }
-      }
-
-      const snap = await enqueueWrite(() => buildSnapshotInQueue());
-      return { ok: true, state: snap };
+          return {
+            ok: true,
+            userKey: nextUserKey!,
+            accessToken: nextAccessToken,
+            updatedAccount,
+            serverNote: nextNote,
+          };
+        },
+      });
     } catch (err) {
       return {
         ok: false,
@@ -2820,6 +3518,18 @@ export function createBackgroundController(
         if (res.ok) inlineNotify?.();
         return res;
       }
+
+      case 'unlockWithPin': {
+        const res = await trackSignIn(req.signInId, () => handleUnlockWithPin(req));
+        if (res.ok) inlineNotify?.();
+        return res;
+      }
+
+      case 'setPin':
+        return handleSetPin(req);
+
+      case 'removePin':
+        return handleRemovePin(req);
 
       case 'cancelSignIn':
         return enqueueWrite(async () => {

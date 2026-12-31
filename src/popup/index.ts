@@ -196,7 +196,7 @@ const ui = {
   busy: false,
   reveal: false,
   error: '',
-  errorField: '' as '' | 'srv' | 'mp' | 'totp',
+  errorField: '' as '' | 'srv' | 'mp' | 'totp' | 'pin',
   statusMsg: '',
   statusBad: false,
   copiedKey: null as string | null,
@@ -2111,6 +2111,8 @@ function renderTwoFactor(): string {
 function renderLocked(st: PopupStateSnapshot): string {
   const reasonText = formatLockReason(st.lockReason);
   const badMp = Boolean(ui.error) && ui.errorField === 'mp';
+  const badPin = Boolean(ui.error) && ui.errorField === 'pin';
+  const showPinForm = Boolean(st.pinAvailable) && !pinUi.useMaster;
   const body = st.signOutNote
     ? `<div class="gform">
     <p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error || st.signOutNote)}</p>
@@ -2125,7 +2127,31 @@ function renderLocked(st: PopupStateSnapshot): string {
           draftName: '',
           busy: false,
         })}</div>`
-      : `<form class="gform" id="uf" novalidate>
+      : showPinForm
+        ? `<form class="gform" id="pf" novalidate>
+    <div>
+      <label class="lab" for="pin">PIN</label>
+      <div class="box ${badPin ? 'bad' : ''}">
+        <input id="pin" type="${ui.reveal ? 'text' : 'password'}" autocomplete="off" ${badPin ? 'aria-invalid="true" aria-describedby="pine"' : ''}>
+        ${ib('reveal', ui.reveal ? 'eye-off' : 'eye', ui.reveal ? 'Hide' : 'Show')}
+      </div>
+      ${
+        badPin
+          ? `<p class="hint bad" id="pine" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+          : ui.error
+            ? `<p class="hint" role="alert">${icon('alert-triangle', 15)}${esc(ui.error)}</p>`
+            : st.offline
+              ? `<p class="hint">${icon('cloud-off', 15)}Server unreachable. You can still unlock.</p>`
+              : ''
+      }
+    </div>
+    <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Unlocking…' : 'Unlock'}<span class="key">↵</span></button>
+    <div style="margin-top:auto;display:flex;justify-content:space-between;gap:12px" class="fine">
+      <button type="button" class="link" data-act="useMaster">Use master password</button>
+      <button type="button" class="link" data-act="switchAccount">Use another account or server</button>
+    </div>
+  </form>`
+        : `<form class="gform" id="uf" novalidate>
     <div>
       <label class="lab" for="mp">Master password</label>
       <div class="box ${badMp ? 'bad' : ''}">
@@ -2143,7 +2169,8 @@ function renderLocked(st: PopupStateSnapshot): string {
       }
     </div>
     <button class="btn solid wide" type="submit" ${ui.busy ? 'disabled' : ''}>${ui.busy ? 'Unlocking…' : 'Unlock'}<span class="key">↵</span></button>
-    <div style="margin-top:auto" class="fine">
+    <div style="margin-top:auto;display:flex;justify-content:space-between;gap:12px" class="fine">
+      ${st.pinAvailable ? '<button type="button" class="link" data-act="usePin">Use PIN</button>' : ''}
       <button type="button" class="link" data-act="switchAccount">Use another account or server</button>
     </div>
   </form>`;
@@ -3610,6 +3637,94 @@ function renderInlineSettings(): string {
       </label>${errHtml}${bwHtml}${siteHtml}${listHtml}`;
 }
 
+const pinUi = {
+  useMaster: false,
+  error: '',
+  success: '',
+  busy: false,
+  open: false,
+  mode: 'set' as 'set' | 'remove',
+  lockOnRestart: true,
+};
+
+function clearPinInputs(): void {
+  for (const id of ['pin', 'pin-mp', 'pin-new']) {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    if (el) el.value = '';
+  }
+}
+
+function clearPinSettingsState(): void {
+  clearPinInputs();
+  pinUi.error = '';
+  pinUi.success = '';
+  pinUi.busy = false;
+  pinUi.open = false;
+  pinUi.mode = 'set';
+}
+
+function renderPinSettings(st: PopupStateSnapshot): string {
+  const configured = Boolean(st.pinConfigured);
+  const available = Boolean(st.pinAvailable);
+  const restartOn = st.pinLockOnRestart !== false;
+  const sub = !configured
+    ? 'Off'
+    : !available && restartOn
+      ? 'Set PIN again after restart'
+      : restartOn
+        ? 'On (locks on restart)'
+        : 'On (stays across restart)';
+  const disabledAttr = pinUi.busy ? ' disabled' : '';
+  const warnText = pinUi.lockOnRestart
+    ? 'A PIN weakens local protection. If this device is stolen, a weak PIN can be guessed offline. Use 6 or more characters. Five wrong tries disable it.'
+    : 'With this off, your PIN-wrapped key stays saved on this computer across browser restarts. Anyone with access to this computer could try guessing your PIN offline. Use 6 or more characters. Five wrong tries disable it.';
+
+  const actions = configured
+    ? `<button type="button" class="btn bare" data-act="openPinSet"${disabledAttr}>Change</button><button type="button" class="btn bare danger" data-act="openPinRemove"${disabledAttr}>Remove</button>`
+    : `<button type="button" class="btn bare" data-act="openPinSet"${disabledAttr}>Set PIN</button>`;
+
+  const restartToggle = configured
+    ? `<label class="opt" style="min-height:56px">
+        <span class="g">Require master password on browser restart<small>${restartOn ? 'PIN cleared when browser closes' : 'PIN kept on this computer'}</small></span>
+        <input type="checkbox" class="sw" id="pin-restart" ${restartOn ? 'checked' : ''}${disabledAttr}>
+      </label>`
+    : '';
+
+  const formHtml = pinUi.open
+    ? `<form class="form" id="pinf" novalidate style="padding:8px 0 12px;gap:10px">
+        <p class="fine" role="note">${esc(pinUi.mode === 'remove' ? 'Enter your master password to remove your PIN.' : warnText)}</p>
+        <div>
+          <label class="lab" for="pin-mp">Current master password</label>
+          <div class="box"><input id="pin-mp" type="password" autocomplete="off"${disabledAttr}></div>
+        </div>
+        ${
+          pinUi.mode === 'set'
+            ? `<div>
+          <label class="lab" for="pin-new">New PIN (6–64 characters)</label>
+          <div class="box"><input id="pin-new" type="password" autocomplete="off"${disabledAttr}></div>
+        </div>
+        <label class="opt" style="min-height:44px">
+          <span class="g">Require master password on browser restart</span>
+          <input type="checkbox" class="sw" id="pin-form-restart" ${pinUi.lockOnRestart ? 'checked' : ''}${disabledAttr}>
+        </label>`
+            : ''
+        }
+        ${pinUi.error ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(pinUi.error)}</p>` : ''}
+        <div style="display:flex;gap:8px">
+          <button type="submit" class="btn solid"${disabledAttr}>${pinUi.busy ? 'Saving…' : pinUi.mode === 'remove' ? 'Remove PIN' : 'Save PIN'}</button>
+          <button type="button" class="btn" data-act="closePinForm"${disabledAttr}>Cancel</button>
+        </div>
+      </form>`
+    : `${pinUi.error ? `<p class="fine" role="alert" style="margin:6px 0 8px">${esc(pinUi.error)}</p>` : ''}${
+        pinUi.success ? `<p class="fine" role="status" style="margin:6px 0 8px">${esc(pinUi.success)}</p>` : ''
+      }`;
+
+  return `<div class="opt" style="min-height:56px">
+        <span class="g">Unlock with PIN<small>${esc(sub)}</small></span>
+        <span style="display:flex;gap:4px">${actions}</span>
+      </div>${restartToggle}${formHtml}`;
+}
+
 function renderSettings(st: PopupStateSnapshot): string {
   const theme = currentTheme();
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
@@ -3638,6 +3753,7 @@ function renderSettings(st: PopupStateSnapshot): string {
         </span>
       </div>
       ${renderInlineSettings()}
+      ${renderPinSettings(st)}
       <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
         ${
           saveUi.askOut
@@ -5213,6 +5329,10 @@ function applySnapshot(st: PopupStateSnapshot, keepView = false): void {
   if (st.screen !== 'unlocked') {
     clearAfterPointerUp();
     clearHomeMemory();
+    clearPinSettingsState();
+  }
+  if (!st.pinAvailable) {
+    pinUi.useMaster = false;
   }
   home.reconcile();
   if (!keepView) {
@@ -5589,11 +5709,98 @@ async function handleTwoFactorSubmit(): Promise<void> {
   }
 }
 
+async function handlePinUnlockSubmit(): Promise<void> {
+  const pinInput = document.getElementById('pin') as HTMLInputElement | null;
+  const pin = pinInput?.value ?? '';
+  if (pinInput) pinInput.value = '';
+  ui.error = '';
+  ui.errorField = '';
+  if (!pin || pin.trim().length === 0) {
+    ui.error = 'Enter your PIN.';
+    ui.errorField = 'pin';
+    render('#pin');
+    return;
+  }
+  const attemptId = crypto.randomUUID();
+  signInId = attemptId;
+  ui.busy = true;
+  render();
+  const res = await send({ type: 'unlockWithPin', pin, signInId: attemptId });
+  ui.busy = false;
+  if (res.state) {
+    applySnapshot(res.state);
+  }
+  if (!res.ok) {
+    if (
+      res.errorCode === 'pin_wiped' ||
+      res.errorCode === 'pin_unavailable' ||
+      res.errorCode === 'pin_storage' ||
+      res.errorCode === 'session_ended'
+    ) {
+      pinUi.useMaster = true;
+      ui.errorField = 'mp';
+      ui.error = res.error;
+      render('#mp');
+      return;
+    }
+    ui.errorField = 'pin';
+    ui.error = res.error;
+    render('#pin');
+    return;
+  }
+  pinUi.useMaster = false;
+  ui.error = '';
+  ui.errorField = '';
+  ui.reveal = false;
+  render();
+}
+
+async function handlePinSettingsSubmit(): Promise<void> {
+  if (pinUi.busy) return;
+  const mpEl = document.getElementById('pin-mp') as HTMLInputElement | null;
+  const pinEl = document.getElementById('pin-new') as HTMLInputElement | null;
+  const restartEl = document.getElementById('pin-form-restart') as HTMLInputElement | null;
+  const masterPassword = mpEl?.value ?? '';
+  const pin = pinEl?.value ?? '';
+  const lockOnRestart = restartEl ? restartEl.checked : pinUi.lockOnRestart;
+  clearPinInputs();
+  pinUi.error = '';
+  pinUi.success = '';
+  pinUi.lockOnRestart = lockOnRestart;
+
+  if (!masterPassword) {
+    pinUi.error = 'Enter your current master password.';
+    render('#pin-mp');
+    return;
+  }
+
+  pinUi.busy = true;
+  if (ui.view === 'settings') render();
+  const res =
+    pinUi.mode === 'remove'
+      ? await send({ type: 'removePin', masterPassword })
+      : await send({ type: 'setPin', masterPassword, pin, lockOnRestart });
+  pinUi.busy = false;
+  if (res.state) {
+    applySnapshot(res.state, res.state.screen === 'unlocked');
+  }
+  if (!res.ok) {
+    pinUi.error = res.error;
+    if (ui.view === 'settings') render(pinUi.mode === 'remove' ? '#pin-mp' : '#pin-new');
+    return;
+  }
+  pinUi.open = false;
+  pinUi.success = pinUi.mode === 'remove' ? 'PIN removed.' : 'PIN saved.';
+  if (ui.view === 'settings') render();
+}
+
 app.addEventListener('submit', (e) => {
   e.preventDefault();
   const form = e.target as HTMLFormElement;
   if (form.id === 'sf') void handleSetupSubmit();
   else if (form.id === 'uf') void handleUnlockSubmit();
+  else if (form.id === 'pf') void handlePinUnlockSubmit();
+  else if (form.id === 'pinf') void handlePinSettingsSubmit();
   else if (form.id === 'tf') void handleTwoFactorSubmit();
   else if (form.id === 'rf') void handleRepromptSubmit();
   else if (form.id === 'erf') void handleEditRepromptSubmit();
@@ -5628,6 +5835,49 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'useMaster') {
+    clearPinInputs();
+    pinUi.useMaster = true;
+    ui.error = '';
+    ui.errorField = '';
+    ui.reveal = false;
+    render('#mp');
+    return;
+  }
+  if (act === 'usePin') {
+    const mpEl = document.getElementById('mp') as HTMLInputElement | null;
+    if (mpEl) mpEl.value = '';
+    pinUi.useMaster = false;
+    ui.error = '';
+    ui.errorField = '';
+    ui.reveal = false;
+    render('#pin');
+    return;
+  }
+  if (act === 'openPinSet') {
+    clearPinInputs();
+    pinUi.error = '';
+    pinUi.success = '';
+    pinUi.mode = 'set';
+    pinUi.lockOnRestart = ui.state?.pinLockOnRestart !== false;
+    pinUi.open = true;
+    render('#pin-mp');
+    return;
+  }
+  if (act === 'openPinRemove') {
+    clearPinInputs();
+    pinUi.error = '';
+    pinUi.success = '';
+    pinUi.mode = 'remove';
+    pinUi.open = true;
+    render('#pin-mp');
+    return;
+  }
+  if (act === 'closePinForm') {
+    clearPinSettingsState();
+    render();
+    return;
+  }
   if (act === 'add') {
     void startAddLogin();
     return;
@@ -6042,15 +6292,19 @@ app.addEventListener('click', (e) => {
 
   if (act === 'reveal') {
     const mpEl = document.getElementById('mp') as HTMLInputElement | null;
+    const pinEl = document.getElementById('pin') as HTMLInputElement | null;
     const srvEl = document.getElementById('srv') as HTMLInputElement | null;
     const emEl = document.getElementById('em') as HTMLInputElement | null;
     const mpVal = mpEl?.value ?? '';
+    const pinVal = pinEl?.value ?? '';
     if (srvEl) ui.setupDraft.serverUrl = srvEl.value;
     if (emEl) ui.setupDraft.email = emEl.value;
     ui.reveal = !ui.reveal;
     render('[data-act=reveal]');
     const nextMp = document.getElementById('mp') as HTMLInputElement | null;
+    const nextPin = document.getElementById('pin') as HTMLInputElement | null;
     if (nextMp) nextMp.value = mpVal;
+    if (nextPin) nextPin.value = pinVal;
     return;
   }
 
@@ -6427,6 +6681,23 @@ app.addEventListener('change', (e) => {
     void saveSetting({ type: 'setTheme', theme: nextTheme }, '#theme');
   } else if (el.id === 'inline-enabled') {
     void toggleInlineEnabled((el as unknown as HTMLInputElement).checked);
+  } else if (el.id === 'pin-restart') {
+    clearPinInputs();
+    pinUi.error = '';
+    pinUi.success = '';
+    pinUi.mode = 'set';
+    pinUi.lockOnRestart = (el as unknown as HTMLInputElement).checked;
+    pinUi.open = true;
+    render('#pin-mp');
+  } else if (el.id === 'pin-form-restart') {
+    pinUi.lockOnRestart = (el as unknown as HTMLInputElement).checked;
+    const savedMp = (document.getElementById('pin-mp') as HTMLInputElement | null)?.value ?? '';
+    const savedPin = (document.getElementById('pin-new') as HTMLInputElement | null)?.value ?? '';
+    render('#pin-form-restart');
+    const mpEl = document.getElementById('pin-mp') as HTMLInputElement | null;
+    const pinEl = document.getElementById('pin-new') as HTMLInputElement | null;
+    if (mpEl) mpEl.value = savedMp;
+    if (pinEl) pinEl.value = savedPin;
   } else if (el.id === 'inline-bwignore') {
     void toggleInlineBwIgnore((el as unknown as HTMLInputElement).checked);
   } else if (el.id === 'inline-pause-site') {
@@ -6868,6 +7139,7 @@ function wipeOnClose(): void {
   clearHomeReprompt();
   clearDetailMemory({ notifyBackground: true });
   clearSaveMemory(true);
+  clearPinSettingsState();
   app.textContent = '';
 }
 window.addEventListener('pagehide', wipeOnClose);

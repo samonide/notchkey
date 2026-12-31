@@ -88,7 +88,7 @@
       { id: "f3", name: "Personal", count: 19 }
     ],
     trashConfirmId: null,
-    mergeOpen: true,
+    mergeDone: false,
     orgHidePw: true,
     itemsSub: "card",
     pickedIcon: "key",
@@ -482,10 +482,10 @@
             </div>`).join("")}
         </div>
         ${state.trashConfirmId ? `<div class="ask">
-          <h2>Delete permanently?</h2>
-          <p>This removes the item from your vault and server immediately. There is no undo.</p>
+          <h2>${state.trashConfirmId === "all" ? "Empty Trash permanently?" : "Delete permanently?"}</h2>
+          <p>${state.trashConfirmId === "all" ? "These items will be permanently removed from your vault and server immediately. There is no undo." : "This removes the item from your vault and server immediately. There is no undo."}</p>
           <div class="btns">
-            <button class="btn danger" data-act="trash-cancel">Delete forever</button>
+            <button class="btn danger" data-act="trash-cancel">${state.trashConfirmId === "all" ? "Empty Trash" : "Delete forever"}</button>
             <button class="btn quiet" data-act="trash-cancel">Keep in Trash</button>
           </div>
         </div>` : `<button class="btn danger wide" data-act="trash-ask" data-val="all">${icon("trash", 16)}Empty Trash (2 items)</button>`}
@@ -497,7 +497,12 @@
           <p>Same website and username. Merging keeps the newest password, combines URIs, and moves the extra copy to Trash.</p>
         </div>
         <div class="v3-card">
-          <h3>GitHub · mira@holt.example <span class="pill-badge warn" style="margin-left:auto">2 copies</span></h3>
+          <h3>GitHub · mira@holt.example <span class="pill-badge ${state.mergeDone ? "good" : "warn"}" style="margin-left:auto">${state.mergeDone ? "Merged" : "2 copies"}</span></h3>
+          ${state.mergeDone ? `
+          <p>Merged into 1 item. Extra copy moved to Trash; 1 custom field and passkey preserved.</p>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <button class="btn quiet" data-act="merge-done">Reset preview</button>
+          </div>` : `
           <div class="diff-grid">
             <div class="diff-row"><span class="k">Password</span><span class="val">Keep newer (updated 2d ago)</span></div>
             <div class="diff-row"><span class="k">2FA secret</span><span class="val">Keep TOTP from copy A</span></div>
@@ -507,7 +512,7 @@
           <div style="display:flex;gap:8px;margin-top:4px">
             <button class="btn solid" style="flex:1" data-act="merge-done">Merge into 1 item</button>
             <button class="btn quiet" type="button">Skip</button>
-          </div>
+          </div>`}
         </div>
       </div>`;
     }
@@ -1042,6 +1047,7 @@ Stored in home safe — verified Jan 2027.</textarea></div>`;
     else if (a === "folder-del") { state.folders = state.folders.filter(f => f.id !== v); render(); }
     else if (a === "trash-ask") { state.trashConfirmId = v; render(); }
     else if (a === "trash-cancel" || a === "trash-restore") { state.trashConfirmId = null; render(); }
+    else if (a === "merge-done") { state.mergeDone = !state.mergeDone; render(); }
     else if (a === "items-sub") { state.itemsSub = v; render(); }
     else if (a === "pick-icon") { state.pickedIcon = v; render(); }
     else if (a === "tools-sub") { state.toolsSub = v; render(); }

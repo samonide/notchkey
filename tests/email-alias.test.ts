@@ -114,7 +114,15 @@ describe('opt-in third-party email alias adapters', () => {
   });
 
   it('calls mocked SimpleLogin, Addy.io, and Firefox Relay adapters cleanly', async () => {
-    const seen: Array<{ url: string; method: string; headers: Record<string, string>; body: string }> = [];
+    const seen: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      body: string;
+      credentials?: RequestCredentials;
+      redirect?: RequestRedirect;
+      cache?: RequestCache;
+    }> = [];
     const responses: Record<string, unknown> = {
       'https://sl.example.test/api/alias/random/new': { alias: 'sl.demo@sl.example.test' },
       'https://app.addy.io/api/v1/aliases': { data: { email: 'addy.demo@addy.example.test' } },
@@ -127,6 +135,9 @@ describe('opt-in third-party email alias adapters', () => {
         method: init?.method ?? 'GET',
         headers: (init?.headers ?? {}) as Record<string, string>,
         body: String(init?.body ?? ''),
+        credentials: init?.credentials,
+        redirect: init?.redirect,
+        cache: init?.cache,
       });
       return new Response(JSON.stringify(responses[url]), { status: 201 });
     };
@@ -157,6 +168,11 @@ describe('opt-in third-party email alias adapters', () => {
     assert.deepEqual(relay, { ok: true, provider: 'relay', alias: 'relay.demo@relay.example.test' });
     assert.equal(seen[2]!.headers.Authorization, 'Token relay-key-demo');
     assert.equal(seen[2]!.body, JSON.stringify({ enabled: true, description: 'forum' }));
+    for (const req of seen) {
+      assert.equal(req.credentials, 'omit');
+      assert.equal(req.redirect, 'error');
+      assert.equal(req.cache, 'no-store');
+    }
   });
 
   it('fails closed on HTTP error, malformed payload, network error, and timeout without leaking API key', async () => {

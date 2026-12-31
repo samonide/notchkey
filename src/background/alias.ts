@@ -174,6 +174,9 @@ export async function createProviderAlias(
       method: 'POST',
       headers: req.headers,
       body: req.body,
+      credentials: 'omit',
+      redirect: 'error',
+      cache: 'no-store',
       signal: controller.signal,
     });
     if (!res.ok) {

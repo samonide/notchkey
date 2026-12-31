@@ -9,7 +9,7 @@ import {
 } from '../src/content/field-policy.js';
 import { createInlineHandler } from '../src/background/inline.js';
 import { createAutoSaveHandler } from '../src/background/autosave.js';
-import { isRectInsideViewport } from '../src/content/ui.js';
+import { buildShadowStyles, isRectInsideViewport } from '../src/content/ui.js';
 import { requestHostPermissions } from '../src/popup/permissions.js';
 import { INLINE_SCRIPT_FILE } from '../src/types/inline.js';
 import { AUTOSAVE_SCRIPT_FILE } from '../src/types/autosave.js';
@@ -448,5 +448,37 @@ describe('Real-world inline autofill regressions (Namecheap class)', () => {
       isRectInsideViewport({ left: 100, top: 100, width: 10, height: 21.9 }, vp, 22, 22),
       false,
     );
+  });
+
+  it('Bug 7: buildShadowStyles excludes <style> from all:initial and enforces style { display: none !important; }', () => {
+    const css = buildShadowStyles();
+    // No selector containing bare `*` may apply `all: initial` (it overrides UA style { display: none }).
+    const allInitialRules = [...css.matchAll(/([^{}]+)\{[^}]*all\s*:\s*initial[^}]*\}/g)];
+    assert.ok(allInitialRules.length > 0, 'expected all: initial reset rule');
+    for (const m of allInitialRules) {
+      const rawSelector = m[1] ?? '';
+      const parts = rawSelector.split(',').map((s) => s.trim());
+      for (const part of parts) {
+        assert.notEqual(part, '*', `bare "*" selector must not apply all: initial (got "${rawSelector.trim()}")`);
+      }
+    }
+    assert.match(css, /:host,\s*\*:not\(style\),\s*\*::before,\s*\*::after\s*\{[^}]*all\s*:\s*initial/);
+    assert.match(css, /(?:^|\n)\s*style\s*\{\s*display\s*:\s*none\s*!important\s*;?\s*\}/);
+
+    const uiSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/content/ui.ts'), 'utf8');
+    assert.equal(/:host,\s*\*,\s*\*::before,\s*\*::after/.test(uiSrc), false);
+  });
+
+  it('Bug 8: onVisibilityChange re-evaluates document.activeElement when returning visible while active', () => {
+    const inlineSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/content/inline.ts'),
+      'utf8',
+    );
+    const match = inlineSrc.match(/const onVisibilityChange = \(\): void => \{([\s\S]*?)\n  \};/);
+    assert.ok(match && match[1], 'missing onVisibilityChange handler');
+    const body = match[1];
+    assert.match(body, /if\s*\(document\.hidden\)\s*\{?\s*clearActiveUi\(\);/);
+    assert.match(body, /else\s+if\s*\(enabled\s*&&\s*!paused\s*&&\s*!locked\s*&&\s*document\.activeElement\s+instanceof\s+HTMLInputElement\)/);
+    assert.match(body, /lastTarget\s*=\s*document\.activeElement;\s*scheduleEval\(\);/);
   });
 });

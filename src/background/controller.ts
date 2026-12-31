@@ -71,12 +71,14 @@ import { computeLockAt, isSessionExpired, isStayDuration, resolveSessionStatus }
 import {
   LOCAL_ACCOUNT,
   LOCAL_EPOCH,
+  LOCAL_INLINE_PAUSED,
   LOCAL_LOCK_REASON,
   LOCAL_PIN_META,
   LOCAL_PIN_WRAP,
   LOCAL_PREFS,
   LOCAL_RECENT,
   LOCAL_RELOAD_ATTEMPT,
+  LOCAL_SAVE_NEVER,
   LOCAL_SIGNING_OUT,
   LOCAL_STORAGE_GEN,
   LOCAL_SYNC_CACHE,
@@ -98,7 +100,7 @@ import type { GeneratorOptions } from '../core/generator.js';
 import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
 import { createInlineHandler, maskUsername } from './inline.js';
-import { createAutoSaveHandler } from './autosave.js';
+import { createAutoSaveHandler, type AutoSaveTargetCandidate } from './autosave.js';
 import { ALARM_AUTOSAVE_SWEEP, SESSION_AUTOSAVE_PENDING } from '../types/autosave.js';
 import { createSaver, layOver, readAhead, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
@@ -1136,6 +1138,8 @@ export function createBackgroundController(
         LOCAL_SYNC_CACHE,
         LOCAL_PIN_WRAP,
         LOCAL_PIN_META,
+        LOCAL_INLINE_PAUSED,
+        LOCAL_SAVE_NEVER,
       ]);
       return Object.keys(left).length === 0;
     };
@@ -1347,6 +1351,8 @@ export function createBackgroundController(
         LOCAL_SYNC_CACHE,
         LOCAL_PIN_WRAP,
         LOCAL_PIN_META,
+        LOCAL_INLINE_PAUSED,
+        LOCAL_SAVE_NEVER,
       ]);
       storageGone = Object.keys(left).length === 0;
     } catch {
@@ -3560,7 +3566,10 @@ export function createBackgroundController(
 
       case 'unlockWithPin': {
         const res = await trackSignIn(req.signInId, () => handleUnlockWithPin(req));
-        if (res.ok) inlineNotify?.();
+        if (res.ok) {
+          inlineNotify?.();
+          autoSaveNotify?.();
+        }
         return res;
       }
 
@@ -4534,6 +4543,9 @@ export function createBackgroundController(
     matchPage: (pageUrl) => handleCoreQuery({ type: 'queryCore', pageUrl, pageOnly: true }),
     registrableDomain: (host) => coreIndex.registrableDomain(host),
     verifyPassword: (itemId, masterPassword) => verifyMasterPassword(itemId, masterPassword, false),
+    onFilled: (info) => {
+      void autoSave.recordFill(info).catch(() => {});
+    },
   });
 
   type OpenSession = SaveSession & { sessionGen: number; lockWipeGen: number; lockAt: number | null };
@@ -4704,6 +4716,36 @@ export function createBackgroundController(
         stamp: s.stamp,
       };
     },
+    registrableDomain: (host) => coreIndex.registrableDomain(host),
+    async listTargetCandidates(pageUrl) {
+      const matched = await handleCoreQuery({ type: 'queryCore', pageUrl, pageOnly: true });
+      if (!matched.coreAvailable) return null;
+      if (matched.matches.length === 0) return [];
+      const st = await handleMessage({ type: 'getState' });
+      if (!st.ok || st.state.screen !== 'unlocked') return null;
+      const byId = new Map(st.state.items.map((item) => [item.id, item]));
+      const out: AutoSaveTargetCandidate[] = [];
+      for (const m of matched.matches) {
+        const summary = byId.get(m.id);
+        if (!summary) continue;
+        const found = await loadUnlockedItemInQueue(m.id);
+        if (found.status !== 'ok') continue;
+        const { snap } = found;
+        out.push({
+          id: m.id,
+          username: summary.username ?? '',
+          revisionDate: (snap.cipher as { revisionDate?: string | null }).revisionDate ?? null,
+          isShared: snap.protection.isShared,
+          deleted: Boolean(snap.cipher.deletedDate),
+          viewPassword: snap.protection.viewPassword,
+          reprompt: snap.protection.reprompt,
+        });
+      }
+      return out;
+    },
+    hasNewLoginDraft: () => saver.hasNewLoginDraft(),
+    saveCreate: (changes) => saver.autoSaveCreate(changes),
+    saveUpdate: (itemId, baseRevision, changes) => saver.autoSaveUpdate(itemId, baseRevision, changes),
   });
   autoSaveNotify = () => {
     void autoSave.notifyStateChanged().catch(() => {});
@@ -4725,6 +4767,7 @@ export function createBackgroundController(
     handleFillPort,
     handleInlinePort: inline.handleInlinePort,
     handleInlineMessage: inline.handleMessage,
+    handleAutoSaveMessage: autoSave.handleMessage,
     reconcileInlineRegistration: async () => {
       const [a, b] = await Promise.all([
         inline.reconcileScriptRegistration(),

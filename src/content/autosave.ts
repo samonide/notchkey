@@ -16,10 +16,23 @@ import {
   OTP_DEFER_MS,
   SUBMIT_DEDUPE_MS,
   type AutoSaveActionHint,
-  type BgToAutoSaveMessage,
+  type AutoSaveChoice,
+  type AutoSavePromptKind,
+  type AutoSaveSaveOutcome,
   type AutoSaveToBgMessage,
+  type BgToAutoSaveMessage,
 } from '../types/autosave.js';
 import { classifyField, snapshotInputElement, type FieldSnapshot } from './field-policy.js';
+import {
+  createDwellGuard,
+  INLINE_DWELL_MS,
+  INLINE_MIN_OPACITY,
+  isRectInsideViewport,
+  isStyleVisible,
+  isTopmostAtPoint,
+  makeHostTagName,
+  shouldAcceptPointerEvent,
+} from './ui.js';
 
 export interface AutoSaveFieldInput {
   snapshot: FieldSnapshot;
@@ -397,6 +410,345 @@ function detectErrorIndicator(): boolean {
 }
 
 const GUARD_KEY = Symbol.for('notchkey.autosave.dark');
+const PROMPT_CRITICAL_STYLES: ReadonlyArray<readonly [string, string]> = [
+  ['all', 'initial'],
+  ['position', 'fixed'],
+  ['top', '12px'],
+  ['right', '12px'],
+  ['z-index', '2147483647'],
+  ['display', 'block'],
+  ['visibility', 'visible'],
+  ['opacity', '1'],
+  ['pointer-events', 'auto'],
+  ['contain', 'layout style'],
+  ['color-scheme', 'light dark'],
+  ['margin', '0'],
+  ['padding', '0'],
+  ['border', '0'],
+  ['background', 'transparent'],
+  ['transform', 'none'],
+];
+const CRITICAL_HOST_ATTRS = new Set(['style', 'class', 'hidden', 'inert', 'aria-hidden']);
+
+export function savedOutcomeMessage(outcome: AutoSaveSaveOutcome): string {
+  switch (outcome) {
+    case 'saved':
+      return 'Saved';
+    case 'updated':
+      return 'Updated';
+    case 'conflict':
+      return 'Open notchkey to review';
+    case 'pending':
+    case 'failed':
+      return 'Couldn’t save yet. Open notchkey.';
+  }
+}
+
+export function promptTitleFor(kind: AutoSavePromptKind, host: string): string {
+  return kind === 'update'
+    ? `Update saved login for ${host}?`
+    : `Save password for ${host}?`;
+}
+
+function buildPromptStyles(): string {
+  return `
+:host, *, *::before, *::after {
+  all: initial;
+  box-sizing: border-box;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.nk-card {
+  display: flex;
+  flex-direction: column;
+  width: 280px;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(30, 29, 25, 0.22);
+  background: #fbfaf7;
+  color: #1e1d19;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2);
+}
+.nk-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.nk-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.nk-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(30, 29, 25, 0.2);
+  background: #f2efe8;
+  color: #1e1d19;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  cursor: pointer;
+}
+.nk-btn:hover {
+  background: #e7e3d9;
+}
+.nk-btn.primary {
+  background: #1e1d19;
+  color: #fbfaf7;
+  border-color: #1e1d19;
+}
+.nk-btn.primary:hover {
+  background: #31302a;
+}
+.nk-btn:focus-visible {
+  outline: 2px solid #1e1d19;
+  outline-offset: 2px;
+}
+.nk-card[data-dwell="1"] .nk-btn {
+  pointer-events: none;
+  opacity: 0.7;
+  cursor: default;
+}
+.nk-toast {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(30, 29, 25, 0.2);
+  background: #1e1d19;
+  color: #fbfaf7;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
+  pointer-events: none;
+}
+@media (prefers-color-scheme: dark) {
+  .nk-card {
+    background: #1f1e1b;
+    color: #f4f2ec;
+    border-color: rgba(244, 242, 236, 0.22);
+  }
+  .nk-btn {
+    background: #2b2925;
+    color: #f4f2ec;
+    border-color: rgba(244, 242, 236, 0.22);
+  }
+  .nk-btn:hover {
+    background: #38352f;
+  }
+  .nk-btn.primary {
+    background: #f4f2ec;
+    color: #1e1d19;
+    border-color: #f4f2ec;
+  }
+  .nk-toast {
+    background: #f4f2ec;
+    color: #1e1d19;
+  }
+}
+`.trim();
+}
+
+function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveChoice) => void) {
+  let host: HTMLElement | null = null;
+  let shadow: ShadowRoot | null = null;
+  let cardEl: HTMLDivElement | null = null;
+  let hostObserver: MutationObserver | null = null;
+  let applyingOwnStyle = false;
+  let activeAttemptId: string | null = null;
+  let dwellTimer: number | null = null;
+  let toastTimer: number | null = null;
+  const dwell = createDwellGuard();
+
+  const clearTimers = (): void => {
+    if (dwellTimer !== null) {
+      window.clearTimeout(dwellTimer);
+      dwellTimer = null;
+    }
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer);
+      toastTimer = null;
+    }
+  };
+
+  const destroy = (): void => {
+    clearTimers();
+    hostObserver?.disconnect();
+    hostObserver = null;
+    document.removeEventListener('keydown', onKeyDown, { capture: true });
+    host?.remove();
+    host = null;
+    shadow = null;
+    cardEl = null;
+    activeAttemptId = null;
+  };
+
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (!ev.isTrusted || ev.key !== 'Escape' || !activeAttemptId) return;
+    ev.preventDefault();
+    const id = activeAttemptId;
+    destroy();
+    onChoice(id, 'dismiss');
+  };
+
+  const checkAncestors = (el: HTMLElement): boolean => {
+    const checkVis = (el as HTMLElement & {
+      checkVisibility?: (opts?: Record<string, boolean>) => boolean;
+    }).checkVisibility;
+    if (typeof checkVis === 'function') {
+      if (!checkVis.call(el, { opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) {
+        return false;
+      }
+    }
+    let cur: Element | null = el;
+    while (cur) {
+      if (!isStyleVisible(window.getComputedStyle(cur), INLINE_MIN_OPACITY)) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+
+  const createHost = (): boolean => {
+    destroy();
+    const root = document.documentElement;
+    if (!root) return false;
+    const el = document.createElement(makeHostTagName());
+    applyingOwnStyle = true;
+    try {
+      for (const [prop, val] of PROMPT_CRITICAL_STYLES) {
+        el.style.setProperty(prop, val, 'important');
+      }
+    } finally {
+      applyingOwnStyle = false;
+    }
+    let sr: ShadowRoot;
+    try {
+      sr = el.attachShadow({ mode: 'closed' });
+    } catch {
+      return false;
+    }
+    const style = document.createElement('style');
+    style.textContent = buildPromptStyles();
+    sr.appendChild(style);
+    root.appendChild(el);
+    hostObserver = new MutationObserver((records) => {
+      if (applyingOwnStyle || !host) return;
+      for (const r of records) {
+        if (r.type === 'attributes' && r.attributeName && CRITICAL_HOST_ATTRS.has(r.attributeName)) {
+          destroy();
+          return;
+        }
+      }
+    });
+    hostObserver.observe(el, { attributes: true });
+    hostObserver.takeRecords();
+    host = el;
+    shadow = sr;
+    return true;
+  };
+
+  const verifySafe = (ev: MouseEvent): boolean => {
+    if (!host || !host.isConnected) {
+      destroy();
+      return false;
+    }
+    if (!shouldAcceptPointerEvent(ev, dwell, true).ok) return false;
+    if (!checkAncestors(host)) {
+      destroy();
+      return false;
+    }
+    const vp = window.visualViewport
+      ? { width: window.visualViewport.width, height: window.visualViewport.height, offsetLeft: window.visualViewport.offsetLeft, offsetTop: window.visualViewport.offsetTop }
+      : { width: window.innerWidth, height: window.innerHeight, offsetLeft: 0, offsetTop: 0 };
+    if (!isRectInsideViewport(host.getBoundingClientRect(), vp, 160, 48)) {
+      destroy();
+      return false;
+    }
+    const hit = typeof document.elementsFromPoint === 'function'
+      ? document.elementsFromPoint(ev.clientX, ev.clientY)
+      : [];
+    return isTopmostAtPoint(hit, host);
+  };
+
+  const showPrompt = (attemptId: string, kind: AutoSavePromptKind, hostName: string): void => {
+    if (!createHost() || !shadow || !host) return;
+    activeAttemptId = attemptId;
+    const card = document.createElement('div');
+    card.className = 'nk-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-label', 'notchkey save password');
+    card.setAttribute('data-dwell', '1');
+    card.setAttribute('inert', '');
+
+    const title = document.createElement('div');
+    title.className = 'nk-title';
+    title.textContent = promptTitleFor(kind, hostName);
+    card.appendChild(title);
+
+    const btns = document.createElement('div');
+    btns.className = 'nk-btns';
+    const makeBtn = (label: string, choice: AutoSaveChoice, primary = false) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = primary ? 'nk-btn primary' : 'nk-btn';
+      b.textContent = label;
+      b.addEventListener('pointerdown', (ev) => {
+        if (!ev.isTrusted || !dwell.isReady()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      });
+      b.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!verifySafe(ev)) return;
+        const id = activeAttemptId;
+        destroy();
+        if (id) onChoice(id, choice);
+      });
+      return b;
+    };
+    btns.appendChild(makeBtn(kind === 'update' ? 'Update' : 'Save', 'save', true));
+    btns.appendChild(makeBtn('Never for this site', 'never'));
+    btns.appendChild(makeBtn('Not now', 'dismiss'));
+    card.appendChild(btns);
+
+    shadow.appendChild(card);
+    cardEl = card;
+    if (!checkAncestors(host)) {
+      destroy();
+      return;
+    }
+    dwell.reset();
+    dwellTimer = window.setTimeout(() => {
+      dwellTimer = null;
+      if (cardEl && dwell.isReady()) {
+        cardEl.removeAttribute('data-dwell');
+        cardEl.removeAttribute('inert');
+      }
+    }, INLINE_DWELL_MS);
+    document.addEventListener('keydown', onKeyDown, { capture: true });
+  };
+
+  const showSaved = (outcome: AutoSaveSaveOutcome): void => {
+    if (!createHost() || !shadow) return;
+    const toast = document.createElement('div');
+    toast.className = 'nk-toast';
+    toast.setAttribute('role', 'status');
+    toast.textContent = savedOutcomeMessage(outcome);
+    shadow.appendChild(toast);
+    toastTimer = window.setTimeout(() => {
+      destroy();
+    }, 2600);
+  };
+
+  return { showPrompt, showSaved, hide: destroy };
+}
 
 function start(): void {
   if (typeof window === 'undefined' || window.top !== window) return;
@@ -433,6 +785,10 @@ function start(): void {
       // Port disconnected; teardown runs from onDisconnect.
     }
   };
+
+  const promptUi = createPromptUi((attemptId, choice) => {
+    send({ t: 'choice', attemptId, choice });
+  });
 
   const formKeyFor = (container: Element): string => {
     let k = formKeys.get(container);
@@ -632,6 +988,7 @@ function start(): void {
   const teardown = (): void => {
     removeListeners();
     stopObserving();
+    promptUi.hide();
     deduper.clear();
     enabled = false;
     neverSave = false;
@@ -668,6 +1025,7 @@ function start(): void {
       } else {
         removeListeners();
         stopObserving();
+        promptUi.hide();
       }
     } else if (msg.t === 'decision') {
       if (pendingAttemptId === msg.attemptId && msg.outcome !== 'otp-defer') {
@@ -675,6 +1033,13 @@ function start(): void {
       } else if (pendingAttemptId === msg.attemptId && msg.outcome === 'otp-defer') {
         pendingDeadlineAt = pendingStartAt + OTP_DEFER_MS;
       }
+    } else if (msg.t === 'prompt') {
+      stopObserving();
+      if (enabled && !neverSave && !locked && !document.hidden) {
+        promptUi.showPrompt(msg.attemptId, msg.kind, msg.host);
+      }
+    } else if (msg.t === 'saved') {
+      promptUi.showSaved(msg.outcome);
     } else if (msg.t === 'close') {
       onPageHide();
     }

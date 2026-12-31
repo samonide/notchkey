@@ -1,5 +1,5 @@
 import { ext } from '../platform/ext.js';
-import { AUTOSAVE_PORT } from '../types/autosave.js';
+import { AUTOSAVE_PORT, type BgAutoSaveRequest } from '../types/autosave.js';
 import { INLINE_PORT, type BgInlineRequest } from '../types/inline.js';
 import {
   FILL_PORT,
@@ -40,6 +40,11 @@ const INLINE_REQUEST_TYPES = new Set([
   'getInlineState',
   'setInlineSettings',
   'setInlineSitePaused',
+]);
+
+const AUTOSAVE_REQUEST_TYPES = new Set([
+  'getSaveNever',
+  'removeSaveNever',
 ]);
 
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
@@ -98,7 +103,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ? controller.handleSaveMessage(req as BgSaveRequest)
             : INLINE_REQUEST_TYPES.has(req.type)
               ? controller.handleInlineMessage(req as unknown as BgInlineRequest)
-              : controller.handleMessage(req as BgRequest);
+              : AUTOSAVE_REQUEST_TYPES.has(req.type)
+                ? controller.handleAutoSaveMessage(req as unknown as BgAutoSaveRequest)
+                : controller.handleMessage(req as BgRequest);
   if (req.type === 'unlock' || req.type === 'unlockWithPin') {
     void pending.then(() => controller.resumeSaves()).catch(() => {});
   }

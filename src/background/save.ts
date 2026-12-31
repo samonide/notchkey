@@ -851,9 +851,52 @@ export function createSaver<S extends SaveSession>(deps: SaveDeps<S>) {
     }
   }
 
+  async function hasNewLoginDraft(): Promise<boolean> {
+    const s = await deps.openSession();
+    if (!s) return false;
+    const found = await deps.inSession(s, async () => Boolean(await readDraft(s, NEW_LOGIN)));
+    return found === true;
+  }
+
+  /** Reuses the exact serialized openForm/putDraft/save/settle/conflict path without clobbering popup drafts. */
+  async function autoSaveCreate(changes: LoginChanges): Promise<SaveResult> {
+    const s = await deps.openSession();
+    if (!s) return no('locked');
+    const existing = await deps.inSession(s, async () => ({ draft: await readDraft(s, NEW_LOGIN) }));
+    if (existing === null) return no('locked');
+    if (existing.draft) return no('draft_exists');
+    const opened = await openForm({ type: 'openForm', itemId: null });
+    if (!opened.ok) return no(opened.reason);
+    if (opened.draft) return no('draft_exists');
+    return answer(
+      runOne(opened.form, `autosave-create:${opened.rev}`, () =>
+        save({ type: 'save', form: opened.form, rev: opened.rev, base: null, changes }),
+      ),
+    );
+  }
+
+  /** Reuses the exact serialized openForm/putDraft/save/settle/conflict path; refuses to overwrite changed items. */
+  async function autoSaveUpdate(
+    itemId: string,
+    baseRevision: string,
+    changes: LoginChanges,
+  ): Promise<SaveResult> {
+    const opened = await openForm({ type: 'openForm', itemId });
+    if (!opened.ok) return no(opened.reason);
+    if (opened.draft) return no('draft_exists');
+    return answer(
+      runOne(opened.form, `autosave-update:${opened.rev}`, () =>
+        save({ type: 'save', form: opened.form, rev: opened.rev, base: baseRevision, changes }),
+      ),
+    );
+  }
+
   return {
     handleMessage,
     resume,
+    hasNewLoginDraft,
+    autoSaveCreate,
+    autoSaveUpdate,
     /** When locking: a save that is still running can't bring its result back. */
     forget(): void {
       results = new Map();

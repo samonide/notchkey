@@ -98,6 +98,8 @@ import type { GeneratorOptions } from '../core/generator.js';
 import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
 import { createInlineHandler, maskUsername } from './inline.js';
+import { createAutoSaveHandler } from './autosave.js';
+import { ALARM_AUTOSAVE_SWEEP, SESSION_AUTOSAVE_PENDING } from '../types/autosave.js';
 import { createSaver, layOver, readAhead, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
 import {
@@ -323,6 +325,9 @@ export function createBackgroundController(
   let syncStampSeq = 0;
   let inlineNotify: (() => void) | null = null;
   let inlineReset: (() => Promise<void>) | null = null;
+  let autoSaveNotify: (() => void) | null = null;
+  let autoSaveReset: (() => Promise<void>) | null = null;
+  let autoSaveSyncEnabled: ((enabled: boolean) => Promise<void>) | null = null;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = (source?: 'sync', originId?: string) => {
     const payload: { type: 'stateChanged'; source?: 'sync'; originId?: string } = {
@@ -332,6 +337,7 @@ export function createBackgroundController(
     if (originId) payload.originId = originId;
     void ext.runtime.sendMessage?.(payload).catch?.(() => {});
     inlineNotify?.();
+    autoSaveNotify?.();
   };
   // Browsers stop an idle background part, and waiting for the network counts as idle.
   // Any extension call restarts that clock. Only new requests and arriving data do this, so a
@@ -802,6 +808,7 @@ export function createBackgroundController(
     SESSION_SIGN_IN,
     SESSION_UNSAVED,
     SAVE_SEEN_KEY,
+    SESSION_AUTOSAVE_PENDING,
   ];
   const SESSION_KEYS = [
     ...NON_SAVE_SESSION_KEYS,
@@ -1259,6 +1266,7 @@ export function createBackgroundController(
       return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
     }
     void inlineReset?.().catch(() => {});
+    void autoSaveReset?.().catch(() => {});
     notifyStateChanged();
     return erased.status !== 'ok' ? { ok: false, error: signOutNoteFor(erased.status, erased.status === 'storage') } : { ok: true };
   }
@@ -1367,6 +1375,7 @@ export function createBackgroundController(
         return { ok: false, error: SESSION_CLEAR_ERROR };
       }
       void inlineReset?.().catch(() => {});
+      void autoSaveReset?.().catch(() => {});
       notifyStateChanged();
       const error = storageGone
         ? signOutNoteFor(reason, false)
@@ -1390,6 +1399,7 @@ export function createBackgroundController(
       return { ok: false, error: SESSION_CLEAR_ERROR };
     }
     void inlineReset?.().catch(() => {});
+    void autoSaveReset?.().catch(() => {});
     notifyStateChanged();
     let state: PopupStateSnapshot;
     try {
@@ -3532,13 +3542,19 @@ export function createBackgroundController(
 
       case 'connect': {
         const res = await trackSignIn(req.signInId, () => handleConnect(req));
-        if (res.ok) inlineNotify?.();
+        if (res.ok) {
+          inlineNotify?.();
+          autoSaveNotify?.();
+        }
         return res;
       }
 
       case 'unlock': {
         const res = await trackSignIn(req.signInId, () => handleUnlock(req));
-        if (res.ok) inlineNotify?.();
+        if (res.ok) {
+          inlineNotify?.();
+          autoSaveNotify?.();
+        }
         return res;
       }
 
@@ -3683,6 +3699,10 @@ export function createBackgroundController(
   }
 
   async function handleAlarm(alarmName: string): Promise<void> {
+    if (alarmName === ALARM_AUTOSAVE_SWEEP) {
+      await autoSave.sweepExpired();
+      return;
+    }
     if (alarmName !== ALARM_AUTOLOCK) return;
     await enqueueWrite(async () => {
       const session = await readSessionRaw().catch(() => ({
@@ -4653,11 +4673,46 @@ export function createBackgroundController(
     },
     fillItem: (tabId, expectedUrl, itemId) => fillFromInline(tabId, expectedUrl, itemId),
     registrableDomain: (host) => coreIndex.registrableDomain(host),
+    onSettingsChanged: (settings) => {
+      void autoSaveSyncEnabled?.(settings.enabled);
+    },
   });
   inlineNotify = () => {
     void inline.notifyStateChanged().catch(() => {});
   };
   inlineReset = () => inline.reset();
+
+  const autoSave = createAutoSaveHandler({
+    ext,
+    now: nowFn,
+    async isUnlocked() {
+      if (coreIndex.isClearBlocked()) return false;
+      const s = await readSessionRaw().catch(() => null);
+      if (!s?.userKey) return false;
+      return !isSessionExpired(s.lockAt, nowFn());
+    },
+    async getSession() {
+      const s = await openSaveSession();
+      if (!s) return null;
+      return {
+        userKey: s.userKey,
+        binding: {
+          serverUrl: s.account.serverUrl,
+          email: s.account.email,
+          deviceId: s.account.deviceId,
+        },
+        stamp: s.stamp,
+      };
+    },
+  });
+  autoSaveNotify = () => {
+    void autoSave.notifyStateChanged().catch(() => {});
+  };
+  autoSaveReset = () => autoSave.reset();
+  autoSaveSyncEnabled = async (enabled) => {
+    await autoSave.syncScriptRegistration(enabled);
+    await autoSave.notifyStateChanged();
+  };
 
   return {
     handleSaveMessage: saver.handleMessage,
@@ -4670,7 +4725,15 @@ export function createBackgroundController(
     handleFillPort,
     handleInlinePort: inline.handleInlinePort,
     handleInlineMessage: inline.handleMessage,
-    reconcileInlineRegistration: inline.reconcileScriptRegistration,
+    reconcileInlineRegistration: async () => {
+      const [a, b] = await Promise.all([
+        inline.reconcileScriptRegistration(),
+        autoSave.reconcileScriptRegistration(),
+      ]);
+      return a && b;
+    },
+    handleAutoSavePort: autoSave.handleAutoSavePort,
+    sweepAutoSavePending: autoSave.sweepExpired,
     handleAlarm,
     coreIndex,
   };

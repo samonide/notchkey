@@ -745,7 +745,8 @@ describe('createInlineHandler dark integration', () => {
     await new Promise((r) => setTimeout(r, 0));
 
     assert.equal(stateChangedCount, 1);
-    assert.equal(mock.getCounts().unregisterCalls, beforeUnregister + 1);
+    // resetLocal unregisters both nk-inline and nk-autosave dynamic scripts.
+    assert.equal(mock.getCounts().unregisterCalls, beforeUnregister + 2);
     assert.equal(mock.registered.size, 0);
     assert.equal(client.isDisconnected(), true);
   });

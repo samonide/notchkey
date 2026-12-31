@@ -351,11 +351,72 @@ describe('T2 #7: Expanded auto-lock presets & custom validation', () => {
       assert.equal(lockedState.lockReason.minutes, 10);
     }
 
-    // Revoking permission stops idle lock cleanly.
+    // Revoking permission stops idle lock cleanly and clears persisted pref.
     await seedUnlockedAccount(okMock, now);
+    await okMock.ext.storage.local.set({
+      [LOCAL_PREFS]: { stayDuration: '12h', theme: null, idleLockEnabled: true, idleLockMinutes: 10 },
+    });
     okMock.setIdlePerm(false);
+    await new Promise((r) => setTimeout(r, 25));
+    const afterRevoke = (await okCtrl.handleMessage({ type: 'getState' })).state;
+    assert.equal(afterRevoke?.idleLockEnabled, false);
+    const savedPrefs = (await okMock.ext.storage.local.get(LOCAL_PREFS))[LOCAL_PREFS] as
+      | { idleLockEnabled?: boolean }
+      | undefined;
+    assert.equal(savedPrefs?.idleLockEnabled, false);
     await okMock.emitIdle('idle');
     assert.equal((await okCtrl.handleMessage({ type: 'getState' })).state?.screen, 'unlocked');
+  });
+
+  it('handles waking onStateChanged("idle") before async watcher warmup finishes', async () => {
+    const now = Date.now();
+    const wakeMock = createMockExt({ idlePerm: true, hasIdleApi: true });
+    await seedUnlockedAccount(wakeMock, now);
+    await wakeMock.ext.storage.local.set({
+      [LOCAL_PREFS]: { stayDuration: '12h', theme: null, idleLockEnabled: true, idleLockMinutes: 15 },
+    });
+
+    // Delay permissions.contains so the waking idle event arrives while syncIdleWatcher is still awaiting.
+    let releasePerm!: (granted: boolean) => void;
+    const permPromise = new Promise<boolean>((resolve) => {
+      releasePerm = resolve;
+    });
+    let permCalls = 0;
+    const origContains = wakeMock.ext.permissions.contains.bind(wakeMock.ext.permissions);
+    wakeMock.ext.permissions.contains = async (perms) => {
+      permCalls++;
+      if (permCalls <= 2) return permPromise;
+      return origContains(perms);
+    };
+
+    const wakeCtrl = createBackgroundController(wakeMock.ext, undefined, { now: () => now });
+    const warmPromise = wakeCtrl.syncIdleWatcher();
+    // Emit waking 'idle' immediately before permissions.contains / storage warmup resolves.
+    const emitPromise = wakeMock.emitIdle('idle');
+    releasePerm(true);
+    await Promise.all([warmPromise, emitPromise]);
+
+    const state = (await wakeCtrl.handleMessage({ type: 'getState' })).state;
+    assert.equal(state?.screen, 'locked');
+    assert.equal(state?.lockReason?.kind, 'idle');
+    if (state?.lockReason?.kind === 'idle') {
+      assert.equal(state.lockReason.minutes, 15);
+    }
+  });
+
+  it('gates getState().idleLockEnabled on live idle permission even without onRemoved', async () => {
+    const now = Date.now();
+    const mock = createMockExt({ idlePerm: true, hasIdleApi: true });
+    await seedUnlockedAccount(mock, now);
+    await mock.ext.storage.local.set({
+      [LOCAL_PREFS]: { stayDuration: '12h', theme: null, idleLockEnabled: true, idleLockMinutes: 10 },
+    });
+    const ctrl = createBackgroundController(mock.ext, undefined, { now: () => now });
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.idleLockEnabled, true);
+
+    // Simulate silent revocation where contains() returns false without firing onRemoved.
+    mock.ext.permissions.contains = async () => false;
+    assert.equal((await ctrl.handleMessage({ type: 'getState' })).state?.idleLockEnabled, false);
   });
 
   it('keeps #stay selector strictly in Settings (PR #60) and optional_permissions=[' + 'idle' + '] only', () => {

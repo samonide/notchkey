@@ -821,32 +821,36 @@ export function createBackgroundController(
   }
 
   let idleListenerAttached = false;
-  let idleEnabledCache = false;
   async function syncIdleWatcher(prefs?: Partial<StoredPrefs>): Promise<boolean> {
     if (!ext.idle) return false;
     if (!idleListenerAttached) {
       ext.idle.onStateChanged.addListener((newState) => {
         if (newState !== 'idle' && newState !== 'locked') return;
-        if (!idleEnabledCache) return;
         void handleIdleStateChanged();
       });
       ext.permissions.onRemoved?.addListener((perms) => {
-        if (perms.permissions?.includes('idle')) {
-          idleEnabledCache = false;
-        }
+        if (!perms.permissions?.includes('idle')) return;
+        void enqueueWrite(async () => {
+          try {
+            const s = await readSessionRaw();
+            const loc = await readLocalAndRecoverRaw(s.userKey);
+            if (!loc.prefs.idleLockEnabled) return;
+            await savePrefs({ ...loc.prefs, idleLockEnabled: false });
+          } catch {
+            // Best-effort cleanup when idle permission is revoked.
+          }
+        });
       });
       idleListenerAttached = true;
     }
     const granted = await hasIdlePermission();
     const resolvedPrefs = prefs ?? (await readLocalAndRecoverRaw(null).then((r) => r.prefs).catch(() => null));
     const enabled = Boolean(granted && resolvedPrefs?.idleLockEnabled);
-    idleEnabledCache = enabled;
     if (enabled) {
       const mins = clampLockMinutes(resolvedPrefs?.idleLockMinutes, DEFAULT_IDLE_LOCK_MINUTES);
       try {
         ext.idle.setDetectionInterval(Math.max(15, mins * 60));
       } catch {
-        idleEnabledCache = false;
         return false;
       }
     }
@@ -854,11 +858,7 @@ export function createBackgroundController(
   }
 
   async function handleIdleStateChanged(): Promise<void> {
-    const granted = await hasIdlePermission();
-    if (!granted) {
-      idleEnabledCache = false;
-      return;
-    }
+    if (!(await hasIdlePermission())) return;
     await enqueueWrite(async () => {
       const session = await readSessionRaw().catch(() => ({
         userKey: null,
@@ -873,10 +873,7 @@ export function createBackgroundController(
       } catch {
         return;
       }
-      if (!loc.prefs.idleLockEnabled) {
-        idleEnabledCache = false;
-        return;
-      }
+      if (!loc.prefs.idleLockEnabled) return;
       const resolved = resolveSessionStatus({
         hasAccount: Boolean(loc.account),
         hasSessionKey: Boolean(session.userKey),
@@ -1815,6 +1812,7 @@ export function createBackgroundController(
 
     const effectiveLockReason = signingOut ? null : resolved.lockReason;
     const pinStatus = await readPinStatus(account, effectiveLockReason, signingOut, syncStopped);
+    const idlePermitted = prefs.idleLockEnabled ? await hasIdlePermission() : false;
 
     return {
       screen,
@@ -1827,7 +1825,7 @@ export function createBackgroundController(
         resolved.state === 'unlocked'
           ? (customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES)
           : (prefs.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES),
-      idleLockEnabled: Boolean(prefs.idleLockEnabled),
+      idleLockEnabled: Boolean(prefs.idleLockEnabled && idlePermitted),
       idleLockMinutes: clampLockMinutes(prefs.idleLockMinutes, DEFAULT_IDLE_LOCK_MINUTES),
       lockAt: resolved.state === 'unlocked' ? session.lockAt : null,
       lockReason: effectiveLockReason,

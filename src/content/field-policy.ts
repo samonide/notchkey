@@ -36,6 +36,10 @@ export interface FieldSnapshot {
   isSignup: boolean;
   /** True when the form has both current-password and new-password fields. */
   isPasswordChange: boolean;
+  /** Optional input maxLength attribute (used to detect split multi-box OTP inputs). */
+  maxLength?: number;
+  /** Optional input inputmode attribute (e.g. "numeric"). */
+  inputMode?: string;
 }
 
 export type FieldExcludeReason =
@@ -57,7 +61,8 @@ export type FieldExcludeReason =
   | 'autocomplete_off'
   | 'signup_form'
   | 'not_password'
-  | 'not_suggest_field';
+  | 'not_suggest_field'
+  | 'not_otp_field';
 
 export type FieldClassification =
   | { eligible: true; kind: InlineFieldKind }
@@ -67,8 +72,14 @@ export type SuggestFieldClassification =
   | { eligible: true }
   | { eligible: false; reason: FieldExcludeReason };
 
+export type OtpFieldClassification =
+  | { eligible: true; kind: 'otp-single' | 'otp-split' }
+  | { eligible: false; reason: FieldExcludeReason };
+
 const ELIGIBLE_TYPES = new Set(['password', 'text', 'email', 'tel']);
-const OTP_RE = /\botp\b|one.?time|\b2fa\b|\bmfa\b|\btotp\b|verif|auth.?code|passcode/i;
+const OTP_ELIGIBLE_TYPES = new Set(['text', 'tel', 'number', 'password']);
+const OTP_RE =
+  /(?:^|[^a-z0-9])(?:otp|2fa|mfa|totp)(?:$|[^a-z0-9])|one.?time|verif|auth.?code|passcode/i;
 const SEARCH_RE = /\bsearch\b|\bquery\b|\bq\b/i;
 const CAPTCHA_RE = /captcha|g-recaptcha|h-captcha|cf-turnstile|turnstile/i;
 const NOT_A_USERNAME_RE =
@@ -179,6 +190,60 @@ export function classifyField(
   return {
     eligible: true,
     kind: snap.hasPassword ? 'username' : 'username-only',
+  };
+}
+
+/**
+ * Pure OTP / 2FA field eligibility classifier (F5/B6).
+ * Non-secret only: never computes or receives TOTP codes or secrets.
+ * Accepts single `one-time-code` / OTP inputs and split multi-box (`maxLength === 1`)
+ * OTP inputs while enforcing all hard exclusions (disabled, readonly, hidden,
+ * cross-origin iframe, closed shadow root, nkignore/bwignore, search, captcha).
+ */
+export function classifyOtpField(
+  snap: FieldSnapshot,
+  opts: FieldPolicyOptions = {},
+): OtpFieldClassification {
+  if (snap.tagName.toLowerCase() !== 'input') {
+    return { eligible: false, reason: 'not_input' };
+  }
+  const type = snap.inputType.toLowerCase();
+  if (!OTP_ELIGIBLE_TYPES.has(type)) {
+    return {
+      eligible: false,
+      reason: type === 'search' ? 'search' : type === 'hidden' ? 'hidden' : 'unsupported_type',
+    };
+  }
+  if (snap.inCrossOriginIframe) return { eligible: false, reason: 'cross_origin_iframe' };
+  if (snap.inClosedShadowRoot) return { eligible: false, reason: 'closed_shadow_root' };
+  if (snap.disabled) return { eligible: false, reason: 'disabled' };
+  if (snap.readOnly) return { eligible: false, reason: 'readonly' };
+  if (snap.hidden) return { eligible: false, reason: 'hidden' };
+  if (snap.ariaHidden) return { eligible: false, reason: 'aria_hidden' };
+  if (snap.inert) return { eligible: false, reason: 'inert' };
+  if (snap.hasNkIgnore) return { eligible: false, reason: 'nkignore' };
+  if (opts.honorBwIgnore === true && snap.hasBwIgnore) {
+    return { eligible: false, reason: 'bwignore' };
+  }
+
+  const tokens = autocompleteTokens(snap.autocomplete);
+  const words = fieldWords(snap);
+  if (
+    tokens.includes('search') ||
+    snap.formRole.toLowerCase() === 'search' ||
+    (type !== 'password' && SEARCH_RE.test(words))
+  ) {
+    return { eligible: false, reason: 'search' };
+  }
+  if (snap.hasCaptchaWrapper || CAPTCHA_RE.test(words)) {
+    return { eligible: false, reason: 'captcha' };
+  }
+  if (!tokens.includes('one-time-code') && !OTP_RE.test(words)) {
+    return { eligible: false, reason: 'not_otp_field' };
+  }
+  return {
+    eligible: true,
+    kind: snap.maxLength === 1 ? 'otp-split' : 'otp-single',
   };
 }
 

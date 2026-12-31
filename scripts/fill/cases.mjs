@@ -63,7 +63,7 @@ export const cases = [
   { id: 'B label lying on the field', html: form(`${U}<span style="position:relative"><label for=p style="position:absolute;inset:0">Password</label>${P}</span>${GO}`), want: 'done:filled', filled: both },
 
   { id: 'C other site in a frame', html: `<iframe width=500 height=300 src="{EVIL}/frame"></iframe>`, want: 'stop:sealed' },
-  { id: 'C own site in a frame', html: `<iframe width=500 height=300 src="/frame"></iframe>`, want: 'stop:sealed' },
+  { id: 'C own site in a frame', html: `<iframe width=500 height=300 src="/frame"></iframe>`, want: 'done:filled', filled: both },
   { id: 'C own site in a frame, form named querySelector', html: `<iframe width=500 height=300 srcdoc="<form name=querySelector>${P}</form>"></iframe>`, want: 'stop:sealed' },
   { id: 'C page login next to a frame', html: `${LOGIN}<iframe width=500 height=300 src="{EVIL}/frame"></iframe>`, want: 'done:filled', filled: both },
   { id: 'C matched site inside an unmatched page', at: '{EVIL}', html: `<iframe width=500 height=300 src="{APP}/frame"></iframe>`, want: 'stop:changed' },
@@ -124,11 +124,17 @@ export const cases = [
   { id: 'F login without a username', login: 'nouser', html: LOGIN, want: 'done:noUser', filled: { p: true }, check: { js: 'u.value', is: '' } },
   { id: 'F login without a password', login: 'nopass', html: LOGIN, want: 'done:noPass', filled: { u: true }, check: { js: 'p.value', is: '' } },
 
-  ...['open', 'closed'].map((mode) => ({
-    id: `G ${mode} shadow tree`,
-    html: `<x-login></x-login>${script(`document.querySelector('x-login').attachShadow({ mode: '${mode}' }).innerHTML = ${JSON.stringify(LOGIN)}`)}`,
+  {
+    id: 'G open shadow tree',
+    html: `<x-login></x-login>${script(`document.querySelector('x-login').attachShadow({ mode: 'open' }).innerHTML = ${JSON.stringify(LOGIN)}`)}`,
+    want: 'done:filled',
+    filled: both,
+  },
+  {
+    id: 'G closed shadow tree',
+    html: `<x-login></x-login>${script(`document.querySelector('x-login').attachShadow({ mode: 'closed' }).innerHTML = ${JSON.stringify(LOGIN)}`)}`,
     want: 'stop:sealed',
-  })),
+  },
 
   ...['look', 'tab'].flatMap((at) => [
     { id: `H tab switch, held at ${at}`, html: LOGIN, hold: { at, do: 'switchTab' }, want: 'stop:changed' },

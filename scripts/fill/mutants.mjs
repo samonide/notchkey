@@ -40,7 +40,7 @@ export const MUTANTS = [
   { name: 'first of several forms', file: PAGE, swap: [['if (found.length > 1) {', 'if (found.length > 9) {']], page: 'F header login and page login' },
   { name: 'formaction ignored', file: PAGE, swap: [["attr(b, 'formaction') ?? action", 'action']], page: 'D formaction on the button' },
   { name: 'form.action used', file: PAGE, swap: [["const action = attr(form, 'action');", 'const action = String(form.action);']], page: 'D input named action', browser: 'chrome' },
-  { name: 'blocked pages not recognised', file: PAGE, swap: [["if (isBlocked()) return { stop: 'blocked' };", '']], page: 'O sandboxed page' },
+  { name: 'blocked pages not recognised', file: PAGE, swap: [["if (isBlocked()) return { stop: 'blocked' };\n\n  if (args.mode === 'open')", "if (args.mode === 'open')"]], page: 'O sandboxed page' },
 
   { name: 'tab not checked again', file: BG, swap: [["if (!tab?.active || cleanUrl(tab.url) !== cleanUrl(page.url)) return stop('changed');", '']], unit: 'tab switch at step "tab"' },
   { name: 'another tab accepted', file: BG, swap: [["if (!tab || tab.id !== s.tabId || !tab.url) return stop('changed');", "if (!tab?.url) return stop('changed');"]], unit: 'never moves on to another tab' },

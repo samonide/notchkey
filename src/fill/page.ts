@@ -37,6 +37,23 @@ export type PageAnswer =
   | { kept: boolean }
   | { url: string; hasUser: boolean; hasPassword: boolean; destinations: string[] };
 
+export type OtpPageArgs =
+  /** Click-time probe: is there an eligible single or split OTP target? Never carries a secret. */
+  | { mode: 'lookOtp' }
+  /** Explicit user-click-only fill of a TOTP code into OTP input(s). Never auto-submits. */
+  | { mode: 'fillOtp'; code: string };
+
+export type OtpPageStop =
+  | 'blocked'
+  | 'no_otp'
+  | 'invalid_code'
+  | 'mismatch_length'
+  | 'several_otp';
+
+export type OtpPageAnswer =
+  | { stop: OtpPageStop }
+  | { ok: true; kind: 'single' | 'split'; count: number };
+
 export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
   interface LoginForm {
     form: HTMLFormElement | null;
@@ -54,13 +71,112 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     chrome?: { dom?: { openOrClosedShadowRoot?(el: Element): ShadowRoot | null } };
   };
 
+  const MAX_TRAVERSE_DEPTH = 6;
+  const MAX_TRAVERSE_ROOTS = 64;
+
   const read = <T>(proto: object, name: string, on: object): T =>
     Object.getOwnPropertyDescriptor(proto, name)!.get!.call(on) as T;
-  const all = <T extends Element>(selector: string): T[] => [
-    ...(Document.prototype.querySelectorAll.call(document, selector) as NodeListOf<T>),
-  ];
   const attr = (el: Element, name: string): string | null =>
     Element.prototype.getAttribute.call(el, name);
+  const queryRoot = <T extends Element>(root: Document | ShadowRoot, selector: string): T[] => {
+    try {
+      const nodeType = (root as { nodeType?: number }).nodeType;
+      if (nodeType === 9) {
+        return [...(Document.prototype.querySelectorAll.call(root, selector) as NodeListOf<T>)];
+      }
+      if (nodeType === 11 && typeof ShadowRoot !== 'undefined') {
+        try {
+          return [...(ShadowRoot.prototype.querySelectorAll.call(root, selector) as NodeListOf<T>)];
+        } catch {
+          return [...(root.querySelectorAll(selector) as NodeListOf<T>)];
+        }
+      }
+      return [...(root.querySelectorAll(selector) as NodeListOf<T>)];
+    } catch {
+      return [];
+    }
+  };
+  const openShadowOf = (el: Element): ShadowRoot | null => {
+    try {
+      const sr = (el as Element & { shadowRoot?: ShadowRoot | null }).shadowRoot;
+      if (!sr) return null;
+      if ((sr as { mode?: string }).mode && sr.mode !== 'open') return null;
+      return sr;
+    } catch {
+      return null;
+    }
+  };
+  const safeSameOriginDoc = (el: Element): Document | null => {
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag !== 'IFRAME' && tag !== 'FRAME') return null;
+    try {
+      const frame = el as HTMLIFrameElement;
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      if (!win || !doc) return null;
+      const frameOrigin = win.location.origin;
+      if (!frameOrigin || frameOrigin === 'null' || frameOrigin !== location.origin) return null;
+      return doc;
+    } catch {
+      return null;
+    }
+  };
+  /** Click-time-only bounded traversal of open shadow roots and same-origin iframes. */
+  const collectRoots = (): Array<Document | ShadowRoot> => {
+    const roots: Array<Document | ShadowRoot> = [];
+    const visited = new Set<object>();
+    const queue: Array<{ root: Document | ShadowRoot; depth: number }> = [
+      { root: document, depth: 0 },
+    ];
+    while (queue.length > 0 && roots.length < MAX_TRAVERSE_ROOTS) {
+      const { root, depth } = queue.shift()!;
+      if (visited.has(root)) continue;
+      visited.add(root);
+      roots.push(root);
+      if (depth >= MAX_TRAVERSE_DEPTH) continue;
+      for (const el of queryRoot<Element>(root, '*')) {
+        const sr = openShadowOf(el);
+        if (sr && !visited.has(sr)) queue.push({ root: sr, depth: depth + 1 });
+        const fdoc = safeSameOriginDoc(el);
+        if (fdoc && !visited.has(fdoc)) queue.push({ root: fdoc, depth: depth + 1 });
+      }
+    }
+    return roots;
+  };
+  const all = <T extends Element>(selector: string): T[] => {
+    const out: T[] = [];
+    for (const root of collectRoots()) {
+      for (const el of queryRoot<T>(root, selector)) out.push(el);
+    }
+    return out;
+  };
+  const deepActiveElement = (): Element | null => {
+    let active: Element | null = read<Element | null>(
+      Document.prototype,
+      'activeElement',
+      document,
+    );
+    let depth = 0;
+    while (active && depth < MAX_TRAVERSE_DEPTH) {
+      depth++;
+      const sr = openShadowOf(active);
+      if (sr && sr.activeElement) {
+        active = sr.activeElement;
+        continue;
+      }
+      const fdoc = safeSameOriginDoc(active);
+      if (fdoc) {
+        try {
+          active = read<Element | null>(Document.prototype, 'activeElement', fdoc);
+          continue;
+        } catch {
+          break;
+        }
+      }
+      break;
+    }
+    return active;
+  };
 
   function isBlocked(): boolean {
     const type = read<string>(Document.prototype, 'contentType', document);
@@ -85,7 +201,8 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     if (!el.checkVisibility(options)) return false;
     let opacity = 1;
     for (let e: Element | null = el; e; e = read(Node.prototype, 'parentElement', e)) {
-      const style = getComputedStyle(e);
+      const win = e.ownerDocument?.defaultView;
+      const style = win ? win.getComputedStyle(e) : getComputedStyle(e);
       opacity *= Number(style.opacity);
       for (const m of style.filter.matchAll(/opacity\(([\d.]+)\)/g)) opacity *= Number(m[1]);
     }
@@ -96,11 +213,15 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
   function isOnTop(el: HTMLInputElement): boolean {
     const hit = () => {
       const box = el.getBoundingClientRect();
-      const top = Document.prototype.elementFromPoint.call(
-        document,
-        box.x + box.width / 2,
-        box.y + box.height / 2,
-      );
+      const cx = box.x + box.width / 2;
+      const cy = box.y + box.height / 2;
+      const root = typeof el.getRootNode === 'function' ? el.getRootNode() : el.ownerDocument;
+      const top =
+        root &&
+        (root as { nodeType?: number }).nodeType === 11 &&
+        typeof (root as ShadowRoot).elementFromPoint === 'function'
+          ? (root as ShadowRoot).elementFromPoint(cx, cy)
+          : Document.prototype.elementFromPoint.call(el.ownerDocument ?? document, cx, cy);
       if (!top) return false;
       if (top === el) return true;
       if ([...(el.labels ?? [])].some((label) => label.contains(top))) return true;
@@ -189,11 +310,10 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     for (const frame of all<HTMLIFrameElement>('iframe,frame')) {
       const box = frame.getBoundingClientRect();
       if (box.width < 150 || box.height < 80 || !isShown(frame)) continue;
-      let inside: Document | null = null;
-      try {
-        inside = frame.contentDocument;
-      } catch {}
-      if (!inside || Document.prototype.querySelector.call(inside, 'input[type=password]')) return true;
+      const inside = safeSameOriginDoc(frame);
+      if (!inside || Document.prototype.querySelector.call(inside, 'input[type=password]')) {
+        return true;
+      }
     }
     const holdsLogin = (root: Document | ShadowRoot): boolean =>
       [...root.querySelectorAll('*')].some((el) => {
@@ -238,7 +358,7 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     }
     if (passwords.length === 0) ({ found, signup } = findUserOnly(inputs, anyPasswords));
     if (found.length > 1) {
-      const active = read<Element | null>(Document.prototype, 'activeElement', document);
+      const active = deepActiveElement();
       found = found.filter(
         (f) =>
           active !== null &&
@@ -254,12 +374,14 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
   /** Every place this form says it can send to, as scheme, host and port. */
   function destinationsOf(form: HTMLFormElement | null): string[] {
     if (!form) return [];
+    const ownerDoc = form.ownerDocument ?? document;
+    const ownerLoc = ownerDoc.defaultView?.location ?? location;
     const out = new Set<string>();
     const add = (action: string | null, method: string | null) => {
       if ((method ?? '').trim().toLowerCase() === 'dialog') return;
       const raw = (action ?? '').trim();
       try {
-        const to = raw ? new URL(raw, read<string>(Node.prototype, 'baseURI', document)) : location;
+        const to = raw ? new URL(raw, read<string>(Node.prototype, 'baseURI', ownerDoc)) : ownerLoc;
         if (to.protocol === 'javascript:') return; // the page's own code
         out.add(/^https?:$/.test(to.protocol) ? to.origin : to.protocol);
       } catch {} // the browser can't send there either
@@ -324,7 +446,9 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
   };
   const written: Array<{ el: HTMLInputElement; wanted: string }> = [];
   const write = (el: HTMLInputElement, value: string) => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+    const inputProto =
+      el.ownerDocument?.defaultView?.HTMLInputElement?.prototype ?? HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(inputProto, 'value')!.set!.call(el, value);
     written.push({ el, wanted: value });
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -353,4 +477,330 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     ),
   );
   return { ok: true };
+}
+
+/**
+ * Self-contained click-only OTP / 2FA field filler (F5/B6 + B4).
+ * Runs ONLY in the extension's isolated world via background executeScript on explicit user click.
+ * Supports single `one-time-code`/OTP inputs and multi-box split OTP groups (e.g. 6x maxlength="1").
+ * Traverses open shadow roots (bounded depth, cycle-safe) and same-origin iframes only.
+ * Never auto-submits and never echoes the code back.
+ */
+export function fillOtpPage(args: OtpPageArgs): OtpPageAnswer {
+  const MAX_TRAVERSE_DEPTH = 6;
+  const MAX_TRAVERSE_ROOTS = 64;
+  const OTP_TYPES = new Set(['text', 'tel', 'number', 'password']);
+  const OTP_WORDS =
+    /(?:^|[^a-z0-9])(?:otp|2fa|mfa|totp)(?:$|[^a-z0-9])|one.?time|verif|auth.?code|passcode|security.?code/i;
+  const SPLIT_CONTEXT_WORDS =
+    /(?:^|[^a-z0-9])(?:otp|2fa|mfa|totp|code|token)(?:$|[^a-z0-9])|one.?time|verif|auth.?code|passcode|security.?code/i;
+  const NOT_OTP_WORDS =
+    /captcha|recaptcha|hcaptcha|turnstile|\bsearch\b|\bquery\b|coupon|promo|zip|postal|\bcvv\b|\bcvc\b|card|expir|phone|\btel\b|\bssn\b|birth|\bdob\b|routing|iban/i;
+
+  const read = <T>(proto: object, name: string, on: object): T =>
+    Object.getOwnPropertyDescriptor(proto, name)!.get!.call(on) as T;
+  const attr = (el: Element, name: string): string | null =>
+    Element.prototype.getAttribute.call(el, name);
+  const tokens = (el: Element) =>
+    (attr(el, 'autocomplete') ?? '')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length > 0);
+  const words = (el: Element) =>
+    ['name', 'id', 'placeholder', 'aria-label', 'class']
+      .map((n) => attr(el, n) ?? '')
+      .join(' ');
+  const hasIgnoreAttr = (el: Element): boolean => {
+    let cur: Element | null = el;
+    let steps = 0;
+    while (cur && steps < 8) {
+      if (cur.hasAttribute('data-nkignore')) return true;
+      cur = read<Element | null>(Node.prototype, 'parentElement', cur);
+      steps++;
+    }
+    return false;
+  };
+  const openShadowOf = (el: Element): ShadowRoot | null => {
+    try {
+      const sr = (el as Element & { shadowRoot?: ShadowRoot | null }).shadowRoot;
+      if (!sr) return null;
+      if ((sr as { mode?: string }).mode && sr.mode !== 'open') return null;
+      return sr;
+    } catch {
+      return null;
+    }
+  };
+  const safeSameOriginDoc = (el: Element): Document | null => {
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag !== 'IFRAME' && tag !== 'FRAME') return null;
+    try {
+      const frame = el as HTMLIFrameElement;
+      const win = frame.contentWindow;
+      const doc = frame.contentDocument;
+      if (!win || !doc) return null;
+      const frameOrigin = win.location.origin;
+      if (!frameOrigin || frameOrigin === 'null' || frameOrigin !== location.origin) return null;
+      return doc;
+    } catch {
+      return null;
+    }
+  };
+  const queryRoot = <T extends Element>(root: Document | ShadowRoot, selector: string): T[] => {
+    try {
+      const nodeType = (root as { nodeType?: number }).nodeType;
+      if (nodeType === 9) {
+        return [...(Document.prototype.querySelectorAll.call(root, selector) as NodeListOf<T>)];
+      }
+      if (nodeType === 11 && typeof ShadowRoot !== 'undefined') {
+        try {
+          return [...(ShadowRoot.prototype.querySelectorAll.call(root, selector) as NodeListOf<T>)];
+        } catch {
+          return [...(root.querySelectorAll(selector) as NodeListOf<T>)];
+        }
+      }
+      return [...(root.querySelectorAll(selector) as NodeListOf<T>)];
+    } catch {
+      return [];
+    }
+  };
+  const collectRoots = (): Array<Document | ShadowRoot> => {
+    const roots: Array<Document | ShadowRoot> = [];
+    const visited = new Set<object>();
+    const queue: Array<{ root: Document | ShadowRoot; depth: number }> = [
+      { root: document, depth: 0 },
+    ];
+    while (queue.length > 0 && roots.length < MAX_TRAVERSE_ROOTS) {
+      const { root, depth } = queue.shift()!;
+      if (visited.has(root)) continue;
+      visited.add(root);
+      roots.push(root);
+      if (depth >= MAX_TRAVERSE_DEPTH) continue;
+      for (const el of queryRoot<Element>(root, '*')) {
+        const sr = openShadowOf(el);
+        if (sr && !visited.has(sr)) queue.push({ root: sr, depth: depth + 1 });
+        const fdoc = safeSameOriginDoc(el);
+        if (fdoc && !visited.has(fdoc)) queue.push({ root: fdoc, depth: depth + 1 });
+      }
+    }
+    return roots;
+  };
+  const isBlocked = (): boolean => {
+    const type = read<string>(Document.prototype, 'contentType', document);
+    return (
+      window !== window.top ||
+      !/^https?:$/.test(location.protocol) ||
+      self.origin === 'null' ||
+      (type !== 'text/html' && type !== 'application/xhtml+xml')
+    );
+  };
+  const isShown = (el: Element): boolean => {
+    const box = el.getBoundingClientRect();
+    if (box.width < 12 || box.height < 12) return false;
+    if (typeof el.checkVisibility === 'function') {
+      if (
+        !el.checkVisibility({
+          opacityProperty: true,
+          visibilityProperty: true,
+          checkOpacity: true,
+          checkVisibilityCSS: true,
+        })
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const maxLenOf = (el: HTMLInputElement): number => {
+    const raw = attr(el, 'maxlength');
+    if (raw !== null && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+    return typeof el.maxLength === 'number' ? el.maxLength : -1;
+  };
+  const isWritable = (el: HTMLInputElement): boolean => {
+    const type = (el.type || 'text').toLowerCase();
+    if (!OTP_TYPES.has(type)) return false;
+    if (el.disabled || el.readOnly) return false;
+    if (el.hidden || attr(el, 'aria-hidden') === 'true') return false;
+    if (hasIgnoreAttr(el)) return false;
+    return isShown(el);
+  };
+
+  if (isBlocked()) return { stop: 'blocked' };
+
+  if (args.mode === 'fillOtp' && !/^\d{4,10}$/.test(args.code)) {
+    return { stop: 'invalid_code' };
+  }
+
+  const inputs: HTMLInputElement[] = [];
+  for (const root of collectRoots()) {
+    for (const el of queryRoot<HTMLInputElement>(root, 'input')) {
+      if (isWritable(el)) inputs.push(el);
+    }
+  }
+
+  const singleCandidates: HTMLInputElement[] = [];
+  const splitGroups = new Map<Element | Document, HTMLInputElement[]>();
+  const singleBoxInputs = inputs.filter((el) => maxLenOf(el) === 1);
+
+  for (const el of inputs) {
+    const w = words(el);
+    if (NOT_OTP_WORDS.test(w)) continue;
+    const isOtp = tokens(el).includes('one-time-code') || OTP_WORDS.test(w);
+    if (maxLenOf(el) !== 1 && isOtp) {
+      singleCandidates.push(el);
+    }
+  }
+
+  for (const el of singleBoxInputs) {
+    if (NOT_OTP_WORDS.test(words(el))) continue;
+    const parent = read<Element | null>(Node.prototype, 'parentElement', el);
+    if (parent && NOT_OTP_WORDS.test(words(parent))) continue;
+    if (el.form && NOT_OTP_WORDS.test(words(el.form))) continue;
+    const key: Element | Document = parent ?? el.form ?? (el.ownerDocument ?? document);
+    let group = splitGroups.get(key);
+    if (!group) {
+      group = [];
+      splitGroups.set(key, group);
+    }
+    group.push(el);
+  }
+
+  const validSplits: HTMLInputElement[][] = [];
+  for (const [key, group] of splitGroups) {
+    if (group.length < 4 || group.length > 10) continue;
+    const containerWords =
+      (key as { nodeType?: number }).nodeType === 1 ? words(key as Element) : '';
+    const form = group[0]?.form ?? null;
+    const formWords = form ? words(form) : '';
+    const hasOtpSignal =
+      SPLIT_CONTEXT_WORDS.test(containerWords) ||
+      SPLIT_CONTEXT_WORDS.test(formWords) ||
+      group.some((el) => tokens(el).includes('one-time-code') || OTP_WORDS.test(words(el)));
+    if (hasOtpSignal) {
+      validSplits.push(group);
+    }
+  }
+
+  let targetKind: 'single' | 'split' | null = null;
+  let targetEls: HTMLInputElement[] = [];
+
+  if (validSplits.length === 1 && singleCandidates.length === 0) {
+    targetKind = 'split';
+    targetEls = validSplits[0]!;
+  } else if (singleCandidates.length === 1 && validSplits.length === 0) {
+    targetKind = 'single';
+    targetEls = singleCandidates;
+  } else if (singleCandidates.length === 0 && validSplits.length === 0) {
+    return { stop: 'no_otp' };
+  } else {
+    let active: Element | null = read<Element | null>(
+      Document.prototype,
+      'activeElement',
+      document,
+    );
+    let depth = 0;
+    while (active && depth < MAX_TRAVERSE_DEPTH) {
+      depth++;
+      const sr = openShadowOf(active);
+      if (sr && sr.activeElement) {
+        active = sr.activeElement;
+        continue;
+      }
+      const fdoc = safeSameOriginDoc(active);
+      if (fdoc) {
+        try {
+          active = read<Element | null>(Document.prototype, 'activeElement', fdoc);
+          continue;
+        } catch {
+          break;
+        }
+      }
+      break;
+    }
+    const matchSingle = singleCandidates.find((el) => el === active);
+    const matchSplit = validSplits.find((g) => g.some((el) => el === active));
+    if (matchSingle) {
+      targetKind = 'single';
+      targetEls = [matchSingle];
+    } else if (matchSplit) {
+      targetKind = 'split';
+      targetEls = matchSplit;
+    } else {
+      return { stop: 'several_otp' };
+    }
+  }
+
+  if (args.mode === 'lookOtp') {
+    return { ok: true, kind: targetKind, count: targetEls.length };
+  }
+
+  if (targetKind === 'split' && targetEls.length !== args.code.length) {
+    return { stop: 'mismatch_length' };
+  }
+
+  const writeValue = (el: HTMLInputElement, value: string) => {
+    const inputProto =
+      el.ownerDocument?.defaultView?.HTMLInputElement?.prototype ?? HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(inputProto, 'value')!.set!.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  if (targetKind === 'single') {
+    const el = targetEls[0]!;
+    el.focus({ preventScroll: true });
+    writeValue(el, args.code);
+  } else {
+    for (let i = 0; i < targetEls.length; i++) {
+      const el = targetEls[i]!;
+      const digit = args.code[i]!;
+      el.focus({ preventScroll: true });
+      writeValue(el, digit);
+    }
+  }
+
+  // Never auto-submit, never press Enter, never echo the OTP code.
+  return { ok: true, kind: targetKind, count: targetEls.length };
+}
+
+export interface ExplicitOtpFillDeps {
+  isUnlocked(): Promise<boolean> | boolean;
+  getTotpCode(itemId: string): Promise<string | null>;
+  runInTab(tabId: number, args: OtpPageArgs): Promise<OtpPageAnswer | null>;
+}
+
+export type ExplicitOtpFillResult =
+  | { ok: true; kind: 'single' | 'split'; count: number }
+  | {
+      ok: false;
+      code: 'not_explicit' | 'locked' | 'no_totp' | 'script_failed' | OtpPageStop;
+    };
+
+/**
+ * Background-only explicit click orchestrator for TOTP fill (F5/B6).
+ * Probes the page with `lookOtp` first so a TOTP code is never even derived or
+ * sent into a tab without an eligible OTP input.
+ */
+export async function executeExplicitOtpFill(
+  deps: ExplicitOtpFillDeps,
+  opts: { tabId: number; itemId: string; explicitUserClick: boolean },
+): Promise<ExplicitOtpFillResult> {
+  if (!opts.explicitUserClick) return { ok: false, code: 'not_explicit' };
+  if (!(await deps.isUnlocked())) return { ok: false, code: 'locked' };
+
+  const look = await deps.runInTab(opts.tabId, { mode: 'lookOtp' });
+  if (!look) return { ok: false, code: 'script_failed' };
+  if ('stop' in look) return { ok: false, code: look.stop };
+
+  if (!(await deps.isUnlocked())) return { ok: false, code: 'locked' };
+  const code = await deps.getTotpCode(opts.itemId);
+  if (!code) return { ok: false, code: 'no_totp' };
+  if (!/^\d{4,10}$/.test(code)) return { ok: false, code: 'invalid_code' };
+  if (look.kind === 'split' && look.count !== code.length) {
+    return { ok: false, code: 'mismatch_length' };
+  }
+  if (!(await deps.isUnlocked())) return { ok: false, code: 'locked' };
+
+  const filled = await deps.runInTab(opts.tabId, { mode: 'fillOtp', code });
+  if (!filled) return { ok: false, code: 'script_failed' };
+  if ('stop' in filled) return { ok: false, code: filled.stop };
+  return { ok: true, kind: filled.kind, count: filled.count };
 }

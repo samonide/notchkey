@@ -348,6 +348,7 @@ function makeContentSpy(kind) {
     try {
       const btns = [...sr.querySelectorAll('button')].map((b) => {
         const r = b.getBoundingClientRect();
+        const hr = el.getBoundingClientRect();
         const card = b.closest('[data-dwell]');
         return {
           text: (b.textContent || '').trim(),
@@ -357,6 +358,11 @@ function makeContentSpy(kind) {
           y: Math.round(r.top + r.height / 2),
           w: Math.round(r.width),
           h: Math.round(r.height),
+          hostRect: { l: Math.round(hr.left), t: Math.round(hr.top), w: Math.round(hr.width), h: Math.round(hr.height) },
+          hostCss: el.getAttribute('style') || '',
+          vw: window.innerWidth,
+          vh: window.innerHeight,
+          sy: Math.round(window.scrollY || 0),
           dwell: Boolean(card),
           inert: b.hasAttribute('inert') || Boolean(b.closest('[inert]')),
         };
@@ -461,8 +467,10 @@ function makePageHelpers(evalJs, clickAtImpl, activateImpl, navigateImpl) {
     async trustedClick(selector) {
       await page.waitForSelector(selector);
       const pt = await evalJs(`(() => {
-        const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
-        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        const el = document.querySelector(${JSON.stringify(selector)});
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), vw: window.innerWidth, vh: window.innerHeight };
       })()`);
       await clickAtImpl(pt.x, pt.y);
     },
@@ -527,7 +535,7 @@ class ChromeHarness {
     }
     assert(sw, 'Chrome extension service worker did not register');
     await this.closeOnboarding();
-    this.popup = await this.attachPage(`chrome-extension://${extId}/popup.html`, { width: 400, height: 600 });
+    this.popup = await this.attachPage(`chrome-extension://${extId}/popup.html`, { width: 400, height: 600 }, true);
     await this.popup.waitForSelector('#app');
     await this.popup.wait('(document.getElementById("app")?.innerHTML || "").length > 20');
     return this.popup;
@@ -542,8 +550,8 @@ class ChromeHarness {
     }
   }
 
-  async attachPage(url, viewport = { width: 1280, height: 900 }) {
-    const { targetId } = await this.cdp.send('Target.createTarget', { url: 'about:blank' });
+  async attachPage(url, viewport = { width: 1280, height: 900 }, newWindow = false) {
+    const { targetId } = await this.cdp.send('Target.createTarget', { url: 'about:blank', ...(newWindow ? { newWindow: true } : {}) });
     const { sessionId } = await this.cdp.send('Target.attachToTarget', { targetId, flatten: true });
     await this.cdp.send('Page.enable', {}, sessionId);
     await this.cdp.send('Runtime.enable', {}, sessionId);
@@ -597,7 +605,7 @@ class ChromeHarness {
     if (this.popup) {
       await this.cdp.send('Target.closeTarget', { targetId: this.popup.targetId }).catch(() => {});
     }
-    this.popup = await this.attachPage(`chrome-extension://${this.extId}/popup.html`, { width: 400, height: 600 });
+    this.popup = await this.attachPage(`chrome-extension://${this.extId}/popup.html`, { width: 400, height: 600 }, true);
     await this.popup.waitForSelector('#app');
     await this.popup.wait('(document.getElementById("app")?.innerHTML || "").length > 20');
     return this.popup;
@@ -763,7 +771,7 @@ class FirefoxHarness {
 
   async openFixture(url) {
     if (!this.fixture) {
-      const { context } = await this.bidi.send('browsingContext.create', { type: 'tab' });
+      const { context } = await this.bidi.send('browsingContext.create', { type: 'window' });
       this.fixture = await this.wrapContext(context, { width: 1280, height: 900 });
     }
     await this.fixture.navigate(url);
@@ -860,6 +868,39 @@ try {
     return cap;
   };
 
+  const dumpDiag = async (label, fixture, extra = {}) => {
+    const [cap, inlineState, fixInfo] = await Promise.all([
+      getCaptured().catch(() => null),
+      ask({ type: 'getInlineState', pageUrl: `${ORIGIN}/` }).catch(() => null),
+      fixture
+        ? fixture
+            .eval(`(() => {
+              const hosts = [...document.documentElement.children]
+                .filter((e) => e.tagName.toLowerCase().startsWith('nk-ui-'))
+                .map((e) => ({ tag: e.tagName.toLowerCase(), rect: e.getBoundingClientRect().toJSON(), style: e.getAttribute('style') || '' }));
+              const ae = document.activeElement;
+              return {
+                url: location.href,
+                hidden: document.hidden,
+                visibilityState: document.visibilityState,
+                activeEl: ae ? { tag: ae.tagName, id: ae.id, type: ae.type || '' } : null,
+                inputRect: document.getElementById('u')?.getBoundingClientRect?.().toJSON?.() ?? null,
+                vw: window.innerWidth,
+                vh: window.innerHeight,
+                sy: Math.round(window.scrollY || 0),
+                vv: window.visualViewport ? { w: window.visualViewport.width, h: window.visualViewport.height, ox: window.visualViewport.offsetLeft, oy: window.visualViewport.offsetTop } : null,
+                hosts,
+              };
+            })()`)
+            .catch((e) => ({ evalError: String(e) }))
+        : Promise.resolve(null),
+    ]);
+    const msgSummary = Array.isArray(cap?.msgs)
+      ? cap.msgs.map((m) => ({ port: m.port, t: m.msg?.t, state: m.msg?.state, enabled: m.msg?.enabled, paused: m.msg?.paused, locked: m.msg?.locked }))
+      : null;
+    console.error(`[diag:${browser}:${label}]`, JSON.stringify({ inlineState, msgSummary, shadows: cap?.shadows, fixInfo, extra }));
+  };
+
   const waitForInlineIcon = async (fixture, timeoutMs = 6000) => {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
@@ -868,10 +909,20 @@ try {
       if (btn && btn.w >= 18 && btn.h >= 18) return btn;
       await sleep(80);
     }
+    await dumpDiag('waitForInlineIcon', fixture);
     throw new Error('Timed out waiting for inline icon');
   };
 
-  const waitForInlineRow = async (timeoutMs = 6000) => {
+  const safeClick = async (fixture, label, btn) => {
+    const vw = btn.vw || 1280;
+    const vh = btn.vh || 900;
+    if (btn.x < 0 || btn.x > vw || btn.y < 0 || btn.y > vh) {
+      await dumpDiag(`oob:${label}`, fixture, { btn });
+    }
+    await fixture.clickAt(btn.x, btn.y);
+  };
+
+  const waitForInlineRow = async (fixture, timeoutMs = 6000) => {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
       const cap = await getCaptured();
@@ -879,10 +930,11 @@ try {
       if (row && row.w > 40 && row.h > 15) return row;
       await sleep(80);
     }
+    await dumpDiag('waitForInlineRow', fixture);
     throw new Error('Timed out waiting for inline dropdown row');
   };
 
-  const waitForPromptBtn = async (label, timeoutMs = 8000) => {
+  const waitForPromptBtn = async (label, fixture, timeoutMs = 8000) => {
     const end = Date.now() + timeoutMs;
     while (Date.now() < end) {
       const cap = await getCaptured();
@@ -890,6 +942,7 @@ try {
       if (btn && btn.w > 20 && btn.h > 15) return btn;
       await sleep(80);
     }
+    await dumpDiag(`waitForPromptBtn:${label}`, fixture);
     throw new Error(`Timed out waiting for autosave prompt button: ${label}`);
   };
 
@@ -967,15 +1020,15 @@ try {
   await openSettings();
   await popup.click('#inline-enabled');
   await popup.wait('document.querySelector("#inline-enabled")?.checked === true', 8000);
+  await fixture.activate();
   const inlineIcon0 = await waitForInlineIcon(fixture, 8000);
   assert.equal(await fixture.eval('window.__noReload'), 'yes', 'must work without page reload');
   await hostClosedCheck(fixture);
-  await fixture.activate();
-  await fixture.clickAt(inlineIcon0.x, inlineIcon0.y);
-  const row0 = await waitForInlineRow();
+  await safeClick(fixture, 'inlineIcon0', inlineIcon0);
+  const row0 = await waitForInlineRow(fixture);
   await assertWireAndDomClean('inline standard login', fixture);
   await sleep(DWELL_WAIT_MS);
-  await fixture.clickAt(row0.x, row0.y);
+  await safeClick(fixture, 'row0', row0);
   await fixture.wait(`document.getElementById('u').value === ${JSON.stringify(INLINE_USER)}`);
   assert.equal(await fixture.eval("document.getElementById('p').value"), INLINE_PASS);
   ok('inline: already-open tab without reload (host_permissions fallback), autofocused input, closed shadow, click-to-fill');
@@ -998,10 +1051,10 @@ try {
   await clearCaptured();
   await fixture.trustedClick('#u');
   const capIcon = await waitForInlineIcon(fixture);
-  await fixture.clickAt(capIcon.x, capIcon.y);
-  const capRow = await waitForInlineRow();
+  await safeClick(fixture, 'capIcon', capIcon);
+  const capRow = await waitForInlineRow(fixture);
   await sleep(DWELL_WAIT_MS);
-  await fixture.clickAt(capRow.x, capRow.y);
+  await safeClick(fixture, 'capRow', capRow);
   await fixture.wait(`document.getElementById('u').value === ${JSON.stringify(INLINE_USER)}`);
   assert.equal(await fixture.eval("document.getElementById('p').value"), INLINE_PASS);
   await assertWireAndDomClean('inline captcha sibling', fixture);
@@ -1012,10 +1065,10 @@ try {
   await clearCaptured();
   await fixture.trustedClick('#u');
   const acIcon = await waitForInlineIcon(fixture);
-  await fixture.clickAt(acIcon.x, acIcon.y);
-  const acRow = await waitForInlineRow();
+  await safeClick(fixture, 'acIcon', acIcon);
+  const acRow = await waitForInlineRow(fixture);
   await sleep(DWELL_WAIT_MS);
-  await fixture.clickAt(acRow.x, acRow.y);
+  await safeClick(fixture, 'acRow', acRow);
   await fixture.wait(`document.getElementById('u').value === ${JSON.stringify(INLINE_USER)}`);
   assert.equal(await fixture.eval("document.getElementById('p').value"), INLINE_PASS);
   await assertWireAndDomClean('inline autocomplete=off', fixture);
@@ -1026,10 +1079,10 @@ try {
   await clearCaptured();
   await fixture.trustedClick('#lu');
   const tcIcon = await waitForInlineIcon(fixture);
-  await fixture.clickAt(tcIcon.x, tcIcon.y);
-  const tcRow = await waitForInlineRow();
+  await safeClick(fixture, 'tcIcon', tcIcon);
+  const tcRow = await waitForInlineRow(fixture);
   await sleep(DWELL_WAIT_MS);
-  await fixture.clickAt(tcRow.x, tcRow.y);
+  await safeClick(fixture, 'tcRow', tcRow);
   await fixture.wait(`document.getElementById('lu').value === ${JSON.stringify(INLINE_USER)}`);
   assert.equal(await fixture.eval("document.getElementById('lp').value"), INLINE_PASS);
   assert.equal(await fixture.eval("document.getElementById('su').value"), '', 'must not bleed into signup email');
@@ -1067,7 +1120,7 @@ try {
   await fixture.fill('#np2', AS_CHANGED_PASS);
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
-  const updateBtn = await waitForPromptBtn('Update');
+  const updateBtn = await waitForPromptBtn('Update', fixture);
   await hostClosedCheck(fixture);
   const promptRect = await fixture.eval(`(() => {
     const hosts = [...document.documentElement.children].filter((e) => e.tagName.toLowerCase().startsWith('nk-ui-'));
@@ -1078,7 +1131,7 @@ try {
   assert(promptRect.vw - promptRect.right <= 40, `prompt should be at right: ${JSON.stringify(promptRect)}`);
   await assertWireAndDomClean('autosave password-change prompt', fixture);
   await sleep(DWELL_WAIT_MS);
-  await fixture.clickAt(updateBtn.x, updateBtn.y);
+  await safeClick(fixture, 'updateBtn', updateBtn);
   let updatedOk = false;
   for (const end = Date.now() + 10_000; Date.now() < end; await sleep(250)) {
     const syncRes = await ask({ type: 'sync' });
@@ -1102,10 +1155,10 @@ try {
   await fixture.fill('#p', AS_LOGIN_PASS);
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
-  const saveBtn = await waitForPromptBtn('Save');
+  const saveBtn = await waitForPromptBtn('Save', fixture);
   await assertWireAndDomClean('autosave login prompt', fixture);
   await sleep(DWELL_WAIT_MS);
-  await fixture.clickAt(saveBtn.x, saveBtn.y);
+  await safeClick(fixture, 'saveBtn', saveBtn);
   for (const end = Date.now() + 10_000; Date.now() < end && (await countItems()) < itemsBeforeLogin + 1; await sleep(200)) {}
   assert.equal(await countItems(), itemsBeforeLogin + 1, 'Save prompt should create login via save.ts');
   const savedLogin = await findItemByName(HOST);
@@ -1121,10 +1174,10 @@ try {
   await fixture.fill('#p2', AS_SIGNUP_PASS);
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
-  const signupSaveBtn = await waitForPromptBtn('Save');
+  const signupSaveBtn = await waitForPromptBtn('Save', fixture);
   await assertWireAndDomClean('autosave signup prompt', fixture);
   await sleep(DWELL_WAIT_MS);
-  await fixture.clickAt(signupSaveBtn.x, signupSaveBtn.y);
+  await safeClick(fixture, 'signupSaveBtn', signupSaveBtn);
   for (const end = Date.now() + 10_000; Date.now() < end && (await countItems()) < itemsBeforeSignup + 1; await sleep(200)) {}
   assert.equal(await countItems(), itemsBeforeSignup + 1, 'Signup Save prompt should create item');
   ok('autosave: signup prompt saves new item');
@@ -1136,9 +1189,9 @@ try {
   await fixture.fill('#p', AS_NEVER_PASS);
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
-  const neverBtn = await waitForPromptBtn('Never for this site');
+  const neverBtn = await waitForPromptBtn('Never for this site', fixture);
   await sleep(DWELL_WAIT_MS);
-  await fixture.clickAt(neverBtn.x, neverBtn.y);
+  await safeClick(fixture, 'neverBtn', neverBtn);
   await sleep(400);
   const neverState = await ask({ type: 'getSaveNever', pageUrl: `${ORIGIN}/` });
   assert(neverState?.ok && neverState.neverSave === true && neverState.neverList.includes(HOST), 'saveNever must persist host');

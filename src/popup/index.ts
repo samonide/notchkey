@@ -2729,7 +2729,7 @@ function renderItemFill(item: VaultItemSummary): string {
   if (canFillAnyway) {
     const host = parseCurrentWebsite(ui.currentPageUrl) ?? '';
     const label = here?.done ? fillWord(here) : here?.busy ? 'Filling…' : `Fill anyway on ${host}`;
-    return `<button type="button" class="btn wide" style="height:44px" data-act="fillAnyway" data-x="${esc(item.id)}" aria-label="${esc(`Fill anyway on ${host}`)}" ${here?.message ? 'aria-describedby="fill-msg"' : ''}>${here?.done ? icon('check', 17) : ''}${esc(label)}</button>${here ? fillMessageHtml(here.message, fillPlace(item)) + fillPromptHtml(here) : ''}`;
+    return `<button type="button" class="btn tint wide" style="height:44px" data-act="fillAnyway" data-x="${esc(item.id)}" aria-label="${esc(`Fill anyway on ${host}`)}" ${here?.message ? 'aria-describedby="fill-msg"' : ''}>${here?.done ? icon('check', 17) : ''}<span class="trunc">${esc(label)}</span></button>${here ? fillMessageHtml(here.message, fillPlace(item)) + fillPromptHtml(here) : ''}`;
   }
   const key = here?.done || here?.asking ? '' : '<span class="key">↵</span>';
   return `<button type="button" class="btn solid wide" style="height:44px" data-act="fill" data-x="${esc(item.id)}" ${here?.message ? 'aria-describedby="fill-msg"' : ''}>${here?.done ? icon('check', 17) : ''}${fillWord(here)}${key}</button>${here ? fillMessageHtml(here.message, fillPlace(item)) + fillPromptHtml(here) : ''}`;
@@ -2927,19 +2927,20 @@ function renderListRow(item: VaultItemSummary, navIndex: number, query: string):
   let acts = '';
   if (item.type === 1 && !item.error && !isClosedSharedItem(item)) {
     const btns: string[] = [];
+    const nameSuffix = item.name.trim() ? ` for ${item.name.trim()}` : '';
     if (item.username) {
       btns.push(
-        `<button type="button" class="ib" data-act="rowCopyUser" data-x="${esc(item.id)}" aria-label="Copy username" title="Copy username">${icon('user', 15)}</button>`,
+        `<button type="button" class="ib" data-act="rowCopyUser" data-x="${esc(item.id)}" aria-label="${esc(`Copy username${nameSuffix}`)}" title="Copy username">${icon('user', 15)}</button>`,
       );
     }
     if (item.viewPassword !== false && !item.noPassword) {
       btns.push(
-        `<button type="button" class="ib" data-act="rowCopyPass" data-x="${esc(item.id)}" aria-label="Copy password" title="Copy password">${icon('key', 15)}</button>`,
+        `<button type="button" class="ib" data-act="rowCopyPass" data-x="${esc(item.id)}" aria-label="${esc(`Copy password${nameSuffix}`)}" title="Copy password">${icon('key', 15)}</button>`,
       );
     }
     if (item.hasTotp) {
       btns.push(
-        `<button type="button" class="ib" data-act="rowCopyTotp" data-x="${esc(item.id)}" aria-label="Copy 2FA code" title="Copy 2FA code">${icon('clock', 15)}</button>`,
+        `<button type="button" class="ib" data-act="rowCopyTotp" data-x="${esc(item.id)}" aria-label="${esc(`Copy 2FA code${nameSuffix}`)}" title="Copy 2FA code">${icon('clock', 15)}</button>`,
       );
     }
     if (btns.length > 0) acts = `<div class="acts">${btns.join('')}</div>`;

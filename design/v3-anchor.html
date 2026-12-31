@@ -1,0 +1,1066 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>notchkey v3.0.0 — UI Design Anchor</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/popup.css">
+  <link rel="stylesheet" href="css/onpage.css">
+  <link rel="stylesheet" href="css/v3-anchor.css">
+</head>
+<body class="v anchor-shell">
+  <nav class="anav" id="anav" aria-label="v3.0.0 surfaces"></nav>
+  <main class="amain">
+    <header class="ahd">
+      <div class="meta">
+        <h1 id="stage-title"></h1>
+        <p id="stage-desc"></p>
+      </div>
+      <div class="ctrls">
+        <label class="ck" id="site-dark-wrap" hidden>Dark website <input type="checkbox" class="sw" id="site-dark"></label>
+        <label class="ck">Dark extension <input type="checkbox" class="sw" id="ext-dark"></label>
+      </div>
+    </header>
+    <div class="astage" id="astage"></div>
+  </main>
+
+  <script src="js/icons.js"></script>
+  <script src="js/keycut.js"></script>
+  <script>
+  // Extra Tabler outline glyphs (MIT) used only by the v3 anchor.
+  Object.assign(ICONS, {
+    "folder": '<path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2" />',
+    "archive": '<path d="M3 4m0 2a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v0a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z" /><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-10" /><path d="M10 12l4 0" />',
+    "shield": '<path d="M12 3a12 12 0 0 0 8.5 3a12 12 0 0 1 -8.5 15a12 12 0 0 1 -8.5 -15a12 12 0 0 0 8.5 -3" />',
+    "sparkles": '<path d="M12 3l1.8 5.2l5.2 1.8l-5.2 1.8l-1.8 5.2l-1.8 -5.2l-5.2 -1.8l5.2 -1.8z" />',
+    "mail": '<path d="M3 7a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-10z" /><path d="M3 7l9 6l9 -6" />',
+    "keyboard": '<path d="M2 6m0 2a2 2 0 0 1 2 -2h16a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2z" /><path d="M6 10l0 .01" /><path d="M10 10l0 .01" /><path d="M14 10l0 .01" /><path d="M18 10l0 .01" /><path d="M6 14l0 .01" /><path d="M18 14l0 .01" /><path d="M10 14l4 0" />',
+    "git-merge": '<path d="M7 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M7 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M17 12m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M7 8l0 8" /><path d="M7 8a4 4 0 0 0 4 4h4" />',
+    "building": '<path d="M3 21l18 0" /><path d="M9 8l1 0" /><path d="M9 12l1 0" /><path d="M9 16l1 0" /><path d="M14 8l1 0" /><path d="M14 12l1 0" /><path d="M14 16l1 0" /><path d="M5 21v-16a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v16" />',
+    "id": '<path d="M3 4m0 3a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3z" /><path d="M9 10m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" /><path d="M15 8l2 0" /><path d="M15 12l2 0" /><path d="M7 16l10 0" />',
+    "download": '<path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2" /><path d="M7 11l5 5l5 -5" /><path d="M12 4l0 12" />',
+    "terminal": '<path d="M5 7l5 5l-5 5" /><path d="M12 19l7 0" />',
+    "restore": '<path d="M3.06 13a9 9 0 1 0 .49 -4.087l.45 -.913" /><path d="M3 4.001v5h5" />',
+    "clock": '<path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" /><path d="M12 7v5l3 3" />'
+  });
+
+  const NAV = [
+    { group: "On-Page (Closed Shadow DOM)", items: [
+      { id: "suggest", label: "Suggest strong password", desc: "Inline signup/password-change chip with Regenerate and non-secret fill confirmation.", onPage: true },
+      { id: "filter", label: "Inline type-to-filter", desc: "Compact search bar inside the closed Shadow DOM autofill menu with exact-host ordering.", onPage: true },
+      { id: "toast", label: "Compact auto-save toast", desc: "Top-right stacked 324px Save/Update prompt with Edit handoff, Never, Dismiss, and folder slot.", onPage: true }
+    ]},
+    { group: "Popup Home & Daily Controls", items: [
+      { id: "home", label: "Home: Copy, Fill anyway, Sort", desc: "Single-click row copy (user/pass/TOTP), Fill anyway for non-matching items, persistent sort, Trash & Archive pills.", onPage: false }
+    ]},
+    { group: "Vault CRUD & Hygiene", items: [
+      { id: "hygiene", label: "Folders, Trash & Duplicates", desc: "Folders CRUD, Trash restore/purge with destructive warning, and Duplicate finder with guided merge preview.", onPage: false },
+      { id: "editor", label: "Custom fields, URIs & Org", desc: "URI match modes (0/1/2/3/5), custom fields editor, and shared org writable vs viewPassword:false state.", onPage: false }
+    ]},
+    { group: "Beyond Logins", items: [
+      { id: "items", label: "Card, Note, Identity & Icons", desc: "Structured edit forms for Cards, Secure Notes, and Identities, plus local sanitized custom icon picker.", onPage: false }
+    ]},
+    { group: "Power Tools & Settings", items: [
+      { id: "settings", label: "Shortcuts, Clipboard & Lock", desc: "Context menu, keyboard shortcuts, opt-in clipboard auto-clear, and expanded auto-lock (15m/1h/24h/custom/idle).", onPage: false },
+      { id: "tools", label: "Aliases, Health & Import/Export", desc: "Local-first Email Aliases & Password Health with opt-in network warnings, plus encrypted JSON default export.", onPage: false }
+    ]}
+  ];
+
+  const state = {
+    view: "suggest",
+    extTheme: "light",
+    siteTheme: "light",
+    suggestFilled: false,
+    suggestGenCount: 1,
+    filterQuery: "",
+    toastMode: "save",
+    toastStatus: "",
+    homeTab: "all",
+    homeSort: "used",
+    homeCopyNote: "Vault synced · 2m ago",
+    homeFillWarnId: null,
+    hygieneSub: "folders",
+    folders: [
+      { id: "f1", name: "Work", count: 14 },
+      { id: "f2", name: "Finance", count: 6 },
+      { id: "f3", name: "Personal", count: 19 }
+    ],
+    trashConfirmId: null,
+    mergeDone: false,
+    orgHidePw: true,
+    itemsSub: "card",
+    pickedIcon: "key",
+    toolsSub: "alias",
+    aliasMode: "plus",
+    aliasApiOptIn: false,
+    aliasCounter: 1,
+    healthFilter: "weak",
+    hibpOptIn: false,
+    exportFormat: "json-enc",
+    csvAck: false,
+    lockTimeout: "15m",
+    clipClear: false
+  };
+
+  const DEMO_INLINE = [
+    { id: "i1", name: "Northstar Git", user: "mira@holt.example", host: "git.northstar.example", exact: true },
+    { id: "i2", name: "Northstar Deploy Bot", user: "deploy@northstar.example", host: "git.northstar.example", exact: true },
+    { id: "i3", name: "Northstar Staging", user: "mira.qa@holt.example", host: "staging.northstar.example", exact: false },
+    { id: "i4", name: "Northstar Billing", user: "finance@northstar.example", host: "billing.northstar.example", exact: false },
+    { id: "i5", name: "Northstar Docs", user: "mira@holt.example", host: "docs.northstar.example", exact: false }
+  ];
+
+  const DEMO_HOME_ITEMS = [
+    { id: "h1", name: "Northstar Docs", user: "mira@holt.example", domain: "docs.northstar.example", letter: "N", totp: "482 910", match: true, fav: true, status: "active", used: 98 },
+    { id: "h2", name: "GitHub", user: "mira@holt.example", domain: "github.com", letter: "G", totp: "719 204", match: false, fav: true, status: "active", used: 91 },
+    { id: "h3", name: "Personal SSH Key", user: "mira-admin", domain: "", letter: "P", totp: null, match: false, fav: false, status: "active", used: 62 },
+    { id: "h4", name: "Cloud Billing", user: "billing@acme.example", domain: "cloud.acme.example", letter: "C", totp: "305 118", match: false, fav: false, status: "active", used: 40 },
+    { id: "h5", name: "Legacy Wiki (2024)", user: "mira@holt.example", domain: "wiki.old.example", letter: "L", totp: null, match: false, fav: false, status: "archive", used: 4 },
+    { id: "h6", name: "Temp Sandbox", user: "demo@sandbox.example", domain: "sandbox.example", letter: "T", totp: null, match: false, fav: false, status: "trash", used: 1 }
+  ];
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function renderNav() {
+    const el = document.getElementById("anav");
+    el.innerHTML =
+      `<div class="brand-row">${tile("", "", { own: 1, size: 26 })}<span class="title">notchkey</span><span class="ver">v3.0.0</span></div>` +
+      NAV.map(g =>
+        `<h2>${esc(g.group)}</h2>` +
+        g.items.map(it =>
+          `<button class="nav-item" data-view="${it.id}" ${state.view === it.id ? 'aria-current="page"' : ''}>${esc(it.label)}</button>`
+        ).join("")
+      ).join("") +
+      `<div class="nav-foot"><a href="index.html">v1/v2 mockup</a><a href="colours.html">Ink colour study</a></div>`;
+  }
+
+  function currentMeta() {
+    for (const g of NAV) {
+      const f = g.items.find(i => i.id === state.view);
+      if (f) return f;
+    }
+    return NAV[0].items[0];
+  }
+
+  function popupFoot(msg, activeIcon) {
+    return `<div class="foot">
+      <button class="msg ${msg.startsWith("Copied") ? "ok" : ""}" type="button">${icon(msg.startsWith("Copied") ? "check" : "lock-open", 15)}<span class="trunc">${esc(msg)}</span></button>
+      <button class="ib" type="button" title="Generator" ${activeIcon === "gen" ? 'aria-current="page"' : ''}>${icon("dice", 17)}</button>
+      <button class="ib" type="button" title="Settings" ${activeIcon === "settings" ? 'aria-current="page"' : ''}>${icon("settings", 17)}</button>
+      <button class="ib" type="button" title="Lock vault">${icon("lock", 17)}</button>
+    </div>`;
+  }
+
+  /* 1. Inline Suggest Strong Password */
+  function renderSuggest() {
+    const domain = "northstar.example";
+    const fillCard = state.suggestFilled
+      ? `<div class="sd-filled-bar">
+          <span class="ok-dot">${icon("check", 14)}</span>
+          <div class="tx"><b>Strong password filled</b><small>24 chars · kept out of page script (#${state.suggestGenCount})</small></div>
+        </div>
+        <div class="sd-chip-acts">
+          <button class="btn tint" data-act="suggest-regen">${icon("refresh", 15)}Regenerate</button>
+          <span class="meta-note">Filled directly by extension; no plaintext in DOM.</span>
+        </div>`
+      : `<button class="sd-chip-row" data-act="suggest-fill" type="button">
+          ${icon("sparkles", 18)}
+          <div class="tx"><b>Suggest strong password</b><small>24 characters · letters, digits &amp; symbols</small></div>
+          <span class="key">Enter</span>
+        </button>
+        <div class="sd-chip-acts">
+          <button class="btn tint" data-act="suggest-regen">${icon("refresh", 15)}Regenerate</button>
+          <span class="meta-note">Generates in background; never exposed to page JS.</span>
+        </div>`;
+
+    return `<div class="page-canvas" data-site="${state.siteTheme}">
+      <div class="browser-bar">
+        <span class="browser-dots"><i></i><i></i><i></i></span>
+        <span class="url-pill">${icon("lock", 13)}https://northstar.example/signup</span>
+        <span class="shadow-pill">ShadowRoot (closed)</span>
+      </div>
+      <div class="page-body" style="gap:28px;flex-wrap:wrap">
+        <div class="site-form-card">
+          <h2>Create your account</h2>
+          <p class="sub">Sign up for Northstar Workspace</p>
+          <div class="site-fld">
+            <label>Work email</label>
+            <input class="site-inp" type="text" value="mira@holt.example" readonly>
+          </div>
+          <div class="site-fld">
+            <label>New password</label>
+            <input class="site-inp focused" type="password" value="${state.suggestFilled ? "••••••••••••••••••••••••" : ""}" placeholder="Choose a password" readonly>
+            <button class="site-inbtn" type="button" title="notchkey">${tile("", "", { own: 1, size: 22 })}</button>
+          </div>
+          <div class="site-fld">
+            <label>Confirm password</label>
+            <input class="site-inp" type="password" value="${state.suggestFilled ? "••••••••••••••••••••••••" : ""}" placeholder="Repeat password" readonly>
+          </div>
+          <div class="site-submit">Create account</div>
+        </div>
+
+        <div class="sd-pop" data-theme="${state.extTheme}" style="margin-top:74px">
+          <div class="plate hue" style="${hs(domain)}">
+            ${fillCard}
+            ${plateEdge(domain, 332)}
+          </div>
+          <div class="sd-foot">
+            <span>${state.suggestFilled ? "Ready to save when you submit" : "Applies to both password fields"}</span>
+            <span class="sp"></span>
+            <button class="btn bare" style="height:26px;font-size:12px" data-act="suggest-reset">${state.suggestFilled ? "Reset demo" : "Dismiss"}</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* 2. Inline autofill type-to-filter (F3) */
+  function renderFilter() {
+    const domain = "git.northstar.example";
+    const q = state.filterQuery.trim().toLowerCase();
+    const matches = DEMO_INLINE.filter(x => !q || x.name.toLowerCase().includes(q) || x.user.toLowerCase().includes(q) || x.host.toLowerCase().includes(q));
+
+    return `<div class="page-canvas" data-site="${state.siteTheme}">
+      <div class="browser-bar">
+        <span class="browser-dots"><i></i><i></i><i></i></span>
+        <span class="url-pill">${icon("lock", 13)}https://git.northstar.example/login</span>
+        <span class="shadow-pill">ShadowRoot (closed) · F3</span>
+      </div>
+      <div class="page-body" style="gap:28px;flex-wrap:wrap">
+        <div class="site-form-card">
+          <h2>Sign in to Northstar Git</h2>
+          <p class="sub">Enter your workspace credentials</p>
+          <div class="site-fld">
+            <label>Username or email</label>
+            <input class="site-inp focused" type="text" placeholder="name@example.com" readonly>
+            <button class="site-inbtn" type="button" title="notchkey">${tile("", "", { own: 1, size: 22 })}</button>
+          </div>
+          <div class="site-fld">
+            <label>Password</label>
+            <input class="site-inp" type="password" placeholder="Password" readonly>
+          </div>
+          <div class="site-submit">Sign in</div>
+        </div>
+
+        <div class="sd-pop" data-theme="${state.extTheme}" style="margin-top:52px;width:356px">
+          <div class="plate hue" style="${hs(domain)}">
+            <div class="inline-filter">
+              ${icon("search", 15)}
+              <input id="f3-input" type="text" value="${esc(state.filterQuery)}" placeholder="Type to filter logins…" aria-label="Filter logins">
+              <span class="cnt">${matches.length}/${DEMO_INLINE.length}</span>
+              ${state.filterQuery ? `<button class="ib" style="width:24px;height:24px" data-act="f3-clear" title="Clear">${icon("x", 14)}</button>` : ""}
+            </div>
+            <div class="inline-list">
+              ${matches.length ? matches.map((m, idx) => `
+                <button class="acct ${idx === 0 ? "on" : ""}" type="button">
+                  <div class="tx">
+                    <span class="nm trunc">${esc(m.name)}</span>
+                    <span class="us trunc">${esc(m.user)}</span>
+                  </div>
+                  ${m.exact ? '<span class="host-pill">Exact host</span>' : ""}
+                  <span class="go"><span class="key">↵</span></span>
+                </button>`).join("") : `<div class="inline-empty">No logins match “${esc(state.filterQuery)}”.</div>`}
+            </div>
+            ${plateEdge(domain, 356)}
+          </div>
+          <div class="sd-foot">
+            <span>↑↓ move · Enter fill · Esc close</span>
+            <span class="sp"></span>
+            <button class="btn bare" style="height:26px;font-size:12px" type="button">Search vault</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* 3. Compact top-right auto-save toast */
+  function renderToast() {
+    const domain = "northstar.example";
+    const isUpdate = state.toastMode === "update";
+
+    return `<div class="page-canvas" data-site="${state.siteTheme}">
+      <div class="browser-bar">
+        <span class="browser-dots"><i></i><i></i><i></i></span>
+        <span class="url-pill">${icon("lock", 13)}https://northstar.example/dashboard</span>
+        <span class="shadow-pill">Top-right · 324px stacked</span>
+      </div>
+      <div class="page-body">
+        <div style="max-width:420px">
+          <h2 style="margin:0 0 6px;font-size:20px;font-weight:700;letter-spacing:-.02em">Welcome back, Mira</h2>
+          <p style="margin:0 0 18px;font-size:14px;opacity:.75;line-height:1.45">The auto-save toast sits top-right at 324px so it never blocks page navigation. Switch between Save and Update states below.</p>
+          <div class="subtabs" style="justify-content:flex-start">
+            <button data-act="toast-mode" data-val="save" aria-selected="${!isUpdate}">New login toast</button>
+            <button data-act="toast-mode" data-val="update" aria-selected="${isUpdate}">Update password toast</button>
+          </div>
+          ${state.toastStatus ? `<div class="v3-card" style="max-width:340px" data-theme="${state.extTheme}"><p><b>Action preview:</b> ${esc(state.toastStatus)}</p></div>` : ""}
+        </div>
+
+        <div class="toast-stack" data-theme="${state.extTheme}">
+          <div class="as-toast">
+            <div class="plate hue" style="${hs(domain)}">
+              <div class="thd">
+                ${tile(domain, "N", { size: 30 })}
+                <div class="tx">
+                  <h3>${isUpdate ? "Update saved password?" : "Save login to notchkey?"}</h3>
+                  <small>${domain}</small>
+                </div>
+                <button class="ib" data-act="toast-click" data-val="Dismissed without saving" title="Dismiss">${icon("x", 16)}</button>
+              </div>
+              ${plateEdge(domain, 324)}
+            </div>
+            <div class="tbd">
+              <div class="as-row"><span class="k">Account</span><span class="v-val">mira@holt.example</span></div>
+              <div class="as-row"><span class="k">Password</span><span class="v-val mono dots">${isUpdate ? "•••••••••••• (changed)" : "••••••••••••••••"}</span></div>
+              <div class="folder-slot">
+                ${icon("folder", 14)}
+                <span>Folder: <b>Work</b></span>
+                <span class="handoff">Edit opens extension</span>
+              </div>
+              <div class="as-acts">
+                <button class="btn solid" data-act="toast-click" data-val="${isUpdate ? "Updated password for mira@holt.example" : "Saved login to Work"}">${isUpdate ? "Update" : "Save"}</button>
+                <button class="btn quiet" data-act="toast-click" data-val="Opened trusted extension popup to edit details">${icon("pencil", 14)}Edit</button>
+              </div>
+              <div class="as-sub-acts">
+                <button type="button" data-act="toast-click" data-val="Added northstar.example to Never save list">Never on this site</button>
+                <button type="button" data-act="toast-click" data-val="Dismissed toast">Not now</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* 4. Popup Home additions */
+  function renderHome() {
+    const domain = "docs.northstar.example";
+    let list = DEMO_HOME_ITEMS.filter(it => {
+      if (state.homeTab === "fav") return it.fav && it.status === "active";
+      if (state.homeTab === "archive") return it.status === "archive";
+      if (state.homeTab === "trash") return it.status === "trash";
+      return it.status === "active";
+    });
+    if (state.homeSort === "az") list = [...list].sort((a, b) => a.name.localeCompare(b.name));
+    else if (state.homeSort === "used") list = [...list].sort((a, b) => b.used - a.used);
+    else if (state.homeSort === "host") list = [...list].sort((a, b) => (b.match ? 1 : 0) - (a.match ? 1 : 0));
+
+    return `<div class="astage-grid">
+      <div class="pframe-wrap">
+        <div class="pframe-cap"><b>Popup Home (v3 daily controls)</b><span class="tag">400 × 600</span></div>
+        <div class="pframe" data-theme="${state.extTheme}">
+          <div class="plate hue" style="${hs(domain)}">
+            <div class="top">
+              <div class="search">
+                ${icon("search", 16)}
+                <input type="text" placeholder="Search 42 items…" aria-label="Search vault">
+              </div>
+              <button class="ib" title="Add item">${icon("plus", 18)}</button>
+            </div>
+            <div class="site">${domain}</div>
+            <div class="pick">
+              <button class="fill" type="button">
+                <span class="who">
+                  <span class="trunc">Northstar Docs</span>
+                  <span class="sub2"><span class="trunc">mira@holt.example</span></span>
+                </span>
+                <span class="go">Fill <span class="key">↵</span></span>
+              </button>
+              <button class="more" type="button" title="Open detail">${icon("chevron-right", 16)}</button>
+            </div>
+            ${plateEdge(domain, 400)}
+          </div>
+
+          <div class="home-bar">
+            <div class="tabs" role="tablist">
+              <button role="tab" data-act="home-tab" data-val="all" aria-selected="${state.homeTab === "all"}">All <span>4</span></button>
+              <button role="tab" data-act="home-tab" data-val="fav" aria-selected="${state.homeTab === "fav"}">Favourites <span>2</span></button>
+              <button role="tab" data-act="home-tab" data-val="archive" aria-selected="${state.homeTab === "archive"}">Archive <span>1</span></button>
+              <button role="tab" data-act="home-tab" data-val="trash" aria-selected="${state.homeTab === "trash"}">Trash <span>1</span></button>
+            </div>
+            <div class="sel sort-sel">
+              <select id="home-sort" aria-label="Sort vault">
+                <option value="used" ${state.homeSort === "used" ? "selected" : ""}>Most used</option>
+                <option value="host" ${state.homeSort === "host" ? "selected" : ""}>Exact host</option>
+                <option value="az" ${state.homeSort === "az" ? "selected" : ""}>Name A–Z</option>
+              </select>
+              ${icon("chevron-down", 13)}
+            </div>
+          </div>
+
+          ${state.homeFillWarnId ? `<div class="note" style="margin:2px 10px 6px">
+            ${icon("alert-triangle", 17)}
+            <p><b>Fill on ${domain}?</b>This item is not linked to this site.</p>
+            <button class="btn quiet" data-act="fill-anyway-confirm">Fill</button>
+            <button class="btn bare" data-act="fill-anyway-cancel">Cancel</button>
+          </div>` : ""}
+
+          <div class="scroll">
+            <div class="rows">
+              ${list.map(it => `
+                <div class="row v3-row ${state.homeFillWarnId === it.id ? "cur" : ""}">
+                  <button class="open" type="button">
+                    ${it.domain ? tile(it.domain, it.letter, { size: 32 }) : tile("", it.letter, { blank: 1, size: 32 })}
+                    <span class="tx">
+                      <span class="nm trunc">${esc(it.name)}</span>
+                      <span class="sub-meta">
+                        <span class="trunc">${esc(it.user)}</span>
+                        ${!it.domain ? '<span class="pill-badge">No URL</span>' : ""}
+                      </span>
+                    </span>
+                  </button>
+                  <div class="acts-always">
+                    ${!it.match && it.status === "active" ? `<button class="fill-anyway" data-act="fill-anyway" data-val="${it.id}" title="Fill on current tab anyway">Fill anyway</button>` : ""}
+                    <button class="ib" data-act="row-copy" data-val="Copied username for ${esc(it.name)}" title="Copy username">${icon("user", 15)}</button>
+                    <button class="ib" data-act="row-copy" data-val="Copied password · clears in 30s" title="Copy password">${icon("password", 15)}</button>
+                    ${it.totp ? `<button class="ib" data-act="row-copy" data-val="Copied 2FA code ${it.totp}" title="Copy 2FA code">${icon("clock", 15)}</button>` : ""}
+                  </div>
+                </div>`).join("")}
+            </div>
+          </div>
+          ${popupFoot(state.homeCopyNote, "")}
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* 5A. Vault CRUD & Hygiene: Folders, Trash, Duplicates */
+  function renderHygiene() {
+    let body = "";
+    if (state.hygieneSub === "folders") {
+      body = `<div class="v3-pad">
+        <div class="fld">
+          <span>New folder</span>
+          <div style="display:flex;gap:6px">
+            <div class="box" style="flex:1"><input id="new-folder-inp" type="text" placeholder="e.g. Infrastructure"></div>
+            <button class="btn solid" data-act="folder-add">Add</button>
+          </div>
+        </div>
+        <div>
+          ${state.folders.map(f => `
+            <div class="folder-row">
+              ${icon("folder", 18)}
+              <span class="nm trunc">${esc(f.name)}</span>
+              <span class="cnt">${f.count}</span>
+              <button class="ib" title="Rename folder">${icon("pencil", 15)}</button>
+              <button class="ib" data-act="folder-del" data-val="${f.id}" title="Delete folder">${icon("trash", 15)}</button>
+            </div>`).join("")}
+          <div class="folder-row" style="opacity:.75">
+            ${icon("folder", 18)}
+            <span class="nm trunc">No folder</span>
+            <span class="cnt">4</span>
+          </div>
+        </div>
+        <p class="fine">Deleting a folder keeps all of its items in your vault under No folder.</p>
+      </div>`;
+    } else if (state.hygieneSub === "trash") {
+      body = `<div class="v3-pad">
+        <div class="v3-card bad">
+          <h3>${icon("alert-triangle", 16)} Permanent deletion</h3>
+          <p>Items in Trash are removed automatically after 30 days. Purging an item cannot be undone.</p>
+        </div>
+        <div class="rows" style="padding:0">
+          ${[
+            { id: "t1", name: "Old Staging Login", user: "mira@holt.example", ago: "Deleted 4 days ago", dom: "old.northstar.example" },
+            { id: "t2", name: "Expired Card •••• 4421", user: "Visa · 02/25", ago: "Deleted 19 days ago", dom: "" }
+          ].map(t => `
+            <div class="row v3-row" style="height:56px">
+              <div class="open" style="cursor:default">
+                ${t.dom ? tile(t.dom, "O", { size: 32 }) : tile("", "", { blank: 1, glyph: "credit-card", size: 32 })}
+                <span class="tx">
+                  <span class="nm trunc">${esc(t.name)}</span>
+                  <span class="us trunc">${esc(t.ago)}</span>
+                </span>
+              </div>
+              <div class="acts-always">
+                <button class="btn quiet" style="height:30px;font-size:12px;padding:0 9px!important" data-act="trash-restore">${icon("restore", 14)}Restore</button>
+                <button class="ib" style="color:var(--bad)!important" data-act="trash-ask" data-val="${t.id}" title="Delete permanently">${icon("trash", 15)}</button>
+              </div>
+            </div>`).join("")}
+        </div>
+        ${state.trashConfirmId ? `<div class="ask">
+          <h2>${state.trashConfirmId === "all" ? "Empty Trash permanently?" : "Delete permanently?"}</h2>
+          <p>${state.trashConfirmId === "all" ? "These items will be permanently removed from your vault and server immediately. There is no undo." : "This removes the item from your vault and server immediately. There is no undo."}</p>
+          <div class="btns">
+            <button class="btn danger" data-act="trash-cancel">${state.trashConfirmId === "all" ? "Empty Trash" : "Delete forever"}</button>
+            <button class="btn quiet" data-act="trash-cancel">Keep in Trash</button>
+          </div>
+        </div>` : `<button class="btn danger wide" data-act="trash-ask" data-val="all">${icon("trash", 16)}Empty Trash (2 items)</button>`}
+      </div>`;
+    } else {
+      body = `<div class="v3-pad">
+        <div class="v3-card">
+          <h3>${icon("git-merge", 16)} 1 duplicate group found</h3>
+          <p>Same website and username. Merging keeps the newest password, combines URIs, and moves the extra copy to Trash.</p>
+        </div>
+        <div class="v3-card">
+          <h3>GitHub · mira@holt.example <span class="pill-badge ${state.mergeDone ? "good" : "warn"}" style="margin-left:auto">${state.mergeDone ? "Merged" : "2 copies"}</span></h3>
+          ${state.mergeDone ? `
+          <p>Merged into 1 item. Extra copy moved to Trash; 1 custom field and passkey preserved.</p>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <button class="btn quiet" data-act="merge-done">Reset preview</button>
+          </div>` : `
+          <div class="diff-grid">
+            <div class="diff-row"><span class="k">Password</span><span class="val">Keep newer (updated 2d ago)</span></div>
+            <div class="diff-row"><span class="k">2FA secret</span><span class="val">Keep TOTP from copy A</span></div>
+            <div class="diff-row"><span class="k">URIs</span><span class="val mono" style="font-size:12px">github.com + gist.github.com</span></div>
+            <div class="diff-row"><span class="k">Preserved</span><span class="val"><span class="pill-badge good">1 custom field &amp; passkey kept</span></span></div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:4px">
+            <button class="btn solid" style="flex:1" data-act="merge-done">Merge into 1 item</button>
+            <button class="btn quiet" type="button">Skip</button>
+          </div>`}
+        </div>
+      </div>`;
+    }
+
+    return `<div>
+      <div class="subtabs" role="tablist">
+        <button role="tab" data-act="hygiene-sub" data-val="folders" aria-selected="${state.hygieneSub === "folders"}">Folders CRUD</button>
+        <button role="tab" data-act="hygiene-sub" data-val="trash" aria-selected="${state.hygieneSub === "trash"}">Trash / Restore / Purge</button>
+        <button role="tab" data-act="hygiene-sub" data-val="dupes" aria-selected="${state.hygieneSub === "dupes"}">Duplicate finder &amp; merge</button>
+      </div>
+      <div class="astage-grid">
+        <div class="pframe-wrap">
+          <div class="pframe-cap"><b>Vault Hygiene</b><span class="tag">400 × 600</span></div>
+          <div class="pframe" data-theme="${state.extTheme}">
+            <div class="plate hue own">
+              <div class="dh">
+                <button class="ib" title="Back">${icon("arrow-left", 18)}</button>
+                <span style="font-weight:700;font-size:16px;margin-left:4px">${state.hygieneSub === "folders" ? "Folders" : state.hygieneSub === "trash" ? "Trash" : "Duplicate finder"}</span>
+                <span class="sp"></span>
+              </div>
+              ${plateEdge("", 400, { own: 1 })}
+            </div>
+            <div class="scroll" style="padding-top:14px">${body}</div>
+            ${popupFoot("Vault synced · 2m ago", "")}
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* 5B. Custom fields, URI match modes (0/1/2/3/5), Shared Org edit & viewPassword:false */
+  function renderEditor() {
+    const domain = "console.acme.example";
+    return `<div class="astage-grid">
+      <div class="pframe-wrap">
+        <div class="pframe-cap"><b>Shared Org + URI Match + Custom Fields</b><span class="tag">400 × 600</span></div>
+        <div class="pframe" data-theme="${state.extTheme}">
+          <div class="plate hue" style="${hs(domain)}">
+            <div class="dh">
+              <button class="ib" title="Back">${icon("arrow-left", 18)}</button>
+              <span style="font-weight:700;font-size:16px;margin-left:4px">Edit shared login</span>
+              <span class="sp"></span>
+              <label class="ck" style="font-size:12px;color:var(--plate-ink)">viewPassword:false <input type="checkbox" class="sw" id="org-hide-sw" ${state.orgHidePw ? "checked" : ""}></label>
+            </div>
+            <div class="org-banner">
+              ${icon("building", 15)}
+              <span>Shared · <b>Acme Engineering</b> · Collection: Platform Ops</span>
+            </div>
+            ${plateEdge(domain, 400)}
+          </div>
+
+          <div class="scroll">
+            <div class="form ed" style="padding-top:22px">
+              <div class="fld">
+                <span>Password</span>
+                <div class="box">
+                  <input type="password" value="••••••••••••••••" ${state.orgHidePw ? "readonly" : ""}>
+                  <button class="ib" ${state.orgHidePw ? 'aria-disabled="true" disabled style="opacity:.4"' : ""} title="Reveal">${icon("eye", 16)}</button>
+                  <button class="ib" ${state.orgHidePw ? 'aria-disabled="true" disabled style="opacity:.4"' : ""} title="Copy">${icon("copy", 16)}</button>
+                </div>
+                ${state.orgHidePw ? `<p class="hint">${icon("shield", 14)}<span>Hidden by organisation policy. Autofill works; reveal and copy are disabled.</span></p>` : ""}
+              </div>
+
+              <div class="fld">
+                <span>Websites &amp; URI match mode</span>
+                <div style="display:grid;gap:6px">
+                  <div class="uri-item">
+                    <div class="box"><input type="text" value="https://console.acme.example"></div>
+                    <select aria-label="URI match mode">
+                      <option value="0">0 · Base domain</option>
+                      <option value="1" selected>1 · Host</option>
+                      <option value="2">2 · Starts with</option>
+                      <option value="3">3 · Exact</option>
+                      <option value="5">5 · Never</option>
+                    </select>
+                    <button class="ib" title="Remove URI">${icon("x", 15)}</button>
+                  </div>
+                  <div class="uri-item">
+                    <div class="box"><input type="text" value="https://auth.acme.example/sso"></div>
+                    <select aria-label="URI match mode">
+                      <option value="0">0 · Base domain</option>
+                      <option value="1">1 · Host</option>
+                      <option value="2" selected>2 · Starts with</option>
+                      <option value="3">3 · Exact</option>
+                      <option value="5">5 · Never</option>
+                    </select>
+                    <button class="ib" title="Remove URI">${icon("x", 15)}</button>
+                  </div>
+                </div>
+                <p class="fine" style="margin-top:5px">Regex match (mode 4) stays disabled for safety.</p>
+              </div>
+
+              <div class="fld">
+                <span>Custom fields</span>
+                <div style="display:grid;gap:6px">
+                  <div class="cf-item">
+                    <select aria-label="Field type"><option selected>Text</option><option>Hidden</option><option>Boolean</option></select>
+                    <div class="box"><input type="text" value="Account ID: acme-prod-01"></div>
+                    <button class="ib" title="Remove field">${icon("x", 15)}</button>
+                  </div>
+                  <div class="cf-item">
+                    <select aria-label="Field type"><option>Text</option><option selected>Hidden</option><option>Boolean</option></select>
+                    <div class="box"><input type="password" value="••••••••••"><button class="ib" title="Reveal">${icon("eye", 15)}</button></div>
+                    <button class="ib" title="Remove field">${icon("x", 15)}</button>
+                  </div>
+                </div>
+                <button class="btn quiet" style="height:32px;font-size:12px;margin-top:8px" type="button">${icon("plus", 14)}Add custom field</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="bar">
+            <button class="btn quiet" type="button">Cancel</button>
+            <span class="sp"></span>
+            <button class="btn solid" type="button">Save changes</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* 6. Beyond Logins: Card, Secure Note, Identity + Custom Icon Picker */
+  function renderItems() {
+    const iconChoices = [
+      { id: "key", label: "Key" },
+      { id: "server", label: "Server" },
+      { id: "credit-card", label: "Card" },
+      { id: "terminal", label: "Terminal" },
+      { id: "shield", label: "Shield" },
+      { id: "mail", label: "Mail" }
+    ];
+
+    let formBody = "";
+    if (state.itemsSub === "card") {
+      formBody = `
+        <div class="fld"><span>Card name</span><div class="box"><input type="text" value="Acme Travel Visa"></div></div>
+        <div class="fld"><span>Cardholder name</span><div class="box"><input type="text" value="Mira Holt"></div></div>
+        <div class="fld"><span>Card number</span><div class="box"><input class="mono" type="text" value="4000 0000 0000 4242"></div></div>
+        <div class="grid-3">
+          <div class="fld"><span>Month</span><div class="box"><input class="num" type="text" value="08"></div></div>
+          <div class="fld"><span>Year</span><div class="box"><input class="num" type="text" value="2029"></div></div>
+          <div class="fld"><span>CVV</span><div class="box"><input class="mono" type="password" value="•••"></div></div>
+        </div>
+        <div class="fld"><span>Brand</span><div class="box"><input type="text" value="Visa"></div></div>`;
+    } else if (state.itemsSub === "note") {
+      formBody = `
+        <div class="fld"><span>Title</span><div class="box"><input type="text" value="Hardware Key Recovery Codes"></div></div>
+        <div class="fld"><span>Folder</span><div class="box"><input type="text" value="Personal"></div></div>
+        <div class="fld"><span>Note</span><textarea class="ta mono" style="height:170px">Primary key: YK-5C-DEMO-01
+Backup key: YK-5N-DEMO-02
+Stored in home safe — verified Jan 2027.</textarea></div>`;
+    } else if (state.itemsSub === "identity") {
+      formBody = `
+        <div class="fld"><span>Identity name</span><div class="box"><input type="text" value="Mira Holt (Work)"></div></div>
+        <div class="grid-2">
+          <div class="fld"><span>First name</span><div class="box"><input type="text" value="Mira"></div></div>
+          <div class="fld"><span>Last name</span><div class="box"><input type="text" value="Holt"></div></div>
+        </div>
+        <div class="fld"><span>Company</span><div class="box"><input type="text" value="Northstar Labs"></div></div>
+        <div class="grid-2">
+          <div class="fld"><span>Email</span><div class="box"><input type="text" value="mira@holt.example"></div></div>
+          <div class="fld"><span>Phone</span><div class="box"><input class="num" type="text" value="+1 555 0100"></div></div>
+        </div>
+        <div class="fld"><span>Street address</span><div class="box"><input type="text" value="742 Evergreen Way"></div></div>
+        <div class="grid-2">
+          <div class="fld"><span>City</span><div class="box"><input type="text" value="Portland"></div></div>
+          <div class="fld"><span>Postal code</span><div class="box"><input class="num" type="text" value="97205"></div></div>
+        </div>`;
+    } else {
+      formBody = `
+        <div style="display:flex;align-items:center;gap:12px">
+          ${tile("northstar.example", "", { glyph: state.pickedIcon, size: 44 })}
+          <div><b style="display:block;font-size:15px">Custom local icon</b><span class="fine">Replaces the default letter on this item's key tile.</span></div>
+        </div>
+        <div class="fld">
+          <span>Built-in monochrome glyphs</span>
+          <div class="icon-grid">
+            ${iconChoices.map(ic => `<button class="icon-pick" data-act="pick-icon" data-val="${ic.id}" aria-pressed="${state.pickedIcon === ic.id}" title="${ic.label}">${icon(ic.id, 18)}</button>`).join("")}
+          </div>
+        </div>
+        <div class="upload-box">
+          ${icon("upload", 18)}
+          <div class="tx"><b>Upload local PNG or WebP</b><small>Max 64 KB · stored locally · zero remote requests</small></div>
+          <button class="btn quiet" style="height:30px;font-size:12px" type="button">Choose</button>
+        </div>
+        <p class="fine">SVG uploads are rasterized and scripts stripped. No favicons are ever fetched over the network.</p>`;
+    }
+
+    return `<div>
+      <div class="subtabs" role="tablist">
+        <button role="tab" data-act="items-sub" data-val="card" aria-selected="${state.itemsSub === "card"}">Card edit</button>
+        <button role="tab" data-act="items-sub" data-val="note" aria-selected="${state.itemsSub === "note"}">Secure Note edit</button>
+        <button role="tab" data-act="items-sub" data-val="identity" aria-selected="${state.itemsSub === "identity"}">Identity edit</button>
+        <button role="tab" data-act="items-sub" data-val="icon" aria-selected="${state.itemsSub === "icon"}">Local custom icon (F9)</button>
+      </div>
+      <div class="astage-grid">
+        <div class="pframe-wrap">
+          <div class="pframe-cap"><b>Beyond Logins</b><span class="tag">400 × 600</span></div>
+          <div class="pframe" data-theme="${state.extTheme}">
+            <div class="plate hue own">
+              <div class="dh">
+                <button class="ib" title="Back">${icon("arrow-left", 18)}</button>
+                <span style="font-weight:700;font-size:16px;margin-left:4px">${state.itemsSub === "card" ? "Edit card" : state.itemsSub === "note" ? "Edit secure note" : state.itemsSub === "identity" ? "Edit identity" : "Item icon"}</span>
+                <span class="sp"></span>
+                <button class="ib" title="Favourite">${icon("star", 17)}</button>
+              </div>
+              ${plateEdge("", 400, { own: 1 })}
+            </div>
+            <div class="scroll"><div class="form ed" style="padding-top:22px">${formBody}</div></div>
+            <div class="bar">
+              <button class="btn quiet" type="button">Cancel</button>
+              <span class="sp"></span>
+              <button class="btn solid" type="button">Save</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* 7A. Power Tools & Settings: Context menu, Shortcuts, Clipboard clear, Expanded auto-lock */
+  function renderSettings() {
+    return `<div class="astage-grid">
+      <div class="pframe-wrap">
+        <div class="pframe-cap"><b>Settings: Shortcuts, Clipboard &amp; Lock</b><span class="tag">400 × 600</span></div>
+        <div class="pframe" data-theme="${state.extTheme}">
+          <div class="plate hue own">
+            <div class="dh">
+              <button class="ib" title="Back">${icon("arrow-left", 18)}</button>
+              <span style="font-weight:700;font-size:16px;margin-left:4px">Power tools &amp; lock</span>
+              <span class="sp"></span>
+            </div>
+            ${plateEdge("", 400, { own: 1 })}
+          </div>
+          <div class="scroll">
+            <div class="v3-pad" style="padding-top:20px">
+              <div class="opt">
+                <div class="g"><b>Right-click context menu</b><small>Fill or copy from page menus · optional permission</small></div>
+                <input type="checkbox" class="sw">
+              </div>
+
+              <div class="opt">
+                <div class="g"><b>Clear clipboard automatically</b><small>Opt-in · uses minimal offscreen document</small></div>
+                <input type="checkbox" class="sw" id="clip-clear-sw" ${state.clipClear ? "checked" : ""}>
+              </div>
+              ${state.clipClear ? `<div class="opt" style="border-top:0;min-height:32px;padding-left:12px">
+                <div class="g"><small>Clear copied secret after</small></div>
+                <div class="sel"><select><option>15 seconds</option><option selected>30 seconds</option><option>60 seconds</option><option>2 minutes</option></select>${icon("chevron-down", 13)}</div>
+              </div>` : ""}
+
+              <div class="opt">
+                <div class="g"><b>Lock vault after</b><small>Expanded timeouts</small></div>
+                <div class="sel">
+                  <select id="lock-timeout-sel">
+                    <option value="15m" ${state.lockTimeout === "15m" ? "selected" : ""}>15 minutes</option>
+                    <option value="1h" ${state.lockTimeout === "1h" ? "selected" : ""}>1 hour</option>
+                    <option value="24h" ${state.lockTimeout === "24h" ? "selected" : ""}>24 hours</option>
+                    <option value="custom" ${state.lockTimeout === "custom" ? "selected" : ""}>Custom…</option>
+                  </select>
+                  ${icon("chevron-down", 13)}
+                </div>
+              </div>
+              ${state.lockTimeout === "custom" ? `<div class="fld" style="padding-bottom:6px"><span>Custom minutes</span><div class="box"><input class="num" type="number" value="45" min="1"></div></div>` : ""}
+
+              <div class="opt">
+                <div class="g"><b>Lock on system idle</b><small>Locks when screen sleeps · optional idle permission</small></div>
+                <input type="checkbox" class="sw">
+              </div>
+
+              <div class="v3-card" style="margin-top:4px">
+                <h3>${icon("keyboard", 16)} Keyboard shortcuts</h3>
+                <div>
+                  <div class="kbd-row"><span>Autofill login</span><span class="kbd-combo"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>L</kbd></span></div>
+                  <div class="kbd-row"><span>Lock vault</span><span class="kbd-combo"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>K</kbd></span></div>
+                  <div class="kbd-row"><span>Copy 2FA code</span><span class="kbd-combo"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>T</kbd></span></div>
+                  <div class="kbd-row"><span>Password generator</span><span class="kbd-combo"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>G</kbd></span></div>
+                </div>
+                <button class="link" style="font-size:12px;justify-self:start" type="button">Change in browser shortcuts</button>
+              </div>
+            </div>
+          </div>
+          ${popupFoot("Settings saved locally", "settings")}
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* 7B. Email Aliases, Password Health, Import/Export */
+  function renderTools() {
+    let inner = "";
+    if (state.toolsSub === "alias") {
+      const sample = state.aliasMode === "plus"
+        ? `mira+northstar-${state.aliasCounter}k@holt.example`
+        : state.aliasMode === "catchall"
+        ? `northstar.${state.aliasCounter}q9@mail.holt.example`
+        : `cedar.fin.${state.aliasCounter}4@holt.example`;
+
+      inner = `<div class="plate hue own">
+        <div class="dh">
+          <button class="ib" title="Back">${icon("arrow-left", 18)}</button>
+          <span style="font-weight:700;font-size:16px;margin-left:4px">Email alias</span>
+          <span class="sp"></span>
+        </div>
+        <div class="alias-out">
+          <span>${esc(sample)}</span>
+          <button class="ib" data-act="alias-regen" title="Regenerate">${icon("refresh", 16)}</button>
+          <button class="ib" title="Copy">${icon("copy", 16)}</button>
+        </div>
+        ${plateEdge("", 400, { own: 1 })}
+      </div>
+      <div class="scroll">
+        <div class="v3-pad" style="padding-top:20px">
+          <div class="seg" role="radiogroup" aria-label="Local alias style">
+            <button role="radio" data-act="alias-mode" data-val="plus" aria-checked="${state.aliasMode === "plus"}">Plus (+)</button>
+            <button role="radio" data-act="alias-mode" data-val="catchall" aria-checked="${state.aliasMode === "catchall"}">Catch-all</button>
+            <button role="radio" data-act="alias-mode" data-val="words" aria-checked="${state.aliasMode === "words"}">Words</button>
+          </div>
+          <p class="fine">Generated locally from your base address — zero network calls.</p>
+
+          <div class="v3-card warn">
+            <h3>${icon("alert-triangle", 16)} Third-party alias API (opt-in)</h3>
+            <p>Off by default. Enabling sends your provider API key to the selected alias service to create remote aliases.</p>
+            <div class="opt" style="min-height:32px;border:0">
+              <div class="g"><b>Enable external provider</b></div>
+              <input type="checkbox" class="sw" id="alias-api-sw" ${state.aliasApiOptIn ? "checked" : ""}>
+            </div>
+            ${state.aliasApiOptIn ? `<div style="display:grid;gap:8px;margin-top:2px">
+              <div class="fld"><span>Provider</span><div class="box"><input type="text" value="SimpleLogin / addy.io / Fastmail" readonly></div></div>
+              <div class="fld"><span>API key</span><div class="box"><input type="password" placeholder="Paste provider API key"></div></div>
+            </div>` : ""}
+          </div>
+        </div>
+      </div>`;
+    } else if (state.toolsSub === "health") {
+      const issues = {
+        weak: [
+          { name: "Legacy Forum", user: "mira@holt.example", note: "8 chars · dictionary word", dom: "forum.example" },
+          { name: "Local Router", user: "admin", note: "10 chars · no symbols", dom: "router.local.example" }
+        ],
+        reused: [
+          { name: "Old Shop", user: "mira@holt.example", note: "Shared with 2 other logins", dom: "shop.example" },
+          { name: "Community Wiki", user: "mira@holt.example", note: "Shared with 2 other logins", dom: "wiki.example" }
+        ],
+        old: [
+          { name: "Tax Portal", user: "mira@holt.example", note: "Unchanged for 18 months", dom: "tax.example" }
+        ]
+      }[state.healthFilter];
+
+      inner = `<div class="plate hue own">
+        <div class="dh">
+          <button class="ib" title="Back">${icon("arrow-left", 18)}</button>
+          <span style="font-weight:700;font-size:16px;margin-left:4px">Password health</span>
+          <span class="sp"></span>
+          <span class="pill-badge" style="background:color-mix(in oklch,var(--plate-ink) 16%,transparent);color:var(--plate-ink)">Local check</span>
+        </div>
+        ${plateEdge("", 400, { own: 1 })}
+      </div>
+      <div class="scroll">
+        <div class="v3-pad" style="padding-top:20px">
+          <div class="health-tabs" role="tablist">
+            <button class="health-tab" role="tab" data-act="health-tab" data-val="weak" aria-selected="${state.healthFilter === "weak"}"><b>2</b><small>Weak</small></button>
+            <button class="health-tab" role="tab" data-act="health-tab" data-val="reused" aria-selected="${state.healthFilter === "reused"}"><b>2</b><small>Reused</small></button>
+            <button class="health-tab" role="tab" data-act="health-tab" data-val="old" aria-selected="${state.healthFilter === "old"}"><b>1</b><small>Old (&gt;1y)</small></button>
+          </div>
+          <div class="rows" style="padding:0">
+            ${issues.map(it => `<div class="row v3-row">
+              <button class="open" type="button">
+                ${tile(it.dom, it.name[0], { size: 32 })}
+                <span class="tx"><span class="nm trunc">${esc(it.name)}</span><span class="us trunc">${esc(it.note)}</span></span>
+              </button>
+              <button class="ib" title="Open item">${icon("chevron-right", 16)}</button>
+            </div>`).join("")}
+          </div>
+          <div class="v3-card warn">
+            <h3>${icon("shield", 16)} Breach check (HIBP k-anonymity)</h3>
+            <p>Off by default. Sends only the first 5 characters of each password's SHA-1 hash. Full passwords never leave your device.</p>
+            <div class="opt" style="min-height:32px;border:0">
+              <div class="g"><b>Allow HIBP prefix lookup</b></div>
+              <input type="checkbox" class="sw" id="hibp-sw" ${state.hibpOptIn ? "checked" : ""}>
+            </div>
+            ${state.hibpOptIn ? `<button class="btn solid wide" type="button">Run breach check</button>` : ""}
+          </div>
+        </div>
+      </div>`;
+    } else {
+      const isCsv = state.exportFormat === "csv";
+      inner = `<div class="plate hue own">
+        <div class="dh">
+          <button class="ib" title="Back">${icon("arrow-left", 18)}</button>
+          <span style="font-weight:700;font-size:16px;margin-left:4px">Import &amp; Export</span>
+          <span class="sp"></span>
+        </div>
+        ${plateEdge("", 400, { own: 1 })}
+      </div>
+      <div class="scroll">
+        <div class="v3-pad" style="padding-top:20px">
+          <div class="fld">
+            <span>Export format</span>
+            <div class="seg" role="radiogroup">
+              <button role="radio" data-act="exp-fmt" data-val="json-enc" aria-checked="${!isCsv}">Encrypted JSON</button>
+              <button role="radio" data-act="exp-fmt" data-val="csv" aria-checked="${isCsv}">Plaintext CSV</button>
+            </div>
+          </div>
+
+          ${!isCsv ? `
+            <p class="fine">Recommended default. Protects your backup with a dedicated export password.</p>
+            <div class="fld"><span>Export passphrase</span><div class="box"><input type="password" placeholder="Choose a strong passphrase"></div></div>
+            <button class="btn solid wide" type="button">${icon("download", 16)}Export encrypted JSON</button>
+          ` : `
+            <div class="v3-card bad">
+              <h3>${icon("alert-triangle", 16)} Unencrypted CSV warning</h3>
+              <p>Plaintext CSV stores every password in readable text. Delete the file as soon as you finish moving it.</p>
+              <label class="gate-check"><input type="checkbox" id="csv-ack-cb" ${state.csvAck ? "checked" : ""}><span>I understand this export is not encrypted.</span></label>
+            </div>
+            <button class="btn danger wide" ${state.csvAck ? "" : "disabled"} type="button">${icon("download", 16)}Export plaintext CSV</button>
+          `}
+
+          <div class="rule" style="margin:4px 0"></div>
+
+          <div class="fld">
+            <span>Import from another manager</span>
+            <div class="upload-box">
+              ${icon("file-import", 18)}
+              <div class="tx"><b>Bitwarden, 1Password, Chrome, LastPass</b><small>JSON or CSV · validated locally before saving</small></div>
+              <button class="btn quiet" style="height:30px;font-size:12px" type="button">Select</button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }
+
+    return `<div>
+      <div class="subtabs" role="tablist">
+        <button role="tab" data-act="tools-sub" data-val="alias" aria-selected="${state.toolsSub === "alias"}">Email Aliases</button>
+        <button role="tab" data-act="tools-sub" data-val="health" aria-selected="${state.toolsSub === "health"}">Password Health</button>
+        <button role="tab" data-act="tools-sub" data-val="impexp" aria-selected="${state.toolsSub === "impexp"}">Import / Export</button>
+      </div>
+      <div class="astage-grid">
+        <div class="pframe-wrap">
+          <div class="pframe-cap"><b>Power Tools</b><span class="tag">400 × 600</span></div>
+          <div class="pframe" data-theme="${state.extTheme}">
+            ${inner}
+            ${popupFoot("Local-first · zero telemetry", "settings")}
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function render() {
+    document.documentElement.dataset.theme = state.extTheme;
+    renderNav();
+    const meta = currentMeta();
+    document.getElementById("stage-title").textContent = meta.label;
+    document.getElementById("stage-desc").textContent = meta.desc;
+    document.getElementById("site-dark-wrap").hidden = !meta.onPage;
+
+    const stage = document.getElementById("astage");
+    switch (state.view) {
+      case "suggest": stage.innerHTML = renderSuggest(); break;
+      case "filter": stage.innerHTML = renderFilter(); break;
+      case "toast": stage.innerHTML = renderToast(); break;
+      case "home": stage.innerHTML = renderHome(); break;
+      case "hygiene": stage.innerHTML = renderHygiene(); break;
+      case "editor": stage.innerHTML = renderEditor(); break;
+      case "items": stage.innerHTML = renderItems(); break;
+      case "settings": stage.innerHTML = renderSettings(); break;
+      case "tools": stage.innerHTML = renderTools(); break;
+    }
+
+    bindDynamic();
+  }
+
+  function bindDynamic() {
+    const f3 = document.getElementById("f3-input");
+    if (f3) {
+      f3.oninput = e => {
+        const pos = e.target.selectionStart;
+        state.filterQuery = e.target.value;
+        render();
+        const next = document.getElementById("f3-input");
+        if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+      };
+    }
+    const hsSel = document.getElementById("home-sort");
+    if (hsSel) hsSel.onchange = e => { state.homeSort = e.target.value; render(); };
+
+    const orgSw = document.getElementById("org-hide-sw");
+    if (orgSw) orgSw.onchange = e => { state.orgHidePw = e.target.checked; render(); };
+
+    const clipSw = document.getElementById("clip-clear-sw");
+    if (clipSw) clipSw.onchange = e => { state.clipClear = e.target.checked; render(); };
+
+    const lockSel = document.getElementById("lock-timeout-sel");
+    if (lockSel) lockSel.onchange = e => { state.lockTimeout = e.target.value; render(); };
+
+    const apiSw = document.getElementById("alias-api-sw");
+    if (apiSw) apiSw.onchange = e => { state.aliasApiOptIn = e.target.checked; render(); };
+
+    const hibpSw = document.getElementById("hibp-sw");
+    if (hibpSw) hibpSw.onchange = e => { state.hibpOptIn = e.target.checked; render(); };
+
+    const csvCb = document.getElementById("csv-ack-cb");
+    if (csvCb) csvCb.onchange = e => { state.csvAck = e.target.checked; render(); };
+  }
+
+  document.addEventListener("click", e => {
+    const navBtn = e.target.closest("[data-view]");
+    if (navBtn) { state.view = navBtn.dataset.view; render(); return; }
+
+    const act = e.target.closest("[data-act]");
+    if (!act) return;
+    const a = act.dataset.act, v = act.dataset.val;
+
+    if (a === "suggest-fill") { state.suggestFilled = true; render(); }
+    else if (a === "suggest-regen") { state.suggestGenCount++; state.suggestFilled = true; render(); }
+    else if (a === "suggest-reset") { state.suggestFilled = false; render(); }
+    else if (a === "f3-clear") { state.filterQuery = ""; render(); }
+    else if (a === "toast-mode") { state.toastMode = v; state.toastStatus = ""; render(); }
+    else if (a === "toast-click") { state.toastStatus = v; render(); }
+    else if (a === "home-tab") { state.homeTab = v; state.homeFillWarnId = null; render(); }
+    else if (a === "row-copy") { state.homeCopyNote = v; render(); }
+    else if (a === "fill-anyway") { state.homeFillWarnId = v; render(); }
+    else if (a === "fill-anyway-confirm") { state.homeCopyNote = "Filled on docs.northstar.example"; state.homeFillWarnId = null; render(); }
+    else if (a === "fill-anyway-cancel") { state.homeFillWarnId = null; render(); }
+    else if (a === "hygiene-sub") { state.hygieneSub = v; state.trashConfirmId = null; render(); }
+    else if (a === "folder-add") {
+      const inp = document.getElementById("new-folder-inp");
+      const name = inp && inp.value.trim();
+      if (name) { state.folders.push({ id: "f" + Date.now(), name, count: 0 }); render(); }
+    }
+    else if (a === "folder-del") { state.folders = state.folders.filter(f => f.id !== v); render(); }
+    else if (a === "trash-ask") { state.trashConfirmId = v; render(); }
+    else if (a === "trash-cancel" || a === "trash-restore") { state.trashConfirmId = null; render(); }
+    else if (a === "merge-done") { state.mergeDone = !state.mergeDone; render(); }
+    else if (a === "items-sub") { state.itemsSub = v; render(); }
+    else if (a === "pick-icon") { state.pickedIcon = v; render(); }
+    else if (a === "tools-sub") { state.toolsSub = v; render(); }
+    else if (a === "alias-mode") { state.aliasMode = v; render(); }
+    else if (a === "alias-regen") { state.aliasCounter++; render(); }
+    else if (a === "health-tab") { state.healthFilter = v; render(); }
+    else if (a === "exp-fmt") { state.exportFormat = v; state.csvAck = false; render(); }
+  });
+
+  document.getElementById("ext-dark").onchange = e => { state.extTheme = e.target.checked ? "dark" : "light"; render(); };
+  document.getElementById("site-dark").onchange = e => { state.siteTheme = e.target.checked ? "dark" : "light"; render(); };
+
+  render();
+  </script>
+</body>
+</html>

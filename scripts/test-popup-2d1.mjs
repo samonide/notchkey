@@ -774,15 +774,46 @@ async function runSuite(browser, mock) {
     window.__heldDetail = null;
     window.__holdNextDetail = true;
     window.__detailMsgs = [];
+    window.__inFlightQueryCore = 0;
+    window.__queryCoreCount = 0;
+    window.__inFlightSaveStatus = 0;
+    window.__saveStatusCount = 0;
     api.runtime.sendMessage = (msg, ...rest) => {
       if (msg?.type) window.__detailMsgs.push({ type: msg.type, itemId: msg.itemId ?? null });
+      const isQueryCore = msg?.type === 'queryCore';
+      const isSaveStatus = msg?.type === 'saveStatus';
+      if (isQueryCore) {
+        window.__queryCoreCount++;
+        window.__inFlightQueryCore++;
+      }
+      if (isSaveStatus) {
+        window.__saveStatusCount++;
+        window.__inFlightSaveStatus++;
+      }
+      let out;
       if (window.__holdNextDetail && msg && msg.type === 'getItemDetail' && msg.itemId === 'full-1') {
         window.__holdNextDetail = false;
-        return new Promise((resolve) => {
+        out = new Promise((resolve) => {
           window.__heldDetail = () => orig(msg, ...rest).then(resolve);
         });
+      } else {
+        try {
+          out = orig(msg, ...rest);
+        } catch (err) {
+          if (isQueryCore) window.__inFlightQueryCore--;
+          if (isSaveStatus) window.__inFlightSaveStatus--;
+          throw err;
+        }
       }
-      return orig(msg, ...rest);
+      if (isQueryCore || isSaveStatus) {
+        Promise.resolve(out)
+          .finally(() => {
+            if (isQueryCore) window.__inFlightQueryCore--;
+            if (isSaveStatus) window.__inFlightSaveStatus--;
+          })
+          .catch(() => {});
+      }
+      return out;
     };
   })()`);
   const loadingDiag = () =>
@@ -794,22 +825,77 @@ async function runSuite(browser, mock) {
       hasFull1: Boolean(document.querySelector('[data-x="full-1"]')),
       hold: window.__holdNextDetail,
       held: Boolean(window.__heldDetail),
+      inFlightQueryCore: window.__inFlightQueryCore,
+      queryCoreCount: window.__queryCoreCount,
+      inFlightSaveStatus: window.__inFlightSaveStatus,
+      saveStatusCount: window.__saveStatusCount,
       msgs: window.__detailMsgs,
     })`);
-  await popup.evalJs('document.getElementById("q").focus()');
-  await popup.key('ArrowDown');
-  await waitFor(
-    () => popup.evalJs('document.querySelector(".row.cur")?.dataset?.itemId === "full-1"'),
-    `${bname} full-1 selected after ArrowDown`,
-    10000,
-    loadingDiag,
-  );
-  await popup.key('Enter');
-  await waitFor(
-    () => popup.evalJs('Boolean(document.querySelector(".detail-loading"))'),
-    `${bname} loading state visible`,
-    10000,
-    loadingDiag,
+  const waitBootIpcSettled = async (waitForFirstMs = 300) => {
+    const start = Date.now();
+    while (Date.now() - start < waitForFirstMs) {
+      const s = await popup.evalJs(`({
+        qc: window.__queryCoreCount,
+        ifQc: window.__inFlightQueryCore,
+        ss: window.__saveStatusCount,
+        ifSs: window.__inFlightSaveStatus,
+      })`);
+      if (s.ss > 0 && s.ifQc === 0 && s.ifSs === 0) break;
+      await sleep(25);
+    }
+    await waitFor(
+      () => popup.evalJs('window.__inFlightQueryCore === 0 && window.__inFlightSaveStatus === 0'),
+      `${bname} boot queryCore/saveStatus settled`,
+      10000,
+      loadingDiag,
+    );
+  };
+  await waitBootIpcSettled();
+  // Boot's refreshCurrentTab() may resolve after our initial tabs.query and call
+  // resetSelectionForSiteChange(), clearing .row.cur and firing queryCore. Retry only
+  // when a new queryCore actually fired during the attempt.
+  let loadingShown = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const beforeQc = await popup.evalJs('window.__queryCoreCount');
+    await popup.evalJs('document.getElementById("q").focus()');
+    await popup.key('ArrowDown');
+    const selected = await waitFor(
+      () =>
+        popup.evalJs(`(() => {
+          if (document.querySelector('.row.cur')?.dataset?.itemId === 'full-1') return 'selected';
+          if (window.__queryCoreCount > ${beforeQc}) return 'reset';
+          return '';
+        })()`),
+      `${bname} full-1 selected after ArrowDown`,
+      10000,
+      loadingDiag,
+    );
+    if (selected === 'reset') {
+      await waitBootIpcSettled(100);
+      continue;
+    }
+    await popup.key('Enter');
+    const opened = await waitFor(
+      () =>
+        popup.evalJs(`(() => {
+          if (document.querySelector('.detail-loading')) return 'loading';
+          if (window.__holdNextDetail && window.__queryCoreCount > ${beforeQc}) return 'reset';
+          return '';
+        })()`),
+      `${bname} loading state visible`,
+      10000,
+      loadingDiag,
+    );
+    if (opened === 'reset') {
+      await waitBootIpcSettled(100);
+      continue;
+    }
+    loadingShown = true;
+    break;
+  }
+  assert(
+    loadingShown,
+    `${bname} loading state not visible after boot queryCore retries (${await loadingDiag()})`,
   );
   await sleep(300);
   await shotBothThemes(popup, `${bname}-detail-loading`);

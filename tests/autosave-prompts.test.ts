@@ -519,6 +519,92 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
     assert.equal(p.sent.some((m) => (m as BgToAutoSaveMessage).t === 'prompt'), false);
     assert.equal(createCalls, 0);
   });
+
+  it('broadcastState clears lastFills on lock even when zero pending drafts exist', async () => {
+    const userKey = makeFakeUserKey();
+    let unlocked = true;
+    const mock = makeMockExt(
+      { 1: 'https://app.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      getSession: async () =>
+        unlocked
+          ? {
+              userKey,
+              binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+              stamp: '1:1',
+            }
+          : null,
+      isUnlocked: async () => unlocked,
+      listTargetCandidates: async () => [],
+      hasNewLoginDraft: async () => false,
+      saveCreate: async () => ({ kind: 'saved', id: 'x', copy: 'ok' }),
+      saveUpdate: async () => ({ kind: 'saved', id: 'x', copy: 'ok' }),
+    });
+
+    await handler.recordFill({
+      tabId: 1,
+      url: 'https://app.example.test/login',
+      username: 'mira@example.test',
+      password: 'SamePassword-1!',
+    });
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+
+    unlocked = false;
+    await handler.notifyStateChanged();
+    unlocked = true;
+
+    const p = makeFakePort(AUTOSAVE_PORT, {
+      id: 'nk-ext-id',
+      frameId: 0,
+      url: 'https://app.example.test/login',
+      origin: 'https://app.example.test',
+      tab: { id: 1, url: 'https://app.example.test/login', active: true },
+    });
+    handler.handleAutoSavePort(p.port);
+    p.emit({
+      t: 'hello',
+      docId: 'doc-lock',
+      origin: 'https://app.example.test',
+      url: 'https://app.example.test/login',
+      hasVisiblePassword: true,
+      hasOtpChallenge: false,
+    });
+    await flush();
+    p.emit({
+      t: 'attempt',
+      attemptId: 'att-after-lock',
+      docId: 'doc-lock',
+      origin: 'https://app.example.test',
+      url: 'https://app.example.test/login',
+      actionHint: 'login',
+      isSpa: true,
+      username: 'mira@example.test',
+      password: 'SamePassword-1!',
+    });
+    await flush();
+    p.emit({
+      t: 'observe',
+      attemptId: 'att-after-lock',
+      docId: 'doc-lock',
+      url: 'https://app.example.test/dashboard',
+      passwordGone: true,
+      hasErrorIndicator: false,
+      hasOtpChallenge: false,
+      urlChanged: true,
+      passwordCleared: false,
+    });
+    await flush();
+    const promptMsg = p.sent.find((m) => (m as BgToAutoSaveMessage).t === 'prompt');
+    assert.deepEqual(promptMsg, {
+      t: 'prompt',
+      attemptId: 'att-after-lock',
+      kind: 'save',
+      host: 'app.example.test',
+    });
+  });
 });
 
 describe('saver autoSaveCreate/autoSaveUpdate integration', () => {

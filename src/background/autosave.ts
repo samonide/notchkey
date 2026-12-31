@@ -927,6 +927,8 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     ]);
     const locked = !unlocked;
     if (!enabled || locked) {
+      prompted.clear();
+      lastFills.clear();
       const map = await readPendingMap();
       if (Object.keys(map).length > 0) {
         await wipeAll();

@@ -443,13 +443,16 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
 
     const listRes = await handler.handleMessage({ type: 'getSaveNever', pageUrl: 'https://sub.example.test/' });
     assert.equal(listRes.ok, true);
-    if (listRes.ok) {
+    if (listRes.ok && 'neverList' in listRes) {
       assert.deepEqual(listRes.neverList, ['example.test']);
       assert.equal(listRes.neverSave, true);
+    } else {
+      assert.fail('expected neverList response');
     }
     const remRes = await handler.handleMessage({ type: 'removeSaveNever', siteKey: 'example.test' });
     assert.equal(remRes.ok, true);
-    if (remRes.ok) assert.deepEqual(remRes.neverList, []);
+    if (remRes.ok && 'neverList' in remRes) assert.deepEqual(remRes.neverList, []);
+    else assert.fail('expected neverList response');
   });
 
   it('skips save prompt when a popup NEW_LOGIN draft already exists', async () => {

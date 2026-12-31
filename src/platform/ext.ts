@@ -130,6 +130,9 @@ export interface WebExtApi {
   };
   alarms: AlarmsApi;
   permissions: PermissionsApi;
+  action?: {
+    openPopup?(): Promise<void>;
+  };
   tabs?: TabsApi;
   scripting?: ScriptingApi;
   runtime: RuntimeApi;

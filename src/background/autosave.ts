@@ -17,6 +17,7 @@ import { LOCAL_INLINE_SETTINGS, LOCAL_SAVE_NEVER } from '../platform/storage-key
 import {
   ALARM_AUTOSAVE_SWEEP,
   AUTOSAVE_DOC_COOLDOWN_MS,
+  AUTOSAVE_EDIT_TTL_MS,
   AUTOSAVE_MATCHES,
   AUTOSAVE_MAX_PASSWORD_LEN,
   AUTOSAVE_MAX_URL_LEN,
@@ -51,7 +52,7 @@ const MAX_ID_LEN = 128;
 const MAX_ORIGIN_LEN = 512;
 const MAX_SITE_KEY_LEN = 253;
 const ACTION_HINTS = new Set<AutoSaveActionHint>(['login', 'signup', 'password-change']);
-const CHOICES = new Set<AutoSaveChoice>(['save', 'never', 'dismiss']);
+const CHOICES = new Set<AutoSaveChoice>(['save', 'edit', 'never', 'dismiss']);
 const OTP_URL_RE = /\/(?:2fa|mfa|verify|challenge)(?:\/|$|\?|#)/i;
 
 export interface AutoSaveTargetCandidate {
@@ -62,6 +63,7 @@ export interface AutoSaveTargetCandidate {
   deleted: boolean;
   viewPassword: boolean;
   reprompt: boolean;
+  folderName?: string;
 }
 
 export type AutoSaveTargetDecision =
@@ -496,6 +498,8 @@ export interface AutoSaveDeps {
   listTargetCandidates?(pageUrl: string): Promise<AutoSaveTargetCandidate[] | null>;
   /** Checks whether a popup draft already exists for NEW_LOGIN. */
   hasNewLoginDraft?(): Promise<boolean>;
+  /** Returns true when an existing saved login's password equals submittedPassword (suppresses unchanged prompts). */
+  matchesItemPassword?(itemId: string, submittedPassword: string): Promise<boolean>;
   saveCreate?(changes: LoginChanges): Promise<SaveResult>;
   saveUpdate?(itemId: string, baseRevision: string, changes: LoginChanges): Promise<SaveResult>;
   /** Internal hook for decisions (tests / observers). */
@@ -518,7 +522,19 @@ interface PromptEntry {
   siteKey: string;
   actionHint: AutoSaveActionHint;
   target: Exclude<AutoSaveTargetDecision, { kind: 'skip' }>;
+  folderName?: string;
+  credDigest?: string;
   delivered: boolean;
+}
+
+interface PendingEditPointer {
+  attemptId: string;
+  tabId: number;
+  origin: string;
+  host: string;
+  actionHint: AutoSaveActionHint;
+  target: Exclude<AutoSaveTargetDecision, { kind: 'skip' }>;
+  expiresAt: number;
 }
 
 export function createAutoSaveHandler(deps: AutoSaveDeps) {
@@ -528,7 +544,36 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   const sessions = new Map<ExtPort, PortSession>();
   const lastFills = new Map<number, { origin: string; digest: string }>();
   const prompted = new Map<string, PromptEntry>();
+  let pendingEdit: PendingEditPointer | null = null;
   const regDomain = deps.registrableDomain ?? (() => null);
+
+  function promptMsgFor(p: PromptEntry): BgToAutoSaveMessage {
+    return {
+      t: 'prompt',
+      attemptId: p.attemptId,
+      kind: p.target.kind,
+      host: p.host,
+      ...(p.folderName ? { folderName: p.folderName } : {}),
+    };
+  }
+
+  async function openTrustedPopup(): Promise<void> {
+    try {
+      if (typeof ext.action?.openPopup === 'function') {
+        await ext.action.openPopup();
+        return;
+      }
+    } catch {
+      // Fallback to opening popup.html in a tab when openPopup is unsupported or blocked.
+    }
+    try {
+      if (ext.tabs?.create) {
+        await ext.tabs.create({ url: ext.runtime.getURL('popup.html') });
+      }
+    } catch {
+      // Best effort.
+    }
+  }
 
   async function readNeverList(): Promise<string[]> {
     try {
@@ -685,6 +730,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   async function wipeAll(): Promise<void> {
     prompted.clear();
     lastFills.clear();
+    pendingEdit = null;
     await ext.storage.session.remove(SESSION_AUTOSAVE_PENDING).catch(() => {});
     await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
   }
@@ -693,6 +739,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     limiter.clearTab(tabId);
     lastFills.delete(tabId);
     clearPromptedForTab(tabId);
+    if (pendingEdit?.tabId === tabId) pendingEdit = null;
     const map = await readPendingMap();
     let changed = false;
     const next: Record<string, AutoSavePendingEntry> = {};
@@ -738,21 +785,37 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       return;
     }
 
+    const submittedPassword = candidate.newPassword ?? candidate.password;
+    if (!submittedPassword) {
+      await deletePendingEntry(attemptId);
+      return;
+    }
+
+    let credDigest: string | undefined;
+    try {
+      credDigest = await hashFillCredentials(entry.origin, candidate.username, submittedPassword);
+    } catch {
+      // Proceed if hashing fails unexpectedly.
+    }
+
     // Suppress prompt when submitted credentials equal the last notchkey fill digest.
     const lastFill = lastFills.get(entry.tabId);
-    if (lastFill && lastFill.origin === entry.origin) {
-      try {
-        const subDigest = await hashFillCredentials(
-          entry.origin,
-          candidate.username,
-          candidate.newPassword ?? candidate.password,
-        );
-        if (subDigest === lastFill.digest) {
+    if (credDigest && lastFill && lastFill.origin === entry.origin && credDigest === lastFill.digest) {
+      await deletePendingEntry(attemptId);
+      return;
+    }
+
+    // Suppress duplicate prompt already active on this tab/origin for the same credentials.
+    if (credDigest) {
+      for (const existing of prompted.values()) {
+        if (
+          existing.tabId === entry.tabId &&
+          existing.origin === entry.origin &&
+          existing.credDigest === credDigest
+        ) {
           await deletePendingEntry(attemptId);
           return;
         }
-      } catch {
-        // Proceed if hashing fails unexpectedly.
       }
     }
 
@@ -766,6 +829,31 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       await deletePendingEntry(attemptId);
       return;
     }
+
+    // B1/B11: suppress unchanged prompt when submitted password matches the existing saved login.
+    if (target.kind === 'update' && deps.matchesItemPassword) {
+      const unchanged = await deps.matchesItemPassword(target.itemId, submittedPassword).catch(() => false);
+      if (unchanged) {
+        await deletePendingEntry(attemptId);
+        return;
+      }
+    }
+
+    // Suppress duplicate update prompt already active for the same item on this tab.
+    if (target.kind === 'update') {
+      for (const existing of prompted.values()) {
+        if (
+          existing.tabId === entry.tabId &&
+          existing.origin === entry.origin &&
+          existing.target.kind === 'update' &&
+          existing.target.itemId === target.itemId
+        ) {
+          await deletePendingEntry(attemptId);
+          return;
+        }
+      }
+    }
+
     if (target.kind === 'save' && deps.hasNewLoginDraft) {
       const hasDraft = await deps.hasNewLoginDraft().catch(() => false);
       if (hasDraft) {
@@ -782,6 +870,10 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       return;
     }
     const siteKey = inlineSiteKeyFromUrl(entry.origin, regDomain) ?? host.toLowerCase();
+    const matchedFolder =
+      target.kind === 'update'
+        ? candidates.find((c) => c.id === target.itemId)?.folderName?.trim() || undefined
+        : undefined;
 
     const pEntry: PromptEntry = {
       attemptId,
@@ -792,6 +884,8 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       siteKey,
       actionHint: entry.actionHint,
       target,
+      ...(matchedFolder ? { folderName: matchedFolder } : {}),
+      ...(credDigest ? { credDigest } : {}),
       delivered: false,
     };
 
@@ -801,7 +895,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
         pEntry.docId = s.docId;
         pEntry.delivered = true;
         prompted.set(attemptId, pEntry);
-        post(port, { t: 'prompt', attemptId, kind: target.kind, host });
+        post(port, promptMsgFor(pEntry));
         return;
       }
     }
@@ -931,6 +1025,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     if (!enabled || locked) {
       prompted.clear();
       lastFills.clear();
+      pendingEdit = null;
       const map = await readPendingMap();
       if (Object.keys(map).length > 0) {
         await wipeAll();
@@ -1117,7 +1212,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
                   p.docId = msg.docId;
                   p.origin = session.origin;
                   p.delivered = true;
-                  post(port, { t: 'prompt', attemptId: p.attemptId, kind: p.target.kind, host: p.host });
+                  post(port, promptMsgFor(p));
                 }
               }
             }
@@ -1135,6 +1230,39 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
             }
             if (msg.choice === 'dismiss') {
               await deletePendingEntry(msg.attemptId);
+              return;
+            }
+            if (msg.choice === 'edit') {
+              const [enabled, auth] = await Promise.all([
+                readEnabled(),
+                deps.getSession().catch(() => null),
+              ]);
+              if (!enabled || !auth) {
+                await deletePendingEntry(msg.attemptId);
+                return;
+              }
+              const map = await readPendingMap();
+              const entry = map[msg.attemptId];
+              const now = nowFn();
+              if (!entry || entry.stamp !== auth.stamp || now >= entry.expiresAt) {
+                await deletePendingEntry(msg.attemptId);
+                return;
+              }
+              const expiresAt = Math.max(entry.expiresAt, now + AUTOSAVE_EDIT_TTL_MS);
+              if (expiresAt !== entry.expiresAt) {
+                map[msg.attemptId] = { ...entry, expiresAt };
+                await writePendingMap(map);
+              }
+              pendingEdit = {
+                attemptId: msg.attemptId,
+                tabId: p.tabId,
+                origin: p.origin,
+                host: p.host,
+                actionHint: p.actionHint,
+                target: p.target,
+                expiresAt,
+              };
+              await openTrustedPopup();
               return;
             }
             if (msg.choice === 'never') {
@@ -1263,6 +1391,39 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       }
       await broadcastState();
       return { ok: true, neverList: next, neverCount: next.length, siteKey: null, neverSave: false };
+    }
+    if (req.type === 'consumeAutoSaveEdit') {
+      const pe = pendingEdit;
+      pendingEdit = null;
+      if (!pe) return { ok: true, edit: null };
+      if (nowFn() >= pe.expiresAt) {
+        await deletePendingEntry(pe.attemptId);
+        return { ok: false, error: 'expired' };
+      }
+      const auth = await deps.getSession().catch(() => null);
+      if (!auth) {
+        await wipeAll();
+        return { ok: false, error: 'locked' };
+      }
+      const candidate = await openCandidate(pe.attemptId);
+      await deletePendingEntry(pe.attemptId);
+      if (!candidate) {
+        return { ok: false, error: 'expired' };
+      }
+      return {
+        ok: true,
+        edit: {
+          attemptId: pe.attemptId,
+          kind: pe.target.kind,
+          itemId: pe.target.kind === 'update' ? pe.target.itemId : null,
+          host: pe.host,
+          origin: pe.origin,
+          name: pe.host,
+          username: candidate.username,
+          password: candidate.newPassword ?? candidate.password,
+          actionHint: pe.actionHint,
+        },
+      };
     }
     return { ok: false, error: 'invalid_site' };
   }

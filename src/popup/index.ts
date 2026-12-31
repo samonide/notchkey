@@ -68,6 +68,7 @@ import {
 } from './fill-view.js';
 import { GeneratorSession, type GeneratorChoices } from './generator-session.js';
 import {
+  applyAutoSavePrefill,
   applyDraftChanges,
   blockedDoorForForm,
   blockedDoorForState,
@@ -3516,7 +3517,7 @@ async function loadInlineState(): Promise<void> {
     inlineUi.state = res;
     updated = true;
   }
-  if (neverRes?.ok) {
+  if (neverRes?.ok && 'neverList' in neverRes) {
     inlineUi.neverList = neverRes.neverList;
     updated = true;
   }
@@ -3537,12 +3538,24 @@ async function removeSaveNeverSite(siteKey: string): Promise<void> {
     inlineUi.error = 'Couldn’t update never-save sites right now.';
   } else if (!res.ok) {
     inlineUi.error = inlineErrorText(res.error);
-  } else {
+  } else if ('neverList' in res) {
     inlineUi.neverList = res.neverList;
   }
   if (ui.view === 'settings') {
     if (!whenPointerUp('settings-render', () => render('#inline-enabled'))) render('#inline-enabled');
   }
+}
+
+async function maybeConsumeAutoSaveEdit(): Promise<void> {
+  const res = await sendAutoSaveRequest({ type: 'consumeAutoSaveEdit' });
+  if (!res?.ok || !('edit' in res) || !res.edit || saveUi.draftInfo) return;
+  const edit = res.edit;
+  const formRes = await sendSave<BgOpenFormResponse>({ type: 'openForm', itemId: edit.itemId });
+  if (!formRes?.ok || blockedDoorForState(ui.state) || blockedDoorForForm(formRes.blocked)) return;
+  mountSaveForm(
+    applyAutoSavePrefill(buildStateFromOpen(formRes, { lead: null }), edit),
+    edit.kind === 'update' ? '#e-pw' : '#e-name',
+  );
 }
 
 async function requestInlineHostPermission(): Promise<boolean> {
@@ -7047,7 +7060,9 @@ async function loadInitialState(): Promise<void> {
       if (res.state.screen === 'syncing') {
         void triggerInitialSync();
       } else if (res.state.screen === 'unlocked') {
-        void refreshCurrentTab().then(() => syncSaveStatusOnOpen({ fromUnlock: false }));
+        void refreshCurrentTab()
+          .then(() => syncSaveStatusOnOpen({ fromUnlock: false }))
+          .then(() => maybeConsumeAutoSaveEdit());
       } else if (res.state.screen === 'locked') {
         void syncSaveStatusOnOpen({ fromUnlock: false });
       }

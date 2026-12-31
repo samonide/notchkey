@@ -4773,6 +4773,14 @@ export function createBackgroundController(
       return out;
     },
     hasNewLoginDraft: () => saver.hasNewLoginDraft(),
+    async matchesItemPassword(itemId, submittedPassword) {
+      const found = await loadUnlockedItemInQueue(itemId);
+      if (found.status !== 'ok') return false;
+      const stored = await decryptLoginSecret(found.snap.cipher, found.snap.userKey, {
+        kind: 'password',
+      }).catch(() => null);
+      return stored !== null && stored === submittedPassword;
+    },
     saveCreate: (changes) => saver.autoSaveCreate(changes),
     saveUpdate: (itemId, baseRevision, changes) => saver.autoSaveUpdate(itemId, baseRevision, changes),
   });

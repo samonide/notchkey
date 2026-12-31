@@ -25,12 +25,26 @@ export const AUTOSAVE_DOC_COOLDOWN_MS = 3_000;
 export const AUTOSAVE_TAB_RATE_LIMIT = 10;
 export const AUTOSAVE_RATE_WINDOW_MS = 60_000;
 export const SAVE_NEVER_MAX = 500;
+export const AUTOSAVE_EDIT_TTL_MS = 60_000;
 
 export type AutoSaveActionHint = 'login' | 'signup' | 'password-change';
 export type AutoSavePendingState = 'confirming' | 'otp-defer';
 export type AutoSavePromptKind = 'save' | 'update';
-export type AutoSaveChoice = 'save' | 'never' | 'dismiss';
+export type AutoSaveChoice = 'save' | 'edit' | 'never' | 'dismiss';
 export type AutoSaveSaveOutcome = 'saved' | 'updated' | 'conflict' | 'pending' | 'failed';
+
+/** Trusted-popup-only handoff payload returned once by consumeAutoSaveEdit (never sent to content scripts). */
+export interface AutoSaveEditPrefill {
+  attemptId: string;
+  kind: AutoSavePromptKind;
+  itemId: string | null;
+  host: string;
+  origin: string;
+  name: string;
+  username: string;
+  password: string;
+  actionHint: AutoSaveActionHint;
+}
 
 /** Encrypted-only temporary record stored in storage.session under autoSavePending. */
 export interface AutoSavePendingEntry {
@@ -105,14 +119,16 @@ export type AutoSaveToBgMessage =
 export type BgToAutoSaveMessage =
   | { t: 'state'; enabled: boolean; neverSave: boolean; locked: boolean }
   | { t: 'decision'; attemptId: string; outcome: 'confirm' | 'drop' | 'otp-defer'; reason: string }
-  | { t: 'prompt'; attemptId: string; kind: AutoSavePromptKind; host: string }
+  | { t: 'prompt'; attemptId: string; kind: AutoSavePromptKind; host: string; folderName?: string }
   | { t: 'saved'; attemptId: string; outcome: AutoSaveSaveOutcome }
   | { t: 'close' };
 
 export type BgAutoSaveRequest =
   | { type: 'getSaveNever'; pageUrl?: string }
-  | { type: 'removeSaveNever'; siteKey: string };
+  | { type: 'removeSaveNever'; siteKey: string }
+  | { type: 'consumeAutoSaveEdit' };
 
 export type BgAutoSaveResponse =
   | { ok: true; neverList: string[]; neverCount: number; siteKey: string | null; neverSave: boolean }
-  | { ok: false; error: 'invalid_site' | 'storage_failed' };
+  | { ok: true; edit: AutoSaveEditPrefill | null }
+  | { ok: false; error: 'invalid_site' | 'storage_failed' | 'locked' | 'expired' };

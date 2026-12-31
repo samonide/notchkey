@@ -45,6 +45,7 @@ const INLINE_REQUEST_TYPES = new Set([
 const AUTOSAVE_REQUEST_TYPES = new Set([
   'getSaveNever',
   'removeSaveNever',
+  'consumeAutoSaveEdit',
 ]);
 
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));

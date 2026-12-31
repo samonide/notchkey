@@ -74,7 +74,7 @@ function checkShippedBuildClean() {
     );
     assert(!popupHtml.includes('test-tab-stub'), `${name}: popup.html references test stub`);
   }
-  console.log('  [ok] Shipped builds use activeTab only and contain zero test hooks or URL overrides');
+  console.log('  [ok] Shipped builds declare expected permissions/host_permissions (no <all_urls>/content_scripts) and contain zero test hooks or unexpected URL overrides');
 }
 
 // 2. Make a local mock Vaultwarden server + a separate test website on localhost (outside 127.0.0.1).

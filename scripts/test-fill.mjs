@@ -42,6 +42,16 @@ const OUT = path.resolve(opt('out', 'out/fill'));
 fs.mkdirSync(OUT, { recursive: true });
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-fill-'));
 
+function rmTemp(target) {
+  try {
+    fs.rmSync(target, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+  } catch (e) {
+    // Chrome helpers can outlive SIGKILL briefly and leave profile files behind; never fail a passing run on teardown.
+    if (e?.code !== 'ENOTEMPTY' && e?.code !== 'EBUSY') throw e;
+    console.warn(`warn: temp cleanup skipped (${e.code}): ${target}`);
+  }
+}
+
 const USER = 'mira@site.test';
 const PASS = 'Fill-Pw-9!xyz';
 const EMAIL = 'tabs@example.test';
@@ -314,10 +324,17 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
       return tab.id;
     },
     async stop() {
+      const exited = proc.exitCode === null && proc.signalCode === null
+        ? new Promise((resolve) => {
+            const t = setTimeout(resolve, 2000);
+            proc.once('exit', () => { clearTimeout(t); resolve(); });
+          })
+        : Promise.resolve();
       proc.kill('SIGKILL');
       orders.close();
+      await exited;
       await sleep(200);
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+      rmTemp(dir);
     },
   };
 }
@@ -731,6 +748,6 @@ for (const s of [secure, plain]) {
   s.close();
 }
 await vault.close();
-fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5 });
+rmTemp(TMP);
 console.log(failures.length ? `\n${failures.length} FAILED:\n${failures.join('\n')}` : `\nFILL TESTS PASSED (${BROWSER}, ${GROUP}, ${report.length})`);
 process.exit(failures.length || crashed || report.length === 0 ? 1 : 0);

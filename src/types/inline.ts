@@ -14,7 +14,9 @@ export const INLINE_REQUEST_TTL_MS = 30_000;
 
 export type InlineFieldKind = 'username' | 'password' | 'username-only';
 
-export type InlineFieldStatus = 'available' | 'none' | 'locked' | 'paused' | 'nologin';
+export type InlineFieldStatus = 'available' | 'suggest' | 'none' | 'locked' | 'paused' | 'nologin';
+
+export type InlinePasswordStrength = 'strong' | 'good' | 'fair';
 
 export interface InlineSettings {
   enabled: boolean;
@@ -43,9 +45,19 @@ export type InlineToBgMessage =
       hasPassword: boolean;
       isSignup: boolean;
       isPasswordChange: boolean;
+      isSuggest?: boolean;
     }
   | { t: 'openMenu'; docId: string; formNonce: string; origin: string; requestId: string }
-  | { t: 'select'; docId: string; requestId: string; itemId: string };
+  | { t: 'select'; docId: string; requestId: string; itemId: string }
+  | {
+      t: 'suggest';
+      docId: string;
+      formNonce: string;
+      origin: string;
+      requestId: string;
+      minLength?: number;
+      maxLength?: number;
+    };
 
 export type InlineResultKind = 'filled' | 'userStep' | 'passStep' | 'warn' | 'stop';
 
@@ -54,6 +66,15 @@ export type BgToInlineMessage =
   | { t: 'field'; state: InlineFieldStatus; requestId?: string }
   | { t: 'menu'; requestId: string; items: InlineMenuItem[] }
   | { t: 'result'; requestId: string; kind: InlineResultKind; code?: string }
+  | {
+      t: 'suggested';
+      requestId: string;
+      ok: true;
+      length: number;
+      strength: InlinePasswordStrength;
+      fillCount: number;
+    }
+  | { t: 'suggested'; requestId: string; ok: false; code: string }
   | { t: 'close' };
 
 export type BgInlineRequest =

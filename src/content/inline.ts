@@ -11,7 +11,12 @@ import {
   type BgToInlineMessage,
   type InlineToBgMessage,
 } from '../types/inline.js';
-import { classifyField, snapshotInputElement } from './field-policy.js';
+import {
+  classifyField,
+  classifySuggestField,
+  extractFieldPasswordBounds,
+  snapshotInputElement,
+} from './field-policy.js';
 import { createInlineUi } from './ui.js';
 
 interface MinimalPort {
@@ -79,7 +84,9 @@ function start(): void {
   let formNonce = '';
   let lastForm: HTMLFormElement | null = null;
   let pendingRequestId: string | null = null;
+  let pendingSuggestRequestId: string | null = null;
   let awaitingFieldNonce: string | null = null;
+  let activeMode: 'fill' | 'suggest' = 'fill';
   let fieldObserver: MutationObserver | null = null;
   let fieldObserverTimer: number | null = null;
 
@@ -130,16 +137,37 @@ function start(): void {
         itemId,
       });
     },
+    onSuggest() {
+      if (!enabled || paused || locked || !port || !activeInput || !activeInput.isConnected || !formNonce) {
+        ui.hide();
+        return;
+      }
+      const reqId = randomId();
+      pendingSuggestRequestId = reqId;
+      const bounds = extractFieldPasswordBounds(activeInput);
+      send({
+        t: 'suggest',
+        docId,
+        formNonce,
+        origin: window.location.origin,
+        requestId: reqId,
+        ...(bounds.minLength !== undefined ? { minLength: bounds.minLength } : {}),
+        ...(bounds.maxLength !== undefined ? { maxLength: bounds.maxLength } : {}),
+      });
+    },
     onClose() {
       pendingRequestId = null;
+      pendingSuggestRequestId = null;
     },
   });
 
   const clearActiveUi = (): void => {
     disconnectFieldObserver();
     pendingRequestId = null;
+    pendingSuggestRequestId = null;
     awaitingFieldNonce = null;
     activeInput = null;
+    activeMode = 'fill';
     ui.hide();
   };
 
@@ -160,8 +188,12 @@ function start(): void {
           return;
         }
         const snap = snapshotInputElement(activeInput);
-        const res = snap ? classifyField(snap, { honorBwIgnore }) : null;
-        if (!snap || !res || !res.eligible) {
+        const stillEligible =
+          snap &&
+          (activeMode === 'suggest'
+            ? classifySuggestField(snap, { honorBwIgnore }).eligible
+            : classifyField(snap, { honorBwIgnore }).eligible);
+        if (!stillEligible) {
           clearActiveUi();
           return;
         }
@@ -194,7 +226,8 @@ function start(): void {
         return;
       }
       const result = classifyField(snap, { honorBwIgnore });
-      if (!result.eligible) {
+      const suggestResult = !result.eligible ? classifySuggestField(snap, { honorBwIgnore }) : null;
+      if (!result.eligible && !suggestResult?.eligible) {
         clearActiveUi();
         return;
       }
@@ -202,8 +235,10 @@ function start(): void {
       if (activeInput !== target) {
         ui.hide();
         pendingRequestId = null;
+        pendingSuggestRequestId = null;
       }
       activeInput = target;
+      activeMode = result.eligible ? 'fill' : 'suggest';
       const form = target.form;
       if (!formNonce || form !== lastForm) {
         lastForm = form;
@@ -215,10 +250,11 @@ function start(): void {
         t: 'field',
         docId,
         formNonce,
-        kind: result.kind,
+        kind: result.eligible ? result.kind : 'password',
         hasPassword: snap.hasPassword,
         isSignup: snap.isSignup,
         isPasswordChange: snap.isPasswordChange,
+        isSuggest: !result.eligible && Boolean(suggestResult?.eligible),
       });
     };
 
@@ -245,7 +281,7 @@ function start(): void {
     const next = ev.relatedTarget;
     const host = ui.getHost();
     if (next && (next === activeInput || (host && next === host))) return;
-    if (ui.isMenuOpen()) return;
+    if (ui.isMenuOpen() || ui.isSuggestOpen()) return;
     clearActiveUi();
   };
 
@@ -335,8 +371,22 @@ function start(): void {
       }
       if (msg.state === 'available' && activeInput && activeInput.isConnected && awaitingFieldNonce === formNonce) {
         ui.showIcon(activeInput);
+      } else if (msg.state === 'suggest' && activeInput && activeInput.isConnected && awaitingFieldNonce === formNonce) {
+        ui.showSuggest(activeInput);
       } else {
         clearActiveUi();
+      }
+    } else if (msg.t === 'suggested') {
+      if (!pendingSuggestRequestId || msg.requestId !== pendingSuggestRequestId) return;
+      pendingSuggestRequestId = null;
+      if (!enabled || paused || locked || document.hidden || !activeInput || !activeInput.isConnected) {
+        ui.hide();
+        return;
+      }
+      if (msg.ok) {
+        ui.showSuggestFilled(msg.length, msg.strength, msg.fillCount);
+      } else {
+        ui.showSuggestError(msg.code);
       }
     } else if (msg.t === 'menu') {
       if (!pendingRequestId || msg.requestId !== pendingRequestId) return;

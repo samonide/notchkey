@@ -99,7 +99,13 @@ import {
 import type { GeneratorOptions } from '../core/generator.js';
 import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
-import { createInlineHandler, maskUsername } from './inline.js';
+import {
+  classifyPasswordStrength,
+  computeSuggestLength,
+  createInlineHandler,
+  fillGeneratedPasswordInTab,
+  maskUsername,
+} from './inline.js';
 import { createAutoSaveHandler, type AutoSaveTargetCandidate } from './autosave.js';
 import { ALARM_AUTOSAVE_SWEEP, SESSION_AUTOSAVE_PENDING } from '../types/autosave.js';
 import { createSaver, layOver, readAhead, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
@@ -4684,6 +4690,29 @@ export function createBackgroundController(
       return out;
     },
     fillItem: (tabId, expectedUrl, itemId) => fillFromInline(tabId, expectedUrl, itemId),
+    async suggestPassword(tabId, expectedUrl, bounds) {
+      const lenRes = computeSuggestLength(bounds.minLength, bounds.maxLength);
+      if (!lenRes.ok) return lenRes;
+      const gen = opts?.generate;
+      if (!gen) return { ok: false, code: 'unavailable' };
+      const generated = await gen({
+        kind: 'random',
+        length: lenRes.length,
+        lower: true,
+        caps: true,
+        num: true,
+        sym: true,
+      });
+      if (!generated.ok) return { ok: false, code: 'gen_failed' };
+      const filled = await fillGeneratedPasswordInTab(ext, tabId, expectedUrl, generated.value);
+      if (!filled.ok) return filled;
+      return {
+        ok: true,
+        length: generated.value.length,
+        strength: classifyPasswordStrength(generated.value.length),
+        fillCount: filled.fillCount,
+      };
+    },
     registrableDomain: (host) => coreIndex.registrableDomain(host),
     onSettingsChanged: (settings) => {
       void autoSaveSyncEnabled?.(settings.enabled);

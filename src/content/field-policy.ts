@@ -55,10 +55,16 @@ export type FieldExcludeReason =
   | 'captcha'
   | 'not_username'
   | 'autocomplete_off'
-  | 'signup_form';
+  | 'signup_form'
+  | 'not_password'
+  | 'not_suggest_field';
 
 export type FieldClassification =
   | { eligible: true; kind: InlineFieldKind }
+  | { eligible: false; reason: FieldExcludeReason };
+
+export type SuggestFieldClassification =
+  | { eligible: true }
   | { eligible: false; reason: FieldExcludeReason };
 
 const ELIGIBLE_TYPES = new Set(['password', 'text', 'email', 'tel']);
@@ -81,6 +87,48 @@ function fieldWords(s: FieldSnapshot): string {
   return `${s.name} ${s.id} ${s.placeholder} ${s.ariaLabel}`;
 }
 
+function commonExcludeReason(
+  snap: FieldSnapshot,
+  opts: FieldPolicyOptions = {},
+): FieldExcludeReason | null {
+  if (snap.tagName.toLowerCase() !== 'input') {
+    return 'not_input';
+  }
+  const type = snap.inputType.toLowerCase();
+  if (!ELIGIBLE_TYPES.has(type)) {
+    return type === 'search' ? 'search' : type === 'hidden' ? 'hidden' : 'unsupported_type';
+  }
+  if (snap.inCrossOriginIframe) return 'cross_origin_iframe';
+  if (snap.inClosedShadowRoot) return 'closed_shadow_root';
+  if (snap.disabled) return 'disabled';
+  if (snap.readOnly) return 'readonly';
+  if (snap.hidden) return 'hidden';
+  if (snap.ariaHidden) return 'aria_hidden';
+  if (snap.inert) return 'inert';
+  if (snap.hasNkIgnore) return 'nkignore';
+  if (opts.honorBwIgnore === true && snap.hasBwIgnore) {
+    return 'bwignore';
+  }
+
+  const tokens = autocompleteTokens(snap.autocomplete);
+  const words = fieldWords(snap);
+
+  if (tokens.includes('one-time-code') || OTP_RE.test(words)) {
+    return 'otp';
+  }
+  if (
+    tokens.includes('search') ||
+    snap.formRole.toLowerCase() === 'search' ||
+    (type !== 'password' && SEARCH_RE.test(words))
+  ) {
+    return 'search';
+  }
+  if (snap.hasCaptchaWrapper || CAPTCHA_RE.test(words)) {
+    return 'captcha';
+  }
+  return null;
+}
+
 /**
  * Pure field classification matrix.
  * - data-nkignore: always suppressed (field or form).
@@ -95,42 +143,13 @@ export function classifyField(
   snap: FieldSnapshot,
   opts: FieldPolicyOptions = {},
 ): FieldClassification {
-  if (snap.tagName.toLowerCase() !== 'input') {
-    return { eligible: false, reason: 'not_input' };
-  }
-  const type = snap.inputType.toLowerCase();
-  if (!ELIGIBLE_TYPES.has(type)) {
-    return { eligible: false, reason: type === 'search' ? 'search' : type === 'hidden' ? 'hidden' : 'unsupported_type' };
-  }
-  if (snap.inCrossOriginIframe) return { eligible: false, reason: 'cross_origin_iframe' };
-  if (snap.inClosedShadowRoot) return { eligible: false, reason: 'closed_shadow_root' };
-  if (snap.disabled) return { eligible: false, reason: 'disabled' };
-  if (snap.readOnly) return { eligible: false, reason: 'readonly' };
-  if (snap.hidden) return { eligible: false, reason: 'hidden' };
-  if (snap.ariaHidden) return { eligible: false, reason: 'aria_hidden' };
-  if (snap.inert) return { eligible: false, reason: 'inert' };
-  if (snap.hasNkIgnore) return { eligible: false, reason: 'nkignore' };
-  if (opts.honorBwIgnore === true && snap.hasBwIgnore) {
-    return { eligible: false, reason: 'bwignore' };
-  }
+  const excluded = commonExcludeReason(snap, opts);
+  if (excluded) return { eligible: false, reason: excluded };
 
+  const type = snap.inputType.toLowerCase();
   const tokens = autocompleteTokens(snap.autocomplete);
   const formTokens = autocompleteTokens(snap.formAutocomplete);
   const words = fieldWords(snap);
-
-  if (tokens.includes('one-time-code') || OTP_RE.test(words)) {
-    return { eligible: false, reason: 'otp' };
-  }
-  if (
-    tokens.includes('search') ||
-    snap.formRole.toLowerCase() === 'search' ||
-    (type !== 'password' && SEARCH_RE.test(words))
-  ) {
-    return { eligible: false, reason: 'search' };
-  }
-  if (snap.hasCaptchaWrapper || CAPTCHA_RE.test(words)) {
-    return { eligible: false, reason: 'captcha' };
-  }
 
   if (snap.isSignup || tokens.includes('new-password')) {
     return { eligible: false, reason: 'signup_form' };
@@ -161,6 +180,44 @@ export function classifyField(
     eligible: true,
     kind: snap.hasPassword ? 'username' : 'username-only',
   };
+}
+
+/**
+ * Pure generator-suggestion eligibility classifier (T1 #1).
+ * Distinct from saved-login fill: eligible on visible password fields that look like
+ * new-password / signup / password-change targets (excluding current-password and all
+ * hard exclusions like nkignore, bwignore when enabled, OTP, CAPTCHA, and search).
+ */
+export function classifySuggestField(
+  snap: FieldSnapshot,
+  opts: FieldPolicyOptions = {},
+): SuggestFieldClassification {
+  const excluded = commonExcludeReason(snap, opts);
+  if (excluded) return { eligible: false, reason: excluded };
+
+  if (snap.inputType.toLowerCase() !== 'password') {
+    return { eligible: false, reason: 'not_password' };
+  }
+  const tokens = autocompleteTokens(snap.autocomplete);
+  if (tokens.includes('current-password')) {
+    return { eligible: false, reason: 'not_suggest_field' };
+  }
+  if (tokens.includes('new-password') || snap.isSignup || snap.isPasswordChange) {
+    return { eligible: true };
+  }
+  return { eligible: false, reason: 'not_suggest_field' };
+}
+
+/** Reads valid password length bounds from an input element without mutating it. */
+export function extractFieldPasswordBounds(el: HTMLInputElement): { minLength?: number; maxLength?: number } {
+  const out: { minLength?: number; maxLength?: number } = {};
+  if (typeof el.minLength === 'number' && Number.isInteger(el.minLength) && el.minLength > 0) {
+    out.minLength = el.minLength;
+  }
+  if (typeof el.maxLength === 'number' && Number.isInteger(el.maxLength) && el.maxLength > 0) {
+    out.maxLength = el.maxLength;
+  }
+  return out;
 }
 
 function getAttr(el: Element, name: string): string {
@@ -216,20 +273,22 @@ function collectScopedInputs(input: HTMLInputElement): HTMLInputElement[] {
     }
     return out;
   }
-  // No <form>: walk up at most 3 ancestors, stopping once the container holds a visible password input.
+  // No <form>: walk up at most 3 ancestors, stopping once the container holds a different visible
+  // password input (avoiding stopping on a lone password input inside its own wrapper div).
   let container: Element | null = input.parentElement;
   for (let i = 0; i < 3 && container; i++) {
     if (getAttr(container, 'role').toLowerCase() === 'form') break;
     const pwNodes = container.querySelectorAll('input[type="password"]');
-    let hasVisiblePw = false;
+    let hasOtherVisiblePw = false;
     for (let j = 0; j < pwNodes.length; j++) {
       const pw = pwNodes[j];
-      if (pw && isElementVisible(pw as HTMLElement)) {
-        hasVisiblePw = true;
+      if (pw && pw !== input && isElementVisible(pw as HTMLElement)) {
+        hasOtherVisiblePw = true;
         break;
       }
     }
-    if (hasVisiblePw) break;
+    const inputCount = container.querySelectorAll('input').length;
+    if (hasOtherVisiblePw || (input.type.toLowerCase() === 'password' && inputCount >= 2)) break;
     container = container.parentElement;
   }
   if (!container) container = input.parentElement;

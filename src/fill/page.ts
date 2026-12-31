@@ -336,36 +336,70 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     } as unknown as Document);
   }
 
+  const formlessScopeOf = (el: HTMLInputElement, inputs: HTMLInputElement[]): Element | null => {
+    let cur = read<Element | null>(Node.prototype, 'parentElement', el);
+    while (cur) {
+      const tag = (cur.tagName || '').toUpperCase();
+      if (tag === 'BODY' || tag === 'HTML') return null;
+      if ((attr(cur, 'role') ?? '').toLowerCase() === 'form') return cur;
+      const hasPeer = inputs.some(
+        (other) =>
+          other !== el &&
+          other.form === null &&
+          (other.type === 'password' || (isTextBox(other) && isShown(other))) &&
+          Node.prototype.contains.call(cur, other),
+      );
+      if (hasPeer) return cur;
+      cur = read<Element | null>(Node.prototype, 'parentElement', cur);
+    }
+    return null;
+  };
+
   function findLogin(): LoginForm | { stop: PageStop } {
     const inputs = all<HTMLInputElement>('input');
     const anyPasswords = inputs.filter(
       (el) => el.type === 'password' && !tokens(el).includes('one-time-code'),
     );
     const passwords = anyPasswords.filter(isShown);
+    const scopeCache = new Map<HTMLInputElement, HTMLFormElement | Element | null>();
+    const scopeOf = (el: HTMLInputElement): HTMLFormElement | Element | null => {
+      if (el.form) return el.form;
+      if (!scopeCache.has(el)) scopeCache.set(el, formlessScopeOf(el, inputs));
+      return scopeCache.get(el) ?? null;
+    };
+    const foundScopes = new Map<LoginForm, Element | null>();
     let found: LoginForm[] = [];
     let signup = false;
-    for (const form of new Set(passwords.map((el) => el.form))) {
-      const own = passwords.filter((el) => el.form === form);
+    for (const form of new Set(passwords.map(scopeOf))) {
+      const own = passwords.filter((el) => scopeOf(el) === form);
       const pass = own[0]!;
       // A hidden new-password field means sign-up, unless the visible field says it is the current one
       const hiddenNew =
         !tokens(pass).includes('current-password') &&
-        anyPasswords.some((el) => el.form === form && tokens(el).includes('new-password'));
+        anyPasswords.some((el) => scopeOf(el) === form && tokens(el).includes('new-password'));
       if (own.length > 1 || tokens(pass).includes('new-password') || hiddenNew) signup = true;
       else if (canWrite(pass)) {
-        found.push({ form, pass, user: findUser(inputs.filter((el) => el.form === form), pass) });
+        const entry: LoginForm = {
+          form: pass.form,
+          pass,
+          user: findUser(inputs.filter((el) => scopeOf(el) === form), pass),
+        };
+        foundScopes.set(entry, pass.form ?? form);
+        found.push(entry);
       }
     }
     if (passwords.length === 0) ({ found, signup } = findUserOnly(inputs, anyPasswords));
     if (found.length > 1) {
       const active = deepActiveElement();
-      found = found.filter(
-        (f) =>
+      found = found.filter((f) => {
+        const scope = foundScopes.get(f) ?? f.form;
+        return (
           active !== null &&
           (active === f.user ||
             active === f.pass ||
-            (f.form !== null && Node.prototype.contains.call(f.form, active))),
-      );
+            (scope !== null && Node.prototype.contains.call(scope, active)))
+        );
+      });
       if (found.length !== 1) return { stop: 'several' };
     }
     return found[0] ?? { stop: signup ? 'signup' : isSealed() ? 'sealed' : 'noform' };

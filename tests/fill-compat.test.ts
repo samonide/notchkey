@@ -971,3 +971,128 @@ describe('B3: Click-through & shadow style regression guards', () => {
     assert.equal(/MutationObserver|addEventListener\(['"]scroll|setInterval/.test(pageSrc), false);
   });
 });
+
+describe('Form-less container scoping in findLogin (two-col Login + Signup)', () => {
+  it('fills Login column on a form-less 2-column Login+Signup page when #lu is focused', async () => {
+    const doc = new FakeDocument('https://namecheap.example.test', '/two-col');
+    const body = doc.appendChild(new FakeElement('body'));
+    const grid = body.appendChild(new FakeElement('div', { class: 'grid' }));
+
+    const loginCol = grid.appendChild(new FakeElement('div', { id: 'login-col' }));
+    const luWrap = loginCol.appendChild(new FakeElement('div', { class: 'field' }));
+    const lu = luWrap.appendChild(new FakeInput({ id: 'lu', name: 'username', autocomplete: 'username' }));
+    lu.rect = { x: 10, y: 10, width: 200, height: 32 };
+    const lpWrap = loginCol.appendChild(new FakeElement('div', { class: 'field' }));
+    const lp = lpWrap.appendChild(new FakeInput({ id: 'lp', type: 'password', name: 'password' }));
+    lp.rect = { x: 10, y: 60, width: 200, height: 32 };
+
+    const signupCol = grid.appendChild(new FakeElement('div', { id: 'signup-col' }));
+    const suWrap = signupCol.appendChild(new FakeElement('div', { class: 'field' }));
+    const su = suWrap.appendChild(new FakeInput({ id: 'su', name: 'email', autocomplete: 'email' }));
+    su.rect = { x: 300, y: 10, width: 200, height: 32 };
+    const sp1Wrap = signupCol.appendChild(new FakeElement('div', { class: 'field' }));
+    const sp1 = sp1Wrap.appendChild(new FakeInput({ id: 'sp1', type: 'password', autocomplete: 'new-password' }));
+    sp1.rect = { x: 300, y: 60, width: 200, height: 32 };
+    const sp2Wrap = signupCol.appendChild(new FakeElement('div', { class: 'field' }));
+    const sp2 = sp2Wrap.appendChild(new FakeInput({ id: 'sp2', type: 'password', autocomplete: 'new-password' }));
+    sp2.rect = { x: 300, y: 110, width: 200, height: 32 };
+
+    lu.focus();
+
+    await withFakePage(doc, () => {
+      assert.deepEqual(fillPage({ mode: 'open', doc: 'tc1' }), { ok: true });
+      const looked = fillPage({ mode: 'look', doc: 'tc1', mark: 'm1' });
+      assert.deepEqual(looked, {
+        url: 'https://namecheap.example.test/two-col',
+        hasUser: true,
+        hasPassword: true,
+        destinations: [],
+      });
+      const filled = fillPage({
+        mode: 'fill',
+        mark: 'm1',
+        url: 'https://namecheap.example.test/two-col',
+        destinations: [],
+        username: 'mira',
+        password: 'pw-twocol-login',
+        deadline: Date.now() + 5000,
+      });
+      assert.deepEqual(filled, { ok: true });
+      assert.equal(lu.value, 'mira');
+      assert.equal(lp.value, 'pw-twocol-login');
+      assert.equal(su.value, '');
+      assert.equal(sp1.value, '');
+      assert.equal(sp2.value, '');
+    });
+  });
+
+  it('still returns stop:signup for a single form-less Signup container with two password boxes', async () => {
+    const doc = new FakeDocument('https://namecheap.example.test', '/signup-only');
+    const body = doc.appendChild(new FakeElement('body'));
+    const signupCol = body.appendChild(new FakeElement('div', { id: 'signup-col' }));
+    const suWrap = signupCol.appendChild(new FakeElement('div', { class: 'field' }));
+    const su = suWrap.appendChild(new FakeInput({ id: 'su', name: 'email', autocomplete: 'email' }));
+    su.rect = { x: 10, y: 10, width: 200, height: 32 };
+    const sp1Wrap = signupCol.appendChild(new FakeElement('div', { class: 'field' }));
+    const sp1 = sp1Wrap.appendChild(new FakeInput({ id: 'sp1', type: 'password' }));
+    sp1.rect = { x: 10, y: 60, width: 200, height: 32 };
+    const sp2Wrap = signupCol.appendChild(new FakeElement('div', { class: 'field' }));
+    const sp2 = sp2Wrap.appendChild(new FakeInput({ id: 'sp2', type: 'password' }));
+    sp2.rect = { x: 10, y: 110, width: 200, height: 32 };
+
+    await withFakePage(doc, () => {
+      assert.deepEqual(fillPage({ mode: 'open', doc: 'tc2' }), { ok: true });
+      assert.deepEqual(fillPage({ mode: 'look', doc: 'tc2', mark: 'm2' }), { stop: 'signup' });
+      assert.equal(su.value, '');
+      assert.equal(sp1.value, '');
+      assert.equal(sp2.value, '');
+    });
+  });
+
+  it('disambiguates multiple form-less login containers by activeElement and returns several otherwise', async () => {
+    const doc = new FakeDocument('https://namecheap.example.test', '/two-logins');
+    const body = doc.appendChild(new FakeElement('body'));
+    const grid = body.appendChild(new FakeElement('div', { class: 'grid' }));
+
+    const colA = grid.appendChild(new FakeElement('div', { id: 'login-a' }));
+    const ua = colA.appendChild(new FakeInput({ id: 'ua', name: 'username', autocomplete: 'username' }));
+    ua.rect = { x: 10, y: 10, width: 200, height: 32 };
+    const pa = colA.appendChild(new FakeInput({ id: 'pa', type: 'password', name: 'password' }));
+    pa.rect = { x: 10, y: 60, width: 200, height: 32 };
+
+    const colB = grid.appendChild(new FakeElement('div', { id: 'login-b' }));
+    const ub = colB.appendChild(new FakeInput({ id: 'ub', name: 'username', autocomplete: 'username' }));
+    ub.rect = { x: 300, y: 10, width: 200, height: 32 };
+    const pb = colB.appendChild(new FakeInput({ id: 'pb', type: 'password', name: 'password' }));
+    pb.rect = { x: 300, y: 60, width: 200, height: 32 };
+
+    await withFakePage(doc, () => {
+      assert.deepEqual(fillPage({ mode: 'open', doc: 'tc3' }), { ok: true });
+      assert.deepEqual(fillPage({ mode: 'look', doc: 'tc3', mark: 'm3' }), { stop: 'several' });
+
+      ua.focus();
+      assert.deepEqual(fillPage({ mode: 'look', doc: 'tc3', mark: 'm4' }), {
+        url: 'https://namecheap.example.test/two-logins',
+        hasUser: true,
+        hasPassword: true,
+        destinations: [],
+      });
+      assert.deepEqual(
+        fillPage({
+          mode: 'fill',
+          mark: 'm4',
+          url: 'https://namecheap.example.test/two-logins',
+          destinations: [],
+          username: 'mira',
+          password: 'pw-col-a',
+          deadline: Date.now() + 5000,
+        }),
+        { ok: true },
+      );
+      assert.equal(ua.value, 'mira');
+      assert.equal(pa.value, 'pw-col-a');
+      assert.equal(ub.value, '');
+      assert.equal(pb.value, '');
+    });
+  });
+});

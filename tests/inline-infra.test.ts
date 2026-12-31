@@ -835,7 +835,15 @@ describe('createInlineHandler dark integration', () => {
       assert.ok(snap);
       assert.equal(snap.hasPassword, true);
       assert.equal(snap.isLoginForm, true);
-      assert.equal(snap.hasCaptchaWrapper, true);
+      assert.equal(snap.hasCaptchaWrapper, false);
+
+      // Ancestor CAPTCHA container check still works via Element.prototype.getAttribute even if form.querySelector is clobbered.
+      const captchaWrapper = new FakeElement();
+      captchaWrapper.attrs.set('class', 'g-recaptcha');
+      userInput.parentElement = captchaWrapper;
+      const wrappedSnap = snapshotInputElement(userInput as unknown as EventTarget);
+      assert.ok(wrappedSnap);
+      assert.equal(wrappedSnap.hasCaptchaWrapper, true);
     } finally {
       g.Element = prev.Element;
       g.HTMLInputElement = prev.HTMLInputElement;

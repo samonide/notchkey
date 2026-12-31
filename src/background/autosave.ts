@@ -7,6 +7,7 @@
 // - All saves go through save.ts's serialized autoSaveCreate / autoSaveUpdate path.
 
 import { parsePageUrl } from '../core/url-parts.js';
+import { injectScriptIntoActiveTab } from './inline.js';
 import { toArrayBuffer, utf8ToBytes } from '../crypto/bytes.js';
 import type { LoginChanges } from '../crypto/save.js';
 import { openForDevice, sealForDevice, type TokenBinding } from '../crypto/token.js';
@@ -899,6 +900,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
               persistAcrossSessions: true,
             },
           ]);
+          await injectScriptIntoActiveTab(ext, AUTOSAVE_SCRIPT_FILE);
         }
       } else {
         const existing = await scripting

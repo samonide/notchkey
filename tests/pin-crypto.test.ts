@@ -24,9 +24,11 @@ import {
   type PinWrapRecord,
 } from '../src/crypto/pin.js';
 import {
+  clearOpfsFilesChecked,
   clearPinWipeTombstone,
   isValidPinWipeTombstone,
   OPFS_BACKUP_FILE,
+  OPFS_BACKUP_FILES,
   OPFS_CLEAN_FILE,
   OPFS_GEN_FILE,
   OPFS_PIN_WIPE_FILE,
@@ -579,7 +581,7 @@ describe('OPFS PIN wipe tombstone and storage-heal guard', () => {
     assert.equal(files.get(OPFS_GEN_FILE), '7');
   });
 
-  it('preserves pinWrap and pinMeta on backup restore when tombstone is absent or corrupt', async () => {
+  it('preserves pinWrap and pinMeta on backup restore when tombstone is absent', async () => {
     const fakeWrap = { marker: 'encrypted-pin-wrap' };
     const fakeMeta = { configured: true, lockMode: 'persistent', updatedAt: 1000 };
     const backupData = {
@@ -590,13 +592,42 @@ describe('OPFS PIN wipe tombstone and storage-heal guard', () => {
       [LOCAL_PIN_META]: fakeMeta,
     };
 
-    for (const badTombstone of [null, '{corrupt']) {
+    const { files, root } = createMockOpfs();
+    files.set(
+      OPFS_BACKUP_FILE,
+      JSON.stringify({ v: 1, gen: 5, epoch: 2, deviceId: TEST_ACCOUNT.deviceId, data: backupData }),
+    );
+
+    const { ext, store } = createMockChromeExt();
+    await withMockChromeOpfs(root, async () => {
+      const healer = createStorageHealer(ext);
+      assert.equal(await healer.prepareRead(), 'ok');
+    });
+
+    assert.deepEqual(store.get(LOCAL_PIN_WRAP), fakeWrap);
+    assert.deepEqual(store.get(LOCAL_PIN_META), fakeMeta);
+    assert.equal(files.has(OPFS_BACKUP_FILE), false);
+  });
+
+  it('strips pinWrap and pinMeta fail-closed and deletes nk-pin-wipe when tombstone is corrupt or unreadable', async () => {
+    const fakeWrap = { marker: 'encrypted-pin-wrap' };
+    const fakeMeta = { configured: true, lockMode: 'persistent', updatedAt: 1000 };
+    const backupData = {
+      [LOCAL_ACCOUNT]: TEST_ACCOUNT,
+      [LOCAL_EPOCH]: 2,
+      [LOCAL_STORAGE_GEN]: 5,
+      [LOCAL_PIN_WRAP]: fakeWrap,
+      [LOCAL_PIN_META]: fakeMeta,
+    };
+
+    // Corrupt / truncated tombstone
+    {
       const { files, root } = createMockOpfs();
       files.set(
         OPFS_BACKUP_FILE,
         JSON.stringify({ v: 1, gen: 5, epoch: 2, deviceId: TEST_ACCOUNT.deviceId, data: backupData }),
       );
-      if (badTombstone !== null) files.set(OPFS_PIN_WIPE_FILE, badTombstone);
+      files.set(OPFS_PIN_WIPE_FILE, '{corrupt');
 
       const { ext, store } = createMockChromeExt();
       await withMockChromeOpfs(root, async () => {
@@ -604,10 +635,62 @@ describe('OPFS PIN wipe tombstone and storage-heal guard', () => {
         assert.equal(await healer.prepareRead(), 'ok');
       });
 
-      assert.deepEqual(store.get(LOCAL_PIN_WRAP), fakeWrap);
-      assert.deepEqual(store.get(LOCAL_PIN_META), fakeMeta);
+      assert.equal(store.has(LOCAL_PIN_WRAP), false);
+      assert.equal(store.has(LOCAL_PIN_META), false);
+      assert.deepEqual(store.get(LOCAL_ACCOUNT), TEST_ACCOUNT);
       assert.equal(files.has(OPFS_BACKUP_FILE), false);
+      assert.equal(files.has(OPFS_PIN_WIPE_FILE), false);
     }
+
+    // Present but unreadable tombstone (getFile fails with non-NotFoundError)
+    {
+      const { files, root } = createMockOpfs();
+      files.set(
+        OPFS_BACKUP_FILE,
+        JSON.stringify({ v: 1, gen: 5, epoch: 2, deviceId: TEST_ACCOUNT.deviceId, data: backupData }),
+      );
+      files.set(OPFS_PIN_WIPE_FILE, 'present');
+      const origGetFileHandle = root.getFileHandle.bind(root);
+      (root as { getFileHandle: FileSystemDirectoryHandle['getFileHandle'] }).getFileHandle = async (
+        name: string,
+        opts?: { create?: boolean },
+      ) => {
+        const h = await origGetFileHandle(name, opts);
+        if (name === OPFS_PIN_WIPE_FILE) {
+          return {
+            kind: h.kind,
+            name: h.name,
+            async getFile() {
+              throw new Error('disk read failure');
+            },
+            isSameEntry: h.isSameEntry.bind(h),
+          } as unknown as FileSystemFileHandle;
+        }
+        return h;
+      };
+
+      const { ext, store } = createMockChromeExt();
+      await withMockChromeOpfs(root, async () => {
+        const healer = createStorageHealer(ext);
+        assert.equal(await healer.prepareRead(), 'ok');
+      });
+
+      assert.equal(store.has(LOCAL_PIN_WRAP), false);
+      assert.equal(store.has(LOCAL_PIN_META), false);
+      assert.deepEqual(store.get(LOCAL_ACCOUNT), TEST_ACCOUNT);
+      assert.equal(files.has(OPFS_BACKUP_FILE), false);
+      assert.equal(files.has(OPFS_PIN_WIPE_FILE), false);
+    }
+  });
+
+  it('includes nk-pin-wipe in OPFS_BACKUP_FILES so sign-out/reset cleanup removes it', async () => {
+    assert.ok(OPFS_BACKUP_FILES.includes(OPFS_PIN_WIPE_FILE));
+    const { files, root } = createMockOpfs();
+    files.set(OPFS_PIN_WIPE_FILE, JSON.stringify({ v: 1, accountBindHash: 'x', wipedAt: 1, epoch: 1 }));
+    await withMockChromeOpfs(root, async () => {
+      assert.equal(await clearOpfsFilesChecked(OPFS_BACKUP_FILES), 'ok');
+    });
+    assert.equal(files.has(OPFS_PIN_WIPE_FILE), false);
   });
 
   it('strips lingering pinWrap/pinMeta when tombstone is valid and no backup exists or same gen/epoch', async () => {

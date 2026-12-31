@@ -39,7 +39,6 @@ import {
   OPFS_V2_NOTE_FILE,
   OpfsTimeoutError,
   opfsFileExists,
-  parsePinWipeTombstone,
   parseSigningOutMark,
   removeOpfsFileChecked,
   withOpfsTimeout,
@@ -627,13 +626,14 @@ export function createStorageHealer(ext: WebExtApi): StorageHealer {
       localDeviceId !== null &&
       !markDeviceIds.has(localDeviceId);
 
-    // Read the OPFS PIN-wipe tombstone so restoring an older backup can never resurrect a wiped PIN wrap.
+    // Read the OPFS PIN-wipe tombstone fail-closed: any present file (valid, corrupt, or unreadable)
+    // strips pinWrap/pinMeta so restoring an older backup can never resurrect a wiped PIN wrap.
     let hasPinWipe = false;
     const pinWipeRead = await readText(root, OPFS_PIN_WIPE_FILE, OPFS_SHORT_TIMEOUT_MS, tripTimeout);
     if (opfsDisabledThisSession) {
       return canProceedWithoutOpfs ? 'ok' : 'error';
     }
-    if (pinWipeRead.ok && pinWipeRead.text !== null && parsePinWipeTombstone(pinWipeRead.text) !== null) {
+    if ((pinWipeRead.ok && pinWipeRead.text !== null) || (!pinWipeRead.ok && pinWipeRead.exists)) {
       hasPinWipe = true;
     }
 

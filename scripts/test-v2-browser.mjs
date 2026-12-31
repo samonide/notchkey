@@ -29,7 +29,6 @@ assert(browser === 'chrome' || browser === 'firefox', `Unsupported --browser: ${
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const VW_URL = (process.env.VAULTWARDEN_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
-const DWELL_WAIT_MS = 450;
 const OPFS_PIN_WIPE_FILE = 'nk-pin-wipe';
 const EXT_ID_FF = 'notchkey@notchkey.example';
 const EXT_UUID_FF = '44445555-6666-7777-8888-9999aaaabbbb';
@@ -1195,7 +1194,7 @@ try {
   await fixture.fill('#np2', AS_CHANGED_PASS);
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
-  const updateBtn = await waitForPromptBtn('Update', fixture);
+  await waitForPromptBtn('Update', fixture);
   await hostClosedCheck(fixture);
   const updateCap = await getCaptured();
   const updateShadow = updateCap?.shadows?.autosave;
@@ -1220,19 +1219,30 @@ try {
     assert(updateBtnTexts.includes(label), `expected autosave toast button "${label}", got ${JSON.stringify(updateBtnTexts)}`);
   }
   await assertWireAndDomClean('autosave password-change prompt', fixture);
-  await sleep(DWELL_WAIT_MS);
-  await safeClick(fixture, 'updateBtn', updateBtn);
+  const freshUpdateBtn = await waitForPromptBtn('Update', fixture);
+  await safeClick(fixture, 'updateBtn', freshUpdateBtn);
   let updatedOk = false;
+  let lastDiag = null;
   for (const end = Date.now() + 10_000; Date.now() < end; await sleep(250)) {
     const syncRes = await ask({ type: 'sync' });
-    const match = syncRes.state.items.find((i) => i.id === created.id);
+    const items = syncRes?.state?.items ?? [];
+    const match = items.find((i) => i.id === created.id);
+    let openFormOk = false;
+    let pwMatched = false;
     if (match) {
       const f = await ask({ type: 'openForm', itemId: match.id });
-      if (f?.ok && f.values?.password === AS_CHANGED_PASS) {
+      openFormOk = Boolean(f?.ok);
+      pwMatched = openFormOk && f.values?.password === AS_CHANGED_PASS;
+      if (pwMatched) {
         updatedOk = true;
+        lastDiag = { syncOk: Boolean(syncRes?.ok), hasMatch: true, openFormOk, pwMatched, itemCount: items.length };
         break;
       }
     }
+    lastDiag = { syncOk: Boolean(syncRes?.ok), hasMatch: Boolean(match), openFormOk, pwMatched, itemCount: items.length };
+  }
+  if (!updatedOk) {
+    await dumpDiag('autosaveUpdateFailed', fixture, { lastDiag, btn: freshUpdateBtn });
   }
   assert(updatedOk, 'Password-change Update prompt must modify saved item password via save.ts');
   ok('autosave: password-change prompt (top-right, closed shadow, zero secret echo) updates item');
@@ -1245,7 +1255,7 @@ try {
   await fixture.fill('#p', AS_LOGIN_PASS);
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
-  const saveBtn = await waitForPromptBtn('Save', fixture);
+  await waitForPromptBtn('Save', fixture);
   const saveShadow = (await getCaptured())?.shadows?.autosave;
   const saveBtnTexts = (saveShadow?.buttons ?? []).map((b) => b.text);
   for (const label of ['Save', 'Edit', 'Never for this site', 'Not now']) {
@@ -1253,8 +1263,8 @@ try {
   }
   assert.equal(saveShadow?.stack?.role, 'region', 'stacked save toast container must have role="region"');
   await assertWireAndDomClean('autosave login prompt', fixture);
-  await sleep(DWELL_WAIT_MS);
-  await safeClick(fixture, 'saveBtn', saveBtn);
+  const freshSaveBtn = await waitForPromptBtn('Save', fixture);
+  await safeClick(fixture, 'saveBtn', freshSaveBtn);
   for (const end = Date.now() + 10_000; Date.now() < end && (await countItems()) < itemsBeforeLogin + 1; await sleep(200)) {}
   assert.equal(await countItems(), itemsBeforeLogin + 1, 'Save prompt should create login via save.ts');
   const savedLogin = await findItemByName(HOST);
@@ -1270,10 +1280,10 @@ try {
   await fixture.fill('#p2', AS_SIGNUP_PASS);
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
-  const signupSaveBtn = await waitForPromptBtn('Save', fixture);
+  await waitForPromptBtn('Save', fixture);
   await assertWireAndDomClean('autosave signup prompt', fixture);
-  await sleep(DWELL_WAIT_MS);
-  await safeClick(fixture, 'signupSaveBtn', signupSaveBtn);
+  const freshSignupSaveBtn = await waitForPromptBtn('Save', fixture);
+  await safeClick(fixture, 'signupSaveBtn', freshSignupSaveBtn);
   for (const end = Date.now() + 10_000; Date.now() < end && (await countItems()) < itemsBeforeSignup + 1; await sleep(200)) {}
   assert.equal(await countItems(), itemsBeforeSignup + 1, 'Signup Save prompt should create item');
   ok('autosave: signup prompt saves new item');
@@ -1286,7 +1296,6 @@ try {
   await fixture.trustedClick('#submit-btn');
   await fixture.waitForSelector('#done');
   const neverBtn = await waitForPromptBtn('Never for this site', fixture);
-  await sleep(DWELL_WAIT_MS);
   await safeClick(fixture, 'neverBtn', neverBtn);
   await sleep(400);
   const neverState = await ask({ type: 'getSaveNever', pageUrl: `${ORIGIN}/` });

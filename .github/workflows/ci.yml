@@ -14,6 +14,141 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      browser_firefox: ${{ steps.filter.outputs.browser_firefox }}
+      browser_chrome: ${{ steps.filter.outputs.browser_chrome }}
+      browser_2c_2d1: ${{ steps.filter.outputs.browser_2c_2d1 }}
+      browser_2d2: ${{ steps.filter.outputs.browser_2d2 }}
+      browser_2e2: ${{ steps.filter.outputs.browser_2e2 }}
+      browser_2f: ${{ steps.filter.outputs.browser_2f }}
+      browser_toolbar_popup: ${{ steps.filter.outputs.browser_toolbar_popup }}
+      browser_fill: ${{ steps.filter.outputs.browser_fill }}
+      browser_v2_account: ${{ steps.filter.outputs.browser_v2_account }}
+      vaultwarden_e2e: ${{ steps.filter.outputs.vaultwarden_e2e }}
+      save_official_cli: ${{ steps.filter.outputs.save_official_cli }}
+      save_browser: ${{ steps.filter.outputs.save_browser }}
+      screen_tools: ${{ steps.filter.outputs.screen_tools }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const { execFileSync } = require("child_process");
+
+            const SUITES = [
+              "browser_firefox",
+              "browser_chrome",
+              "browser_2c_2d1",
+              "browser_2d2",
+              "browser_2e2",
+              "browser_2f",
+              "browser_toolbar_popup",
+              "browser_fill",
+              "browser_v2_account",
+              "vaultwarden_e2e",
+              "save_official_cli",
+              "save_browser",
+            ];
+
+            const out = Object.fromEntries(SUITES.map((s) => [s, false]));
+            const enableAll = () => { for (const s of SUITES) out[s] = true; };
+
+            if (process.env.EVENT_NAME === "pull_request") {
+              let files = [];
+              try {
+                const raw = execFileSync(
+                  "git",
+                  ["diff", "--name-only", `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`],
+                  { encoding: "utf8" },
+                );
+                files = raw.split(/\r?\n/).filter(Boolean);
+              } catch (err) {
+                console.log("git diff failed; enabling full browser matrix:", err.message);
+                enableAll();
+                files = null;
+              }
+
+              if (files !== null && files.length === 0) {
+                console.log("No changed files detected; enabling full browser matrix.");
+                enableAll();
+              } else if (files !== null) {
+                console.log("Changed files:\n" + files.map((f) => "  " + f).join("\n"));
+                for (const file of files) {
+                  // Docs, non-runtime chores, and unit-only tests run check only.
+                  if (
+                    file.startsWith("docs/") ||
+                    file.startsWith("design/") ||
+                    file.endsWith(".md") ||
+                    file === ".gitignore" ||
+                    file === ".gitleaks.toml" ||
+                    file === "LICENSE" ||
+                    file === "NOTICE" ||
+                    file === "scripts/open-pr.mjs" ||
+                    file === "scripts/open-pr.d.mts" ||
+                    file === "scripts/check-public-hygiene.mjs" ||
+                    file === "scripts/check-public-hygiene.d.mts" ||
+                    file === "scripts/test-unit.mjs" ||
+                    /^tests\/[^/]+\.test\.ts$/.test(file)
+                  ) {
+                    continue;
+                  }
+
+                  // Leaf browser-test scripts (not imported by other browser suites).
+                  if (file === "scripts/test-popup-2c.mjs" || file === "scripts/test-popup-2d1.mjs") {
+                    out.browser_2c_2d1 = true;
+                  } else if (file === "scripts/test-shared-bench.mjs") {
+                    out.browser_2d2 = true;
+                  } else if (
+                    file === "scripts/test-popup-2e2.mjs" ||
+                    file === "scripts/test-popup-first-focus.mjs" ||
+                    file === "scripts/test-popup-early-typing.mjs"
+                  ) {
+                    out.browser_2e2 = true;
+                  } else if (file === "scripts/test-popup-2f.mjs" || file === "scripts/test-popup-lost-click.mjs") {
+                    out.browser_2f = true;
+                  } else if (file === "scripts/test-toolbar-popup.mjs" || file === "scripts/test-toolbar-popup.sh") {
+                    out.browser_toolbar_popup = true;
+                  } else if (file === "scripts/test-fill.mjs" || file.startsWith("scripts/fill/")) {
+                    out.browser_fill = true;
+                  } else if (file === "scripts/test-v2-account.mjs") {
+                    out.browser_v2_account = true;
+                  } else if (file === "scripts/test-vaultwarden.mjs") {
+                    out.vaultwarden_e2e = true;
+                  } else if (file === "scripts/test-save.mjs") {
+                    out.save_official_cli = true;
+                  } else if (file === "scripts/test-save-browser.mjs" || file === "scripts/test-save-screens-browser.mjs") {
+                    out.save_browser = true;
+                  } else {
+                    // Fail-safe: runtime, crypto, build, shared test helpers, workflows, or unknown paths run the full matrix.
+                    console.log(`Full matrix triggered by: ${file}`);
+                    enableAll();
+                    break;
+                  }
+                }
+              }
+            } else {
+              console.log(`Event ${process.env.EVENT_NAME}: skipping browser matrices (PRs gate merges).`);
+            }
+
+            const screenTools = out.browser_fill || out.browser_toolbar_popup;
+            const lines = [...SUITES.map((s) => `${s}=${out[s]}`), `screen_tools=${screenTools}`];
+            console.log(lines.join("\n"));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");
+          '
+
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -75,7 +210,8 @@ jobs:
   browser-firefox:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.browser_firefox == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -114,7 +250,8 @@ jobs:
   browser-chrome:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.browser_chrome == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -153,7 +290,8 @@ jobs:
   browser-2c-2d1:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.browser_2c_2d1 == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -205,9 +343,9 @@ jobs:
   browser-fill-screens:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: [check, screen-tools]
+    needs: [check, changes, screen-tools]
     # Without the downloaded packages they still install from the network
-    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.changes.outputs.browser_fill == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -279,7 +417,8 @@ jobs:
   browser-2d2:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.browser_2d2 == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -322,7 +461,8 @@ jobs:
   browser-2e2:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.browser_2e2 == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -370,6 +510,8 @@ jobs:
   screen-tools:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    needs: changes
+    if: needs.changes.outputs.screen_tools == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -386,9 +528,9 @@ jobs:
   browser-toolbar-popup:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
-    needs: [check, screen-tools]
+    needs: [check, changes, screen-tools]
     # Without the downloaded packages they still install from the network
-    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.changes.outputs.browser_toolbar_popup == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -476,7 +618,8 @@ jobs:
   browser-2f:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.browser_2f == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -519,9 +662,9 @@ jobs:
   browser-fill:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: [check, screen-tools]
+    needs: [check, changes, screen-tools]
     # Without the downloaded packages they still install from the network
-    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.changes.outputs.browser_fill == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -603,7 +746,8 @@ jobs:
   browser-v2-account:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.browser_v2_account == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -673,7 +817,8 @@ jobs:
   vaultwarden-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.vaultwarden_e2e == 'true'
     services:
       vaultwarden:
         image: vaultwarden/server:1.38.0
@@ -706,7 +851,8 @@ jobs:
   save-official-cli:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.save_official_cli == 'true'
     services:
       vaultwarden:
         image: vaultwarden/server:1.38.0
@@ -744,7 +890,8 @@ jobs:
   save-browser:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    needs: check
+    needs: [check, changes]
+    if: needs.changes.outputs.save_browser == 'true'
     strategy:
       fail-fast: false
       matrix:

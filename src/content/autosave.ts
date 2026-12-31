@@ -450,149 +450,336 @@ export function promptTitleFor(kind: AutoSavePromptKind, host: string): string {
     : `Save password for ${host}?`;
 }
 
-function buildPromptStyles(): string {
+export function promptHeaderFor(kind: AutoSavePromptKind): string {
+  return kind === 'update' ? 'Update saved password?' : 'Save login to notchkey?';
+}
+
+export function promptStatusFor(kind: AutoSavePromptKind): string {
+  return kind === 'update' ? 'Password update captured' : 'Login captured';
+}
+
+export function buildPromptStyles(): string {
   return `
-:host, *, *::before, *::after {
+:host, *:not(style), *::before, *::after {
   all: initial;
   box-sizing: border-box;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
+style {
+  display: none !important;
+}
+:host {
+  --nk-bg: #fbfaf7;
+  --nk-ink: #1e1d19;
+  --nk-ink-2: #5b574e;
+  --nk-sunk: #f2efe8;
+  --nk-sunk-hover: #e7e3d9;
+  --nk-edge: rgba(30, 29, 25, 0.22);
+  --nk-good: #1f6b45;
+  --nk-plate: #f2efe8;
+  --nk-shadow: 0 12px 30px rgba(0, 0, 0, 0.18);
+}
+.nk-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 324px;
+  max-width: calc(100vw - 16px);
+  pointer-events: none;
+}
 .nk-card {
   display: flex;
   flex-direction: column;
-  width: 280px;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid rgba(30, 29, 25, 0.22);
-  background: #fbfaf7;
-  color: #1e1d19;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2);
+  width: 100%;
+  border-radius: 12px;
+  border: 1px solid var(--nk-edge);
+  background: var(--nk-bg);
+  color: var(--nk-ink);
+  box-shadow: var(--nk-shadow);
+  overflow: hidden;
+  pointer-events: auto;
+}
+.nk-plate {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 10px 10px 12px;
+  background: var(--nk-plate);
+  border-bottom: 1px solid var(--nk-edge);
+}
+.nk-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--nk-ink);
+  color: var(--nk-bg);
+  font-size: 13px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.nk-hd-tx {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 .nk-title {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 700;
   line-height: 18px;
+  color: var(--nk-ink);
   overflow-wrap: anywhere;
+}
+.nk-host {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--nk-ink-2);
+  overflow-wrap: anywhere;
+}
+.nk-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--nk-ink-2);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+.nk-x:hover {
+  background: var(--nk-sunk-hover);
+  color: var(--nk-ink);
+}
+.nk-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 11px;
+}
+.nk-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--nk-ink-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.nk-folder {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--nk-sunk);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--nk-ink-2);
+  overflow-wrap: anywhere;
+}
+.nk-folder b {
+  color: var(--nk-ink);
+  font-weight: 600;
 }
 .nk-btns {
   display: flex;
-  flex-wrap: wrap;
   gap: 6px;
 }
 .nk-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 6px 10px;
-  border-radius: 6px;
-  border: 1px solid rgba(30, 29, 25, 0.2);
-  background: #f2efe8;
-  color: #1e1d19;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid var(--nk-edge);
+  background: var(--nk-sunk);
+  color: var(--nk-ink);
   font-size: 12px;
   font-weight: 600;
   line-height: 16px;
   cursor: pointer;
 }
 .nk-btn:hover {
-  background: #e7e3d9;
+  background: var(--nk-sunk-hover);
 }
 .nk-btn.primary {
-  background: #1e1d19;
-  color: #fbfaf7;
-  border-color: #1e1d19;
+  flex: 1;
+  background: var(--nk-ink);
+  color: var(--nk-bg);
+  border-color: var(--nk-ink);
 }
 .nk-btn.primary:hover {
-  background: #31302a;
+  opacity: 0.92;
 }
-.nk-btn:focus-visible {
-  outline: 2px solid #1e1d19;
+.nk-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.nk-link {
+  border: 0;
+  background: transparent;
+  color: var(--nk-ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.nk-link:hover {
+  background: var(--nk-sunk);
+  color: var(--nk-ink);
+}
+.nk-btn:focus-visible, .nk-link:focus-visible, .nk-x:focus-visible {
+  outline: 2px solid var(--nk-ink);
   outline-offset: 2px;
 }
-.nk-card[data-dwell="1"] .nk-btn {
+.nk-card[data-dwell="1"] .nk-btn,
+.nk-card[data-dwell="1"] .nk-link,
+.nk-card[data-dwell="1"] .nk-x {
   pointer-events: none;
   opacity: 0.7;
   cursor: default;
 }
 .nk-toast {
-  padding: 8px 12px;
-  border-radius: 8px;
-  border: 1px solid rgba(30, 29, 25, 0.2);
-  background: #1e1d19;
-  color: #fbfaf7;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: calc(100vw - 16px);
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--nk-edge);
+  background: var(--nk-bg);
+  color: var(--nk-ink);
   font-size: 12px;
   font-weight: 600;
   line-height: 16px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: var(--nk-shadow);
   pointer-events: none;
 }
+.nk-saved-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--nk-good);
+  color: var(--nk-bg);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
 @media (prefers-color-scheme: dark) {
-  .nk-card {
-    background: #1f1e1b;
-    color: #f4f2ec;
-    border-color: rgba(244, 242, 236, 0.22);
-  }
-  .nk-btn {
-    background: #2b2925;
-    color: #f4f2ec;
-    border-color: rgba(244, 242, 236, 0.22);
-  }
-  .nk-btn:hover {
-    background: #38352f;
-  }
-  .nk-btn.primary {
-    background: #f4f2ec;
-    color: #1e1d19;
-    border-color: #f4f2ec;
-  }
-  .nk-toast {
-    background: #f4f2ec;
-    color: #1e1d19;
+  :host {
+    --nk-bg: #1f1e1b;
+    --nk-ink: #f4f2ec;
+    --nk-ink-2: #c5bfb2;
+    --nk-sunk: #2b2925;
+    --nk-sunk-hover: #38352f;
+    --nk-edge: rgba(244, 242, 236, 0.22);
+    --nk-good: #52c086;
+    --nk-plate: #272521;
+    --nk-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
   }
 }
 `.trim();
 }
 
-function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveChoice) => void) {
+const MAX_STACK_ITEMS = 4;
+
+interface ToastEntry {
+  key: string;
+  attemptId: string | null;
+  kind: 'prompt' | 'saved';
+  el: HTMLDivElement;
+  dwell: ReturnType<typeof createDwellGuard> | null;
+  dwellTimer: number | null;
+  toastTimer: number | null;
+}
+
+export function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveChoice) => void) {
   let host: HTMLElement | null = null;
-  let shadow: ShadowRoot | null = null;
-  let cardEl: HTMLDivElement | null = null;
+  let stackEl: HTMLDivElement | null = null;
   let hostObserver: MutationObserver | null = null;
   let applyingOwnStyle = false;
-  let activeAttemptId: string | null = null;
-  let dwellTimer: number | null = null;
-  let toastTimer: number | null = null;
-  const dwell = createDwellGuard();
+  let keyListenerAttached = false;
+  const entries: ToastEntry[] = [];
 
-  const clearTimers = (): void => {
-    if (dwellTimer !== null) {
-      window.clearTimeout(dwellTimer);
-      dwellTimer = null;
+  const clearEntryTimers = (entry: ToastEntry): void => {
+    if (entry.dwellTimer !== null) {
+      window.clearTimeout(entry.dwellTimer);
+      entry.dwellTimer = null;
     }
-    if (toastTimer !== null) {
-      window.clearTimeout(toastTimer);
-      toastTimer = null;
+    if (entry.toastTimer !== null) {
+      window.clearTimeout(entry.toastTimer);
+      entry.toastTimer = null;
     }
+  };
+
+  const destroyHost = (): void => {
+    hostObserver?.disconnect();
+    hostObserver = null;
+    if (keyListenerAttached) {
+      document.removeEventListener('keydown', onKeyDown, { capture: true });
+      keyListenerAttached = false;
+    }
+    host?.remove();
+    host = null;
+    stackEl = null;
+  };
+
+  const removeEntry = (key: string): void => {
+    const idx = entries.findIndex((e) => e.key === key);
+    if (idx === -1) return;
+    const [entry] = entries.splice(idx, 1);
+    clearEntryTimers(entry!);
+    entry!.el.remove();
+    if (entries.length === 0) destroyHost();
   };
 
   const destroy = (): void => {
-    clearTimers();
-    hostObserver?.disconnect();
-    hostObserver = null;
-    document.removeEventListener('keydown', onKeyDown, { capture: true });
-    host?.remove();
-    host = null;
-    shadow = null;
-    cardEl = null;
-    activeAttemptId = null;
+    while (entries.length > 0) {
+      const entry = entries.pop()!;
+      clearEntryTimers(entry);
+      entry.el.remove();
+    }
+    destroyHost();
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
-    if (!ev.isTrusted || ev.key !== 'Escape' || !activeAttemptId) return;
+    if (!ev.isTrusted || ev.key !== 'Escape') return;
+    let top: ToastEntry | undefined;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i]!.kind === 'prompt' && entries[i]!.attemptId) {
+        top = entries[i];
+        break;
+      }
+    }
+    if (!top || !top.attemptId) return;
     ev.preventDefault();
-    const id = activeAttemptId;
-    destroy();
+    const id = top.attemptId;
+    removeEntry(top.key);
     onChoice(id, 'dismiss');
   };
 
@@ -613,8 +800,9 @@ function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveChoice) =>
     return true;
   };
 
-  const createHost = (): boolean => {
-    destroy();
+  const ensureHost = (): boolean => {
+    if (host && host.isConnected && stackEl) return true;
+    destroyHost();
     const root = document.documentElement;
     if (!root) return false;
     const el = document.createElement(makeHostTagName());
@@ -635,6 +823,12 @@ function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveChoice) =>
     const style = document.createElement('style');
     style.textContent = buildPromptStyles();
     sr.appendChild(style);
+    const stack = document.createElement('div');
+    stack.className = 'nk-stack';
+    stack.setAttribute('role', 'region');
+    stack.setAttribute('aria-label', 'notchkey notifications');
+    stack.setAttribute('aria-live', 'polite');
+    sr.appendChild(stack);
     root.appendChild(el);
     hostObserver = new MutationObserver((records) => {
       if (applyingOwnStyle || !host) return;
@@ -648,11 +842,15 @@ function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveChoice) =>
     hostObserver.observe(el, { attributes: true });
     hostObserver.takeRecords();
     host = el;
-    shadow = sr;
+    stackEl = stack;
+    if (!keyListenerAttached) {
+      document.addEventListener('keydown', onKeyDown, { capture: true });
+      keyListenerAttached = true;
+    }
     return true;
   };
 
-  const verifySafe = (ev: MouseEvent): boolean => {
+  const verifySafe = (ev: MouseEvent, dwell: ReturnType<typeof createDwellGuard>): boolean => {
     if (!host || !host.isConnected) {
       destroy();
       return false;
@@ -675,76 +873,192 @@ function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveChoice) =>
     return isTopmostAtPoint(hit, host);
   };
 
-  const showPrompt = (attemptId: string, kind: AutoSavePromptKind, hostName: string): void => {
-    if (!createHost() || !shadow || !host) return;
-    activeAttemptId = attemptId;
+  const enforceCap = (): void => {
+    while (entries.length >= MAX_STACK_ITEMS) {
+      removeEntry(entries[0]!.key);
+    }
+  };
+
+  const showPrompt = (
+    attemptId: string,
+    kind: AutoSavePromptKind,
+    hostName: string,
+    folderName?: string,
+  ): void => {
+    if (!ensureHost() || !stackEl || !host) return;
+    const key = `prompt:${attemptId}`;
+    removeEntry(key);
+    enforceCap();
+
+    const dwell = createDwellGuard();
     const card = document.createElement('div');
     card.className = 'nk-card';
-    card.setAttribute('role', 'dialog');
-    card.setAttribute('aria-label', 'notchkey save password');
+    card.setAttribute('role', 'group');
+    card.setAttribute('aria-label', promptTitleFor(kind, hostName));
     card.setAttribute('data-dwell', '1');
     card.setAttribute('inert', '');
 
+    const plate = document.createElement('div');
+    plate.className = 'nk-plate';
+    const tile = document.createElement('span');
+    tile.className = 'nk-tile';
+    tile.setAttribute('aria-hidden', 'true');
+    tile.textContent = (hostName.trim()[0] || 'N').toUpperCase();
+    plate.appendChild(tile);
+
+    const hdTx = document.createElement('div');
+    hdTx.className = 'nk-hd-tx';
     const title = document.createElement('div');
     title.className = 'nk-title';
-    title.textContent = promptTitleFor(kind, hostName);
-    card.appendChild(title);
+    title.textContent = promptHeaderFor(kind);
+    const subHost = document.createElement('div');
+    subHost.className = 'nk-host';
+    subHost.textContent = hostName;
+    hdTx.appendChild(title);
+    hdTx.appendChild(subHost);
+    plate.appendChild(hdTx);
 
-    const btns = document.createElement('div');
-    btns.className = 'nk-btns';
-    const makeBtn = (label: string, choice: AutoSaveChoice, primary = false) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = primary ? 'nk-btn primary' : 'nk-btn';
-      b.textContent = label;
-      b.addEventListener('pointerdown', (ev) => {
+    const wireBtn = (btn: HTMLButtonElement, choice: AutoSaveChoice): HTMLButtonElement => {
+      btn.type = 'button';
+      btn.addEventListener('pointerdown', (ev) => {
         if (!ev.isTrusted || !dwell.isReady()) {
           ev.preventDefault();
           ev.stopPropagation();
         }
       });
-      b.addEventListener('click', (ev) => {
+      btn.addEventListener('click', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        if (!verifySafe(ev)) return;
-        const id = activeAttemptId;
-        destroy();
-        if (id) onChoice(id, choice);
+        if (!verifySafe(ev, dwell)) return;
+        removeEntry(key);
+        onChoice(attemptId, choice);
       });
-      return b;
+      return btn;
     };
-    btns.appendChild(makeBtn(kind === 'update' ? 'Update' : 'Save', 'save', true));
-    btns.appendChild(makeBtn('Never for this site', 'never'));
-    btns.appendChild(makeBtn('Not now', 'dismiss'));
-    card.appendChild(btns);
 
-    shadow.appendChild(card);
-    cardEl = card;
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'nk-x';
+    closeBtn.setAttribute('aria-label', 'Dismiss');
+    closeBtn.title = 'Dismiss';
+    closeBtn.textContent = '×';
+    wireBtn(closeBtn, 'dismiss');
+    plate.appendChild(closeBtn);
+    card.appendChild(plate);
+
+    const body = document.createElement('div');
+    body.className = 'nk-body';
+
+    const meta = document.createElement('div');
+    meta.className = 'nk-meta';
+    meta.textContent = promptStatusFor(kind);
+    body.appendChild(meta);
+
+    const trimmedFolder = typeof folderName === 'string' ? folderName.trim() : '';
+    if (trimmedFolder) {
+      const fSlot = document.createElement('div');
+      fSlot.className = 'nk-folder';
+      const label = document.createTextNode('Folder: ');
+      const strong = document.createElement('b');
+      strong.textContent = trimmedFolder;
+      fSlot.appendChild(label);
+      fSlot.appendChild(strong);
+      body.appendChild(fSlot);
+    }
+
+    const btns = document.createElement('div');
+    btns.className = 'nk-btns';
+    const primary = document.createElement('button');
+    primary.className = 'nk-btn primary';
+    primary.textContent = kind === 'update' ? 'Update' : 'Save';
+    wireBtn(primary, 'save');
+    const editBtn = document.createElement('button');
+    editBtn.className = 'nk-btn';
+    editBtn.textContent = 'Edit';
+    wireBtn(editBtn, 'edit');
+    btns.appendChild(primary);
+    btns.appendChild(editBtn);
+    body.appendChild(btns);
+
+    const subActs = document.createElement('div');
+    subActs.className = 'nk-sub';
+    const neverBtn = document.createElement('button');
+    neverBtn.className = 'nk-link';
+    neverBtn.textContent = 'Never for this site';
+    wireBtn(neverBtn, 'never');
+    const notNowBtn = document.createElement('button');
+    notNowBtn.className = 'nk-link';
+    notNowBtn.textContent = 'Not now';
+    wireBtn(notNowBtn, 'dismiss');
+    subActs.appendChild(neverBtn);
+    subActs.appendChild(notNowBtn);
+    body.appendChild(subActs);
+
+    card.appendChild(body);
+    stackEl.appendChild(card);
+
     if (!checkAncestors(host)) {
+      removeEntry(key);
       destroy();
       return;
     }
     dwell.reset();
-    dwellTimer = window.setTimeout(() => {
-      dwellTimer = null;
-      if (cardEl && dwell.isReady()) {
-        cardEl.removeAttribute('data-dwell');
-        cardEl.removeAttribute('inert');
+    const entry: ToastEntry = {
+      key,
+      attemptId,
+      kind: 'prompt',
+      el: card,
+      dwell,
+      dwellTimer: null,
+      toastTimer: null,
+    };
+    entry.dwellTimer = window.setTimeout(() => {
+      entry.dwellTimer = null;
+      if (card.isConnected && dwell.isReady()) {
+        card.removeAttribute('data-dwell');
+        card.removeAttribute('inert');
       }
     }, INLINE_DWELL_MS);
-    document.addEventListener('keydown', onKeyDown, { capture: true });
+    entries.push(entry);
   };
 
-  const showSaved = (outcome: AutoSaveSaveOutcome): void => {
-    if (!createHost() || !shadow) return;
+  const showSaved = (outcome: AutoSaveSaveOutcome, attemptId?: string): void => {
+    if (!ensureHost() || !stackEl) return;
+    if (attemptId) removeEntry(`prompt:${attemptId}`);
+    const key = `saved:${attemptId ?? randomId()}`;
+    removeEntry(key);
+    enforceCap();
+
     const toast = document.createElement('div');
     toast.className = 'nk-toast';
     toast.setAttribute('role', 'status');
-    toast.textContent = savedOutcomeMessage(outcome);
-    shadow.appendChild(toast);
-    toastTimer = window.setTimeout(() => {
-      destroy();
+    toast.setAttribute('aria-live', 'polite');
+
+    if (outcome === 'saved' || outcome === 'updated') {
+      const dot = document.createElement('span');
+      dot.className = 'nk-saved-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      dot.textContent = '✓';
+      toast.appendChild(dot);
+    }
+
+    const msg = document.createElement('span');
+    msg.textContent = savedOutcomeMessage(outcome);
+    toast.appendChild(msg);
+    stackEl.appendChild(toast);
+
+    const entry: ToastEntry = {
+      key,
+      attemptId: attemptId ?? null,
+      kind: 'saved',
+      el: toast,
+      dwell: null,
+      dwellTimer: null,
+      toastTimer: null,
+    };
+    entry.toastTimer = window.setTimeout(() => {
+      removeEntry(key);
     }, 2600);
+    entries.push(entry);
   };
 
   return { showPrompt, showSaved, hide: destroy };
@@ -907,6 +1221,7 @@ function start(): void {
       }
       fields.push({ snapshot: snap, value: inp.value });
     }
+    if (pwInputs.length === 0) return;
 
     const formMethod = container instanceof HTMLFormElement ? getAttr(container, 'method') : '';
     const formRole = getAttr(container, 'role');
@@ -1036,10 +1351,10 @@ function start(): void {
     } else if (msg.t === 'prompt') {
       stopObserving();
       if (enabled && !neverSave && !locked && !document.hidden) {
-        promptUi.showPrompt(msg.attemptId, msg.kind, msg.host);
+        promptUi.showPrompt(msg.attemptId, msg.kind, msg.host, msg.folderName);
       }
     } else if (msg.t === 'saved') {
-      promptUi.showSaved(msg.outcome);
+      promptUi.showSaved(msg.outcome, msg.attemptId);
     } else if (msg.t === 'close') {
       onPageHide();
     }

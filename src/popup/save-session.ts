@@ -1,5 +1,6 @@
 // Pure logic for the add/edit personal login form, draft diffing, conflict rows, and edit blockers.
 import type { LoginChanges, LoginFormValues, LoginPart, UriChange } from '../crypto/save.js';
+import type { AutoSaveEditPrefill } from '../types/autosave.js';
 import type { PopupStateSnapshot, SaveForm, SaveProblem } from '../types/messages.js';
 import type { SaveTextKey } from './save-texts.js';
 
@@ -227,6 +228,34 @@ export function canEnterSave(s: SaveFormState): boolean {
   if (cleanUris(s.v.uris).length < cleanUris(s.baseUris).length) return false;
   if (!s.id && !s.v.pw) return false;
   return true;
+}
+
+/**
+ * Applies a trusted Edit-handoff prefill from an auto-save encrypted draft onto a SaveFormState.
+ * Marks password touched so Save works immediately through the verified round-trip save.ts engine.
+ */
+export function applyAutoSavePrefill(state: SaveFormState, prefill: AutoSaveEditPrefill): SaveFormState {
+  const isNew = state.id === null;
+  const nextUris = isNew ? [prefill.origin.replace(/\/+$/, '') + '/'] : state.v.uris;
+  const nextUriRows = isNew ? nextUris.map((uri) => ({ was: null, uri })) : state.uriRows;
+  const nextName = isNew ? prefill.name || prefill.host : state.v.name;
+  const nextUser =
+    isNew || (prefill.actionHint === 'login' && !state.v.user && prefill.username)
+      ? prefill.username
+      : state.v.user;
+  return {
+    ...state,
+    v: {
+      ...state.v,
+      name: nextName,
+      user: nextUser,
+      pw: prefill.password,
+      uris: nextUris,
+    },
+    uriRows: nextUriRows,
+    pwTouched: true,
+    lead: null,
+  };
 }
 
 export function blockedDoorForState(st: PopupStateSnapshot | null): DoorKey | null {

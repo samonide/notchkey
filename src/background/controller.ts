@@ -82,6 +82,7 @@ import {
 import type { GeneratorOptions } from '../core/generator.js';
 import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
+import { createInlineHandler } from './inline.js';
 import { createSaver, layOver, readAhead, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
 import type { StorageAccountHint } from '../platform/opfs.js';
@@ -301,6 +302,8 @@ export function createBackgroundController(
   );
   let storageGen = 0;
   let syncStampSeq = 0;
+  let inlineNotify: (() => void) | null = null;
+  let inlineReset: (() => Promise<void>) | null = null;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = (source?: 'sync', originId?: string) => {
     const payload: { type: 'stateChanged'; source?: 'sync'; originId?: string } = {
@@ -309,6 +312,7 @@ export function createBackgroundController(
     if (source) payload.source = source;
     if (originId) payload.originId = originId;
     void ext.runtime.sendMessage?.(payload).catch?.(() => {});
+    inlineNotify?.();
   };
   // Browsers stop an idle background part, and waiting for the network counts as idle.
   // Any extension call restarts that clock. Only new requests and arriving data do this, so a
@@ -1219,6 +1223,7 @@ export function createBackgroundController(
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
     }
+    void inlineReset?.().catch(() => {});
     notifyStateChanged();
     return erased.status !== 'ok' ? { ok: false, error: signOutNoteFor(erased.status, erased.status === 'storage') } : { ok: true };
   }
@@ -1320,6 +1325,7 @@ export function createBackgroundController(
       if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
         return { ok: false, error: SESSION_CLEAR_ERROR };
       }
+      void inlineReset?.().catch(() => {});
       notifyStateChanged();
       const error = storageGone
         ? signOutNoteFor(reason, false)
@@ -1342,6 +1348,7 @@ export function createBackgroundController(
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR };
     }
+    void inlineReset?.().catch(() => {});
     notifyStateChanged();
     let state: PopupStateSnapshot;
     try {
@@ -2802,11 +2809,17 @@ export function createBackgroundController(
           }
         });
 
-      case 'connect':
-        return trackSignIn(req.signInId, () => handleConnect(req));
+      case 'connect': {
+        const res = await trackSignIn(req.signInId, () => handleConnect(req));
+        if (res.ok) inlineNotify?.();
+        return res;
+      }
 
-      case 'unlock':
-        return trackSignIn(req.signInId, () => handleUnlock(req));
+      case 'unlock': {
+        const res = await trackSignIn(req.signInId, () => handleUnlock(req));
+        if (res.ok) inlineNotify?.();
+        return res;
+      }
 
       case 'cancelSignIn':
         return enqueueWrite(async () => {
@@ -3876,6 +3889,23 @@ export function createBackgroundController(
     notify: () => notifyStateChanged('sync'),
   });
 
+  const inline = createInlineHandler({
+    ext,
+    now: nowFn,
+    async isUnlocked() {
+      if (coreIndex.isClearBlocked()) return false;
+      const s = await readSessionRaw().catch(() => null);
+      if (!s?.userKey) return false;
+      return !isSessionExpired(s.lockAt, nowFn());
+    },
+    matchPage: (pageUrl) => handleCoreQuery({ type: 'queryCore', pageUrl, pageOnly: true }),
+    registrableDomain: (host) => coreIndex.registrableDomain(host),
+  });
+  inlineNotify = () => {
+    void inline.notifyStateChanged().catch(() => {});
+  };
+  inlineReset = () => inline.reset();
+
   return {
     handleSaveMessage: saver.handleMessage,
     resumeSaves: saver.resume,
@@ -3885,6 +3915,9 @@ export function createBackgroundController(
     handleCoreQuery,
     handleItemMessage,
     handleFillPort,
+    handleInlinePort: inline.handleInlinePort,
+    handleInlineMessage: inline.handleMessage,
+    reconcileInlineRegistration: inline.reconcileScriptRegistration,
     handleAlarm,
     coreIndex,
   };

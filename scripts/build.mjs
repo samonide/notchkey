@@ -215,6 +215,13 @@ async function bundleTarget(target) {
     outfile: path.join(outDir, 'popup.js'),
   });
 
+  await esbuild.build({
+    ...common,
+    format: 'iife',
+    entryPoints: [path.join(ROOT, 'src', 'content', 'inline.ts')],
+    outfile: path.join(outDir, 'content-inline.js'),
+  });
+
   copyDesignAssets(outDir);
   fs.copyFileSync(DEFAULT_WASM_OUT, path.join(outDir, 'notchkey_core.wasm'));
   fs.copyFileSync(DEFAULT_PSL_BIN, path.join(outDir, 'psl.bin'));
@@ -235,11 +242,12 @@ async function bundleTarget(target) {
 
   const bgSize = fs.statSync(path.join(outDir, 'background.js')).size;
   const popSize = fs.statSync(path.join(outDir, 'popup.js')).size;
+  const inlineSize = fs.statSync(path.join(outDir, 'content-inline.js')).size;
   const wasmSize = fs.statSync(path.join(outDir, 'notchkey_core.wasm')).size;
   const pslSize = fs.statSync(path.join(outDir, 'psl.bin')).size;
   const wlSize = fs.statSync(path.join(outDir, 'wordlist.bin')).size;
   console.log(
-    `Built ${target}: background.js ${(bgSize / 1024).toFixed(1)} KB, popup.js ${(popSize / 1024).toFixed(1)} KB, notchkey_core.wasm ${(wasmSize / 1024).toFixed(1)} KB, psl.bin ${(pslSize / 1024).toFixed(1)} KB, wordlist.bin ${(wlSize / 1024).toFixed(1)} KB`,
+    `Built ${target}: background.js ${(bgSize / 1024).toFixed(1)} KB, popup.js ${(popSize / 1024).toFixed(1)} KB, content-inline.js ${(inlineSize / 1024).toFixed(1)} KB, notchkey_core.wasm ${(wasmSize / 1024).toFixed(1)} KB, psl.bin ${(pslSize / 1024).toFixed(1)} KB, wordlist.bin ${(wlSize / 1024).toFixed(1)} KB`,
   );
 }
 

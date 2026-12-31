@@ -8,3 +8,5 @@ export const LOCAL_SIGNING_OUT = 'signingOut';
 export const LOCAL_STORAGE_GEN = 'storageGen';
 export const LOCAL_RELOAD_ATTEMPT = 'reloadAttempted';
 export const LOCAL_RECENT = 'recentUsed';
+export const LOCAL_INLINE_PAUSED = 'inlinePaused';
+export const LOCAL_INLINE_SETTINGS = 'inlineSettings';

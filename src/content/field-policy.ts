@@ -1,0 +1,316 @@
+// Pure field-eligibility classifier for v2 inline autofill (and future auto-save).
+// Intentionally independent of src/fill/page.ts so page.ts remains self-contained for executeScript.
+
+import type { InlineFieldKind } from '../types/inline.js';
+
+export interface FieldPolicyOptions {
+  /** Honor Bitwarden's data-bwignore attribute (off by default). */
+  honorBwIgnore?: boolean;
+}
+
+export interface FieldSnapshot {
+  tagName: string;
+  inputType: string;
+  autocomplete: string;
+  name: string;
+  id: string;
+  placeholder: string;
+  ariaLabel: string;
+  disabled: boolean;
+  readOnly: boolean;
+  hidden: boolean;
+  ariaHidden: boolean;
+  inert: boolean;
+  inCrossOriginIframe?: boolean;
+  inClosedShadowRoot?: boolean;
+  hasNkIgnore: boolean;
+  hasBwIgnore: boolean;
+  formAutocomplete: string;
+  formRole: string;
+  hasCaptchaWrapper: boolean;
+  /** True when the field's form/container has a visible password input. */
+  hasPassword: boolean;
+  /** True when the form looks like a login form (for autocomplete=off password handling). */
+  isLoginForm: boolean;
+  /** True when the form looks like a signup/registration form. */
+  isSignup: boolean;
+  /** True when the form has both current-password and new-password fields. */
+  isPasswordChange: boolean;
+}
+
+export type FieldExcludeReason =
+  | 'not_input'
+  | 'unsupported_type'
+  | 'disabled'
+  | 'readonly'
+  | 'hidden'
+  | 'aria_hidden'
+  | 'inert'
+  | 'cross_origin_iframe'
+  | 'closed_shadow_root'
+  | 'nkignore'
+  | 'bwignore'
+  | 'otp'
+  | 'search'
+  | 'captcha'
+  | 'not_username'
+  | 'autocomplete_off'
+  | 'signup_form';
+
+export type FieldClassification =
+  | { eligible: true; kind: InlineFieldKind }
+  | { eligible: false; reason: FieldExcludeReason };
+
+const ELIGIBLE_TYPES = new Set(['password', 'text', 'email', 'tel']);
+const OTP_RE = /\botp\b|one.?time|\b2fa\b|\bmfa\b|\btotp\b|verif|auth.?code|passcode/i;
+const SEARCH_RE = /\bsearch\b|\bquery\b|\bq\b/i;
+const CAPTCHA_RE = /captcha|g-recaptcha|h-captcha|cf-turnstile|turnstile/i;
+const NOT_A_USERNAME_RE =
+  /search|query|\bq\b|newsletter|subscri|coupon|promo|captcha|otp|one.?time|2fa|mfa|verif|passcode|code|token|\bpin\b|zip|postal/i;
+const CAPTCHA_IFRAME_RE = /recaptcha|hcaptcha|turnstile/i;
+const MAX_ANCESTOR_WALK = 8;
+
+function autocompleteTokens(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+}
+
+function fieldWords(s: FieldSnapshot): string {
+  return `${s.name} ${s.id} ${s.placeholder} ${s.ariaLabel}`;
+}
+
+/**
+ * Pure field classification matrix.
+ * - data-nkignore: always suppressed (field or form).
+ * - data-bwignore: suppressed only when honorBwIgnore is true (default false).
+ * - Hard exclusions: non-input, unsupported type, disabled, readOnly, hidden, aria-hidden,
+ *   inert, cross-origin iframe, closed shadow root, OTP/one-time-code, search, CAPTCHA.
+ * - autocomplete=off: honored on username-only fields (unless explicit username/email token);
+ *   ignored on password fields inside login forms.
+ * - Signup forms: no inline fill icon.
+ */
+export function classifyField(
+  snap: FieldSnapshot,
+  opts: FieldPolicyOptions = {},
+): FieldClassification {
+  if (snap.tagName.toLowerCase() !== 'input') {
+    return { eligible: false, reason: 'not_input' };
+  }
+  const type = snap.inputType.toLowerCase();
+  if (!ELIGIBLE_TYPES.has(type)) {
+    return { eligible: false, reason: type === 'search' ? 'search' : type === 'hidden' ? 'hidden' : 'unsupported_type' };
+  }
+  if (snap.inCrossOriginIframe) return { eligible: false, reason: 'cross_origin_iframe' };
+  if (snap.inClosedShadowRoot) return { eligible: false, reason: 'closed_shadow_root' };
+  if (snap.disabled) return { eligible: false, reason: 'disabled' };
+  if (snap.readOnly) return { eligible: false, reason: 'readonly' };
+  if (snap.hidden) return { eligible: false, reason: 'hidden' };
+  if (snap.ariaHidden) return { eligible: false, reason: 'aria_hidden' };
+  if (snap.inert) return { eligible: false, reason: 'inert' };
+  if (snap.hasNkIgnore) return { eligible: false, reason: 'nkignore' };
+  if (opts.honorBwIgnore === true && snap.hasBwIgnore) {
+    return { eligible: false, reason: 'bwignore' };
+  }
+
+  const tokens = autocompleteTokens(snap.autocomplete);
+  const formTokens = autocompleteTokens(snap.formAutocomplete);
+  const words = fieldWords(snap);
+
+  if (tokens.includes('one-time-code') || OTP_RE.test(words)) {
+    return { eligible: false, reason: 'otp' };
+  }
+  if (
+    tokens.includes('search') ||
+    snap.formRole.toLowerCase() === 'search' ||
+    (type !== 'password' && SEARCH_RE.test(words))
+  ) {
+    return { eligible: false, reason: 'search' };
+  }
+  if (snap.hasCaptchaWrapper || CAPTCHA_RE.test(words)) {
+    return { eligible: false, reason: 'captcha' };
+  }
+
+  if (snap.isSignup || tokens.includes('new-password')) {
+    return { eligible: false, reason: 'signup_form' };
+  }
+
+  const isPassword = type === 'password';
+  const hasExplicitUserToken = tokens.includes('username') || tokens.includes('email');
+  const isAutocompleteOff = tokens.includes('off') || formTokens.includes('off');
+
+  if (isPassword) {
+    // Ignore autocomplete=off on password fields in login forms.
+    if (isAutocompleteOff && !snap.isLoginForm && !tokens.includes('current-password')) {
+      return { eligible: false, reason: 'autocomplete_off' };
+    }
+    return { eligible: true, kind: 'password' };
+  }
+
+  if (NOT_A_USERNAME_RE.test(words)) {
+    return { eligible: false, reason: 'not_username' };
+  }
+
+  if (isAutocompleteOff && !hasExplicitUserToken) {
+    // Honor autocomplete=off on username-only (and non-password fields without explicit username/email token).
+    return { eligible: false, reason: 'autocomplete_off' };
+  }
+
+  return {
+    eligible: true,
+    kind: snap.hasPassword ? 'username' : 'username-only',
+  };
+}
+
+function getAttr(el: Element, name: string): string {
+  return Element.prototype.getAttribute.call(el, name) ?? '';
+}
+
+function hasAttr(el: Element, name: string): boolean {
+  return Element.prototype.hasAttribute.call(el, name);
+}
+
+function getFormElements(form: HTMLFormElement): ArrayLike<Element> {
+  const getter =
+    typeof HTMLFormElement !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')?.get
+      : undefined;
+  if (getter) return getter.call(form) as ArrayLike<Element>;
+  return Element.prototype.querySelectorAll.call(form, 'input');
+}
+
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hidden) return false;
+  const style = getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+    return false;
+  }
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+function checkCaptchaNode(node: Element): boolean {
+  if (hasAttr(node, 'data-sitekey')) return true;
+  const cls = getAttr(node, 'class');
+  const id = getAttr(node, 'id');
+  if (CAPTCHA_RE.test(cls) || CAPTCHA_RE.test(id)) return true;
+  if (node.tagName.toLowerCase() === 'iframe') {
+    const src = getAttr(node, 'src');
+    if (CAPTCHA_IFRAME_RE.test(src)) return true;
+  }
+  return false;
+}
+
+function collectScopedInputs(input: HTMLInputElement): HTMLInputElement[] {
+  const MAX_INPUTS = 32;
+  const form = input.form;
+  if (form) {
+    const out: HTMLInputElement[] = [];
+    const elements = getFormElements(form);
+    for (let i = 0; i < elements.length && out.length < MAX_INPUTS; i++) {
+      const node = elements[i];
+      if (node && node.tagName.toLowerCase() === 'input') {
+        out.push(node as HTMLInputElement);
+      }
+    }
+    return out;
+  }
+  // No <form>: walk up at most 3 ancestors and take inputs capped at 32.
+  let container: Element | null = input.parentElement;
+  for (let i = 0; i < 3 && container; i++) {
+    if (getAttr(container, 'role').toLowerCase() === 'form') break;
+    container = container.parentElement;
+  }
+  if (!container) container = input.parentElement;
+  if (!container) return [input];
+  const tag = container.tagName.toUpperCase();
+  if (tag === 'BODY' || tag === 'HTML') return [input];
+  const nodes = container.querySelectorAll('input');
+  const out: HTMLInputElement[] = [];
+  for (let i = 0; i < nodes.length && out.length < MAX_INPUTS; i++) {
+    const n = nodes[i];
+    if (n) out.push(n as HTMLInputElement);
+  }
+  return out;
+}
+
+/**
+ * Form-scoped DOM snapshot for a single focused input.
+ * Never scans the whole document.
+ */
+export function snapshotInputElement(target: EventTarget | null): FieldSnapshot | null {
+  if (!target || typeof target !== 'object') return null;
+  if (!(target instanceof HTMLInputElement)) return null;
+
+  const form = target.form;
+  let ariaHidden = false;
+  let inert = false;
+  let hasNkIgnore = hasAttr(target, 'data-nkignore') || (form ? hasAttr(form, 'data-nkignore') : false);
+  let hasBwIgnore = hasAttr(target, 'data-bwignore') || (form ? hasAttr(form, 'data-bwignore') : false);
+  let hasCaptchaWrapper = checkCaptchaNode(target);
+
+  let cur: Element | null = target.parentElement;
+  let steps = 0;
+  while (cur && steps < MAX_ANCESTOR_WALK) {
+    if (getAttr(cur, 'aria-hidden').toLowerCase() === 'true') ariaHidden = true;
+    if (hasAttr(cur, 'inert')) inert = true;
+    if (hasAttr(cur, 'data-nkignore')) hasNkIgnore = true;
+    if (hasAttr(cur, 'data-bwignore')) hasBwIgnore = true;
+    if (!hasCaptchaWrapper && checkCaptchaNode(cur)) hasCaptchaWrapper = true;
+    cur = cur.parentElement;
+    steps++;
+  }
+  if (!hasCaptchaWrapper && form) {
+    const captchaChild = Element.prototype.querySelector.call(
+      form,
+      '.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]',
+    );
+    if (captchaChild) hasCaptchaWrapper = true;
+  }
+
+  const scoped = collectScopedInputs(target);
+  let hasVisiblePass = false;
+  let hasCurrentPass = false;
+  let hasNewPass = false;
+  let hiddenPassCount = 0;
+
+  for (const el of scoped) {
+    const t = el.type.toLowerCase();
+    const ac = autocompleteTokens(getAttr(el, 'autocomplete'));
+    if (ac.includes('current-password')) hasCurrentPass = true;
+    if (ac.includes('new-password')) hasNewPass = true;
+    if (t === 'password') {
+      if (isElementVisible(el)) hasVisiblePass = true;
+      else hiddenPassCount++;
+    }
+  }
+
+  const isPasswordChange = hasCurrentPass && hasNewPass;
+  const isSignup = !isPasswordChange && (hasNewPass || (!hasVisiblePass && hiddenPassCount > 1));
+  const isLoginForm = !isSignup && (hasVisiblePass || hasCurrentPass);
+
+  return {
+    tagName: target.tagName,
+    inputType: target.type,
+    autocomplete: getAttr(target, 'autocomplete'),
+    name: getAttr(target, 'name'),
+    id: getAttr(target, 'id'),
+    placeholder: getAttr(target, 'placeholder'),
+    ariaLabel: getAttr(target, 'aria-label'),
+    disabled: target.disabled || target.matches(':disabled'),
+    readOnly: target.readOnly,
+    hidden: !isElementVisible(target),
+    ariaHidden: ariaHidden || getAttr(target, 'aria-hidden').toLowerCase() === 'true',
+    inert: inert || hasAttr(target, 'inert'),
+    hasNkIgnore,
+    hasBwIgnore,
+    formAutocomplete: form ? getAttr(form, 'autocomplete') : '',
+    formRole: form ? getAttr(form, 'role') : '',
+    hasCaptchaWrapper,
+    hasPassword: hasVisiblePass,
+    isLoginForm,
+    isSignup,
+    isPasswordChange,
+  };
+}

@@ -1,7 +1,14 @@
 import { isNonLocalHttp, normalizeServerUrl, serverOriginPattern } from '../api/url.js';
 import {
+  clampLockMinutes,
+  CUSTOM_LOCK_MAX_MINUTES,
+  CUSTOM_LOCK_MIN_MINUTES,
+  DEFAULT_CUSTOM_LOCK_MINUTES,
+  DEFAULT_IDLE_LOCK_MINUTES,
   formatLockReason,
+  formatMinutesLabel,
   formatUntilLabel,
+  isValidCustomLockMinutes,
   STAY_LABELS,
 } from '../lock/state.js';
 import {
@@ -209,6 +216,9 @@ const ui = {
   copiedKey: null as string | null,
   copySeq: 0,
   saveError: '',
+  customLockOpen: false,
+  customLockDraft: '',
+  idleLockDraft: '',
   setupDraft: { serverUrl: '', email: '' },
   unlockStay: '12h' as StayDuration,
   pending2fa: null as PendingTwoFactor | null,
@@ -1858,7 +1868,7 @@ function indexItemsById(items: VaultItemSummary[]): void {
 
 /** Saves a setting. Always ends showing what is really in force, also after leaving Settings. */
 async function saveSetting(
-  req: Extract<BgRequest, { type: 'setStayDuration' | 'setTheme' | 'setSortMode' }>,
+  req: Extract<BgRequest, { type: 'setStayDuration' | 'setTheme' | 'setSortMode' | 'setIdleLock' }>,
   focus: string,
 ): Promise<void> {
   ui.saveError = '';
@@ -3860,8 +3870,30 @@ function renderSettings(st: PopupStateSnapshot): string {
     <div class="form" style="gap:0;padding-top:30px">
       <div class="opt" style="min-height:56px">
         <span class="g">Stay unlocked for<small>${st.lockAt === null ? '' : `Until ${esc(until)}`}</small></span>
-        ${staySelect(st.stayDuration)}
+        ${staySelect(ui.customLockOpen ? 'custom' : st.stayDuration)}
       </div>
+      ${
+        ui.customLockOpen || st.stayDuration === 'custom'
+          ? `<div class="opt" style="min-height:44px;gap:8px">
+        <label class="g" for="stay-custom-min" style="font-size:13px">Custom minutes (${CUSTOM_LOCK_MIN_MINUTES}–${CUSTOM_LOCK_MAX_MINUTES})</label>
+        <input id="stay-custom-min" type="number" min="${CUSTOM_LOCK_MIN_MINUTES}" max="${CUSTOM_LOCK_MAX_MINUTES}" step="1" value="${esc(ui.customLockDraft || String(st.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES))}" style="width:84px;height:32px;padding:0 8px;border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--bg);color:var(--ink)">
+        <button type="button" class="btn tint" data-act="saveCustomLock">Save</button>
+      </div>`
+          : ''
+      }
+      <div class="opt" style="min-height:56px">
+        <label class="g" for="idle-lock-enabled">Lock when idle<small>${st.idleLockEnabled ? `After ${esc(formatMinutesLabel(st.idleLockMinutes ?? DEFAULT_IDLE_LOCK_MINUTES))} of inactivity` : 'Optional — asks for idle permission'}</small></label>
+        <input type="checkbox" class="sw" id="idle-lock-enabled" ${st.idleLockEnabled ? 'checked' : ''}>
+      </div>
+      ${
+        st.idleLockEnabled
+          ? `<div class="opt" style="min-height:44px;gap:8px">
+        <label class="g" for="idle-lock-min" style="font-size:13px">Idle minutes (${CUSTOM_LOCK_MIN_MINUTES}–${CUSTOM_LOCK_MAX_MINUTES})</label>
+        <input id="idle-lock-min" type="number" min="${CUSTOM_LOCK_MIN_MINUTES}" max="${CUSTOM_LOCK_MAX_MINUTES}" step="1" value="${esc(ui.idleLockDraft || String(st.idleLockMinutes ?? DEFAULT_IDLE_LOCK_MINUTES))}" style="width:84px;height:32px;padding:0 8px;border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--bg);color:var(--ink)">
+        <button type="button" class="btn tint" data-act="saveIdleLock">Save</button>
+      </div>`
+          : ''
+      }
       <div class="opt" style="min-height:56px">
         <span class="g">Look</span>
         <span class="sel">
@@ -6033,6 +6065,40 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'saveCustomLock') {
+    const inp = document.getElementById('stay-custom-min') as HTMLInputElement | null;
+    const raw = inp?.value.trim() ?? '';
+    const parsed = raw !== '' && /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!isValidCustomLockMinutes(parsed)) {
+      ui.customLockDraft = raw;
+      ui.saveError = `Enter a whole number of minutes between ${CUSTOM_LOCK_MIN_MINUTES} and ${CUSTOM_LOCK_MAX_MINUTES}.`;
+      render('#stay-custom-min');
+      return;
+    }
+    ui.customLockOpen = false;
+    ui.customLockDraft = String(parsed);
+    void saveSetting(
+      { type: 'setStayDuration', stayDuration: 'custom', customLockMinutes: parsed },
+      '#stay',
+    );
+    return;
+  }
+
+  if (act === 'saveIdleLock') {
+    const inp = document.getElementById('idle-lock-min') as HTMLInputElement | null;
+    const raw = inp?.value.trim() ?? '';
+    const parsed = raw !== '' && /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!isValidCustomLockMinutes(parsed)) {
+      ui.idleLockDraft = raw;
+      ui.saveError = `Enter a whole number of minutes between ${CUSTOM_LOCK_MIN_MINUTES} and ${CUSTOM_LOCK_MAX_MINUTES}.`;
+      render('#idle-lock-min');
+      return;
+    }
+    ui.idleLockDraft = String(parsed);
+    void saveSetting({ type: 'setIdleLock', enabled: true, minutes: parsed }, '#idle-lock-min');
+    return;
+  }
+
   if (act === 'useMaster') {
     clearPinInputs();
     pinUi.useMaster = true;
@@ -6884,7 +6950,42 @@ app.addEventListener('change', (e) => {
   if (el.id === 'stay') {
     const nextStay = el.value as StayDuration;
     if (ui.view === 'settings') {
-      void saveSetting({ type: 'setStayDuration', stayDuration: nextStay }, '#stay');
+      if (nextStay === 'custom') {
+        ui.customLockOpen = true;
+        ui.customLockDraft = String(ui.state?.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES);
+        render('#stay-custom-min');
+      } else {
+        ui.customLockOpen = false;
+        void saveSetting({ type: 'setStayDuration', stayDuration: nextStay }, '#stay');
+      }
+    }
+  } else if (el.id === 'idle-lock-enabled') {
+    const want = (el as unknown as HTMLInputElement).checked;
+    if (!want) {
+      void saveSetting({ type: 'setIdleLock', enabled: false }, '#idle-lock-enabled');
+    } else {
+      void (async () => {
+        let granted = false;
+        try {
+          granted = await ext.permissions.request({ permissions: ['idle'] });
+        } catch {
+          granted = false;
+        }
+        if (!granted) {
+          try {
+            granted = await ext.permissions.contains({ permissions: ['idle'] });
+          } catch {
+            granted = false;
+          }
+        }
+        if (!granted) {
+          ui.saveError = 'Idle permission was not granted. Idle lock stayed off.';
+          render('#idle-lock-enabled');
+          return;
+        }
+        const mins = clampLockMinutes(ui.state?.idleLockMinutes, DEFAULT_IDLE_LOCK_MINUTES);
+        await saveSetting({ type: 'setIdleLock', enabled: true, minutes: mins }, '#idle-lock-enabled');
+      })();
     }
   } else if (el.id === 'theme') {
     const nextTheme = el.value as ThemeMode;

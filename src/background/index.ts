@@ -54,6 +54,7 @@ void controller.ensureTrustedSessionAccess();
 void controller.resumeSaves().catch(() => {});
 void controller.reconcileInlineRegistration().catch(() => {});
 void controller.sweepAutoSavePending().catch(() => {});
+void controller.syncIdleWatcher().catch(() => {});
 
 ext.runtime.onInstalled?.addListener((details) => {
   handleInstalled(ext, details);

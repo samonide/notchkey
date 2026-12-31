@@ -67,7 +67,18 @@ import {
   type UnwrappedUserKey,
   type VaultCoreItem,
 } from '../crypto/vault.js';
-import { computeLockAt, isSessionExpired, isStayDuration, resolveSessionStatus } from '../lock/state.js';
+import {
+  clampLockMinutes,
+  computeLockAt,
+  CUSTOM_LOCK_MAX_MINUTES,
+  CUSTOM_LOCK_MIN_MINUTES,
+  DEFAULT_CUSTOM_LOCK_MINUTES,
+  DEFAULT_IDLE_LOCK_MINUTES,
+  isSessionExpired,
+  isStayDuration,
+  isValidCustomLockMinutes,
+  resolveSessionStatus,
+} from '../lock/state.js';
 import {
   LOCAL_ACCOUNT,
   LOCAL_EPOCH,
@@ -152,6 +163,7 @@ const SESSION_KEY_VER = 'userKeyVersion';
 const SESSION_ACCESS_TOKEN = 'accessToken';
 const SESSION_LOCK_AT = 'lockAt';
 const SESSION_STAY = 'stayDuration';
+const SESSION_CUSTOM_LOCK_MIN = 'customLockMinutes';
 const SESSION_NOTE = 'serverNote';
 const SESSION_SYNC_STOPPED = 'syncStopped';
 const SESSION_SIGN_IN = 'signInId';
@@ -738,6 +750,9 @@ export function createBackgroundController(
       serverHost: null,
       email: null,
       stayDuration: '12h',
+      customLockMinutes: DEFAULT_CUSTOM_LOCK_MINUTES,
+      idleLockEnabled: false,
+      idleLockMinutes: DEFAULT_IDLE_LOCK_MINUTES,
       lockAt: null,
       lockReason: null,
       syncedAt: null,
@@ -757,6 +772,7 @@ export function createBackgroundController(
     accessToken: string | null;
     lockAt: number | null;
     stayDuration: StayDuration | null;
+    customLockMinutes: number | null;
   }
 
   async function readSessionRaw(): Promise<SessionData> {
@@ -766,6 +782,7 @@ export function createBackgroundController(
       SESSION_ACCESS_TOKEN,
       SESSION_LOCK_AT,
       SESSION_STAY,
+      SESSION_CUSTOM_LOCK_MIN,
     ]);
     const keyB64 = typeof raw[SESSION_KEY_B64] === 'string' ? raw[SESSION_KEY_B64] : null;
     const ver = raw[SESSION_KEY_VER] === 2 ? 2 : raw[SESSION_KEY_VER] === 1 ? 1 : null;
@@ -774,12 +791,16 @@ export function createBackgroundController(
     const lockAt = typeof raw[SESSION_LOCK_AT] === 'number' ? raw[SESSION_LOCK_AT] : null;
     const stayDuration =
       typeof raw[SESSION_STAY] === 'string' ? (raw[SESSION_STAY] as StayDuration) : null;
+    const customLockMinutes = isValidCustomLockMinutes(raw[SESSION_CUSTOM_LOCK_MIN])
+      ? (raw[SESSION_CUSTOM_LOCK_MIN] as number)
+      : null;
 
     return {
       userKey: keyB64 && ver ? { version: ver, rawKey: base64ToBytes(keyB64) } : null,
       accessToken,
       lockAt,
       stayDuration,
+      customLockMinutes,
     };
   }
 
@@ -790,11 +811,89 @@ export function createBackgroundController(
     }
   }
 
+  async function hasIdlePermission(): Promise<boolean> {
+    if (!ext.idle || typeof ext.permissions?.contains !== 'function') return false;
+    try {
+      return await ext.permissions.contains({ permissions: ['idle'] });
+    } catch {
+      return false;
+    }
+  }
+
+  let idleListenerAttached = false;
+  async function syncIdleWatcher(prefs?: Partial<StoredPrefs>): Promise<boolean> {
+    if (!ext.idle) return false;
+    if (!idleListenerAttached) {
+      ext.idle.onStateChanged.addListener((newState) => {
+        if (newState !== 'idle' && newState !== 'locked') return;
+        void handleIdleStateChanged();
+      });
+      ext.permissions.onRemoved?.addListener((perms) => {
+        if (!perms.permissions?.includes('idle')) return;
+        void enqueueWrite(async () => {
+          try {
+            const s = await readSessionRaw();
+            const loc = await readLocalAndRecoverRaw(s.userKey);
+            if (!loc.prefs.idleLockEnabled) return;
+            await savePrefs({ ...loc.prefs, idleLockEnabled: false });
+          } catch {
+            // Best-effort cleanup when idle permission is revoked.
+          }
+        });
+      });
+      idleListenerAttached = true;
+    }
+    const granted = await hasIdlePermission();
+    const resolvedPrefs = prefs ?? (await readLocalAndRecoverRaw(null).then((r) => r.prefs).catch(() => null));
+    const enabled = Boolean(granted && resolvedPrefs?.idleLockEnabled);
+    if (enabled) {
+      const mins = clampLockMinutes(resolvedPrefs?.idleLockMinutes, DEFAULT_IDLE_LOCK_MINUTES);
+      try {
+        ext.idle.setDetectionInterval(Math.max(15, mins * 60));
+      } catch {
+        return false;
+      }
+    }
+    return enabled;
+  }
+
+  async function handleIdleStateChanged(): Promise<void> {
+    if (!(await hasIdlePermission())) return;
+    await enqueueWrite(async () => {
+      const session = await readSessionRaw().catch(() => ({
+        userKey: null,
+        accessToken: null,
+        lockAt: null,
+        stayDuration: null,
+        customLockMinutes: null,
+      }));
+      let loc;
+      try {
+        loc = await readLocalOrLockExpired(session);
+      } catch {
+        return;
+      }
+      if (!loc.prefs.idleLockEnabled) return;
+      const resolved = resolveSessionStatus({
+        hasAccount: Boolean(loc.account),
+        hasSessionKey: Boolean(session.userKey),
+        lockAt: session.lockAt,
+        stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+        customLockMinutes: session.customLockMinutes ?? loc.prefs.customLockMinutes,
+        storedLockReason: loc.lockReason,
+      });
+      if (resolved.state !== 'unlocked') return;
+      const mins = clampLockMinutes(loc.prefs.idleLockMinutes, DEFAULT_IDLE_LOCK_MINUTES);
+      await lockWithReasonInQueue({ kind: 'idle', at: nowFn(), minutes: mins });
+    });
+  }
+
   async function writeSessionRaw(
     userKey: UnwrappedUserKey,
     accessToken: string | null,
     stayDuration: StayDuration,
     lockAt: number | null,
+    customLockMinutes?: number,
   ): Promise<void> {
     await ensureTrustedSessionAccess();
     await ext.storage.session.set({
@@ -803,6 +902,9 @@ export function createBackgroundController(
       [SESSION_ACCESS_TOKEN]: accessToken,
       [SESSION_LOCK_AT]: lockAt,
       [SESSION_STAY]: stayDuration,
+      ...(isValidCustomLockMinutes(customLockMinutes)
+        ? { [SESSION_CUSTOM_LOCK_MIN]: customLockMinutes }
+        : { [SESSION_CUSTOM_LOCK_MIN]: null }),
     });
     await scheduleAutoLock(lockAt);
   }
@@ -813,6 +915,7 @@ export function createBackgroundController(
     SESSION_ACCESS_TOKEN,
     SESSION_LOCK_AT,
     SESSION_STAY,
+    SESSION_CUSTOM_LOCK_MIN,
     SESSION_NOTE,
     SESSION_SIGN_IN,
     SESSION_UNSAVED,
@@ -1000,6 +1103,15 @@ export function createBackgroundController(
       raw === 'site' || raw === 'recent' || raw === 'used' ? raw : 'name';
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',
+      ...(isValidCustomLockMinutes(prefsRaw?.customLockMinutes)
+        ? { customLockMinutes: prefsRaw.customLockMinutes }
+        : {}),
+      ...(typeof prefsRaw?.idleLockEnabled === 'boolean'
+        ? { idleLockEnabled: prefsRaw.idleLockEnabled }
+        : {}),
+      ...(isValidCustomLockMinutes(prefsRaw?.idleLockMinutes)
+        ? { idleLockMinutes: prefsRaw.idleLockMinutes }
+        : {}),
       theme: prefsRaw?.theme ?? null,
       ...(prefsRaw?.sortMode ? { sortMode: normalizeStoredSort(prefsRaw.sortMode) } : {}),
     };
@@ -1267,6 +1379,15 @@ export function createBackgroundController(
       raw === 'site' || raw === 'recent' || raw === 'used' ? raw : 'name';
     const prefs: StoredPrefs = {
       stayDuration: prefsRaw?.stayDuration ?? '12h',
+      ...(isValidCustomLockMinutes(prefsRaw?.customLockMinutes)
+        ? { customLockMinutes: prefsRaw.customLockMinutes }
+        : {}),
+      ...(typeof prefsRaw?.idleLockEnabled === 'boolean'
+        ? { idleLockEnabled: prefsRaw.idleLockEnabled }
+        : {}),
+      ...(isValidCustomLockMinutes(prefsRaw?.idleLockMinutes)
+        ? { idleLockMinutes: prefsRaw.idleLockMinutes }
+        : {}),
       theme: prefsRaw?.theme ?? null,
       ...(prefsRaw?.sortMode ? { sortMode: normalizeStoredSort(prefsRaw.sortMode) } : {}),
     };
@@ -1440,11 +1561,13 @@ export function createBackgroundController(
       });
 
     const stayDuration = session.stayDuration ?? prefs.stayDuration;
+    const customLockMinutes = session.customLockMinutes ?? prefs.customLockMinutes;
     const resolved = resolveSessionStatus({
       hasAccount: Boolean(account),
       hasSessionKey: Boolean(session.userKey),
       lockAt: session.lockAt,
       stayDuration,
+      customLockMinutes,
       storedLockReason: lockReason,
     });
 
@@ -1689,6 +1812,7 @@ export function createBackgroundController(
 
     const effectiveLockReason = signingOut ? null : resolved.lockReason;
     const pinStatus = await readPinStatus(account, effectiveLockReason, signingOut, syncStopped);
+    const idlePermitted = prefs.idleLockEnabled ? await hasIdlePermission() : false;
 
     return {
       screen,
@@ -1697,6 +1821,12 @@ export function createBackgroundController(
       email: account?.email ?? null,
       // What is in force now. It can be shorter than what could be saved.
       stayDuration: resolved.state === 'unlocked' ? stayDuration : prefs.stayDuration,
+      customLockMinutes:
+        resolved.state === 'unlocked'
+          ? (customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES)
+          : (prefs.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES),
+      idleLockEnabled: Boolean(prefs.idleLockEnabled && idlePermitted),
+      idleLockMinutes: clampLockMinutes(prefs.idleLockMinutes, DEFAULT_IDLE_LOCK_MINUTES),
       lockAt: resolved.state === 'unlocked' ? session.lockAt : null,
       lockReason: effectiveLockReason,
       syncedAt: syncCache?.syncedAt ?? null,
@@ -2099,7 +2229,11 @@ export function createBackgroundController(
           ...(v2 && { v2 }),
         };
         const nextPrefs: StoredPrefs = { ...prefs, stayDuration: req.stayDuration };
-        const lockAt = computeLockAt(req.stayDuration);
+        const lockAt = computeLockAt(
+          req.stayDuration,
+          undefined,
+          prefs.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES,
+        );
 
         keyRotationWarning = false;
         lastSyncOffline = false;
@@ -2130,7 +2264,13 @@ export function createBackgroundController(
         sessionGen++;
         closeShared();
         stuckDisabledReason = null;
-        await writeSessionRaw(userKey, tokenRes.accessToken, req.stayDuration, lockAt);
+        await writeSessionRaw(
+          userKey,
+          tokenRes.accessToken,
+          req.stayDuration,
+          lockAt,
+          prefs.customLockMinutes,
+        );
         coreIndex.markSessionUnlocked();
         return { ok: true, state: await buildSnapshotInQueue() };
       });
@@ -2354,7 +2494,11 @@ export function createBackgroundController(
 
       const nextEpoch = cur.epoch + 1;
       const nextPrefs: StoredPrefs = { ...cur.prefs, stayDuration: params.stayDuration };
-      const lockAt = computeLockAt(params.stayDuration);
+      const lockAt = computeLockAt(
+        params.stayDuration,
+        undefined,
+        cur.prefs.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES,
+      );
 
       try {
         await saveLocal({
@@ -2390,7 +2534,13 @@ export function createBackgroundController(
       sessionGen++;
       closeShared();
       stuckDisabledReason = null;
-      await writeSessionRaw(finalUserKey, finalAccessToken, params.stayDuration, lockAt);
+      await writeSessionRaw(
+        finalUserKey,
+        finalAccessToken,
+        params.stayDuration,
+        lockAt,
+        cur.prefs.customLockMinutes,
+      );
       coreIndex.markSessionUnlocked();
       return {
         aborted: false as const,
@@ -3650,6 +3800,15 @@ export function createBackgroundController(
         if (!isStayDuration(req.stayDuration)) {
           return { ok: false, error: 'Choose a valid auto-lock duration.' };
         }
+        if (
+          req.stayDuration === 'custom' &&
+          !isValidCustomLockMinutes(req.customLockMinutes)
+        ) {
+          return {
+            ok: false,
+            error: `Enter a whole number of minutes between ${CUSTOM_LOCK_MIN_MINUTES} and ${CUSTOM_LOCK_MAX_MINUTES}.`,
+          };
+        }
         return enqueueWrite(async () => {
           const session = await readSessionRaw();
           let loc;
@@ -3662,6 +3821,7 @@ export function createBackgroundController(
             hasSessionKey: Boolean(session.userKey),
             lockAt: session.lockAt,
             stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+            customLockMinutes: session.customLockMinutes ?? loc.prefs.customLockMinutes,
             storedLockReason: loc.lockReason,
           });
           if (resolved.expiredNow && resolved.lockReason) {
@@ -3669,19 +3829,41 @@ export function createBackgroundController(
             if (!cleared) return { ok: false, error: SESSION_CLEAR_ERROR };
             return { ok: true, state: await buildSnapshotInQueue() };
           }
-          const nextLockAt = computeLockAt(req.stayDuration);
+          const nextCustomMinutes =
+            req.stayDuration === 'custom'
+              ? (req.customLockMinutes as number)
+              : loc.prefs.customLockMinutes;
+          const nextLockAt = computeLockAt(
+            req.stayDuration,
+            undefined,
+            nextCustomMinutes,
+          );
           const apply = async () => {
             if (resolved.state !== 'unlocked' || !session.userKey) return;
-            await writeSessionRaw(session.userKey, session.accessToken, req.stayDuration, nextLockAt);
+            await writeSessionRaw(
+              session.userKey,
+              session.accessToken,
+              req.stayDuration,
+              nextLockAt,
+              nextCustomMinutes,
+            );
           };
           // Locking sooner never waits for the disk, while keeping the displayed stayDuration equal
           // to what is saved on disk until savePrefs succeeds.
           const keptStay = session.stayDuration ?? loc.prefs.stayDuration;
+          const keptCustom = session.customLockMinutes ?? loc.prefs.customLockMinutes;
           const sooner = nextLockAt !== null && nextLockAt < (session.lockAt ?? Infinity);
           if (sooner && resolved.state === 'unlocked' && session.userKey) {
-            await writeSessionRaw(session.userKey, session.accessToken, keptStay, nextLockAt);
+            await writeSessionRaw(session.userKey, session.accessToken, keptStay, nextLockAt, keptCustom);
           }
-          const failed = await savePrefs({ ...loc.prefs, stayDuration: req.stayDuration });
+          const nextPrefs: StoredPrefs = {
+            ...loc.prefs,
+            stayDuration: req.stayDuration,
+            ...(isValidCustomLockMinutes(nextCustomMinutes)
+              ? { customLockMinutes: nextCustomMinutes }
+              : {}),
+          };
+          const failed = await savePrefs(nextPrefs);
           if (failed) {
             if (!failed.ok && sooner && resolved.state === 'unlocked' && session.userKey) {
               return {
@@ -3692,6 +3874,42 @@ export function createBackgroundController(
             return failed;
           }
           await apply();
+          return { ok: true, state: await buildSnapshotInQueue() };
+        });
+
+      case 'setIdleLock':
+        if (
+          req.minutes !== undefined &&
+          !isValidCustomLockMinutes(req.minutes)
+        ) {
+          return {
+            ok: false,
+            error: `Enter a whole number of minutes between ${CUSTOM_LOCK_MIN_MINUTES} and ${CUSTOM_LOCK_MAX_MINUTES}.`,
+          };
+        }
+        return enqueueWrite(async () => {
+          const s = await readSessionRaw();
+          const loc = await readLocalAndRecoverRaw(s.userKey);
+          const nextMinutes = clampLockMinutes(
+            req.minutes ?? loc.prefs.idleLockMinutes,
+            DEFAULT_IDLE_LOCK_MINUTES,
+          );
+          if (req.enabled) {
+            if (!(await hasIdlePermission())) {
+              return {
+                ok: false,
+                error: 'Idle detection permission is required to lock when idle.',
+              };
+            }
+          }
+          const nextPrefs: StoredPrefs = {
+            ...loc.prefs,
+            idleLockEnabled: Boolean(req.enabled),
+            idleLockMinutes: nextMinutes,
+          };
+          const failed = await savePrefs(nextPrefs);
+          if (failed) return failed;
+          await syncIdleWatcher(nextPrefs);
           return { ok: true, state: await buildSnapshotInQueue() };
         });
 
@@ -3750,6 +3968,7 @@ export function createBackgroundController(
         accessToken: null,
         lockAt: null,
         stayDuration: null,
+        customLockMinutes: null,
       }));
       let loc;
       try { loc = await readLocalOrLockExpired(session); } catch {
@@ -3760,6 +3979,7 @@ export function createBackgroundController(
         hasSessionKey: Boolean(session.userKey),
         lockAt: session.lockAt,
         stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+        customLockMinutes: session.customLockMinutes ?? loc.prefs.customLockMinutes,
         storedLockReason: loc.lockReason,
       });
 
@@ -4839,6 +5059,7 @@ export function createBackgroundController(
     },
     handleAutoSavePort: autoSave.handleAutoSavePort,
     sweepAutoSavePending: autoSave.sweepExpired,
+    syncIdleWatcher: () => syncIdleWatcher(),
     handleAlarm,
     coreIndex,
   };

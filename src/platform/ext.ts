@@ -17,10 +17,20 @@ interface AlarmsApi {
 }
 
 interface PermissionsApi {
-  contains(perms: { origins?: string[] }): Promise<boolean>;
-  request(perms: { origins?: string[] }): Promise<boolean>;
+  contains(perms: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
+  request(perms: { origins?: string[]; permissions?: string[] }): Promise<boolean>;
   onRemoved?: {
-    addListener(cb: (perms: { origins?: string[] }) => void): void;
+    addListener(cb: (perms: { origins?: string[]; permissions?: string[] }) => void): void;
+  };
+}
+
+export type IdleState = 'active' | 'idle' | 'locked';
+
+export interface IdleApi {
+  setDetectionInterval(intervalInSeconds: number): void;
+  onStateChanged: {
+    addListener(cb: (newState: IdleState) => void): void;
+    removeListener?(cb: (newState: IdleState) => void): void;
   };
 }
 
@@ -130,6 +140,7 @@ export interface WebExtApi {
   };
   alarms: AlarmsApi;
   permissions: PermissionsApi;
+  idle?: IdleApi;
   action?: {
     openPopup?(): Promise<void>;
   };

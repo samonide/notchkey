@@ -2515,7 +2515,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     assert.equal(connected.ok, true);
     await ctrl.handleMessage({ type: 'lock' });
 
-    for (const badStay of [undefined, '', '1h', 'toString', 42]) {
+    for (const badStay of [undefined, '', '99h', 'toString', 42]) {
       const res = await ctrl.handleMessage({
         type: 'unlock',
         masterPassword: fx.pw,
@@ -2537,7 +2537,7 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
 
   it('rejects missing, invalid, or prototype stayDuration in connect and setStayDuration', async () => {
     const fx = await makeFixture();
-    const badValues: unknown[] = [undefined, '', '1h', 'toString', '__proto__', 'constructor', 42];
+    const badValues: unknown[] = [undefined, '', '99h', 'toString', '__proto__', 'constructor', 42];
     const installFiniteAlarmCheck = (mock: ReturnType<typeof createMockExt>) => {
       const realCreate = mock.api.alarms.create;
       mock.api.alarms.create = async (name, info) => {

@@ -444,7 +444,9 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
   };
   const written: Array<{ el: HTMLInputElement; wanted: string }> = [];
   const write = (el: HTMLInputElement, value: string) => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+    const inputProto =
+      el.ownerDocument?.defaultView?.HTMLInputElement?.prototype ?? HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(inputProto, 'value')!.set!.call(el, value);
     written.push({ el, wanted: value });
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -491,7 +493,7 @@ export function fillOtpPage(args: OtpPageArgs): OtpPageAnswer {
   const SPLIT_CONTEXT_WORDS =
     /(?:^|[^a-z0-9])(?:otp|2fa|mfa|totp|code|token)(?:$|[^a-z0-9])|one.?time|verif|auth.?code|passcode|security.?code/i;
   const NOT_OTP_WORDS =
-    /captcha|recaptcha|hcaptcha|turnstile|\bsearch\b|\bquery\b|coupon|promo|zip|postal|\bcvv\b|\bcvc\b|card|expir/i;
+    /captcha|recaptcha|hcaptcha|turnstile|\bsearch\b|\bquery\b|coupon|promo|zip|postal|\bcvv\b|\bcvc\b|card|expir|phone|\btel\b|\bssn\b|birth|\bdob\b|routing|iban/i;
 
   const read = <T>(proto: object, name: string, on: object): T =>
     Object.getOwnPropertyDescriptor(proto, name)!.get!.call(on) as T;
@@ -649,7 +651,9 @@ export function fillOtpPage(args: OtpPageArgs): OtpPageAnswer {
   for (const el of singleBoxInputs) {
     if (NOT_OTP_WORDS.test(words(el))) continue;
     const parent = read<Element | null>(Node.prototype, 'parentElement', el);
-    const key: Element | Document = el.form ?? parent ?? (el.ownerDocument ?? document);
+    if (parent && NOT_OTP_WORDS.test(words(parent))) continue;
+    if (el.form && NOT_OTP_WORDS.test(words(el.form))) continue;
+    const key: Element | Document = parent ?? el.form ?? (el.ownerDocument ?? document);
     let group = splitGroups.get(key);
     if (!group) {
       group = [];
@@ -663,8 +667,11 @@ export function fillOtpPage(args: OtpPageArgs): OtpPageAnswer {
     if (group.length < 4 || group.length > 10) continue;
     const containerWords =
       (key as { nodeType?: number }).nodeType === 1 ? words(key as Element) : '';
+    const form = group[0]?.form ?? null;
+    const formWords = form ? words(form) : '';
     const hasOtpSignal =
       SPLIT_CONTEXT_WORDS.test(containerWords) ||
+      SPLIT_CONTEXT_WORDS.test(formWords) ||
       group.some((el) => tokens(el).includes('one-time-code') || OTP_WORDS.test(words(el)));
     if (hasOtpSignal) {
       validSplits.push(group);
@@ -728,21 +735,23 @@ export function fillOtpPage(args: OtpPageArgs): OtpPageAnswer {
     return { stop: 'mismatch_length' };
   }
 
-  const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  const writeValue = (el: HTMLInputElement, value: string) => {
+    const inputProto =
+      el.ownerDocument?.defaultView?.HTMLInputElement?.prototype ?? HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(inputProto, 'value')!.set!.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
   if (targetKind === 'single') {
     const el = targetEls[0]!;
     el.focus({ preventScroll: true });
-    valueSetter.call(el, args.code);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+    writeValue(el, args.code);
   } else {
     for (let i = 0; i < targetEls.length; i++) {
       const el = targetEls[i]!;
       const digit = args.code[i]!;
       el.focus({ preventScroll: true });
-      valueSetter.call(el, digit);
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      writeValue(el, digit);
     }
   }
 

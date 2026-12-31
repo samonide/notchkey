@@ -629,6 +629,63 @@ describe('F5/B6: Click-only OTP fill (single & Authelia-style split) with zero a
     });
   });
 
+  it('groups split OTP by immediate parent container so sibling maxlength=1 boxes are never overwritten', async () => {
+    const doc = new FakeDocument('https://auth.example.test', '/2fa');
+    const form = doc.appendChild(new FakeElement('form', { id: 'totp-form' }));
+    const otpDiv = form.appendChild(new FakeElement('div', { class: 'otp' }));
+    const otpBoxes: FakeInput[] = [];
+    for (let i = 0; i < 4; i++) {
+      const box = otpDiv.appendChild(
+        new FakeInput({ type: 'text', maxlength: '1', 'aria-label': `Digit ${i + 1}` }),
+      );
+      box.form = form;
+      otpBoxes.push(box);
+    }
+    const otherDiv = form.appendChild(new FakeElement('div', { class: 'initials' }));
+    const siblingBoxes: FakeInput[] = [];
+    for (let i = 0; i < 2; i++) {
+      const box = otherDiv.appendChild(new FakeInput({ type: 'text', maxlength: '1' }));
+      box.form = form;
+      siblingBoxes.push(box);
+    }
+
+    await withFakePage(doc, () => {
+      assert.deepEqual(fillOtpPage({ mode: 'lookOtp' }), { ok: true, kind: 'split', count: 4 });
+      assert.deepEqual(fillOtpPage({ mode: 'fillOtp', code: '4829' }), {
+        ok: true,
+        kind: 'split',
+        count: 4,
+      });
+      assert.deepEqual(
+        otpBoxes.map((b) => b.value),
+        ['4', '8', '2', '9'],
+      );
+      assert.deepEqual(
+        siblingBoxes.map((b) => b.value),
+        ['', ''],
+      );
+      assert.equal(form.submitted, 0);
+    });
+  });
+
+  it('refuses <form id="verify-phone"> with 6 maxlength=1 inputs', async () => {
+    const doc = new FakeDocument('https://auth.example.test', '/phone');
+    const form = doc.appendChild(new FakeElement('form', { id: 'verify-phone' }));
+    const group = form.appendChild(new FakeElement('div', { class: 'digits' }));
+    const boxes: FakeInput[] = [];
+    for (let i = 0; i < 6; i++) {
+      const box = group.appendChild(new FakeInput({ type: 'text', maxlength: '1' }));
+      box.form = form;
+      boxes.push(box);
+    }
+
+    await withFakePage(doc, () => {
+      assert.deepEqual(fillOtpPage({ mode: 'lookOtp' }), { stop: 'no_otp' });
+      assert.deepEqual(fillOtpPage({ mode: 'fillOtp', code: '123456' }), { stop: 'no_otp' });
+      assert.equal(boxes.every((b) => b.value === ''), true);
+    });
+  });
+
   it('rejects non-OTP login forms and CAPTCHA fields cleanly', async () => {
     const doc = new FakeDocument('https://app.example.test', '/login');
     const form = doc.appendChild(new FakeElement('form', { action: '/login' }));

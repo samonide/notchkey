@@ -1,4 +1,5 @@
 import { ext } from '../platform/ext.js';
+import { INLINE_PORT, type BgInlineRequest } from '../types/inline.js';
 import {
   FILL_PORT,
   type BgCoreRequest,
@@ -34,6 +35,12 @@ const SAVE_REQUEST_TYPES = new Set([
   'draftToNew',
 ]);
 
+const INLINE_REQUEST_TYPES = new Set([
+  'getInlineState',
+  'setInlineSettings',
+  'setInlineSitePaused',
+]);
+
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
 const controller = createBackgroundController(ext, undefined, { generate: (options) => generator.generate(options) });
 void controller.ensureTrustedSessionAccess();
@@ -54,6 +61,9 @@ ext.alarms.onAlarm.addListener((alarm) => {
 ext.runtime.onConnect?.addListener((port) => {
   if (port.name === FILL_PORT && isAllowedSender(port.sender, ext.runtime.id, ext.runtime.getURL(''))) {
     controller.handleFillPort(port);
+  } else if (port.name === INLINE_PORT) {
+    // Strictly validated (top frame, HTTP(S), tab origin match) inside handleInlinePort.
+    controller.handleInlinePort(port);
   } else {
     port.disconnect();
   }
@@ -78,7 +88,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ? controller.handleItemMessage(req as BgItemRequest)
           : SAVE_REQUEST_TYPES.has(req.type)
             ? controller.handleSaveMessage(req as BgSaveRequest)
-            : controller.handleMessage(req as BgRequest);
+            : INLINE_REQUEST_TYPES.has(req.type)
+              ? controller.handleInlineMessage(req as unknown as BgInlineRequest)
+              : controller.handleMessage(req as BgRequest);
   if (req.type === 'unlock') void pending.then(() => controller.resumeSaves()).catch(() => {});
   void pending.then(sendResponse, () => sendResponse(undefined));
   return true;

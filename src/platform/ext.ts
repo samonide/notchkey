@@ -21,13 +21,31 @@ interface PermissionsApi {
   request(perms: { origins?: string[] }): Promise<boolean>;
 }
 
+export interface ExtSender {
+  id?: string;
+  url?: string;
+  origin?: string;
+  frameId?: number;
+  tab?: TabInfo;
+}
+
 export interface ExtPort {
   name: string;
-  sender?: { id?: string; url?: string; tab?: unknown };
+  sender?: ExtSender;
   postMessage(message: unknown): void;
   disconnect(): void;
   onMessage: { addListener(cb: (message: unknown) => void): void };
   onDisconnect: { addListener(cb: () => void): void };
+}
+
+export interface RegisteredContentScript {
+  id: string;
+  matches?: string[];
+  js?: string[];
+  runAt?: 'document_start' | 'document_end' | 'document_idle';
+  allFrames?: boolean;
+  world?: 'ISOLATED' | 'MAIN';
+  persistAcrossSessions?: boolean;
 }
 
 interface ScriptingApi {
@@ -37,6 +55,9 @@ interface ScriptingApi {
     args: A;
     injectImmediately?: boolean;
   }): Promise<Array<{ result?: unknown } | undefined> | undefined>;
+  registerContentScripts?(scripts: RegisteredContentScript[]): Promise<void>;
+  unregisterContentScripts?(filter?: { ids?: string[] }): Promise<void>;
+  getRegisteredContentScripts?(filter?: { ids?: string[] }): Promise<RegisteredContentScript[]>;
 }
 
 interface RuntimeApi {
@@ -48,7 +69,7 @@ interface RuntimeApi {
     addListener(
       cb: (
         message: unknown,
-        sender: { id?: string; url?: string; tab?: unknown },
+        sender: ExtSender,
         sendResponse: (response: unknown) => void,
       ) => boolean | Promise<unknown> | void,
     ): void;

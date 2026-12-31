@@ -1,0 +1,870 @@
+// Background state machine and encrypted temp storage for v2 auto-save (dark in PR 3).
+// Invariants:
+// - Strict sender check (top frame, HTTP(S), tab origin match, port === 'nk-autosave').
+// - Candidate credentials encrypted immediately with sealForDevice('notchkey:autosave:v1:' + attemptId, ...)
+//   and stored ONLY in storage.session under autoSavePending (never storage.local or OPFS).
+// - Zero plaintext credentials at rest, in logs, or in decision messages.
+// - No prompt UI in PR 3: decisions emit only via optional internal onDecision hook.
+
+import { parsePageUrl } from '../core/url-parts.js';
+import { openForDevice, sealForDevice, type TokenBinding } from '../crypto/token.js';
+import type { UnwrappedUserKey } from '../crypto/vault.js';
+import type { ExtPort, TabChangeInfo, TabInfo, WebExtApi } from '../platform/ext.js';
+import { LOCAL_INLINE_SETTINGS } from '../platform/storage-keys.js';
+import {
+  ALARM_AUTOSAVE_SWEEP,
+  AUTOSAVE_DOC_COOLDOWN_MS,
+  AUTOSAVE_MATCHES,
+  AUTOSAVE_MAX_PASSWORD_LEN,
+  AUTOSAVE_MAX_URL_LEN,
+  AUTOSAVE_MAX_USERNAME_LEN,
+  AUTOSAVE_PORT,
+  AUTOSAVE_RATE_WINDOW_MS,
+  AUTOSAVE_SCRIPT_FILE,
+  AUTOSAVE_SCRIPT_ID,
+  AUTOSAVE_TAB_RATE_LIMIT,
+  CONFIRM_CLASSIC_MS,
+  CONFIRM_SPA_MS,
+  OTP_DEFER_MS,
+  SESSION_AUTOSAVE_PENDING,
+  TEMP_TTL_MS,
+  type AutoSaveActionHint,
+  type AutoSaveCandidate,
+  type AutoSaveDecision,
+  type AutoSavePendingEntry,
+  type AutoSaveToBgMessage,
+  type BgToAutoSaveMessage,
+} from '../types/autosave.js';
+import { normalizeInlineSettings } from './inline.js';
+import { isAllowedContentSender } from './security.js';
+
+const MAX_ID_LEN = 128;
+const MAX_ORIGIN_LEN = 512;
+const ACTION_HINTS = new Set<AutoSaveActionHint>(['login', 'signup', 'password-change']);
+const OTP_URL_RE = /\/(?:2fa|mfa|verify|challenge)(?:\/|$|\?|#)/i;
+
+export function autoSavePurpose(attemptId: string): string {
+  return `notchkey:autosave:v1:${attemptId}`;
+}
+
+export function stripFragment(rawUrl: string): string | null {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    u.username = '';
+    u.password = '';
+    u.hash = '';
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+export function isUrlChanged(attemptUrl: string, currentUrl: string): boolean {
+  const a = stripFragment(attemptUrl);
+  const b = stripFragment(currentUrl);
+  if (!a || !b) return false;
+  return a !== b;
+}
+
+export function isOtpChallengeUrl(rawUrl: string): boolean {
+  try {
+    return OTP_URL_RE.test(new URL(rawUrl).pathname);
+  } catch {
+    return OTP_URL_RE.test(rawUrl);
+  }
+}
+
+function isBoundedNonEmpty(v: unknown, maxLen: number): v is string {
+  return typeof v === 'string' && v.length > 0 && v.length <= maxLen;
+}
+
+function originOfUrl(cleanUrl: string): string | null {
+  try {
+    return new URL(cleanUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+export function parseAutoSaveMessage(raw: unknown): AutoSaveToBgMessage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  switch (m.t) {
+    case 'hello':
+      if (
+        !isBoundedNonEmpty(m.docId, MAX_ID_LEN) ||
+        !isBoundedNonEmpty(m.origin, MAX_ORIGIN_LEN) ||
+        !isBoundedNonEmpty(m.url, AUTOSAVE_MAX_URL_LEN) ||
+        typeof m.hasVisiblePassword !== 'boolean' ||
+        typeof m.hasOtpChallenge !== 'boolean'
+      ) {
+        return null;
+      }
+      return {
+        t: 'hello',
+        docId: m.docId,
+        origin: m.origin,
+        url: m.url,
+        hasVisiblePassword: m.hasVisiblePassword,
+        hasOtpChallenge: m.hasOtpChallenge,
+      };
+
+    case 'attempt':
+      if (
+        !isBoundedNonEmpty(m.attemptId, MAX_ID_LEN) ||
+        !isBoundedNonEmpty(m.docId, MAX_ID_LEN) ||
+        !isBoundedNonEmpty(m.origin, MAX_ORIGIN_LEN) ||
+        !isBoundedNonEmpty(m.url, AUTOSAVE_MAX_URL_LEN) ||
+        typeof m.actionHint !== 'string' ||
+        !ACTION_HINTS.has(m.actionHint as AutoSaveActionHint) ||
+        typeof m.username !== 'string' ||
+        typeof m.password !== 'string' ||
+        (m.newPassword !== undefined && typeof m.newPassword !== 'string') ||
+        (m.isSpa !== undefined && typeof m.isSpa !== 'boolean')
+      ) {
+        return null;
+      }
+      return {
+        t: 'attempt',
+        attemptId: m.attemptId,
+        docId: m.docId,
+        origin: m.origin,
+        url: m.url,
+        actionHint: m.actionHint as AutoSaveActionHint,
+        ...(m.isSpa !== undefined ? { isSpa: m.isSpa } : {}),
+        username: m.username,
+        password: m.password,
+        ...(m.newPassword !== undefined ? { newPassword: m.newPassword } : {}),
+      };
+
+    case 'observe':
+      if (
+        !isBoundedNonEmpty(m.attemptId, MAX_ID_LEN) ||
+        !isBoundedNonEmpty(m.docId, MAX_ID_LEN) ||
+        !isBoundedNonEmpty(m.url, AUTOSAVE_MAX_URL_LEN) ||
+        typeof m.passwordGone !== 'boolean' ||
+        typeof m.hasErrorIndicator !== 'boolean' ||
+        typeof m.hasOtpChallenge !== 'boolean' ||
+        typeof m.urlChanged !== 'boolean' ||
+        typeof m.passwordCleared !== 'boolean'
+      ) {
+        return null;
+      }
+      return {
+        t: 'observe',
+        attemptId: m.attemptId,
+        docId: m.docId,
+        url: m.url,
+        passwordGone: m.passwordGone,
+        hasErrorIndicator: m.hasErrorIndicator,
+        hasOtpChallenge: m.hasOtpChallenge,
+        urlChanged: m.urlChanged,
+        passwordCleared: m.passwordCleared,
+      };
+
+    case 'pagehide':
+      if (
+        !isBoundedNonEmpty(m.docId, MAX_ID_LEN) ||
+        !isBoundedNonEmpty(m.url, AUTOSAVE_MAX_URL_LEN)
+      ) {
+        return null;
+      }
+      return { t: 'pagehide', docId: m.docId, url: m.url };
+
+    default:
+      return null;
+  }
+}
+
+export function validateAutoSaveAttempt(
+  msg: Extract<AutoSaveToBgMessage, { t: 'attempt' }>,
+): { ok: true } | { ok: false; reason: 'invalid_url' | 'oversized' | 'empty_password' } {
+  if (msg.url.length > AUTOSAVE_MAX_URL_LEN || !stripFragment(msg.url)) {
+    return { ok: false, reason: 'invalid_url' };
+  }
+  if (
+    msg.username.length > AUTOSAVE_MAX_USERNAME_LEN ||
+    msg.password.length > AUTOSAVE_MAX_PASSWORD_LEN ||
+    (msg.newPassword !== undefined && msg.newPassword.length > AUTOSAVE_MAX_PASSWORD_LEN)
+  ) {
+    return { ok: false, reason: 'oversized' };
+  }
+  if (msg.actionHint === 'password-change' || msg.actionHint === 'signup') {
+    if (!msg.newPassword && !msg.password) {
+      return { ok: false, reason: 'empty_password' };
+    }
+    if (msg.actionHint === 'password-change' && !msg.newPassword) {
+      return { ok: false, reason: 'empty_password' };
+    }
+  } else if (!msg.password) {
+    return { ok: false, reason: 'empty_password' };
+  }
+  return { ok: true };
+}
+
+export interface AutoSaveRateLimiter {
+  allow(tabId: number, docId: string): boolean;
+  clearTab(tabId: number): void;
+}
+
+export function createAutoSaveRateLimiter(
+  now: () => number = () => Date.now(),
+): AutoSaveRateLimiter {
+  const docLast = new Map<string, number>();
+  const tabTimes = new Map<number, number[]>();
+
+  return {
+    allow(tabId: number, docId: string): boolean {
+      const t = now();
+      const docKey = `${tabId}:${docId}`;
+      const lastDoc = docLast.get(docKey);
+      if (lastDoc !== undefined && t - lastDoc < AUTOSAVE_DOC_COOLDOWN_MS) {
+        return false;
+      }
+      const cutoff = t - AUTOSAVE_RATE_WINDOW_MS;
+      const prev = tabTimes.get(tabId);
+      const fresh = prev ? prev.filter((ts) => ts > cutoff) : [];
+      if (fresh.length >= AUTOSAVE_TAB_RATE_LIMIT) {
+        tabTimes.set(tabId, fresh);
+        return false;
+      }
+      fresh.push(t);
+      tabTimes.set(tabId, fresh);
+      docLast.set(docKey, t);
+      return true;
+    },
+    clearTab(tabId: number): void {
+      tabTimes.delete(tabId);
+      const prefix = `${tabId}:`;
+      for (const k of [...docLast.keys()]) {
+        if (k.startsWith(prefix)) docLast.delete(k);
+      }
+    },
+  };
+}
+
+export type SignalEval =
+  | { action: 'wait' }
+  | { action: 'otp-defer'; reason: string }
+  | { action: 'confirm'; reason: string }
+  | { action: 'drop'; reason: string };
+
+export function evaluateClassicHello(
+  entry: AutoSavePendingEntry,
+  hello: { url: string; hasVisiblePassword: boolean; hasOtpChallenge: boolean },
+  nowMs: number,
+): SignalEval {
+  if (nowMs >= entry.expiresAt) return { action: 'drop', reason: 'ttl_expired' };
+  if (hello.hasOtpChallenge || isOtpChallengeUrl(hello.url)) {
+    return { action: 'otp-defer', reason: 'otp_challenge' };
+  }
+  if (!hello.hasVisiblePassword) {
+    return {
+      action: 'confirm',
+      reason: entry.state === 'otp-defer' ? 'otp_success' : 'no_password_after_nav',
+    };
+  }
+  if (isUrlChanged(entry.url, hello.url)) {
+    return {
+      action: 'confirm',
+      reason: entry.state === 'otp-defer' ? 'otp_success' : 'classic_redirect',
+    };
+  }
+  return { action: 'drop', reason: 'classic_password_remained' };
+}
+
+export function evaluateTabUrlChange(
+  entry: AutoSavePendingEntry,
+  newUrl: string,
+  nowMs: number,
+): SignalEval {
+  if (nowMs >= entry.expiresAt) return { action: 'drop', reason: 'ttl_expired' };
+  if (!isUrlChanged(entry.url, newUrl)) return { action: 'wait' };
+  if (isOtpChallengeUrl(newUrl)) {
+    return { action: 'otp-defer', reason: 'otp_challenge' };
+  }
+  return {
+    action: 'confirm',
+    reason: entry.state === 'otp-defer' ? 'otp_success' : 'classic_nav',
+  };
+}
+
+export function evaluateObserveSignal(
+  entry: AutoSavePendingEntry,
+  obs: Extract<AutoSaveToBgMessage, { t: 'observe' }>,
+  nowMs: number,
+): SignalEval {
+  if (nowMs >= entry.expiresAt) return { action: 'drop', reason: 'ttl_expired' };
+  const confirmLimit = entry.isSpa ? CONFIRM_SPA_MS : CONFIRM_CLASSIC_MS;
+
+  if (obs.hasOtpChallenge || isOtpChallengeUrl(obs.url)) {
+    if (entry.state === 'otp-defer' && nowMs >= entry.createdAt + OTP_DEFER_MS) {
+      return { action: 'drop', reason: 'otp_timeout' };
+    }
+    return { action: 'otp-defer', reason: 'otp_challenge' };
+  }
+  if (obs.hasErrorIndicator && !obs.urlChanged && !obs.passwordGone) {
+    return { action: 'drop', reason: 'error_indicator' };
+  }
+  if (obs.passwordGone && obs.urlChanged) {
+    return {
+      action: 'confirm',
+      reason: entry.state === 'otp-defer' ? 'otp_success' : 'spa_success',
+    };
+  }
+  if (entry.state === 'otp-defer') {
+    if (nowMs >= entry.createdAt + OTP_DEFER_MS) {
+      return { action: 'drop', reason: 'otp_timeout' };
+    }
+    return { action: 'wait' };
+  }
+  if (nowMs >= entry.createdAt + confirmLimit) {
+    return {
+      action: 'drop',
+      reason: obs.passwordCleared && !obs.urlChanged ? 'password_cleared_timeout' : 'confirm_timeout',
+    };
+  }
+  return { action: 'wait' };
+}
+
+export interface AutoSaveSessionContext {
+  userKey: UnwrappedUserKey;
+  binding: TokenBinding;
+  stamp: string;
+}
+
+export interface AutoSaveDeps {
+  ext: WebExtApi;
+  now?: () => number;
+  /** Non-mutating unlock check used by broadcastState() so lock/sign-out never re-enter the write queue. */
+  isUnlocked?(): Promise<boolean>;
+  /** Returns unlocked session key, binding, and session stamp; null when locked. */
+  getSession(): Promise<AutoSaveSessionContext | null>;
+  isEnabled?(): Promise<boolean>;
+  isNeverSave?(pageUrl: string): Promise<boolean>;
+  /** Internal PR 3 hook (zero UI yet). Wired to prompt UI in PR 4. */
+  onDecision?(decision: AutoSaveDecision): void;
+}
+
+interface PortSession {
+  port: ExtPort;
+  tabId: number;
+  origin: string;
+  docId: string | null;
+}
+
+export function createAutoSaveHandler(deps: AutoSaveDeps) {
+  const { ext } = deps;
+  const nowFn = deps.now ?? (() => Date.now());
+  const limiter = createAutoSaveRateLimiter(nowFn);
+  const sessions = new Map<ExtPort, PortSession>();
+
+  const post = (port: ExtPort, msg: BgToAutoSaveMessage): void => {
+    try {
+      port.postMessage(msg);
+    } catch {
+      sessions.delete(port);
+    }
+  };
+
+  const postToTab = (tabId: number, msg: BgToAutoSaveMessage): void => {
+    for (const [port, s] of [...sessions]) {
+      if (s.tabId === tabId) post(port, msg);
+    }
+  };
+
+  async function readEnabled(): Promise<boolean> {
+    if (deps.isEnabled) return deps.isEnabled().catch(() => false);
+    try {
+      const raw = await ext.storage.local.get(LOCAL_INLINE_SETTINGS);
+      return normalizeInlineSettings(raw[LOCAL_INLINE_SETTINGS]).enabled;
+    } catch {
+      return false;
+    }
+  }
+
+  async function readPendingMap(): Promise<Record<string, AutoSavePendingEntry>> {
+    try {
+      const raw = await ext.storage.session.get(SESSION_AUTOSAVE_PENDING);
+      const val = raw[SESSION_AUTOSAVE_PENDING];
+      if (!val || typeof val !== 'object' || Array.isArray(val)) return {};
+      return val as Record<string, AutoSavePendingEntry>;
+    } catch {
+      return {};
+    }
+  }
+
+  async function scheduleSweepAlarm(map: Record<string, AutoSavePendingEntry>): Promise<void> {
+    const entries = Object.values(map);
+    if (entries.length === 0) {
+      await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
+      return;
+    }
+    let soonest = Infinity;
+    for (const e of entries) {
+      if (e.expiresAt < soonest) soonest = e.expiresAt;
+    }
+    if (Number.isFinite(soonest)) {
+      await ext.alarms.create(ALARM_AUTOSAVE_SWEEP, { when: Math.max(nowFn() + 1000, soonest) });
+    }
+  }
+
+  async function writePendingMap(map: Record<string, AutoSavePendingEntry>): Promise<boolean> {
+    try {
+      if (Object.keys(map).length === 0) {
+        await ext.storage.session.remove(SESSION_AUTOSAVE_PENDING);
+      } else {
+        await ext.storage.session.set({ [SESSION_AUTOSAVE_PENDING]: map });
+      }
+      await scheduleSweepAlarm(map);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function sweepExpired(): Promise<number> {
+    const map = await readPendingMap();
+    const keys = Object.keys(map);
+    if (keys.length === 0) {
+      await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
+      return 0;
+    }
+    const now = nowFn();
+    let removed = 0;
+    const next: Record<string, AutoSavePendingEntry> = {};
+    for (const k of keys) {
+      const entry = map[k]!;
+      if (now >= entry.expiresAt) {
+        removed++;
+        emitDecision(k, entry, 'drop', 'ttl_expired');
+      } else {
+        next[k] = entry;
+      }
+    }
+    if (removed > 0) {
+      await writePendingMap(next);
+    } else {
+      await scheduleSweepAlarm(next);
+    }
+    return removed;
+  }
+
+  function emitDecision(
+    attemptId: string,
+    entry: AutoSavePendingEntry,
+    outcome: 'confirm' | 'drop',
+    reason: string,
+  ): void {
+    postToTab(entry.tabId, { t: 'decision', attemptId, outcome, reason });
+    deps.onDecision?.({
+      attemptId,
+      tabId: entry.tabId,
+      docId: entry.docId,
+      origin: entry.origin,
+      url: entry.url,
+      actionHint: entry.actionHint,
+      outcome,
+      reason,
+    });
+  }
+
+  async function wipeAll(): Promise<void> {
+    await ext.storage.session.remove(SESSION_AUTOSAVE_PENDING).catch(() => {});
+    await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
+  }
+
+  async function wipeTab(tabId: number): Promise<void> {
+    limiter.clearTab(tabId);
+    const map = await readPendingMap();
+    let changed = false;
+    const next: Record<string, AutoSavePendingEntry> = {};
+    for (const [id, entry] of Object.entries(map)) {
+      if (entry.tabId === tabId) changed = true;
+      else next[id] = entry;
+    }
+    if (changed) await writePendingMap(next);
+  }
+
+  async function applyEvalToEntry(
+    attemptId: string,
+    entry: AutoSavePendingEntry,
+    map: Record<string, AutoSavePendingEntry>,
+    ev: SignalEval,
+  ): Promise<boolean> {
+    if (ev.action === 'wait') return false;
+    if (ev.action === 'otp-defer') {
+      if (entry.state !== 'otp-defer') {
+        map[attemptId] = { ...entry, state: 'otp-defer' };
+        await writePendingMap(map);
+      }
+      postToTab(entry.tabId, { t: 'decision', attemptId, outcome: 'otp-defer', reason: ev.reason });
+      return true;
+    }
+    delete map[attemptId];
+    await writePendingMap(map);
+    emitDecision(attemptId, entry, ev.action, ev.reason);
+    return true;
+  }
+
+  /** Decrypts a pending encrypted candidate only when unlocked with matching session stamp & binding. */
+  async function openCandidate(attemptId: string): Promise<AutoSaveCandidate | null> {
+    await sweepExpired();
+    const map = await readPendingMap();
+    const entry = map[attemptId];
+    if (!entry) return null;
+    const now = nowFn();
+    if (now >= entry.expiresAt) {
+      delete map[attemptId];
+      await writePendingMap(map);
+      return null;
+    }
+    const session = await deps.getSession().catch(() => null);
+    if (!session || session.stamp !== entry.stamp) {
+      delete map[attemptId];
+      await writePendingMap(map);
+      return null;
+    }
+    try {
+      const plain = await openForDevice(
+        autoSavePurpose(attemptId),
+        entry.box,
+        session.userKey,
+        session.binding,
+      );
+      const parsed = JSON.parse(plain) as Partial<AutoSaveCandidate>;
+      if (typeof parsed.username !== 'string' || typeof parsed.password !== 'string') {
+        delete map[attemptId];
+        await writePendingMap(map);
+        return null;
+      }
+      return {
+        username: parsed.username,
+        password: parsed.password,
+        ...(typeof parsed.newPassword === 'string' ? { newPassword: parsed.newPassword } : {}),
+      };
+    } catch {
+      delete map[attemptId];
+      await writePendingMap(map);
+      return null;
+    }
+  }
+
+  async function syncScriptRegistration(enabled: boolean): Promise<boolean> {
+    const scripting = ext.scripting;
+    if (!scripting?.registerContentScripts || !scripting?.unregisterContentScripts) {
+      return true;
+    }
+    try {
+      if (enabled) {
+        const existing = await scripting.getRegisteredContentScripts?.({ ids: [AUTOSAVE_SCRIPT_ID] });
+        if (!existing || !existing.some((s) => s.id === AUTOSAVE_SCRIPT_ID)) {
+          await scripting.registerContentScripts([
+            {
+              id: AUTOSAVE_SCRIPT_ID,
+              matches: [...AUTOSAVE_MATCHES],
+              js: [AUTOSAVE_SCRIPT_FILE],
+              runAt: 'document_idle',
+              allFrames: false,
+              world: 'ISOLATED',
+              persistAcrossSessions: true,
+            },
+          ]);
+        }
+      } else {
+        const existing = await scripting
+          .getRegisteredContentScripts?.({ ids: [AUTOSAVE_SCRIPT_ID] })
+          .catch(() => undefined);
+        if (!scripting.getRegisteredContentScripts || !existing || existing.some((s) => s.id === AUTOSAVE_SCRIPT_ID)) {
+          await scripting.unregisterContentScripts({ ids: [AUTOSAVE_SCRIPT_ID] }).catch(() => {});
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function reconcileScriptRegistration(): Promise<boolean> {
+    return syncScriptRegistration(await readEnabled());
+  }
+
+  async function broadcastState(): Promise<void> {
+    if (sessions.size === 0) return;
+    const [enabled, unlocked] = await Promise.all([
+      readEnabled(),
+      deps.isUnlocked
+        ? deps.isUnlocked().catch(() => false)
+        : deps.getSession().then((s) => s !== null).catch(() => false),
+    ]);
+    const locked = !unlocked;
+    if (!enabled || locked) {
+      await wipeAll();
+    }
+    for (const [port, s] of [...sessions]) {
+      const neverSave = deps.isNeverSave ? await deps.isNeverSave(s.origin).catch(() => false) : false;
+      post(port, { t: 'state', enabled, neverSave, locked });
+      if (!enabled) {
+        post(port, { t: 'close' });
+      }
+    }
+  }
+
+  async function handleTabUpdated(tabId: number, changeInfo: TabChangeInfo, _tab: TabInfo): Promise<void> {
+    if (!changeInfo.url) return;
+    await sweepExpired();
+    const map = await readPendingMap();
+    const now = nowFn();
+    for (const [id, entry] of Object.entries(map)) {
+      if (entry.tabId !== tabId || entry.state !== 'confirming' && entry.state !== 'otp-defer') continue;
+      const ev = evaluateTabUrlChange(entry, changeInfo.url, now);
+      if (ev.action !== 'wait') {
+        await applyEvalToEntry(id, entry, map, ev);
+      }
+    }
+  }
+
+  async function handleTabRemoved(tabId: number): Promise<void> {
+    await wipeTab(tabId);
+    for (const [port, s] of [...sessions]) {
+      if (s.tabId === tabId) {
+        sessions.delete(port);
+        try {
+          port.disconnect();
+        } catch {}
+      }
+    }
+  }
+
+  ext.tabs?.onUpdated?.addListener((tabId, info, tab) => {
+    void handleTabUpdated(tabId, info, tab);
+  });
+  ext.tabs?.onRemoved?.addListener((tabId) => {
+    void handleTabRemoved(tabId);
+  });
+  ext.permissions?.onRemoved?.addListener((perms) => {
+    const origins = perms?.origins;
+    if (!Array.isArray(origins)) return;
+    if (origins.some((o) => (AUTOSAVE_MATCHES as readonly string[]).includes(o))) {
+      void (async () => {
+        await wipeAll();
+        await syncScriptRegistration(false);
+        for (const [port] of [...sessions]) {
+          post(port, { t: 'state', enabled: false, neverSave: false, locked: true });
+          post(port, { t: 'close' });
+          sessions.delete(port);
+          try {
+            port.disconnect();
+          } catch {}
+        }
+      })();
+    }
+  });
+
+  async function verifyTabUrl(port: ExtPort, tabId: number): Promise<string | null> {
+    if (!ext.tabs?.get) return null;
+    let tabUrl: string | undefined;
+    try {
+      const tab = await ext.tabs.get(tabId);
+      tabUrl = tab?.url;
+    } catch {
+      return null;
+    }
+    if (!isAllowedContentSender(port.sender, ext.runtime.id, tabUrl)) {
+      return null;
+    }
+    return stripFragment(tabUrl ?? '');
+  }
+
+  function handleAutoSavePort(port: ExtPort): void {
+    if (port.name !== AUTOSAVE_PORT) {
+      port.disconnect();
+      return;
+    }
+    const tabId = port.sender?.tab?.id;
+    if (typeof tabId !== 'number' || !Number.isInteger(tabId) || tabId < 0) {
+      port.disconnect();
+      return;
+    }
+
+    let session: PortSession | null = null;
+    let closed = false;
+    let chain = Promise.resolve();
+
+    const closePort = () => {
+      if (closed) return;
+      closed = true;
+      sessions.delete(port);
+      try {
+        port.disconnect();
+      } catch {}
+    };
+
+    port.onDisconnect.addListener(() => {
+      closed = true;
+      sessions.delete(port);
+    });
+
+    const ready = (async () => {
+      const cleanUrl = await verifyTabUrl(port, tabId);
+      if (!cleanUrl || closed) {
+        closePort();
+        return;
+      }
+      const origin = originOfUrl(cleanUrl);
+      if (!origin || !parsePageUrl(cleanUrl)) {
+        closePort();
+        return;
+      }
+      session = { port, tabId, origin, docId: null };
+      sessions.set(port, session);
+    })();
+
+    port.onMessage.addListener((raw) => {
+      chain = chain
+        .then(async () => {
+          await ready;
+          if (closed || !session) return;
+
+          const msg = parseAutoSaveMessage(raw);
+          if (!msg) {
+            closePort();
+            return;
+          }
+
+          await sweepExpired();
+
+          const freshUrl = await verifyTabUrl(port, session.tabId);
+          const freshOrigin = freshUrl ? originOfUrl(freshUrl) : null;
+          if (!freshUrl || !freshOrigin || freshOrigin !== session.origin || closed) {
+            post(port, { t: 'close' });
+            closePort();
+            return;
+          }
+
+          if (msg.t === 'hello') {
+            if (msg.origin !== session.origin) {
+              post(port, { t: 'close' });
+              closePort();
+              return;
+            }
+            session.docId = msg.docId;
+
+            // Classic navigation completion check for any pending entry on this tab from a prior doc.
+            const map = await readPendingMap();
+            const now = nowFn();
+            for (const [id, entry] of Object.entries(map)) {
+              if (entry.tabId === session.tabId && entry.docId !== msg.docId) {
+                const ev = evaluateClassicHello(entry, msg, now);
+                if (ev.action !== 'wait') {
+                  await applyEvalToEntry(id, entry, map, ev);
+                }
+              }
+            }
+
+            const [enabled, auth, neverSave] = await Promise.all([
+              readEnabled(),
+              deps.getSession().catch(() => null),
+              deps.isNeverSave ? deps.isNeverSave(freshUrl).catch(() => false) : Promise.resolve(false),
+            ]);
+            post(port, { t: 'state', enabled, neverSave, locked: !auth });
+            return;
+          }
+
+          if (!session.docId || msg.docId !== session.docId) return;
+
+          if (msg.t === 'pagehide') {
+            // Keep pending entries alive across classic navigation; TTL/hello/tabUpdated settle them.
+            return;
+          }
+
+          if (msg.t === 'attempt') {
+            if (msg.origin !== session.origin) return;
+            const valid = validateAutoSaveAttempt(msg);
+            if (!valid.ok) return;
+            if (!limiter.allow(session.tabId, msg.docId)) return;
+
+            const [enabled, auth, neverSave] = await Promise.all([
+              readEnabled(),
+              deps.getSession().catch(() => null),
+              deps.isNeverSave ? deps.isNeverSave(freshUrl).catch(() => false) : Promise.resolve(false),
+            ]);
+            if (!enabled || !auth || neverSave) return;
+
+            const candidate: AutoSaveCandidate = {
+              username: msg.username,
+              password: msg.password,
+              ...(msg.newPassword !== undefined ? { newPassword: msg.newPassword } : {}),
+            };
+            let box: string;
+            try {
+              box = await sealForDevice(
+                autoSavePurpose(msg.attemptId),
+                JSON.stringify(candidate),
+                auth.userKey,
+                auth.binding,
+              );
+            } catch {
+              return;
+            }
+            const now = nowFn();
+            const entry: AutoSavePendingEntry = {
+              tabId: session.tabId,
+              frameId: 0,
+              docId: msg.docId,
+              origin: session.origin,
+              url: stripFragment(msg.url) ?? freshUrl,
+              actionHint: msg.actionHint,
+              box,
+              stamp: auth.stamp,
+              createdAt: now,
+              expiresAt: now + TEMP_TTL_MS,
+              state: 'confirming',
+              isSpa: msg.isSpa === true,
+            };
+            const map = await readPendingMap();
+            map[msg.attemptId] = entry;
+            // Fail closed if storage.session.set fails: drop silently, retain no plaintext.
+            await writePendingMap(map);
+            return;
+          }
+
+          if (msg.t === 'observe') {
+            const map = await readPendingMap();
+            const entry = map[msg.attemptId];
+            if (!entry || entry.tabId !== session.tabId || entry.docId !== msg.docId) return;
+            const ev = evaluateObserveSignal(entry, msg, nowFn());
+            await applyEvalToEntry(msg.attemptId, entry, map, ev);
+          }
+        })
+        .catch(() => {
+          closePort();
+        });
+    });
+  }
+
+  async function reset(): Promise<void> {
+    await wipeAll();
+    await syncScriptRegistration(false);
+    for (const port of [...sessions.keys()]) {
+      post(port, { t: 'close' });
+      sessions.delete(port);
+      try {
+        port.disconnect();
+      } catch {}
+    }
+  }
+
+  return {
+    handleAutoSavePort,
+    openCandidate,
+    sweepExpired,
+    wipeAll,
+    notifyStateChanged: broadcastState,
+    syncScriptRegistration,
+    reconcileScriptRegistration,
+    reset,
+    rateLimiter: limiter,
+  };
+}

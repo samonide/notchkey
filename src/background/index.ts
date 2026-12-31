@@ -1,4 +1,5 @@
 import { ext } from '../platform/ext.js';
+import { AUTOSAVE_PORT } from '../types/autosave.js';
 import { INLINE_PORT, type BgInlineRequest } from '../types/inline.js';
 import {
   FILL_PORT,
@@ -46,6 +47,7 @@ const controller = createBackgroundController(ext, undefined, { generate: (optio
 void controller.ensureTrustedSessionAccess();
 void controller.resumeSaves().catch(() => {});
 void controller.reconcileInlineRegistration().catch(() => {});
+void controller.sweepAutoSavePending().catch(() => {});
 
 ext.runtime.onInstalled?.addListener((details) => {
   handleInstalled(ext, details);
@@ -67,6 +69,9 @@ ext.runtime.onConnect?.addListener((port) => {
   } else if (port.name === INLINE_PORT) {
     // Strictly validated (top frame, HTTP(S), tab origin match) inside handleInlinePort.
     controller.handleInlinePort(port);
+  } else if (port.name === AUTOSAVE_PORT) {
+    // Strictly validated (top frame, HTTP(S), tab origin match) inside handleAutoSavePort.
+    controller.handleAutoSavePort(port);
   } else {
     port.disconnect();
   }

@@ -59,6 +59,8 @@ export interface InlineDeps {
   ): Promise<{ kind: InlineResultKind; code?: string }>;
   /** Undefined without a live index; null when only exact host counts. */
   registrableDomain(host: string): string | null | undefined;
+  /** Optional hook notified when inline settings change (e.g. v2 dark auto-save script). */
+  onSettingsChanged?(settings: InlineSettings): Promise<void> | void;
 }
 
 /** Masks a username so full usernames never cross into content scripts. */
@@ -817,6 +819,9 @@ export function createInlineHandler(deps: InlineDeps) {
           await syncScriptRegistration(current.enabled).catch(() => {});
         }
         return { ok: false, error: 'storage_failed' };
+      }
+      if (next.enabled !== current.enabled) {
+        await deps.onSettingsChanged?.(next);
       }
       await broadcastState();
       return { ok: true, ...(await buildSnapshot()) };

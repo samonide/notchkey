@@ -12,3 +12,4 @@ export const LOCAL_INLINE_PAUSED = 'inlinePaused';
 export const LOCAL_INLINE_SETTINGS = 'inlineSettings';
 export const LOCAL_PIN_WRAP = 'pinWrap';
 export const LOCAL_PIN_META = 'pinMeta';
+export const SESSION_PIN_WRAP = 'pinWrap';

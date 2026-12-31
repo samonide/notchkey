@@ -43,6 +43,10 @@ export interface PopupStateSnapshot {
   recentIds?: string[];
   /** Organisation names and open/closed states (never keys). */
   organizations?: SharedOrganisationSummary[];
+  /** Non-secret PIN status for lock screen and Settings (never contains PIN or wrap ciphertext). */
+  pinAvailable?: boolean;
+  pinConfigured?: boolean;
+  pinLockOnRestart?: boolean;
 }
 
 export interface CoreMatchResultItem {
@@ -103,6 +107,9 @@ export type BgRequest =
   | { type: 'sync'; syncOriginId?: string }
   | { type: 'setStayDuration'; stayDuration: StayDuration }
   | { type: 'setTheme'; theme: ThemeMode }
+  | { type: 'setPin'; masterPassword: string; pin: string; lockOnRestart: boolean }
+  | { type: 'removePin'; masterPassword: string }
+  | { type: 'unlockWithPin'; pin: string; signInId?: string }
   | { type: 'signOut' }
   | { type: 'resetLocal' };
 
@@ -387,7 +394,19 @@ export type BgResponse =
         | 'session_ended'
         | 'weak_kdf'
         | 'http_warning'
-        | 'interrupted';
+        | 'interrupted'
+        | 'pin_invalid'
+        | 'pin_too_short'
+        | 'pin_too_long'
+        | 'pin_whitespace'
+        | 'pin_wrong'
+        | 'pin_wiped'
+        | 'pin_unavailable'
+        | 'pin_storage'
+        | 'wrong_password'
+        | 'rate_limited'
+        | 'locked';
+      triesLeft?: number;
       weakKdf?: KdfParams;
       state?: PopupStateSnapshot;
     };

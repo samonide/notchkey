@@ -1011,13 +1011,18 @@ export function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveCho
       dwellTimer: null,
       toastTimer: null,
     };
-    entry.dwellTimer = window.setTimeout(() => {
+    const unlock = (): void => {
       entry.dwellTimer = null;
-      if (card.isConnected && dwell.isReady()) {
-        card.removeAttribute('data-dwell');
-        card.removeAttribute('inert');
+      if (!card.isConnected) return;
+      const rem = dwell.remainingMs();
+      if (rem > 0) {
+        entry.dwellTimer = window.setTimeout(unlock, rem);
+        return;
       }
-    }, INLINE_DWELL_MS);
+      card.removeAttribute('data-dwell');
+      card.removeAttribute('inert');
+    };
+    entry.dwellTimer = window.setTimeout(unlock, INLINE_DWELL_MS);
     entries.push(entry);
   };
 

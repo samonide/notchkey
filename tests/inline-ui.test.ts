@@ -728,16 +728,24 @@ describe('inline hide-before-fill replay (PR #72 prod bug)', () => {
           return sr;
         },
         getBoundingClientRect() {
-          return { left: 20, top: 40, width: 220, height: 32, right: 240, bottom: 72 };
+          return { left: 20, top: 40, width: 240, height: 60, right: 260, bottom: 100 };
         },
       };
       return el;
     };
     const docEl = makeEl('html');
+    const docElChildren = docEl.children as Array<Record<string, unknown>>;
     (globalThis as Record<string, unknown>).window = {
       innerWidth: 1280,
       innerHeight: 900,
-      visualViewport: { width: 1280, height: 900, offsetLeft: 0, offsetTop: 0 },
+      visualViewport: {
+        width: 1280,
+        height: 900,
+        offsetLeft: 0,
+        offsetTop: 0,
+        addEventListener() {},
+        removeEventListener() {},
+      },
       setTimeout: () => 1,
       clearTimeout: () => {},
       addEventListener: () => {},
@@ -775,6 +783,204 @@ describe('inline hide-before-fill replay (PR #72 prod bug)', () => {
       assert.equal(toast.textContent, 'Filled');
       ui.hide();
     } finally {
+      (globalThis as Record<string, unknown>).window = prevWin;
+      (globalThis as Record<string, unknown>).document = prevDoc;
+      (globalThis as Record<string, unknown>).MutationObserver = prevMO;
+    }
+  });
+
+  it('reschedules menu dwell unlock when setTimeout(300) fires early at 299ms and cancels on hide', () => {
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    const prevMO = (globalThis as Record<string, unknown>).MutationObserver;
+    const prevGCS = (globalThis as Record<string, unknown>).getComputedStyle;
+    const prevDateNow = Date.now;
+
+    let fakeNow = 10_000;
+    Date.now = () => fakeNow;
+    let nextId = 1;
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+
+    const makeEl = (tag: string) => {
+      const attrs = new Map<string, string>();
+      const props = new Map<string, string>();
+      const children: Array<ReturnType<typeof makeEl>> = [];
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        title: '',
+        type: '',
+        value: '',
+        tabIndex: 0,
+        innerHTML: '',
+        isConnected: true,
+        parentElement: null as ReturnType<typeof makeEl> | null,
+        attrs,
+        children,
+        shadow: null as ReturnType<typeof makeEl> | null,
+        style: {
+          setProperty(k: string, v: string) {
+            props.set(k, v);
+          },
+          getPropertyValue(k: string) {
+            return props.get(k) ?? '';
+          },
+          removeProperty(k: string) {
+            props.delete(k);
+          },
+        },
+        setAttribute(k: string, v: string) {
+          attrs.set(k, v);
+        },
+        getAttribute(k: string) {
+          return attrs.get(k) ?? null;
+        },
+        removeAttribute(k: string) {
+          attrs.delete(k);
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        focus() {},
+        querySelectorAll() {
+          return [];
+        },
+        appendChild(child: ReturnType<typeof makeEl>) {
+          child.parentElement = el;
+          child.isConnected = el.isConnected;
+          children.push(child);
+          return child;
+        },
+        remove() {
+          el.isConnected = false;
+          const parent = el.parentElement as { children: Array<Record<string, unknown>> } | null;
+          if (parent) {
+            const idx = parent.children.indexOf(el);
+            if (idx !== -1) parent.children.splice(idx, 1);
+            el.parentElement = null;
+          }
+        },
+        attachShadow() {
+          const sr = makeEl('#shadow-root');
+          el.shadow = sr;
+          return sr;
+        },
+        getBoundingClientRect() {
+          return { left: 20, top: 40, width: 240, height: 60, right: 260, bottom: 100 };
+        },
+      };
+      return el;
+    };
+
+    const docEl = makeEl('html');
+    const docElChildren = docEl.children as Array<Record<string, unknown>>;
+    const fakeGcs = () => ({
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      filter: 'none',
+      contentVisibility: 'visible',
+      overflow: 'visible',
+    });
+    (globalThis as Record<string, unknown>).getComputedStyle = fakeGcs;
+    (globalThis as Record<string, unknown>).window = {
+      innerWidth: 1280,
+      innerHeight: 900,
+      visualViewport: {
+        width: 1280,
+        height: 900,
+        offsetLeft: 0,
+        offsetTop: 0,
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      getComputedStyle: fakeGcs,
+      setTimeout(fn: () => void, ms = 0) {
+        const id = nextId++;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id: number) {
+        timers.delete(id);
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    (globalThis as Record<string, unknown>).document = {
+      documentElement: docEl,
+      createElement: (tag: string) => makeEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      addEventListener() {},
+      removeEventListener() {},
+      elementsFromPoint: () => [docElChildren[0]].filter(Boolean),
+    };
+    (globalThis as Record<string, unknown>).MutationObserver = class {
+      observe() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    };
+
+    const fireTimerEarly = (elapsedMs: number, scheduledMs: number) => {
+      fakeNow += elapsedMs;
+      for (const [id, t] of [...timers]) {
+        if (t.ms === scheduledMs) {
+          timers.delete(id);
+          t.fn();
+        }
+      }
+    };
+    const runTimers = (maxMs: number) => {
+      fakeNow += maxMs;
+      for (const [id, t] of [...timers]) {
+        if (t.ms <= maxMs) {
+          timers.delete(id);
+          t.fn();
+        }
+      }
+    };
+
+    try {
+      const input = makeEl('input') as unknown as HTMLInputElement;
+      const ui = createInlineUi({
+        onOpenMenu() {},
+        onSelect() {},
+        onSuggest() {},
+        onClose() {},
+      });
+      ui.showIcon(input);
+      ui.showMenu([{ itemId: 'i1', name: 'Example', usernameMasked: 'u•••' }]);
+      const host = docElChildren[0] as { shadow: { children: Array<{ className: string; getAttribute(k: string): string | null }> } };
+      const menu = host.shadow.children.find((c) => c.className === 'nk-menu');
+      assert.ok(menu, 'expected .nk-menu to render');
+      assert.equal(menu.getAttribute('data-dwell'), '1');
+      assert.equal(menu.getAttribute('inert'), '');
+
+      // Simulate setTimeout(300) firing 1ms early at 299ms.
+      fireTimerEarly(299, 300);
+      assert.equal(menu.getAttribute('data-dwell'), '1', 'must keep 300ms guard active at 299ms');
+      assert.equal(menu.getAttribute('inert'), '');
+      assert.equal(
+        [...timers.values()].some((t) => t.ms === 1),
+        true,
+        'must reschedule unlock for remaining 1ms instead of staying permanently inert',
+      );
+
+      // Remaining 1ms unlocks the menu cleanly.
+      runTimers(1);
+      assert.equal(menu.getAttribute('data-dwell'), null);
+      assert.equal(menu.getAttribute('inert'), null);
+
+      // Hiding cancels any rescheduled dwell timer cleanly.
+      ui.showMenu([{ itemId: 'i2', name: 'Second', usernameMasked: 'u•••' }]);
+      fireTimerEarly(299, 300);
+      assert.equal(timers.size > 0, true);
+      ui.hide();
+      assert.equal(timers.size, 0);
+    } finally {
+      Date.now = prevDateNow;
+      (globalThis as Record<string, unknown>).getComputedStyle = prevGCS;
       (globalThis as Record<string, unknown>).window = prevWin;
       (globalThis as Record<string, unknown>).document = prevDoc;
       (globalThis as Record<string, unknown>).MutationObserver = prevMO;

@@ -13,6 +13,7 @@ import {
   GEN_MIN_WORDS,
 } from '../core/generator.js';
 import { ext } from '../platform/ext.js';
+import { requestHostPermissions } from './permissions.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import {
   INLINE_MATCHES,
@@ -3545,12 +3546,7 @@ async function removeSaveNeverSite(siteKey: string): Promise<void> {
 }
 
 async function requestInlineHostPermission(): Promise<boolean> {
-  const origins = [...INLINE_MATCHES];
-  try {
-    return await ext.permissions.request({ origins });
-  } catch {
-    return false;
-  }
+  return requestHostPermissions(ext.permissions, [...INLINE_MATCHES]);
 }
 
 async function toggleInlineEnabled(nextEnabled: boolean): Promise<void> {

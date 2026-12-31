@@ -9,6 +9,8 @@ import {
 } from '../src/content/field-policy.js';
 import { createInlineHandler } from '../src/background/inline.js';
 import { createAutoSaveHandler } from '../src/background/autosave.js';
+import { isRectInsideViewport } from '../src/content/ui.js';
+import { requestHostPermissions } from '../src/popup/permissions.js';
 import { INLINE_SCRIPT_FILE } from '../src/types/inline.js';
 import { AUTOSAVE_SCRIPT_FILE } from '../src/types/autosave.js';
 import type { WebExtApi } from '../src/platform/ext.js';
@@ -347,5 +349,104 @@ describe('Real-world inline autofill regressions (Namecheap class)', () => {
       assert.deepEqual(classifyField(userSnap), { eligible: true, kind: 'username' });
       assert.deepEqual(classifyField(passSnap), { eligible: true, kind: 'password' });
     });
+  });
+
+  it('Bug 5: requestHostPermissions falls back to contains() when Chrome MV3 request() throws or returns false, calling request() first', async () => {
+    const origins = ['https://*/*', 'http://*/*'];
+
+    // Chrome MV3: host_permissions causes permissions.request() to throw while already granted.
+    const throwCalls: string[] = [];
+    assert.equal(
+      await requestHostPermissions(
+        {
+          request: async () => {
+            throwCalls.push('request');
+            throw new Error('Only permissions specified in the manifest may be requested');
+          },
+          contains: async (perms) => {
+            throwCalls.push('contains');
+            assert.deepEqual(perms.origins, origins);
+            return true;
+          },
+        },
+        origins,
+      ),
+      true,
+    );
+    assert.deepEqual(throwCalls, ['request', 'contains']);
+
+    // Denied & not already granted -> stays off.
+    const denyCalls: string[] = [];
+    assert.equal(
+      await requestHostPermissions(
+        {
+          request: async () => {
+            denyCalls.push('request');
+            return false;
+          },
+          contains: async () => {
+            denyCalls.push('contains');
+            return false;
+          },
+        },
+        origins,
+      ),
+      false,
+    );
+    assert.deepEqual(denyCalls, ['request', 'contains']);
+
+    // Throws & not granted -> stays off.
+    assert.equal(
+      await requestHostPermissions(
+        {
+          request: async () => {
+            throw new Error('denied');
+          },
+          contains: async () => false,
+        },
+        origins,
+      ),
+      false,
+    );
+
+    // Granted synchronously by request() (Firefox user gesture) -> returns true without extra contains().
+    const grantCalls: string[] = [];
+    assert.equal(
+      await requestHostPermissions(
+        {
+          request: async () => {
+            grantCalls.push('request');
+            return true;
+          },
+          contains: async () => {
+            grantCalls.push('contains');
+            return false;
+          },
+        },
+        origins,
+      ),
+      true,
+    );
+    assert.deepEqual(grantCalls, ['request']);
+  });
+
+  it('Bug 6: isRectInsideViewport tolerates subpixel rounding at fractional zoom while rejecting tampered tiny rects', () => {
+    const vp = { width: 1280, height: 720, offsetLeft: 0, offsetTop: 0 };
+    assert.equal(
+      isRectInsideViewport({ left: 100, top: 100, width: 21.9, height: 21.9 }, vp, 22, 22),
+      true,
+    );
+    assert.equal(
+      isRectInsideViewport({ left: 100, top: 100, width: 10, height: 10 }, vp, 22, 22),
+      false,
+    );
+    assert.equal(
+      isRectInsideViewport({ left: 100, top: 100, width: 21.9, height: 10 }, vp, 22, 22),
+      false,
+    );
+    assert.equal(
+      isRectInsideViewport({ left: 100, top: 100, width: 10, height: 21.9 }, vp, 22, 22),
+      false,
+    );
   });
 });

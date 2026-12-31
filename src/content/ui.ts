@@ -127,7 +127,7 @@ export function isRectInsideViewport(
   minWidth: number,
   minHeight: number,
 ): boolean {
-  if (rect.width < minWidth || rect.height < minHeight) return false;
+  if (rect.width < minWidth - 1 || rect.height < minHeight - 1) return false;
   const vx = vp.offsetLeft ?? 0;
   const vy = vp.offsetTop ?? 0;
   if (vp.width <= 0 || vp.height <= 0) return false;

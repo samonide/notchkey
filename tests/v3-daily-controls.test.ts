@@ -37,8 +37,8 @@ import type { VaultItemSummary } from '../src/types/vault.js';
 import type { UnwrappedUserKey } from '../src/crypto/vault.js';
 
 const ROOT = process.cwd();
-const WASM_PATH = path.join(ROOT, 'dist', 'chrome', 'notchkey_core.wasm');
-const WORDLIST_PATH = path.join(ROOT, 'dist', 'chrome', 'wordlist.bin');
+const WASM_PATH = path.join(ROOT, 'out', 'core', 'notchkey_core.wasm');
+const WORDLIST_PATH = path.join(ROOT, 'out', 'core', 'wordlist.bin');
 
 function makeUserKey(): UnwrappedUserKey {
   const raw = new Uint8Array(32);

@@ -14,6 +14,12 @@ import {
 } from '../core/generator.js';
 import { ext } from '../platform/ext.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
+import {
+  INLINE_MATCHES,
+  type BgInlineRequest,
+  type BgInlineResponse,
+  type BgInlineStateSnapshot,
+} from '../types/inline.js';
 import { FILL_PORT, NEW_LOGIN } from '../types/messages.js';
 import type {
   BgCopyValueResponse,
@@ -661,6 +667,7 @@ function clearHomeMemory(): void {
   fill.onLock();
   clearDetailMemory({ notifyBackground: false });
   clearHomeReprompt();
+  clearInlineUiMemory();
   ui.copiedKey = null;
   ui.copySeq++;
   tabTracker.invalidate();
@@ -3417,6 +3424,192 @@ function renderItemPage(): string {
   ${renderFooter(st)}`;
 }
 
+const inlineUi = {
+  state: null as BgInlineStateSnapshot | null,
+  busy: false,
+  error: '',
+  seq: 0,
+};
+
+function clearInlineUiMemory(): void {
+  inlineUi.seq++;
+  inlineUi.state = null;
+  inlineUi.busy = false;
+  inlineUi.error = '';
+}
+
+async function sendInlineRequest(req: BgInlineRequest): Promise<BgInlineResponse | null> {
+  try {
+    return (await ext.runtime.sendMessage<BgInlineResponse | undefined>(req)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function inlineErrorText(code: string): string {
+  switch (code) {
+    case 'limit_reached':
+      return 'Paused-site list is full (500 max). Remove a site first.';
+    case 'invalid_site':
+      return 'Couldn’t pause this site address.';
+    case 'script_failed':
+      return 'Couldn’t update the inline icon right now.';
+    default:
+      return 'Couldn’t save inline icon settings. Check disk space and try again.';
+  }
+}
+
+async function loadInlineState(): Promise<void> {
+  const seq = ++inlineUi.seq;
+  const res = await sendInlineRequest({
+    type: 'getInlineState',
+    pageUrl: ui.currentPageUrl ?? undefined,
+  });
+  if (seq !== inlineUi.seq || !res) return;
+  if (res.ok) {
+    inlineUi.state = res;
+    if (ui.view === 'settings') {
+      if (!whenPointerUp('settings-render', () => render())) render();
+    }
+  }
+}
+
+async function requestInlineHostPermission(): Promise<boolean> {
+  const origins = [...INLINE_MATCHES];
+  try {
+    return await ext.permissions.request({ origins });
+  } catch {
+    return false;
+  }
+}
+
+async function toggleInlineEnabled(nextEnabled: boolean): Promise<void> {
+  if (inlineUi.busy) return;
+  inlineUi.busy = true;
+  inlineUi.error = '';
+  const started = visit;
+  if (nextEnabled) {
+    const granted = await requestInlineHostPermission();
+    if (started !== visit) {
+      inlineUi.busy = false;
+      return;
+    }
+    if (!granted) {
+      inlineUi.busy = false;
+      inlineUi.error = 'Site access wasn’t granted, so the inline icon stays off.';
+      if (ui.view === 'settings') render('#inline-enabled');
+      return;
+    }
+  }
+  const res = await sendInlineRequest({ type: 'setInlineSettings', enabled: nextEnabled });
+  inlineUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    inlineUi.error = 'Couldn’t update the inline icon right now.';
+  } else if (!res.ok) {
+    inlineUi.error = inlineErrorText(res.error);
+  } else {
+    const refreshed = await sendInlineRequest({
+      type: 'getInlineState',
+      pageUrl: ui.currentPageUrl ?? undefined,
+    });
+    if (started === visit) inlineUi.state = refreshed?.ok ? refreshed : res;
+  }
+  if (ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render('#inline-enabled'))) render('#inline-enabled');
+  }
+}
+
+async function toggleInlineBwIgnore(nextHonor: boolean): Promise<void> {
+  if (inlineUi.busy) return;
+  inlineUi.busy = true;
+  inlineUi.error = '';
+  const started = visit;
+  const res = await sendInlineRequest({ type: 'setInlineSettings', honorBwIgnore: nextHonor });
+  inlineUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    inlineUi.error = 'Couldn’t update the inline icon right now.';
+  } else if (!res.ok) {
+    inlineUi.error = inlineErrorText(res.error);
+  } else {
+    const refreshed = await sendInlineRequest({
+      type: 'getInlineState',
+      pageUrl: ui.currentPageUrl ?? undefined,
+    });
+    if (started === visit) inlineUi.state = refreshed?.ok ? refreshed : res;
+  }
+  if (ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render('#inline-bwignore'))) render('#inline-bwignore');
+  }
+}
+
+async function setInlineSitePausedState(
+  target: { pageUrl: string } | { siteKey: string },
+  paused: boolean,
+  focus: string,
+): Promise<void> {
+  if (inlineUi.busy) return;
+  inlineUi.busy = true;
+  inlineUi.error = '';
+  const started = visit;
+  const res = await sendInlineRequest({
+    type: 'setInlineSitePaused',
+    ...target,
+    paused,
+  });
+  inlineUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    inlineUi.error = 'Couldn’t update paused sites right now.';
+  } else if (!res.ok) {
+    inlineUi.error = inlineErrorText(res.error);
+  } else {
+    inlineUi.state = {
+      ...res,
+      siteKey: res.siteKey ?? inlineUi.state?.siteKey ?? null,
+      paused: 'pageUrl' in target ? res.paused : (inlineUi.state?.siteKey === target.siteKey ? paused : (inlineUi.state?.paused ?? false)),
+    };
+  }
+  if (ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render(focus))) render(focus);
+  }
+}
+
+function renderInlineSettings(): string {
+  const s = inlineUi.state;
+  const enabled = Boolean(s?.enabled);
+  const honorBwIgnore = Boolean(s?.honorBwIgnore);
+  const siteKey = s?.siteKey ?? null;
+  const paused = Boolean(s?.paused);
+  const pausedList = s?.pausedList ?? [];
+  const disabledAttr = inlineUi.busy ? ' disabled' : '';
+
+  const errHtml = inlineUi.error
+    ? `<p class="fine" role="alert" style="margin:6px 0 8px">${esc(inlineUi.error)}</p>`
+    : '';
+  const bwHtml = enabled
+    ? `<label class="opt" style="min-height:56px"><span class="g">Honor Bitwarden ignore attributes<small>Respect data-bwignore on pages</small></span><input type="checkbox" class="sw" id="inline-bwignore" ${honorBwIgnore ? 'checked' : ''}${disabledAttr}></label>`
+    : '';
+  const siteHtml = siteKey
+    ? `<label class="opt" style="min-height:56px"><span class="g trunc">Pause inline icon on this site<small>${esc(siteKey)}</small></span><input type="checkbox" class="sw" id="inline-pause-site" ${paused ? 'checked' : ''}${disabledAttr}></label>`
+    : '';
+  const listHtml =
+    pausedList.length > 0
+      ? pausedList
+          .map(
+            (site) =>
+              `<div class="opt" style="min-height:44px"><span class="g trunc">${esc(site)}</span><button type="button" class="btn bare" data-act="unpauseInlineSite" data-x="${esc(site)}"${disabledAttr}>Remove</button></div>`,
+          )
+          .join('')
+      : '';
+
+  return `<label class="opt" style="min-height:56px">
+        <span class="g">Show inline autofill icon (beta)<small>Off by default</small></span>
+        <input type="checkbox" class="sw" id="inline-enabled" ${enabled ? 'checked' : ''}${disabledAttr}>
+      </label>${errHtml}${bwHtml}${siteHtml}${listHtml}`;
+}
+
 function renderSettings(st: PopupStateSnapshot): string {
   const theme = currentTheme();
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
@@ -3444,6 +3637,7 @@ function renderSettings(st: PopupStateSnapshot): string {
           ${icon('chevron-down', 15)}
         </span>
       </div>
+      ${renderInlineSettings()}
       <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
         ${
           saveUi.askOut
@@ -5937,7 +6131,17 @@ app.addEventListener('click', (e) => {
       if (listEl) ui.homeScrollTop = listEl.scrollTop;
     }
     ui.view = 'settings';
+    inlineUi.error = '';
+    void loadInlineState();
     render();
+    return;
+  }
+
+  if (act === 'unpauseInlineSite') {
+    const siteKey = btn.dataset.x;
+    if (siteKey) {
+      void setInlineSitePausedState({ siteKey }, false, '#inline-enabled');
+    }
     return;
   }
 
@@ -6034,6 +6238,7 @@ function actSignOutConfirmed(act: 'switchAccount' | 'signOut'): void {
   leaveScreen();
   clearHomeMemory();
   clearSaveMemory(true);
+  clearInlineUiMemory();
   void send({ type: 'signOut' }).then((res) => {
     if (!res.ok) {
       if (res.state) {
@@ -6220,6 +6425,18 @@ app.addEventListener('change', (e) => {
     const nextTheme = el.value as ThemeMode;
     applyTheme(nextTheme);
     void saveSetting({ type: 'setTheme', theme: nextTheme }, '#theme');
+  } else if (el.id === 'inline-enabled') {
+    void toggleInlineEnabled((el as unknown as HTMLInputElement).checked);
+  } else if (el.id === 'inline-bwignore') {
+    void toggleInlineBwIgnore((el as unknown as HTMLInputElement).checked);
+  } else if (el.id === 'inline-pause-site') {
+    if (ui.currentPageUrl) {
+      void setInlineSitePausedState(
+        { pageUrl: ui.currentPageUrl },
+        (el as unknown as HTMLInputElement).checked,
+        '#inline-pause-site',
+      );
+    }
   }
 });
 

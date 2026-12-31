@@ -19,6 +19,9 @@ interface AlarmsApi {
 interface PermissionsApi {
   contains(perms: { origins?: string[] }): Promise<boolean>;
   request(perms: { origins?: string[] }): Promise<boolean>;
+  onRemoved?: {
+    addListener(cb: (perms: { origins?: string[] }) => void): void;
+  };
 }
 
 export interface ExtSender {
@@ -50,9 +53,10 @@ export interface RegisteredContentScript {
 
 interface ScriptingApi {
   executeScript<A extends unknown[]>(injection: {
-    target: { tabId: number };
+    target: { tabId: number; allFrames?: boolean };
     func: (...args: A) => unknown;
     args: A;
+    world?: 'ISOLATED' | 'MAIN';
     injectImmediately?: boolean;
   }): Promise<Array<{ result?: unknown } | undefined> | undefined>;
   registerContentScripts?(scripts: RegisteredContentScript[]): Promise<void>;

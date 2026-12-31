@@ -10,6 +10,7 @@ export const INLINE_PAUSED_MAX = 500;
 export const INLINE_MSG_RATE_LIMIT = 20;
 export const INLINE_MENU_RATE_LIMIT = 10;
 export const INLINE_RATE_WINDOW_MS = 60_000;
+export const INLINE_REQUEST_TTL_MS = 30_000;
 
 export type InlineFieldKind = 'username' | 'password' | 'username-only';
 

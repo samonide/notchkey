@@ -1,9 +1,9 @@
-// Minimal isolated-world content script for v2 inline autofill (dark in PR 1).
+// Isolated-world content script for v2 inline autofill.
 // Invariants:
 // - Top frame only.
-// - Zero Shadow DOM / UI / DOM mutation / injected stylesheets.
-// - Zero network requests.
-// - Zero document-wide MutationObserver, polling, or scroll listeners.
+// - Lazy closed Shadow DOM UI created only when an eligible login field has vault matches.
+// - Zero network requests, zero injected page stylesheets, zero mutation of page nodes.
+// - Zero document-wide MutationObserver, zero polling, zero scroll listeners while idle.
 // - Zero storage reads; zero vault secrets ever received or stored.
 
 import {
@@ -12,6 +12,7 @@ import {
   type InlineToBgMessage,
 } from '../types/inline.js';
 import { classifyField, snapshotInputElement } from './field-policy.js';
+import { createInlineUi } from './ui.js';
 
 interface MinimalPort {
   postMessage(message: unknown): void;
@@ -46,6 +47,15 @@ function randomId(): string {
 }
 
 const GUARD_KEY = Symbol.for('notchkey.inline.dark');
+const FIELD_OBSERVER_DEBOUNCE_MS = 150;
+const FIELD_OBSERVER_ATTRS = ['type', 'autocomplete', 'disabled', 'readonly', 'style', 'class', 'hidden'];
+
+function resolveFocusedInput(ev: FocusEvent): HTMLInputElement | null {
+  const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+  const raw = path[0] ?? ev.target;
+  if (raw instanceof HTMLInputElement) return raw;
+  return null;
+}
 
 function start(): void {
   // Top frame only.
@@ -62,11 +72,16 @@ function start(): void {
   let paused = true;
   let locked = true;
   let honorBwIgnore = false;
-  let focusInstalled = false;
+  let listenersInstalled = false;
   let pendingIdle = false;
-  let lastTarget: EventTarget | null = null;
+  let lastTarget: HTMLInputElement | null = null;
+  let activeInput: HTMLInputElement | null = null;
   let formNonce = '';
   let lastForm: HTMLFormElement | null = null;
+  let pendingRequestId: string | null = null;
+  let awaitingFieldNonce: string | null = null;
+  let fieldObserver: MutationObserver | null = null;
+  let fieldObserverTimer: number | null = null;
 
   const send = (msg: InlineToBgMessage): void => {
     try {
@@ -76,24 +91,126 @@ function start(): void {
     }
   };
 
+  const disconnectFieldObserver = (): void => {
+    if (fieldObserverTimer !== null) {
+      window.clearTimeout(fieldObserverTimer);
+      fieldObserverTimer = null;
+    }
+    fieldObserver?.disconnect();
+    fieldObserver = null;
+  };
+
+  const ui = createInlineUi({
+    onOpenMenu() {
+      if (!enabled || paused || locked || !port || !activeInput || !activeInput.isConnected || !formNonce) {
+        ui.hide();
+        return;
+      }
+      const reqId = randomId();
+      pendingRequestId = reqId;
+      send({
+        t: 'openMenu',
+        docId,
+        formNonce,
+        origin: window.location.origin,
+        requestId: reqId,
+      });
+    },
+    onSelect(itemId) {
+      if (!pendingRequestId || !port) {
+        ui.hide();
+        return;
+      }
+      const reqId = pendingRequestId;
+      pendingRequestId = null;
+      send({
+        t: 'select',
+        docId,
+        requestId: reqId,
+        itemId,
+      });
+    },
+    onClose() {
+      pendingRequestId = null;
+    },
+  });
+
+  const clearActiveUi = (): void => {
+    disconnectFieldObserver();
+    pendingRequestId = null;
+    awaitingFieldNonce = null;
+    activeInput = null;
+    ui.hide();
+  };
+
+  const observeActiveContainer = (input: HTMLInputElement): void => {
+    disconnectFieldObserver();
+    const container = input.form ?? input.parentElement;
+    if (!container || container === document.body || container === document.documentElement) return;
+    fieldObserver = new MutationObserver(() => {
+      if (fieldObserverTimer !== null) return;
+      fieldObserverTimer = window.setTimeout(() => {
+        fieldObserverTimer = null;
+        if (!enabled || paused || locked || !activeInput) {
+          clearActiveUi();
+          return;
+        }
+        if (!activeInput.isConnected) {
+          clearActiveUi();
+          return;
+        }
+        const snap = snapshotInputElement(activeInput);
+        const res = snap ? classifyField(snap, { honorBwIgnore }) : null;
+        if (!snap || !res || !res.eligible) {
+          clearActiveUi();
+          return;
+        }
+        ui.repositionIfVisible();
+      }, FIELD_OBSERVER_DEBOUNCE_MS);
+    });
+    fieldObserver.observe(container, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: FIELD_OBSERVER_ATTRS,
+    });
+  };
+
   const scheduleEval = (): void => {
     if (pendingIdle) return;
     pendingIdle = true;
     const run = () => {
       pendingIdle = false;
-      if (!enabled || paused || locked || !port) return;
+      if (!enabled || paused || locked || !port || document.hidden) return;
       const target = lastTarget;
       lastTarget = null;
+      if (!target || !target.isConnected) {
+        clearActiveUi();
+        return;
+      }
       const snap = snapshotInputElement(target);
-      if (!snap) return;
+      if (!snap) {
+        clearActiveUi();
+        return;
+      }
       const result = classifyField(snap, { honorBwIgnore });
-      if (!result.eligible) return;
+      if (!result.eligible) {
+        clearActiveUi();
+        return;
+      }
 
-      const form = target instanceof HTMLInputElement ? target.form : null;
+      if (activeInput !== target) {
+        ui.hide();
+        pendingRequestId = null;
+      }
+      activeInput = target;
+      const form = target.form;
       if (!formNonce || form !== lastForm) {
         lastForm = form;
         formNonce = randomId();
       }
+      awaitingFieldNonce = formNonce;
+      observeActiveContainer(target);
       send({
         t: 'field',
         docId,
@@ -116,30 +233,59 @@ function start(): void {
   };
 
   const onFocusIn = (ev: FocusEvent): void => {
-    if (!enabled || paused || locked) return;
-    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
-    const target = path[0] ?? ev.target;
-    if (!(target instanceof HTMLInputElement)) return;
+    if (!enabled || paused || locked || document.hidden) return;
+    const target = resolveFocusedInput(ev);
+    if (!target) return;
     lastTarget = target;
     scheduleEval();
   };
 
-  const installFocus = (): void => {
-    if (focusInstalled) return;
-    document.addEventListener('focusin', onFocusIn, { capture: true, passive: true });
-    focusInstalled = true;
+  const onFocusOut = (ev: FocusEvent): void => {
+    if (!activeInput) return;
+    const next = ev.relatedTarget;
+    const host = ui.getHost();
+    if (next && (next === activeInput || (host && next === host))) return;
+    if (ui.isMenuOpen()) return;
+    clearActiveUi();
   };
 
-  const removeFocus = (): void => {
-    if (!focusInstalled) return;
+  const onVisibilityChange = (): void => {
+    if (document.hidden) clearActiveUi();
+  };
+
+  const onRouteChange = (): void => {
+    formNonce = '';
+    lastForm = null;
+    clearActiveUi();
+  };
+
+  const installListeners = (): void => {
+    if (listenersInstalled) return;
+    document.addEventListener('focusin', onFocusIn, { capture: true, passive: true });
+    document.addEventListener('focusout', onFocusOut, { capture: true, passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('popstate', onRouteChange);
+    window.addEventListener('hashchange', onRouteChange);
+    window.addEventListener('pageshow', onRouteChange);
+    listenersInstalled = true;
+  };
+
+  const removeListeners = (): void => {
+    if (!listenersInstalled) return;
     document.removeEventListener('focusin', onFocusIn, { capture: true });
-    focusInstalled = false;
+    document.removeEventListener('focusout', onFocusOut, { capture: true });
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('popstate', onRouteChange);
+    window.removeEventListener('hashchange', onRouteChange);
+    window.removeEventListener('pageshow', onRouteChange);
+    listenersInstalled = false;
     lastTarget = null;
     pendingIdle = false;
   };
 
   const teardown = (): void => {
-    removeFocus();
+    removeListeners();
+    clearActiveUi();
     enabled = false;
     paused = true;
     locked = true;
@@ -173,14 +319,40 @@ function start(): void {
       locked = Boolean(msg.locked);
       honorBwIgnore = Boolean(msg.honorBwIgnore);
       if (enabled && !paused && !locked) {
-        installFocus();
+        installListeners();
       } else {
-        removeFocus();
+        removeListeners();
+        clearActiveUi();
       }
+    } else if (msg.t === 'field') {
+      if (!enabled || paused || locked || document.hidden) {
+        clearActiveUi();
+        return;
+      }
+      if (msg.state === 'available' && activeInput && activeInput.isConnected && awaitingFieldNonce === formNonce) {
+        ui.showIcon(activeInput);
+      } else {
+        clearActiveUi();
+      }
+    } else if (msg.t === 'menu') {
+      if (!pendingRequestId || msg.requestId !== pendingRequestId) return;
+      if (!enabled || paused || locked || document.hidden || !activeInput || !activeInput.isConnected) {
+        pendingRequestId = null;
+        ui.hide();
+        return;
+      }
+      if (msg.items.length === 0) {
+        pendingRequestId = null;
+        ui.hide();
+        return;
+      }
+      ui.showMenu(msg.items);
+    } else if (msg.t === 'result') {
+      pendingRequestId = null;
+      ui.showResult(msg.kind, msg.code);
     } else if (msg.t === 'close') {
       onPageHide();
     }
-    // PR 1 dark: field/menu/result responses intentionally render no UI yet.
   });
 
   port.onDisconnect.addListener(teardown);

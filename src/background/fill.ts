@@ -153,9 +153,10 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
     });
     try {
       const answer = ext.scripting!.executeScript({
-        target: { tabId },
+        target: { tabId, allFrames: false },
         func: fillPage,
         args: [args],
+        world: 'ISOLATED',
         injectImmediately: true,
       });
       const results = await Promise.race([answer, tooLate]);
@@ -342,7 +343,7 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
   }
 
   /** One connection per open popup. When it drops, whatever was still on its way stops. */
-  return function connect(port: ExtPort): void {
+  function connect(port: ExtPort): void {
     const s: Session<Snap> = {
       open: true,
       busy: false,
@@ -376,5 +377,115 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
           answer(result);
         });
     });
-  };
+  }
+
+  /**
+   * Shared inline fill entry point reusing judge/loadItem/openLogin/look/run guards.
+   * Zero popup warning UI: on any warning, HTTP downgrade, or reprompt item, refuses with a
+   * fixed non-secret stop code so the user confirms in the toolbar popup.
+   */
+  async function fillFromInline(
+    tabId: number,
+    expectedUrl: string,
+    itemId: string,
+  ): Promise<{ kind: 'filled' | 'userStep' | 'passStep' | 'warn' | 'stop'; code?: string }> {
+    const cleanExpected = cleanUrl(expectedUrl);
+    if (!cleanExpected || !parsePageUrl(cleanExpected)) {
+      return { kind: 'stop', code: 'blocked' };
+    }
+
+    const tabMatchesExpected = async (): Promise<boolean> => {
+      const tab = await ext.tabs?.get?.(tabId).catch(() => null);
+      if (!tab) return false;
+      if (tab.active === false) return false;
+      return cleanUrl(tab.url) === cleanExpected;
+    };
+
+    if (!(await tabMatchesExpected())) return { kind: 'stop', code: 'changed' };
+
+    const found = await deps.matchPage(cleanExpected);
+    if (!found.coreAvailable) {
+      return { kind: 'stop', code: found.reason === 'locked' ? 'locked' : 'unavailable' };
+    }
+    if (!found.matches.some((m) => m.id === itemId)) {
+      return { kind: 'stop', code: 'changed' };
+    }
+
+    const doc = crypto.randomUUID();
+    const opened = await run(tabId, { mode: 'open', doc });
+    if (!opened || !('ok' in opened)) return { kind: 'stop', code: 'blocked' };
+
+    const item = await deps.loadItem(itemId);
+    if (!item.ok) {
+      return { kind: 'stop', code: item.reason === 'locked' ? 'locked' : 'unavailable' };
+    }
+    if (item.reprompt) {
+      return { kind: 'stop', code: 'reprompt' };
+    }
+
+    const login = await deps.openLogin(item.snap);
+    if (login === 'stale') return { kind: 'stop', code: 'stale' };
+    if (!login.ok) {
+      return { kind: 'stop', code: login.reason === 'locked' ? 'locked' : 'unavailable' };
+    }
+
+    if (!(await tabMatchesExpected())) return { kind: 'stop', code: 'changed' };
+    const mark = crypto.randomUUID();
+    const page = await run(tabId, { mode: 'look', doc, mark });
+    if (!page) return { kind: 'stop', code: 'changed' };
+    if ('stop' in page) return { kind: 'stop', code: page.stop };
+    if (!('url' in page) || cleanUrl(page.url) !== cleanExpected) {
+      return { kind: 'stop', code: 'changed' };
+    }
+
+    const recheck = await deps.matchPage(cleanExpected);
+    if (!recheck.coreAvailable) {
+      return { kind: 'stop', code: recheck.reason === 'locked' ? 'locked' : 'stale' };
+    }
+    const match = recheck.matches.find((m) => m.id === itemId);
+    if (!match) return { kind: 'stop', code: 'changed' };
+
+    const judged = judge(cleanExpected, page.destinations, login.uris, match.siteStrength);
+    if (judged === 'stale') return { kind: 'stop', code: 'stale' };
+    if (!Array.isArray(judged)) {
+      if (judged.kind === 'stop') return { kind: 'stop', code: judged.stop };
+      return { kind: 'stop', code: 'confirm_in_popup' };
+    }
+    if (judged.length > 0) {
+      return { kind: 'stop', code: 'confirm_in_popup' };
+    }
+
+    const username = page.hasUser && login.username ? login.username : null;
+    const password = page.hasPassword && login.password ? login.password : null;
+    if (username === null && password === null) {
+      return { kind: 'stop', code: 'unsaved' };
+    }
+
+    if (!(await tabMatchesExpected())) return { kind: 'stop', code: 'changed' };
+    // Synchronous snapshot check immediately before executeScript.
+    const vault = deps.checkSnapshot(item.snap);
+    if (vault !== 'ok') return { kind: 'stop', code: vault === 'locked' ? 'locked' : 'stale' };
+
+    const answer = await run(tabId, {
+      mode: 'fill',
+      mark,
+      url: page.url,
+      destinations: page.destinations,
+      username,
+      password,
+      deadline: Date.now() + WRITE_WITHIN_MS,
+    });
+    if (!answer) return { kind: 'stop', code: 'changed' };
+    if ('stop' in answer) return { kind: 'stop', code: answer.stop };
+
+    const kept = await run(tabId, { mode: 'kept' });
+    if (kept && 'kept' in kept && !kept.kept) return { kind: 'stop', code: 'gone' };
+    if (!page.hasPassword) return { kind: 'userStep' };
+    if (!page.hasUser) return { kind: 'passStep' };
+    if (password === null) return { kind: 'filled', code: 'no_pass' };
+    if (username === null) return { kind: 'filled', code: 'no_user' };
+    return { kind: 'filled' };
+  }
+
+  return { connect, fillFromInline };
 }

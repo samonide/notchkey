@@ -82,7 +82,7 @@ import {
 import type { GeneratorOptions } from '../core/generator.js';
 import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
-import { createInlineHandler } from './inline.js';
+import { createInlineHandler, maskUsername } from './inline.js';
 import { createSaver, layOver, readAhead, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
 import type { StorageAccountHint } from '../platform/opfs.js';
@@ -3729,7 +3729,7 @@ export function createBackgroundController(
     }
   }
 
-  const handleFillPort = createFillHandler<UnlockedItemSnapshot>({
+  const { connect: handleFillPort, fillFromInline } = createFillHandler<UnlockedItemSnapshot>({
     ext,
     now: nowFn,
     async loadItem(itemId) {
@@ -3898,7 +3898,27 @@ export function createBackgroundController(
       if (!s?.userKey) return false;
       return !isSessionExpired(s.lockAt, nowFn());
     },
+    getLockGen: () => `${sessionGen}:${coreIndex.getLockWipeGen()}`,
     matchPage: (pageUrl) => handleCoreQuery({ type: 'queryCore', pageUrl, pageOnly: true }),
+    async listMenuItems(pageUrl) {
+      const matched = await handleCoreQuery({ type: 'queryCore', pageUrl, pageOnly: true });
+      if (!matched.coreAvailable || matched.matches.length === 0) return [];
+      const st = await handleMessage({ type: 'getState' });
+      if (!st.ok || st.state.screen !== 'unlocked') return null;
+      const byId = new Map(st.state.items.map((item) => [item.id, item]));
+      const out: Array<{ itemId: string; name: string; usernameMasked: string }> = [];
+      for (const m of matched.matches) {
+        const item = byId.get(m.id);
+        if (!item) continue;
+        out.push({
+          itemId: item.id,
+          name: item.name,
+          usernameMasked: maskUsername(item.username ?? ''),
+        });
+      }
+      return out;
+    },
+    fillItem: (tabId, expectedUrl, itemId) => fillFromInline(tabId, expectedUrl, itemId),
     registrableDomain: (host) => coreIndex.registrableDomain(host),
   });
   inlineNotify = () => {

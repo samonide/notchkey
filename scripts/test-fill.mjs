@@ -326,8 +326,9 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
     async stop() {
       const exited = proc.exitCode === null && proc.signalCode === null
         ? new Promise((resolve) => {
-            const t = setTimeout(resolve, 2000);
-            proc.once('exit', () => { clearTimeout(t); resolve(); });
+            const onExit = () => { clearTimeout(t); resolve(); };
+            const t = setTimeout(() => { proc.off('exit', onExit); resolve(); }, 2000);
+            proc.once('exit', onExit);
           })
         : Promise.resolve();
       proc.kill('SIGKILL');

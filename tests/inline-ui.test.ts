@@ -1,10 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   buildShadowStyles,
   computeIconPosition,
   computeMenuPosition,
   createDwellGuard,
+  createInlineUi,
   INLINE_DWELL_MS,
   INLINE_ICON_SIZE,
   isOpacityValueVisible,
@@ -661,5 +664,120 @@ describe('fillFromInline guards', () => {
       code: 'locked',
     });
     assert.equal(lockedSnap.calls.some((c) => c.mode === 'fill'), false);
+  });
+});
+
+describe('inline hide-before-fill replay (PR #72 prod bug)', () => {
+  it('hides the dropdown synchronously before sending select and still renders the result toast on fallbackAnchor', () => {
+    const inlineSrc = fs.readFileSync(path.join(process.cwd(), 'src/content/inline.ts'), 'utf8');
+    const onSelectMatch = inlineSrc.match(/onSelect\(itemId\)\s*\{([\s\S]*?)\n\s{4}\},/);
+    assert.ok(onSelectMatch, 'expected onSelect handler in src/content/inline.ts');
+    const body = onSelectMatch[1]!;
+    const hideIdx = body.indexOf('ui.hide();');
+    const sendIdx = body.indexOf("t: 'select'");
+    assert.ok(hideIdx !== -1 && sendIdx !== -1, 'onSelect must call ui.hide() and send select');
+    assert.ok(hideIdx < sendIdx, 'ui.hide() must run synchronously BEFORE sending select');
+    assert.match(inlineSrc, /ui\.showResult\(msg\.kind,\s*msg\.code,\s*activeInput\)/);
+
+    // Runtime check: after ui.hide() clears internal anchor, showResult(..., fallbackAnchor) must still render toast.
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    const prevMO = (globalThis as Record<string, unknown>).MutationObserver;
+    const makeEl = (tag: string) => {
+      const props = new Map<string, string>();
+      const el: Record<string, unknown> = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        textContent: '',
+        isConnected: true,
+        parentElement: null,
+        children: [] as Array<Record<string, unknown>>,
+        attrs: new Map<string, string>(),
+        style: {
+          props,
+          setProperty(k: string, v: string) {
+            props.set(k, v);
+          },
+        },
+        shadow: null as Record<string, unknown> | null,
+        setAttribute(k: string, v: string) {
+          (this.attrs as Map<string, string>).set(k, v);
+        },
+        getAttribute(k: string) {
+          return (this.attrs as Map<string, string>).get(k) ?? null;
+        },
+        appendChild(child: Record<string, unknown>) {
+          child.parentElement = this;
+          child.isConnected = this.isConnected;
+          (this.children as Array<Record<string, unknown>>).push(child);
+          return child;
+        },
+        remove() {
+          this.isConnected = false;
+          const parent = this.parentElement as { children: Array<Record<string, unknown>> } | null;
+          if (parent) {
+            const idx = parent.children.indexOf(this);
+            if (idx !== -1) parent.children.splice(idx, 1);
+            this.parentElement = null;
+          }
+        },
+        attachShadow(init: { mode: string }) {
+          assert.equal(init.mode, 'closed');
+          const sr = makeEl('#shadow-root');
+          this.shadow = sr;
+          return sr;
+        },
+        getBoundingClientRect() {
+          return { left: 20, top: 40, width: 220, height: 32, right: 240, bottom: 72 };
+        },
+      };
+      return el;
+    };
+    const docEl = makeEl('html');
+    (globalThis as Record<string, unknown>).window = {
+      innerWidth: 1280,
+      innerHeight: 900,
+      visualViewport: { width: 1280, height: 900, offsetLeft: 0, offsetTop: 0 },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    (globalThis as Record<string, unknown>).document = {
+      documentElement: docEl,
+      createElement: (tag: string) => makeEl(tag),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    (globalThis as Record<string, unknown>).MutationObserver = class {
+      observe() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    };
+
+    try {
+      const input = makeEl('input') as unknown as HTMLInputElement;
+      const ui = createInlineUi({
+        onOpenMenu() {},
+        onSelect() {},
+        onSuggest() {},
+        onClose() {},
+      });
+      ui.hide();
+      assert.equal(ui.isVisible(), false);
+      ui.showResult('filled', undefined, input);
+      assert.equal(ui.isVisible(), true);
+      const host = docEl.children as Array<{ shadow: { children: Array<{ className: string; textContent: string; getAttribute(k: string): string | null }> } }>;
+      assert.equal(host.length, 1);
+      const toast = host[0]!.shadow.children.find((c) => c.className === 'nk-toast');
+      assert.ok(toast, 'expected .nk-toast to render on fallbackAnchor after ui.hide()');
+      assert.equal(toast.getAttribute('role'), 'status');
+      assert.equal(toast.textContent, 'Filled');
+      ui.hide();
+    } finally {
+      (globalThis as Record<string, unknown>).window = prevWin;
+      (globalThis as Record<string, unknown>).document = prevDoc;
+      (globalThis as Record<string, unknown>).MutationObserver = prevMO;
+    }
   });
 });

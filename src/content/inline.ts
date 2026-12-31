@@ -130,6 +130,9 @@ function start(): void {
       }
       const reqId = pendingRequestId;
       pendingRequestId = null;
+      // Hide our closed-Shadow-DOM menu before background fill runs so fillPage()'s
+      // elementFromPoint() check hits the real input instead of our own overlay.
+      ui.hide();
       send({
         t: 'select',
         docId,
@@ -408,7 +411,7 @@ function start(): void {
       ui.showMenu(msg.items);
     } else if (msg.t === 'result') {
       pendingRequestId = null;
-      ui.showResult(msg.kind, msg.code);
+      ui.showResult(msg.kind, msg.code, activeInput);
     } else if (msg.t === 'close') {
       onPageHide();
     }

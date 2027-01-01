@@ -1,7 +1,9 @@
 // Full-tab pop-out workspace detection, singleton tab reuse, and mode activation.
 // Pure helpers with injectable browser APIs for unit testing (Chrome + Firefox MV3).
+// Uses hash fragment (#tab) rather than query parameters so shipped popup.js adds zero query-string reads.
 
-export const WORKSPACE_TAB_PATH = 'popup.html?mode=tab';
+export const WORKSPACE_TAB_HASH = '#tab';
+export const WORKSPACE_TAB_PATH = `popup.html${WORKSPACE_TAB_HASH}`;
 
 export interface WorkspaceTabInfo {
   id?: number;
@@ -29,24 +31,20 @@ export type OpenWorkspaceResult =
   | { action: 'created'; tabId?: number }
   | { action: 'unavailable' };
 
-export function isWorkspaceTabMode(search: string = typeof location !== 'undefined' ? location.search : ''): boolean {
-  try {
-    return new URLSearchParams(search).get('mode') === 'tab';
-  } catch {
-    return false;
-  }
+export function isWorkspaceTabMode(hash: string = typeof location !== 'undefined' ? location.hash : ''): boolean {
+  return hash.trim() === WORKSPACE_TAB_HASH;
 }
 
-export function shouldShowPopoutButton(search?: string): boolean {
-  return !isWorkspaceTabMode(search);
+export function shouldShowPopoutButton(hash?: string): boolean {
+  return !isWorkspaceTabMode(hash);
 }
 
 export function applyWorkspaceMode(
   docEl: { dataset: Record<string, string | undefined> },
-  search?: string,
+  hash?: string,
   doc?: { querySelector?(selector: string): { setAttribute(name: string, value: string): void } | null },
 ): boolean {
-  if (!isWorkspaceTabMode(search)) return false;
+  if (!isWorkspaceTabMode(hash)) return false;
   docEl.dataset.mode = 'tab';
   const viewportMeta = doc?.querySelector?.('meta[name="viewport"]');
   if (viewportMeta) {
@@ -61,7 +59,7 @@ function isMatchingWorkspaceUrl(tabUrl: string | undefined, targetUrl: string): 
   try {
     const a = new URL(tabUrl);
     const b = new URL(targetUrl);
-    return a.origin === b.origin && a.pathname === b.pathname && a.searchParams.get('mode') === 'tab';
+    return a.origin === b.origin && a.pathname === b.pathname && a.hash === WORKSPACE_TAB_HASH;
   } catch {
     return false;
   }
@@ -85,7 +83,7 @@ export async function openOrFocusWorkspaceTab(
   }
 
   const targetUrl = getURL(WORKSPACE_TAB_PATH);
-  const baseUrl = targetUrl.split('?')[0] ?? targetUrl;
+  const baseUrl = targetUrl.split('#')[0] ?? targetUrl;
 
   if (tabsApi.query && tabsApi.update) {
     let existing: WorkspaceTabInfo[] = [];

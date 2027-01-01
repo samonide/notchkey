@@ -2456,7 +2456,7 @@ function mountHomeShell(): void {
         <button type="button" class="ib" id="q-clear" data-act="clear" aria-label="Clear search" title="Clear search" hidden>${icon('x')}</button>
       </label>
       ${ib('add', 'plus', SAVE_TXT.plus.t)}
-      ${shouldShowPopoutButton(location.search) ? ib('popout', 'external-link', 'Open in full tab') : ''}
+      ${shouldShowPopoutButton(location.hash) ? ib('popout', 'external-link', 'Open in full tab') : ''}
     </div>
     <div id="site-slot"></div>
     <div id="edge-slot"></div>
@@ -7544,7 +7544,7 @@ app.addEventListener('click', (e) => {
 
   if (act === 'popout') {
     void openOrFocusWorkspaceTab().then((res) => {
-      if (res.action !== 'unavailable' && !isWorkspaceTabMode(location.search)) {
+      if (res.action !== 'unavailable' && !isWorkspaceTabMode(location.hash)) {
         window.close();
       }
     });
@@ -8970,7 +8970,7 @@ async function init(): Promise<void> {
   if (new URLSearchParams(location.search).get('onboarding') === '1') {
     document.documentElement.dataset.tab = '1';
   }
-  applyWorkspaceMode(document.documentElement, location.search, document);
+  applyWorkspaceMode(document.documentElement, location.hash, document);
   applyTheme(null);
   ext.tabs?.onActivated?.addListener(handleTabActivated);
   ext.tabs?.onUpdated?.addListener(handleTabUpdated);

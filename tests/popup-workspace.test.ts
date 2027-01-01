@@ -7,25 +7,28 @@ import {
   isWorkspaceTabMode,
   openOrFocusWorkspaceTab,
   shouldShowPopoutButton,
+  WORKSPACE_TAB_HASH,
   WORKSPACE_TAB_PATH,
   type WorkspaceBrowserApi,
   type WorkspaceTabInfo,
 } from '../src/popup/workspace.js';
 
 describe('full-tab pop-out workspace mode detection', () => {
-  it('detects mode=tab query param and hides pop-out button only in tab mode', () => {
-    assert.equal(isWorkspaceTabMode('?mode=tab'), true);
-    assert.equal(isWorkspaceTabMode('?foo=1&mode=tab&bar=2'), true);
+  it('detects #tab hash fragment and hides pop-out button only in tab mode', () => {
+    assert.equal(WORKSPACE_TAB_HASH, '#tab');
+    assert.equal(WORKSPACE_TAB_PATH, 'popup.html#tab');
+    assert.equal(isWorkspaceTabMode('#tab'), true);
+    assert.equal(isWorkspaceTabMode(' #tab '), true);
     assert.equal(isWorkspaceTabMode(''), false);
-    assert.equal(isWorkspaceTabMode('?onboarding=1'), false);
-    assert.equal(isWorkspaceTabMode('?mode=popup'), false);
+    assert.equal(isWorkspaceTabMode('#other'), false);
+    assert.equal(isWorkspaceTabMode('#tab-2'), false);
 
-    assert.equal(shouldShowPopoutButton('?mode=tab'), false);
+    assert.equal(shouldShowPopoutButton('#tab'), false);
     assert.equal(shouldShowPopoutButton(''), true);
-    assert.equal(shouldShowPopoutButton('?onboarding=1'), true);
+    assert.equal(shouldShowPopoutButton('#other'), true);
   });
 
-  it('sets data-mode="tab" and responsive viewport meta only when mode=tab is active', () => {
+  it('sets data-mode="tab" and responsive viewport meta only when #tab is active', () => {
     const metaAttrs = new Map<string, string>();
     const fakeDoc = {
       querySelector(sel: string) {
@@ -44,7 +47,7 @@ describe('full-tab pop-out workspace mode detection', () => {
     assert.equal(metaAttrs.size, 0);
 
     const tabRoot = { dataset: {} as Record<string, string | undefined> };
-    assert.equal(applyWorkspaceMode(tabRoot, '?mode=tab', fakeDoc), true);
+    assert.equal(applyWorkspaceMode(tabRoot, '#tab', fakeDoc), true);
     assert.equal(tabRoot.dataset.mode, 'tab');
     assert.equal(metaAttrs.get('content'), 'width=device-width, initial-scale=1');
   });
@@ -99,7 +102,7 @@ describe('full-tab workspace singleton tab reuse', () => {
       runtime: { getURL: (p) => `${EXT_ORIGIN}${p}` },
       tabs: {
         async query() {
-          return [{ id: 10, url: `${EXT_ORIGIN}popup.html?onboarding=1`, windowId: 1 }];
+          return [{ id: 10, url: `${EXT_ORIGIN}popup.html`, windowId: 1 }];
         },
         async update() {
           throw new Error('must not update non-workspace tab');
@@ -122,8 +125,8 @@ describe('full-tab workspace singleton tab reuse', () => {
   });
 });
 
-describe('full-tab workspace CSS and popup wiring contracts', () => {
-  it('scopes all desktop workspace styles under html[data-mode="tab"] using existing tokens only', () => {
+describe('full-tab workspace CSS, query-guard, and popup wiring contracts', () => {
+  it('scopes all desktop workspace styles under html[data-mode="tab"] with non-overlapping breakpoints and tokens only', () => {
     const css = fs.readFileSync(path.join(process.cwd(), 'src/popup/home.css'), 'utf8');
     const idx = css.indexOf('html[data-mode="tab"]');
     assert.ok(idx !== -1, 'missing html[data-mode="tab"] rules in src/popup/home.css');
@@ -132,14 +135,18 @@ describe('full-tab workspace CSS and popup wiring contracts', () => {
     assert.match(section, /html\[data-mode="tab"\]\s+#app\s*\{[^}]*width:\s*min\(1040px,\s*100%\)/);
     assert.match(section, /html\[data-mode="tab"\]\s+body\s*\{[^}]*min-height:\s*100vh/);
     assert.match(section, /html\[data-mode="tab"\]\s+\.plate\s+\.cutsvg\s*\{[^}]*width:\s*100%/);
+    assert.match(section, /@media\s*\(max-width:\s*719\.98px\)/);
     // Token-only styling: no hardcoded hex colours inside the workspace CSS block.
     assert.equal(/#[0-9a-f]{3,8}\b/i.test(section), false, 'workspace CSS must use tokens.css variables');
   });
 
-  it('wires popout button, applyWorkspaceMode, and openOrFocusWorkspaceTab in src/popup/index.ts', () => {
+  it('uses hash fragment without URLSearchParams and wires popout controls in src/popup/index.ts', () => {
+    const wsSrc = fs.readFileSync(path.join(process.cwd(), 'src/popup/workspace.ts'), 'utf8');
+    assert.equal(/URLSearchParams/.test(wsSrc), false, 'workspace.ts must not read URL query params');
+
     const src = fs.readFileSync(path.join(process.cwd(), 'src/popup/index.ts'), 'utf8');
-    assert.match(src, /shouldShowPopoutButton\(location\.search\)\s*\?\s*ib\('popout',\s*'external-link',\s*'Open in full tab'\)\s*:\s*''/);
+    assert.match(src, /shouldShowPopoutButton\(location\.hash\)\s*\?\s*ib\('popout',\s*'external-link',\s*'Open in full tab'\)\s*:\s*''/);
     assert.match(src, /if\s*\(act\s*===\s*'popout'\)\s*\{[\s\S]*?openOrFocusWorkspaceTab\(\)/);
-    assert.match(src, /applyWorkspaceMode\(document\.documentElement,\s*location\.search,\s*document\)/);
+    assert.match(src, /applyWorkspaceMode\(document\.documentElement,\s*location\.hash,\s*document\)/);
   });
 });

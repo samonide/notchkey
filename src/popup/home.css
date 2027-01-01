@@ -316,7 +316,7 @@ html[data-tab="1"] #app{width:400px;max-width:100%;height:600px;min-height:0;mar
 .vo-field-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .v3-card.bad .btn.danger,.vo-confirm-btns .btn.danger{background:var(--bad);color:var(--bg);box-shadow:none}
 
-/* Full-tab pop-out desktop workspace (popup.html?mode=tab).
+/* Full-tab pop-out desktop workspace (popup.html#tab).
    Strictly scoped to html[data-mode="tab"] so the 400x600 toolbar popup stays pixel-identical. */
 html[data-mode="tab"]{width:100%;height:100%;min-height:100vh;overflow:hidden;background:var(--sunk)}
 html[data-mode="tab"] body{width:100%;height:100%;min-height:100vh;margin:0;padding:20px 24px;overflow:hidden;background:var(--sunk);display:flex;flex-direction:column;align-items:center;justify-content:center;box-sizing:border-box}
@@ -345,7 +345,7 @@ html[data-mode="tab"] .foot,html[data-mode="tab"] .bar{padding-left:18px;padding
   html[data-mode="tab"] .tools-menu-list{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
   html[data-mode="tab"] .kv{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
-@media (max-width:720px){
+@media (max-width:719.98px){
   html[data-mode="tab"] body{padding:0}
   html[data-mode="tab"] #app{max-height:100vh;border:0;border-radius:0;box-shadow:none}
   html[data-mode="tab"] .plate{padding:12px 14px 10px}

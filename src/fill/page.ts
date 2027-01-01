@@ -188,8 +188,19 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     );
   }
 
+  /** True when `el` or any ancestor is hidden, aria-hidden, or inert. */
+  function isHiddenOrInert(el: Element): boolean {
+    for (let e: Element | null = el; e; e = read<Element | null>(Node.prototype, 'parentElement', e)) {
+      if ((e as HTMLElement).hidden === true || attr(e, 'hidden') !== null) return true;
+      if (attr(e, 'aria-hidden') === 'true') return true;
+      if ((e as HTMLElement).inert === true || attr(e, 'inert') !== null) return true;
+    }
+    return false;
+  }
+
   /** Takes up room and can be seen. Doesn't say whether something lies on top. */
   function isShown(el: Element): boolean {
+    if (isHiddenOrInert(el)) return false;
     const box = el.getBoundingClientRect();
     if (box.width < 20 || box.height < 10) return false;
     const options = {
@@ -238,8 +249,16 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     return hit();
   }
 
+  const isDisabled = (el: HTMLInputElement): boolean => {
+    if (el.disabled) return true;
+    try {
+      return el.matches(':disabled');
+    } catch {
+      return false;
+    }
+  };
   const canWrite = (el: HTMLInputElement) =>
-    !el.matches(':disabled') && !el.readOnly && isShown(el) && isOnTop(el);
+    !isDisabled(el) && !el.readOnly && !isHiddenOrInert(el) && isShown(el) && isOnTop(el);
   const tokens = (el: Element) => (attr(el, 'autocomplete') ?? '').toLowerCase().split(/\s+/);
   const words = (el: Element) =>
     ['name', 'id', 'placeholder', 'aria-label'].map((n) => attr(el, n) ?? '').join(' ');
@@ -281,7 +300,7 @@ export function fillPage(args: PageArgs): PageAnswer | Promise<PageAnswer> {
     let signup = false;
     for (const form of new Set(inputs.map((el) => el.form))) {
       if (!form) continue;
-      const boxes = inputs.filter((el) => el.form === form && isTextBox(el) && isShown(el));
+      const boxes = inputs.filter((el) => el.form === form && isTextBox(el) && !isDisabled(el) && isShown(el));
       const user = boxes[0];
       if (!user || boxes.length !== 1 || notUsername(user)) continue;
       if (all<HTMLTextAreaElement>('textarea').some((t) => t.form === form && isShown(t))) continue;

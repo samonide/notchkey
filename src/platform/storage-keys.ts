@@ -13,4 +13,5 @@ export const LOCAL_INLINE_SETTINGS = 'inlineSettings';
 export const LOCAL_SAVE_NEVER = 'saveNever';
 export const LOCAL_PIN_WRAP = 'pinWrap';
 export const LOCAL_PIN_META = 'pinMeta';
+export const LOCAL_ALIAS_KEYS = 'aliasApiKeys';
 export const SESSION_PIN_WRAP = 'pinWrap';

@@ -1,4 +1,12 @@
 import type { GeneratorErrorCode, GeneratorOptions } from '../core/generator.js';
+import type { DuplicateLoginGroup, LoginAuthKind, MergeConflict, MergePreviewResult } from '../core/hygiene.js';
+import type { ImportFormat } from '../core/import-parsers.js';
+import type { LocalIconRecord } from '../core/custom-icons.js';
+import type { AliasProvider } from '../background/alias.js';
+import type { HibpCheckSummary, LocalHealthAuditResult } from '../background/health-controller.js';
+import type { ExecuteMergeResult } from '../background/hygiene.js';
+import type { IconQuotaStatus } from '../background/icons.js';
+import type { ImportCommitResult, ImportPreviewSummary } from '../background/import-export.js';
 import type { MatchStrength } from '../core/url-parts.js';
 import type { LoginChanges, LoginFormValues, LoginPart, SaveRefusal } from '../crypto/save.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
@@ -438,3 +446,70 @@ export type BgResponse =
       weakKdf?: KdfParams;
       state?: PopupStateSnapshot;
     };
+
+/** Typed request union for the 5 Wave 3/4/5 background controllers (all fail closed when locked). */
+export type BgToolRequest =
+  | { type: 'healthAudit'; minLength?: number; oldAfterDays?: number }
+  | { type: 'healthHibpCheck'; confirmedNetworkOptIn: boolean; timeoutMs?: number }
+  | { type: 'aliasGenerateLocal'; mode: 'plus'; baseEmail: string; label?: string }
+  | { type: 'aliasGenerateLocal'; mode: 'catchAll'; domain: string; prefix?: string }
+  | { type: 'aliasGenerateLocal'; mode: 'words'; domain: string; words?: number }
+  | { type: 'aliasSaveApiKey'; provider: AliasProvider; apiKey: string }
+  | { type: 'aliasRemoveApiKey'; provider: AliasProvider }
+  | { type: 'aliasListProviders' }
+  | {
+      type: 'aliasCreateProvider';
+      provider: AliasProvider;
+      confirmedNetworkOptIn: boolean;
+      baseUrl?: string;
+      note?: string;
+      domain?: string;
+      timeoutMs?: number;
+    }
+  | { type: 'exportEncryptedJson'; password: string }
+  | { type: 'exportPlaintextCsv'; allowPlaintextCsv: boolean }
+  | { type: 'importPreview'; format: ImportFormat; raw: string }
+  | {
+      type: 'importCommit';
+      format: ImportFormat;
+      raw: string;
+      includeDuplicates?: boolean;
+      concurrency?: number;
+    }
+  | { type: 'hygieneScanDuplicates' }
+  | { type: 'hygienePreviewMerge'; keepId: string; removeIds: string[] }
+  | { type: 'hygieneExecuteMerge'; confirmed: boolean; keepId: string; removeIds: string[] }
+  | { type: 'hygieneListArchived' }
+  | { type: 'hygieneSetArchived'; itemId: string; archived: boolean }
+  | { type: 'hygieneClassifyLogins' }
+  | { type: 'iconSet'; itemId: string; bytesB64: string; mime?: string }
+  | { type: 'iconGet'; itemId: string }
+  | { type: 'iconRemove'; itemId: string }
+  | { type: 'iconQuota' }
+  | { type: 'iconPruneOrphans' };
+
+export type BgToolErrorResponse = { ok: false; reason: string; error: string };
+
+export type BgToolResponse =
+  | BgToolErrorResponse
+  | { ok: true; audit: LocalHealthAuditResult }
+  | { ok: true; hibp: HibpCheckSummary }
+  | { ok: true; alias: string; provider?: AliasProvider }
+  | { ok: true; configured: Record<AliasProvider, boolean> }
+  | { ok: true; removed: boolean }
+  | {
+      ok: true;
+      serialized: string;
+      metadata: { format: string; version: number; byteLength: number; exportedAt: number };
+    }
+  | { ok: true; csv: string; formulaRiskCount: number }
+  | { ok: true; preview: ImportPreviewSummary }
+  | { ok: true; result: ImportCommitResult }
+  | { ok: true; groups: DuplicateLoginGroup[] }
+  | { ok: true; mergePreview: MergePreviewResult }
+  | { ok: true; mergeResult: ExecuteMergeResult; conflicts?: MergeConflict[] }
+  | { ok: true; archivedIds: string[] }
+  | { ok: true; authKinds: Record<string, LoginAuthKind> }
+  | { ok: true; record: LocalIconRecord | null; evictedIds?: string[] }
+  | { ok: true; quota: IconQuotaStatus }
+  | { ok: true; removedIds: string[]; remainingCount: number };

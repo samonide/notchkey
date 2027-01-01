@@ -621,7 +621,9 @@ describe('manifest & Settings accessibility checks', () => {
       );
     }
     assert.match(popupSrc, /Customize in browser shortcuts/);
-    assert.match(popupSrc, /margin-left:-10px[^>]*data-act="openShortcuts"/);
+    assert.match(popupSrc, /class="btn bare v3-card-link"[^>]*data-act="openShortcuts"/);
+    const homeCssSrc = fs.readFileSync(path.join(ROOT, 'src', 'popup', 'home.css'), 'utf8');
+    assert.match(homeCssSrc, /\.v3-card-link\{[^}]*margin-left:-10px/);
     const bgIndexSrc = fs.readFileSync(path.join(ROOT, 'src', 'background', 'index.ts'), 'utf8');
     assert.match(bgIndexSrc, /controller\.attachMenus\(\);/);
     assert.match(bgIndexSrc, /controller\.attachCommands\(\);/);

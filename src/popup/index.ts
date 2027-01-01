@@ -4123,14 +4123,14 @@ function renderInlineSettings(): string {
   const disabledAttr = inlineUi.busy ? ' disabled' : '';
 
   const errHtml = inlineUi.error
-    ? `<p class="fine" role="alert" style="margin:6px 0 8px">${esc(inlineUi.error)}</p>`
+    ? `<p class="tools-msg bad settings-msg" role="alert">${esc(inlineUi.error)}</p>`
     : '';
   const openModeHtml = enabled ? renderInlineOpenModeHtml(openMode, inlineUi.busy) : '';
   const bwHtml = enabled
-    ? `<label class="opt" style="min-height:56px"><span class="g">Honor Bitwarden ignore attributes<small>Respect data-bwignore on pages</small></span><input type="checkbox" class="sw" id="inline-bwignore" ${honorBwIgnore ? 'checked' : ''}${disabledAttr}></label>`
+    ? `<label class="opt tall"><span class="g">Honor Bitwarden ignore attributes<small>Respect data-bwignore on pages</small></span><input type="checkbox" class="sw" id="inline-bwignore" ${honorBwIgnore ? 'checked' : ''}${disabledAttr}></label>`
     : '';
   const siteHtml = siteKey
-    ? `<label class="opt" style="min-height:56px"><span class="g trunc">Pause inline icon on this site<small>${esc(siteKey)}</small></span><input type="checkbox" class="sw" id="inline-pause-site" ${paused ? 'checked' : ''}${disabledAttr}></label>`
+    ? `<label class="opt tall"><span class="g trunc">Pause inline icon on this site<small>${esc(siteKey)}</small></span><input type="checkbox" class="sw" id="inline-pause-site" ${paused ? 'checked' : ''}${disabledAttr}></label>`
     : '';
   const overridesHtml = renderInlineSiteOverridesHtml(
     visibleSiteModeOverrides(s?.siteModes, openMode, pausedList),
@@ -4138,25 +4138,26 @@ function renderInlineSettings(): string {
   );
   const listHtml =
     pausedList.length > 0
-      ? pausedList
+      ? `<p class="fine inline-ov-label">Paused inline sites</p>` +
+        pausedList
           .map(
             (site) =>
-              `<div class="opt" style="min-height:44px"><span class="g trunc">${esc(site)}</span><button type="button" class="btn bare" data-act="unpauseInlineSite" data-x="${esc(site)}"${disabledAttr}>Remove</button></div>`,
+              `<div class="opt compact"><span class="g trunc">${esc(site)}</span><button type="button" class="btn bare" data-act="unpauseInlineSite" data-x="${esc(site)}"${disabledAttr}>Remove</button></div>`,
           )
           .join('')
       : '';
   const neverListHtml =
     inlineUi.neverList.length > 0
-      ? `<p class="fine" style="margin:10px 0 4px">Never offer to save on</p>` +
+      ? `<p class="fine inline-ov-label">Never offer to save on</p>` +
         inlineUi.neverList
           .map(
             (site) =>
-              `<div class="opt" style="min-height:44px"><span class="g trunc">${esc(site)}</span><button type="button" class="btn bare" data-act="removeSaveNever" data-x="${esc(site)}"${disabledAttr}>Remove</button></div>`,
+              `<div class="opt compact"><span class="g trunc">${esc(site)}</span><button type="button" class="btn bare" data-act="removeSaveNever" data-x="${esc(site)}"${disabledAttr}>Remove</button></div>`,
           )
           .join('')
       : '';
 
-  return `<label class="opt" style="min-height:56px">
+  return `<label class="opt tall">
         <span class="g">Show inline autofill icon (beta)<small>Off by default</small></span>
         <input type="checkbox" class="sw" id="inline-enabled" ${enabled ? 'checked' : ''}${disabledAttr}>
       </label>${errHtml}${openModeHtml}${bwHtml}${siteHtml}${overridesHtml}${listHtml}${neverListHtml}`;
@@ -4209,14 +4210,14 @@ function renderPinSettings(st: PopupStateSnapshot): string {
     : `<button type="button" class="btn bare" data-act="openPinSet"${disabledAttr}>Set PIN</button>`;
 
   const restartToggle = configured
-    ? `<label class="opt" style="min-height:56px">
+    ? `<label class="opt tall">
         <span class="g">Require master password on browser restart<small>${restartOn ? 'PIN cleared when browser closes' : 'PIN kept on this computer'}</small></span>
         <input type="checkbox" class="sw" id="pin-restart" ${restartOn ? 'checked' : ''}${disabledAttr}>
       </label>`
     : '';
 
   const formHtml = pinUi.open
-    ? `<form class="form" id="pinf" novalidate style="padding:8px 0 12px;gap:10px">
+    ? `<form class="form pin-form" id="pinf" novalidate>
         <p class="fine" role="note">${esc(pinUi.mode === 'remove' ? 'Enter your master password to remove your PIN.' : warnText)}</p>
         <div>
           <label class="lab" for="pin-mp">Current master password</label>
@@ -4228,25 +4229,25 @@ function renderPinSettings(st: PopupStateSnapshot): string {
           <label class="lab" for="pin-new">New PIN (6–64 characters)</label>
           <div class="box"><input id="pin-new" type="password" autocomplete="off"${disabledAttr}></div>
         </div>
-        <label class="opt" style="min-height:44px">
+        <label class="opt compact">
           <span class="g">Require master password on browser restart</span>
           <input type="checkbox" class="sw" id="pin-form-restart" ${pinUi.lockOnRestart ? 'checked' : ''}${disabledAttr}>
         </label>`
             : ''
         }
         ${pinUi.error ? `<p class="hint bad" role="alert">${icon('alert-triangle', 15)}${esc(pinUi.error)}</p>` : ''}
-        <div style="display:flex;gap:8px">
+        <div class="pin-form-acts">
           <button type="submit" class="btn solid"${disabledAttr}>${pinUi.busy ? 'Saving…' : pinUi.mode === 'remove' ? 'Remove PIN' : 'Save PIN'}</button>
-          <button type="button" class="btn" data-act="closePinForm"${disabledAttr}>Cancel</button>
+          <button type="button" class="btn quiet" data-act="closePinForm"${disabledAttr}>Cancel</button>
         </div>
       </form>`
-    : `${pinUi.error ? `<p class="fine" role="alert" style="margin:6px 0 8px">${esc(pinUi.error)}</p>` : ''}${
-        pinUi.success ? `<p class="fine" role="status" style="margin:6px 0 8px">${esc(pinUi.success)}</p>` : ''
+    : `${pinUi.error ? `<p class="tools-msg bad settings-msg" role="alert">${esc(pinUi.error)}</p>` : ''}${
+        pinUi.success ? `<p class="tools-msg good settings-msg" role="status">${esc(pinUi.success)}</p>` : ''
       }`;
 
-  return `<div class="opt" style="min-height:56px">
+  return `<div class="opt tall">
         <span class="g">Unlock with PIN<small>${esc(sub)}</small></span>
-        <span style="display:flex;gap:4px">${actions}</span>
+        <span class="pin-row-acts">${actions}</span>
       </div>${restartToggle}${formHtml}`;
 }
 
@@ -4285,15 +4286,15 @@ function renderPowerToolsSettings(st: PopupStateSnapshot): string {
     )
     .join('');
 
-  return `<div class="opt" style="min-height:56px">
-        <label class="g" for="context-menus-enabled">Right-click context menu<small>${st.contextMenusEnabled ? 'Fill or copy from page menus' : 'Optional — asks for contextMenus permission'}</small></label>
+  return `<div class="opt tall">
+        <label class="g" for="context-menus-enabled">Right-click context menu<small>${st.contextMenusEnabled ? 'Fill or copy from page menus' : 'Asks browser permission to add page menus'}</small></label>
         <input type="checkbox" class="sw" id="context-menus-enabled" ${st.contextMenusEnabled ? 'checked' : ''}>
       </div>
-      <div class="opt" style="min-height:56px">
-        <label class="g" for="auto-copy-totp">Auto-copy 2FA code after fill<small>Copies 2FA code on login fill (optional clipboardWrite)</small></label>
+      <div class="opt tall">
+        <label class="g" for="auto-copy-totp">Auto-copy 2FA code after fill<small>Asks permission to copy codes after fill</small></label>
         <input type="checkbox" class="sw" id="auto-copy-totp" ${st.autoCopyTotp ? 'checked' : ''}>
       </div>
-      <div class="opt" style="min-height:56px">
+      <div class="opt tall">
         <label class="g" for="clipboard-clear">Clear clipboard after<small>Opt-in wipe for copied secrets</small></label>
         <span class="sel">
           <select id="clipboard-clear">
@@ -4308,7 +4309,7 @@ function renderPowerToolsSettings(st: PopupStateSnapshot): string {
       <div class="v3-card" aria-label="Keyboard shortcuts">
         <h3>${icon('key', 16)} Keyboard shortcuts</h3>
         <div>${shortcutRowsHtml}</div>
-        <button class="btn bare" style="font-size:12px;justify-self:start;padding:0;margin-left:-10px" type="button" data-act="openShortcuts">Customize in browser shortcuts</button>
+        <button class="btn bare v3-card-link" type="button" data-act="openShortcuts">Customize in browser shortcuts</button>
       </div>`;
 }
 
@@ -5528,44 +5529,47 @@ function mountSaveItemScreen(st: PopupStateSnapshot, focusSelector?: string | nu
 function renderSettings(st: PopupStateSnapshot): string {
   const theme = currentTheme();
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
-  return `<section class="plate hue own" style="padding-bottom:10px">
+  return `<section class="plate hue own settings-plate">
     <div class="dh">
       ${ib('back', 'arrow-left', BACK_LABEL)}
-      <h1 style="font-size:19px;font-weight:700;padding-left:9px;letter-spacing:-.015em">Settings</h1>
+      <h1 class="settings-title">Settings</h1>
     </div>
     ${plateEdge('', 400, { own: true })}
   </section>
   ${renderSaveError(st)}
   <div class="scroll">
-    <div class="form" style="gap:0;padding-top:30px">
-      <div class="opt" style="min-height:56px">
-        <span class="g">Stay unlocked for<small>${st.lockAt === null ? '' : `Until ${esc(until)}`}</small></span>
+    <div class="form settings-form">
+      <h2 class="settings-sec-hd">Security</h2>
+      <div class="opt tall">
+        <label class="g" for="stay">Stay unlocked for<small>${st.lockAt === null ? '' : `Until ${esc(until)}`}</small></label>
         ${staySelect(ui.customLockOpen ? 'custom' : st.stayDuration)}
       </div>
       ${
         ui.customLockOpen || st.stayDuration === 'custom'
-          ? `<div class="opt" style="min-height:44px;gap:8px">
-        <label class="g" for="stay-custom-min" style="font-size:13px">Custom minutes (${CUSTOM_LOCK_MIN_MINUTES}–${CUSTOM_LOCK_MAX_MINUTES})</label>
-        <input id="stay-custom-min" type="number" min="${CUSTOM_LOCK_MIN_MINUTES}" max="${CUSTOM_LOCK_MAX_MINUTES}" step="1" value="${esc(ui.customLockDraft || String(st.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES))}" style="width:84px;height:32px;padding:0 8px;border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--bg);color:var(--ink)">
-        <button type="button" class="btn tint" data-act="saveCustomLock">Save</button>
+          ? `<div class="opt num-row">
+        <label class="g settings-num-lbl" for="stay-custom-min">Custom minutes (${CUSTOM_LOCK_MIN_MINUTES}–${CUSTOM_LOCK_MAX_MINUTES})</label>
+        <input id="stay-custom-min" class="settings-num-inp" type="number" min="${CUSTOM_LOCK_MIN_MINUTES}" max="${CUSTOM_LOCK_MAX_MINUTES}" step="1" value="${esc(ui.customLockDraft || String(st.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES))}">
+        <button type="button" class="btn quiet" data-act="saveCustomLock">Save</button>
       </div>`
           : ''
       }
-      <div class="opt" style="min-height:56px">
-        <label class="g" for="idle-lock-enabled">Lock when idle<small>${st.idleLockEnabled ? `After ${esc(formatMinutesLabel(st.idleLockMinutes ?? DEFAULT_IDLE_LOCK_MINUTES))} of inactivity` : 'Optional — asks for idle permission'}</small></label>
+      <div class="opt tall">
+        <label class="g" for="idle-lock-enabled">Lock when idle<small>${st.idleLockEnabled ? `After ${esc(formatMinutesLabel(st.idleLockMinutes ?? DEFAULT_IDLE_LOCK_MINUTES))} of inactivity` : 'Asks permission to detect browser inactivity'}</small></label>
         <input type="checkbox" class="sw" id="idle-lock-enabled" ${st.idleLockEnabled ? 'checked' : ''}>
       </div>
       ${
         st.idleLockEnabled
-          ? `<div class="opt" style="min-height:44px;gap:8px">
-        <label class="g" for="idle-lock-min" style="font-size:13px">Idle minutes (${CUSTOM_LOCK_MIN_MINUTES}–${CUSTOM_LOCK_MAX_MINUTES})</label>
-        <input id="idle-lock-min" type="number" min="${CUSTOM_LOCK_MIN_MINUTES}" max="${CUSTOM_LOCK_MAX_MINUTES}" step="1" value="${esc(ui.idleLockDraft || String(st.idleLockMinutes ?? DEFAULT_IDLE_LOCK_MINUTES))}" style="width:84px;height:32px;padding:0 8px;border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--bg);color:var(--ink)">
-        <button type="button" class="btn tint" data-act="saveIdleLock">Save</button>
+          ? `<div class="opt num-row">
+        <label class="g settings-num-lbl" for="idle-lock-min">Idle minutes (${CUSTOM_LOCK_MIN_MINUTES}–${CUSTOM_LOCK_MAX_MINUTES})</label>
+        <input id="idle-lock-min" class="settings-num-inp" type="number" min="${CUSTOM_LOCK_MIN_MINUTES}" max="${CUSTOM_LOCK_MAX_MINUTES}" step="1" value="${esc(ui.idleLockDraft || String(st.idleLockMinutes ?? DEFAULT_IDLE_LOCK_MINUTES))}">
+        <button type="button" class="btn quiet" data-act="saveIdleLock">Save</button>
       </div>`
           : ''
       }
-      <div class="opt" style="min-height:56px">
-        <span class="g">Look</span>
+      ${renderPinSettings(st)}
+      <h2 class="settings-sec-hd">Appearance &amp; List</h2>
+      <div class="opt tall">
+        <label class="g" for="theme">Look</label>
         <span class="sel">
           <select id="theme" aria-label="Look">
             <option value="light" ${theme === 'light' ? 'selected' : ''}>Light</option>
@@ -5574,8 +5578,8 @@ function renderSettings(st: PopupStateSnapshot): string {
           ${icon('chevron-down', 15)}
         </span>
       </div>
-      <div class="opt" style="min-height:56px">
-        <span class="g">Sort list by</span>
+      <div class="opt tall">
+        <label class="g" for="sort-mode">Sort list by</label>
         <span class="sel">
           <select id="sort-mode" aria-label="Sort list by">
             <option value="name" ${normalizeSortMode(st.sortMode) === 'name' ? 'selected' : ''}>Name</option>
@@ -5586,14 +5590,15 @@ function renderSettings(st: PopupStateSnapshot): string {
           ${icon('chevron-down', 15)}
         </span>
       </div>
+      <h2 class="settings-sec-hd">Autofill &amp; Passkeys</h2>
       ${renderInlineSettings()}
       ${renderPasskeySettings()}
       ${renderPowerToolsSettings(st)}
+      <h2 class="settings-sec-hd">Tools &amp; Account</h2>
+      ${renderSaveItemsSettingsEntry()}
       ${renderToolsSettingsEntry()}
       ${renderVaultOpsSettingsEntry()}
-      ${renderSaveItemsSettingsEntry()}
-      ${renderPinSettings(st)}
-      <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
+      <div class="opt tall${saveUi.askOut ? ' asks' : ''}">
         ${
           saveUi.askOut
             ? renderSignOutAsk({

@@ -429,3 +429,5 @@ html[data-mode="tab"] .pk-prompt{max-width:640px;margin:22px 22px -10px}
 .pin-row-acts{display:flex;gap:4px}
 .v3-card-link{font-size:var(--t-xs);justify-self:start;padding:0;margin-left:-10px}
 .inline-ov-acts .btn.bare,.pk-row .btn.bare{height:30px;padding:0 8px!important;font-size:var(--t-xs)}
+.sel:has(>.nk-sel)>.i{display:none}
+.sel .nk-sel-native{width:1px;height:1px;padding:0;border:0}

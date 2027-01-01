@@ -197,7 +197,7 @@ function copyDesignAssets(outDir) {
   fs.mkdirSync(fontsDir, { recursive: true });
   fs.mkdirSync(iconsDir, { recursive: true });
 
-  for (const file of ['tokens.css', 'components.css', 'popup.css', 'tab-dashboard.css']) {
+  for (const file of ['tokens.css', 'components.css', 'popup.css', 'tab-dashboard.css', 'custom-select.css']) {
     fs.copyFileSync(path.join(DESIGN, 'css', file), path.join(cssDir, file));
   }
   fs.copyFileSync(path.join(ROOT, 'src', 'popup', 'home.css'), path.join(cssDir, 'home.css'));

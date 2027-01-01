@@ -38,6 +38,8 @@ import {
 import {
   decryptRefreshToken,
   encryptRefreshToken,
+  openForDevice,
+  sealForDevice,
   type TokenBinding,
 } from '../crypto/token.js';
 import {
@@ -87,6 +89,7 @@ import {
   LOCAL_PIN_META,
   LOCAL_PIN_WRAP,
   LOCAL_PREFS,
+  LOCAL_ALIAS_KEYS,
   LOCAL_RECENT,
   LOCAL_RELOAD_ATTEMPT,
   LOCAL_SAVE_NEVER,
@@ -127,6 +130,17 @@ import {
 } from './clipboard.js';
 import { createCommandsManager } from './commands.js';
 import { createMenusManager, type MenuCopyKind } from './menus.js';
+import { createHealthController, HealthControllerError } from './health-controller.js';
+import { createAliasController, AliasControllerError } from './alias-controller.js';
+import type { AliasProvider } from './alias.js';
+import { createImportExportController, type ImportExportControllerDeps } from './import-export.js';
+import { createHygieneController, type HygieneControllerDeps } from './hygiene.js';
+import { createCustomIconsController } from './icons.js';
+import { AliasError } from '../core/alias.js';
+import type { HealthLoginEntry } from '../core/health.js';
+import type { HygieneLoginCipher, LoginAuthKind } from '../core/hygiene.js';
+import { ImportError, type ImportedLoginDraft } from '../core/import-parsers.js';
+import { ExportError, type PlaintextCsvExportRow } from '../crypto/export.js';
 import { ALARM_AUTOSAVE_SWEEP, SESSION_AUTOSAVE_PENDING } from '../types/autosave.js';
 import { createSaver, layOver, readAhead, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
@@ -147,6 +161,8 @@ import type {
   BgRequest,
   BgResponse,
   BgRevealSecretResponse,
+  BgToolRequest,
+  BgToolResponse,
   BgTotpResponse,
   BgVerifyRepromptResponse,
   CopyTarget,
@@ -341,6 +357,10 @@ export function createBackgroundController(
     repromptTtlMs?: number;
     repromptBackoffMs?: number[];
     generate?: (options: GeneratorOptions) => Promise<BgGeneratorResponse>;
+    saveMergedCipher?: HygieneControllerDeps['saveMergedCipher'];
+    trashCipher?: HygieneControllerDeps['trashCipher'];
+    createImportFolder?: ImportExportControllerDeps['createFolder'];
+    createImportItem?: ImportExportControllerDeps['createItem'];
   },
 ) {
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
@@ -361,6 +381,8 @@ export function createBackgroundController(
   let syncMenusNow: ((unlockedOverride?: boolean) => void) | null = null;
   let clearClipboardIfArmedNow: (() => void) | null = null;
   let clearClipboardIfArmedAsync: (() => Promise<void>) | null = null;
+  let resetToolsMemoryNow: (() => void) | null = null;
+  let wipeToolsStorageNow: (() => void) | null = null;
   let unlockedFlag = false;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = (source?: 'sync', originId?: string) => {
@@ -1242,6 +1264,7 @@ export function createBackgroundController(
     unlockedFlag = false;
     syncMenusNow?.(false);
     clearClipboardIfArmedNow?.();
+    resetToolsMemoryNow?.();
     if (!cleared) await reloadIfSessionStuckInQueue();
     if (cleared) notifyStateChanged();
     return cleared;
@@ -1447,6 +1470,8 @@ export function createBackgroundController(
     unlockedFlag = false;
     syncMenusNow?.(false);
     clearClipboardIfArmedNow?.();
+    resetToolsMemoryNow?.();
+    wipeToolsStorageNow?.();
     void inlineReset?.().catch(() => {});
     void autoSaveReset?.().catch(() => {});
     notifyStateChanged();
@@ -1587,6 +1612,8 @@ export function createBackgroundController(
     unlockedFlag = false;
     syncMenusNow?.(false);
     clearClipboardIfArmedNow?.();
+    resetToolsMemoryNow?.();
+    wipeToolsStorageNow?.();
     void inlineReset?.().catch(() => {});
     void autoSaveReset?.().catch(() => {});
     notifyStateChanged();
@@ -2299,7 +2326,8 @@ export function createBackgroundController(
             LOCAL_SYNC_STAMP,
             LOCAL_LOCK_REASON,
             LOCAL_SIGNING_OUT,
-            LOCAL_RECENT,
+            LOCAL_ALIAS_KEYS,
+  LOCAL_RECENT,
           ])
           .catch(async () => {
             if (healer.enabled) await healer.markDamaged();
@@ -5345,6 +5373,529 @@ export function createBackgroundController(
     }
   };
 
+  // Wave 3/4/5 background controllers (strictly fail-closed when locked; zero secret leaks).
+  const ALIAS_KEY_PURPOSE = 'notchkey:alias-api-key:v1';
+  const VALID_ALIAS_PROVIDERS = new Set<AliasProvider>(['simplelogin', 'addyio', 'relay']);
+  const MAX_ICON_B64_LEN = 2 * 1024 * 1024;
+
+  const toolStoragePort = {
+    get: (key: string) => ext.storage.local.get(key),
+    set: (items: Record<string, unknown>) => ext.storage.local.set(items),
+    remove: (key: string) => ext.storage.local.remove(key),
+  };
+
+  interface ToolSession {
+    userKey: UnwrappedUserKey;
+    binding: TokenBinding;
+    ciphers: RawCipher[];
+  }
+
+  async function openToolSession(): Promise<ToolSession | null> {
+    if (coreIndex.isClearBlocked()) return null;
+    try {
+      const s = await readSessionRaw();
+      const loc = await readLocalOrLockExpired(s);
+      if (!s.userKey || !loc.account || loc.signingOut) return null;
+      const resolved = resolveSessionStatus({
+        hasAccount: Boolean(loc.account),
+        hasSessionKey: Boolean(s.userKey),
+        lockAt: s.lockAt,
+        stayDuration: s.stayDuration ?? loc.prefs.stayDuration,
+        customLockMinutes: s.customLockMinutes ?? loc.prefs.customLockMinutes,
+        storedLockReason: loc.lockReason,
+        now: nowFn(),
+      });
+      if (resolved.state !== 'unlocked') return null;
+      return {
+        userKey: s.userKey,
+        binding: {
+          serverUrl: loc.account.serverUrl,
+          email: loc.account.email,
+          deviceId: loc.account.deviceId,
+        },
+        ciphers: (loc.syncCache?.ciphers ?? []) as RawCipher[],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function readAliasKeyMap(): Promise<Partial<Record<AliasProvider, string>>> {
+    try {
+      const raw = (await ext.storage.local.get(LOCAL_ALIAS_KEYS))[LOCAL_ALIAS_KEYS];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+      const out: Partial<Record<AliasProvider, string>> = {};
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (VALID_ALIAS_PROVIDERS.has(k as AliasProvider) && typeof v === 'string' && v.length > 0) {
+          out[k as AliasProvider] = v;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  async function decryptPersonalLoginsForTools(session: ToolSession): Promise<
+    Array<{
+      cipher: RawCipher;
+      health: HealthLoginEntry;
+      hygiene: HygieneLoginCipher;
+      exportRow: PlaintextCsvExportRow;
+    }>
+  > {
+    const out: Array<{
+      cipher: RawCipher;
+      health: HealthLoginEntry;
+      hygiene: HygieneLoginCipher;
+      exportRow: PlaintextCsvExportRow;
+    }> = [];
+    for (const cipher of session.ciphers) {
+      if (!cipher || cipher.type !== 1 || cipher.deletedDate || isSharedCipher(cipher)) continue;
+      if (typeof cipher.data === 'string' || !cipher.id) continue;
+      try {
+        const [row] = await decryptVaultForCore([cipher], session.userKey, session.userKey.version);
+        if (!row || row.failed) continue;
+        const password = await decryptLoginSecret(cipher, session.userKey, { kind: 'password' }).catch(() => null);
+        const notes = await decryptLoginCopyValue(cipher, session.userKey, { kind: 'notes' }, session.userKey.version).catch(() => null);
+        const totp = await decryptLoginTotpKey(cipher, session.userKey).catch(() => null);
+        const uris = row.uris.map((u) => u.uri);
+        const revisionDate =
+          (cipher as { revisionDate?: string | null }).revisionDate ?? null;
+        const passwordRevisionDate =
+          cipher.login?.passwordRevisionDate ?? cipher.passwordRevisionDate ?? null;
+        const rawFido = Array.isArray(cipher.login?.fido2Credentials)
+          ? (cipher.login!.fido2Credentials as Array<Record<string, unknown>>)
+          : undefined;
+        const rawAttachments = Array.isArray((cipher as { attachments?: unknown }).attachments)
+          ? ((cipher as { attachments?: Array<Record<string, unknown>> }).attachments)
+          : undefined;
+        const archivedDate = (cipher as { archivedDate?: string | null }).archivedDate ?? null;
+        out.push({
+          cipher,
+          health: {
+            id: cipher.id,
+            password,
+            username: row.username,
+            uris,
+            passwordRevisionDate,
+            revisionDate,
+            hasTotp: Boolean(totp),
+          },
+          hygiene: {
+            id: cipher.id,
+            name: row.name,
+            username: row.username,
+            password,
+            uris: row.uris.map((u) => ({ uri: u.uri, match: u.match })),
+            totp,
+            notes,
+            fido2Credentials: rawFido,
+            attachments: rawAttachments,
+            archivedDate,
+            deletedDate: cipher.deletedDate ?? null,
+          },
+          exportRow: {
+            favorite: Boolean(cipher.favorite),
+            name: row.name,
+            notes: notes ?? '',
+            uris,
+            username: row.username,
+            password: password ?? '',
+            totp: totp ?? '',
+          },
+        });
+      } catch {
+        // Skip unreadable individual cipher without crashing or leaking ciphertext.
+      }
+    }
+    return out;
+  }
+
+  const healthController = createHealthController({
+    now: nowFn,
+    fetch: fetchImpl,
+    getEntries: async () => {
+      const liveSession = await openToolSession();
+      if (!liveSession) return [];
+      const rows = await decryptPersonalLoginsForTools(liveSession);
+      return rows.map((r) => r.health);
+    },
+  });
+
+  const aliasController = createAliasController({
+    fetch: fetchImpl,
+    sealApiKey: async (provider, apiKey) => {
+      const liveSession = await openToolSession();
+      if (!liveSession) throw new AliasControllerError('api_key_missing');
+      const box = await sealForDevice(
+        `${ALIAS_KEY_PURPOSE}:${provider}`,
+        apiKey,
+        liveSession.userKey,
+        liveSession.binding,
+      );
+      const map = await readAliasKeyMap();
+      map[provider] = box;
+      await ext.storage.local.set({ [LOCAL_ALIAS_KEYS]: map });
+    },
+    openApiKey: async (provider) => {
+      const liveSession = await openToolSession();
+      if (!liveSession) return null;
+      const map = await readAliasKeyMap();
+      const box = map[provider];
+      if (!box) return null;
+      return openForDevice(
+        `${ALIAS_KEY_PURPOSE}:${provider}`,
+        box,
+        liveSession.userKey,
+        liveSession.binding,
+      );
+    },
+    deleteApiKey: async (provider) => {
+      const map = await readAliasKeyMap();
+      if (!(provider in map)) return;
+      delete map[provider];
+      if (Object.keys(map).length === 0) {
+        await ext.storage.local.remove(LOCAL_ALIAS_KEYS);
+      } else {
+        await ext.storage.local.set({ [LOCAL_ALIAS_KEYS]: map });
+      }
+    },
+  });
+
+  const importExportController = createImportExportController({
+    now: nowFn,
+    createFolder: opts?.createImportFolder,
+    createItem: opts?.createImportItem,
+  });
+
+  const hygieneController = createHygieneController({
+    storage: toolStoragePort,
+    seal: {
+      seal: async (purpose, plaintext) => {
+        const liveSession = await openToolSession();
+        if (!liveSession) throw new Error('locked');
+        return sealForDevice(purpose, plaintext, liveSession.userKey, liveSession.binding);
+      },
+      open: async (purpose, box) => {
+        const liveSession = await openToolSession();
+        if (!liveSession) throw new Error('locked');
+        return openForDevice(purpose, box, liveSession.userKey, liveSession.binding);
+      },
+    },
+    saveMergedCipher:
+      opts?.saveMergedCipher ??
+      (async () => ({ ok: false as const, error: 'Merge save handler is not configured.' })),
+    trashCipher:
+      opts?.trashCipher ??
+      (async () => ({ ok: false as const, error: 'Trash handler is not configured.' })),
+  });
+
+  const iconsController = createCustomIconsController({
+    storage: toolStoragePort,
+    now: nowFn,
+  });
+
+  resetToolsMemoryNow = () => {
+    healthController.reset();
+    aliasController.reset();
+  };
+  wipeToolsStorageNow = () => {
+    void ext.storage.local.remove(LOCAL_ALIAS_KEYS).catch(() => {});
+    void hygieneController.reset().catch(() => {});
+    void iconsController.wipeAll().catch(() => {});
+  };
+
+  async function handleToolMessage(req: BgToolRequest): Promise<BgToolResponse> {
+    const session = await openToolSession();
+    if (!session) {
+      return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+    }
+    switch (req.type) {
+        case 'healthAudit': {
+          const audit = await healthController.runLocalAudit({
+            minLength: req.minLength,
+            oldAfterDays: req.oldAfterDays,
+          });
+          return { ok: true, audit };
+        }
+        case 'healthHibpCheck': {
+          try {
+            const hibp = await healthController.runHibpCheck({
+              confirmedNetworkOptIn: req.confirmedNetworkOptIn,
+              timeoutMs: req.timeoutMs,
+            });
+            return { ok: true, hibp };
+          } catch (err) {
+            if (err instanceof HealthControllerError) {
+              return { ok: false, reason: err.code, error: 'Network opt-in is required for HIBP check.' };
+            }
+            return { ok: false, reason: 'health_failed', error: 'Could not run breach check.' };
+          }
+        }
+        case 'aliasGenerateLocal': {
+          try {
+            const alias =
+              req.mode === 'plus'
+                ? aliasController.generatePlus(req.baseEmail, req.label)
+                : req.mode === 'catchAll'
+                  ? aliasController.generateCatchAll(req.domain, req.prefix)
+                  : aliasController.generateWords(req.domain, req.words);
+            return { ok: true, alias };
+          } catch (err) {
+            if (err instanceof AliasError) {
+              return { ok: false, reason: err.code, error: err.message };
+            }
+            return { ok: false, reason: 'alias_failed', error: 'Could not generate alias.' };
+          }
+        }
+        case 'aliasSaveApiKey': {
+          if (!VALID_ALIAS_PROVIDERS.has(req.provider)) {
+            return { ok: false, reason: 'invalid_provider', error: 'Unsupported alias provider.' };
+          }
+          try {
+            await aliasController.saveApiKey(req.provider, req.apiKey);
+            return { ok: true, removed: false };
+          } catch (err) {
+            if (err instanceof AliasControllerError) {
+              return { ok: false, reason: err.code, error: 'Provide a valid API key.' };
+            }
+            return { ok: false, reason: 'storage_failed', error: 'Could not save alias API key.' };
+          }
+        }
+        case 'aliasRemoveApiKey': {
+          if (!VALID_ALIAS_PROVIDERS.has(req.provider)) {
+            return { ok: false, reason: 'invalid_provider', error: 'Unsupported alias provider.' };
+          }
+          await aliasController.removeApiKey(req.provider);
+          return { ok: true, removed: true };
+        }
+        case 'aliasListProviders': {
+          const map = await readAliasKeyMap();
+          return {
+            ok: true,
+            configured: {
+              simplelogin: Boolean(map.simplelogin),
+              addyio: Boolean(map.addyio),
+              relay: Boolean(map.relay),
+            },
+          };
+        }
+        case 'aliasCreateProvider': {
+          if (!VALID_ALIAS_PROVIDERS.has(req.provider)) {
+            return { ok: false, reason: 'invalid_provider', error: 'Unsupported alias provider.' };
+          }
+          try {
+            const created = await aliasController.createProviderAlias({
+              provider: req.provider,
+              confirmedNetworkOptIn: req.confirmedNetworkOptIn,
+              baseUrl: req.baseUrl,
+              note: req.note,
+              domain: req.domain,
+              timeoutMs: req.timeoutMs,
+            });
+            return { ok: true, provider: created.provider, alias: created.alias };
+          } catch (err) {
+            if (err instanceof AliasControllerError) {
+              return { ok: false, reason: err.code, error: 'Could not create provider alias.' };
+            }
+            return { ok: false, reason: 'alias_failed', error: 'Could not create provider alias.' };
+          }
+        }
+        case 'exportEncryptedJson': {
+          try {
+            const decrypted = await decryptPersonalLoginsForTools(session);
+            const exported = await importExportController.exportEncryptedJson({
+              payload: { encrypted: false, items: decrypted.map((r) => r.hygiene) },
+              password: req.password,
+            });
+            return { ok: true, serialized: exported.serialized, metadata: exported.metadata };
+          } catch (err) {
+            if (err instanceof ExportError) {
+              return { ok: false, reason: err.code, error: err.message };
+            }
+            return { ok: false, reason: 'export_failed', error: 'Could not export encrypted vault.' };
+          }
+        }
+        case 'exportPlaintextCsv': {
+          try {
+            const decrypted = await decryptPersonalLoginsForTools(session);
+            const csv = importExportController.exportPlaintextCsv({
+              rows: decrypted.map((r) => r.exportRow),
+              allowPlaintextCsv: req.allowPlaintextCsv,
+            });
+            return { ok: true, csv: csv.csv, formulaRiskCount: csv.formulaRiskCount };
+          } catch (err) {
+            if (err instanceof ExportError) {
+              return { ok: false, reason: err.code, error: err.message };
+            }
+            return { ok: false, reason: 'export_failed', error: 'Could not export CSV.' };
+          }
+        }
+        case 'importPreview': {
+          try {
+            const decrypted = await decryptPersonalLoginsForTools(session);
+            const existingItems: ImportedLoginDraft[] = decrypted.map((r) => ({
+              name: r.hygiene.name ?? '',
+              username: r.hygiene.username ?? '',
+              password: r.hygiene.password ?? '',
+              uris: r.exportRow.uris ? [...r.exportRow.uris] : [],
+              notes: r.hygiene.notes ?? '',
+              totp: r.hygiene.totp ?? null,
+              folder: null,
+              favorite: Boolean(r.exportRow.favorite),
+            }));
+            const preview = importExportController.previewImport({
+              format: req.format,
+              raw: req.raw,
+              existingItems,
+            });
+            return { ok: true, preview };
+          } catch (err) {
+            if (err instanceof ImportError) {
+              return { ok: false, reason: err.code, error: err.message };
+            }
+            return { ok: false, reason: 'import_failed', error: 'Could not parse import file.' };
+          }
+        }
+        case 'importCommit': {
+          if (!opts?.createImportItem) {
+            return { ok: false, reason: 'unavailable', error: 'Import commit is not configured.' };
+          }
+          try {
+            const decrypted = await decryptPersonalLoginsForTools(session);
+            const existingItems: ImportedLoginDraft[] = decrypted.map((r) => ({
+              name: r.hygiene.name ?? '',
+              username: r.hygiene.username ?? '',
+              password: r.hygiene.password ?? '',
+              uris: r.exportRow.uris ? [...r.exportRow.uris] : [],
+              notes: r.hygiene.notes ?? '',
+              totp: r.hygiene.totp ?? null,
+              folder: null,
+              favorite: Boolean(r.exportRow.favorite),
+            }));
+            const preview = importExportController.previewImport({
+              format: req.format,
+              raw: req.raw,
+              existingItems,
+            });
+            const result = await importExportController.commitImport({
+              preview,
+              includeDuplicates: req.includeDuplicates,
+              concurrency: req.concurrency,
+            });
+            return { ok: true, result };
+          } catch (err) {
+            if (err instanceof ImportError) {
+              return { ok: false, reason: err.code, error: err.message };
+            }
+            return { ok: false, reason: 'import_failed', error: 'Could not commit import.' };
+          }
+        }
+        case 'hygieneScanDuplicates': {
+          const decrypted = await decryptPersonalLoginsForTools(session);
+          const groups = await hygieneController.scanDuplicates(decrypted.map((r) => r.hygiene));
+          return { ok: true, groups };
+        }
+        case 'hygienePreviewMerge': {
+          const decrypted = await decryptPersonalLoginsForTools(session);
+          const byId = new Map(decrypted.map((r) => [r.hygiene.id, r.hygiene]));
+          const primary = byId.get(req.keepId);
+          if (!primary) {
+            return { ok: false, reason: 'item_not_found', error: 'Primary login not found.' };
+          }
+          const duplicates: HygieneLoginCipher[] = [];
+          for (const id of req.removeIds) {
+            if (id === req.keepId) continue;
+            const dup = byId.get(id);
+            if (!dup) {
+              return { ok: false, reason: 'item_not_found', error: 'Duplicate login not found.' };
+            }
+            duplicates.push(dup);
+          }
+          const mergePreview = hygieneController.previewMerge(primary, duplicates);
+          return { ok: true, mergePreview };
+        }
+        case 'hygieneExecuteMerge': {
+          if (!opts?.saveMergedCipher || !opts?.trashCipher) {
+            return { ok: false, reason: 'unavailable', error: 'Merge execution is not configured.' };
+          }
+          const decrypted = await decryptPersonalLoginsForTools(session);
+          const mergeResult = await hygieneController.executeMerge({
+            confirmed: req.confirmed,
+            keepId: req.keepId,
+            removeIds: req.removeIds,
+            items: decrypted.map((r) => r.hygiene),
+          });
+          if (!mergeResult.ok) {
+            return {
+              ok: false,
+              reason: mergeResult.reason,
+              error: 'Could not complete merge safely.',
+            };
+          }
+          return { ok: true, mergeResult, conflicts: mergeResult.conflicts };
+        }
+        case 'hygieneListArchived': {
+          const archivedIds = await hygieneController.listLocalArchivedIds();
+          return { ok: true, archivedIds };
+        }
+        case 'hygieneSetArchived': {
+          const res = await hygieneController.setLocalArchived(req.itemId, req.archived);
+          if (!res.ok) {
+            return { ok: false, reason: res.reason, error: 'Could not update archive status.' };
+          }
+          return { ok: true, archivedIds: res.ids };
+        }
+        case 'hygieneClassifyLogins': {
+          const decrypted = await decryptPersonalLoginsForTools(session);
+          const authKinds: Record<string, LoginAuthKind> = {};
+          for (const row of decrypted) {
+            authKinds[row.hygiene.id] = hygieneController.classifyLogin(row.hygiene);
+          }
+          return { ok: true, authKinds };
+        }
+        case 'iconSet': {
+          if (typeof req.bytesB64 !== 'string' || req.bytesB64.length === 0 || req.bytesB64.length > MAX_ICON_B64_LEN) {
+            return { ok: false, reason: 'invalid_icon', error: 'Invalid icon payload size.' };
+          }
+          let bytes: Uint8Array;
+          try {
+            bytes = base64ToBytes(req.bytesB64);
+          } catch {
+            return { ok: false, reason: 'invalid_icon', error: 'Invalid icon encoding.' };
+          }
+          const res = await iconsController.setIcon(req.itemId, bytes, req.mime);
+          if (!res.ok) {
+            return { ok: false, reason: res.reason, error: 'Icon rejected.' };
+          }
+          return { ok: true, record: res.record, evictedIds: res.evictedIds };
+        }
+        case 'iconGet': {
+          const record = await iconsController.getIcon(req.itemId);
+          return { ok: true, record };
+        }
+        case 'iconRemove': {
+          const res = await iconsController.removeIcon(req.itemId);
+          if (!res.ok) {
+            return { ok: false, reason: res.reason, error: 'Could not remove icon.' };
+          }
+          return { ok: true, removed: res.removed };
+        }
+        case 'iconQuota': {
+          const quota = await iconsController.getQuotaStatus();
+          return { ok: true, quota };
+        }
+        case 'iconPruneOrphans': {
+          const validIds = session.ciphers
+            .filter((c) => c && !c.deletedDate && typeof c.id === 'string')
+            .map((c) => c.id);
+          const pruned = await iconsController.pruneOrphans(validIds);
+          return { ok: true, removedIds: pruned.removedIds, remainingCount: pruned.remainingCount };
+        }
+    }
+  }
+
   return {
     handleSaveMessage: saver.handleMessage,
     resumeSaves: saver.resume,
@@ -5357,6 +5908,7 @@ export function createBackgroundController(
     handleInlinePort: inline.handleInlinePort,
     handleInlineMessage: inline.handleMessage,
     handleAutoSaveMessage: autoSave.handleMessage,
+    handleToolMessage,
     reconcileInlineRegistration: async () => {
       const [a, b] = await Promise.all([
         inline.reconcileScriptRegistration(),

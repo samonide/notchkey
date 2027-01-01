@@ -8,6 +8,7 @@ import {
   type BgItemRequest,
   type BgRequest,
   type BgSaveRequest,
+  type BgToolRequest,
 } from '../types/messages.js';
 import { createBackgroundController } from './controller.js';
 import { BackgroundGenerator, createGeneratorAssetLoader } from './generator.js';
@@ -46,6 +47,31 @@ const AUTOSAVE_REQUEST_TYPES = new Set([
   'getSaveNever',
   'removeSaveNever',
   'consumeAutoSaveEdit',
+]);
+
+const TOOL_REQUEST_TYPES = new Set([
+  'healthAudit',
+  'healthHibpCheck',
+  'aliasGenerateLocal',
+  'aliasSaveApiKey',
+  'aliasRemoveApiKey',
+  'aliasListProviders',
+  'aliasCreateProvider',
+  'exportEncryptedJson',
+  'exportPlaintextCsv',
+  'importPreview',
+  'importCommit',
+  'hygieneScanDuplicates',
+  'hygienePreviewMerge',
+  'hygieneExecuteMerge',
+  'hygieneListArchived',
+  'hygieneSetArchived',
+  'hygieneClassifyLogins',
+  'iconSet',
+  'iconGet',
+  'iconRemove',
+  'iconQuota',
+  'iconPruneOrphans',
 ]);
 
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
@@ -112,7 +138,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
               ? controller.handleInlineMessage(req as unknown as BgInlineRequest)
               : AUTOSAVE_REQUEST_TYPES.has(req.type)
                 ? controller.handleAutoSaveMessage(req as unknown as BgAutoSaveRequest)
-                : controller.handleMessage(req as BgRequest);
+                : TOOL_REQUEST_TYPES.has(req.type)
+                  ? controller.handleToolMessage(req as unknown as BgToolRequest)
+                  : controller.handleMessage(req as BgRequest);
   if (req.type === 'unlock' || req.type === 'unlockWithPin') {
     void pending.then(() => controller.resumeSaves()).catch(() => {});
   }

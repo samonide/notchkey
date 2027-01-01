@@ -45,6 +45,7 @@ import {
 import {
   buildOrgCreateCipherPayload,
   buildOrgEditCipherPayload,
+  getEffectiveCipherAccess,
   OrgSaveError,
   type OrgCipherItem,
   type OrgCollectionAccess,
@@ -160,6 +161,7 @@ async function defaultSendOrgCreate(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(payload),
+    credentials: 'omit',
     redirect: 'manual',
     cache: 'no-store',
   });
@@ -342,9 +344,25 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
       if (!raw) return fail('item_not_found');
       if (typeof raw.data === 'string') return fail('org_unknown_format');
 
-      let fieldKey: Uint8Array | UnwrappedUserKey = s.userKey;
+      const orgId = typeof raw.organizationId === 'string' ? raw.organizationId.trim() : '';
+      let baseKey: UnwrappedUserKey = s.userKey;
+      if (orgId) {
+        const orgKey = (await deps.getOrgKey?.(orgId)) ?? null;
+        if (!orgKey) return fail('org_key_missing');
+        const collections = (await deps.listOrgCollections?.(orgId)) ?? [];
+        const access = getEffectiveCipherAccess(raw as OrgCipherItem, collections);
+        if (!access.editable) return fail('org_cipher_read_only');
+        if (access.hidePasswords) return fail('org_password_hidden');
+        baseKey = orgKey;
+      }
+
+      let fieldKey: Uint8Array | UnwrappedUserKey = baseKey;
       if (typeof raw.key === 'string' && raw.key.length > 0) {
-        fieldKey = await unwrapCipherKey(raw.key, s.userKey);
+        try {
+          fieldKey = await unwrapCipherKey(raw.key, baseKey);
+        } catch {
+          return fail(orgId ? 'org_unreadable' : 'decrypt_failed');
+        }
       }
       const encrypted = [];
       for (const f of fields) {

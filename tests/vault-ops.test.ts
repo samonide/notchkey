@@ -292,4 +292,115 @@ describe('Wave 3 unified vault-ops background controller', () => {
     assert.deepEqual(editedPayload!.attachments, [{ id: 'org-att' }]);
     assert.deepEqual((editedPayload!.login as Record<string, unknown>).fido2Credentials, [{ credentialId: 'org-pk' }]);
   });
+
+  it('saveCustomFields on shared org ciphers enforces org access and encrypts strictly with orgKey', async () => {
+    const personalKey = makeV1Key();
+    const orgKey = makeV1Key();
+    const hiddenSecret = 'OrgHiddenCustomField-42!';
+    const collections: OrgCollectionAccess[] = [
+      { id: 'col-w', organizationId: 'org-1', readOnly: false, hidePasswords: false },
+      { id: 'col-ro', organizationId: 'org-1', readOnly: true, hidePasswords: false },
+      { id: 'col-hp', organizationId: 'org-1', readOnly: false, hidePasswords: true },
+    ];
+    let currentCipher: Record<string, unknown> = {
+      id: 'org-f1',
+      type: 1,
+      organizationId: 'org-1',
+      collectionIds: ['col-w'],
+      viewPassword: true,
+      edit: true,
+      fields: [],
+    };
+    let sentBody: Record<string, unknown> | null = null;
+    let sendCount = 0;
+
+    const ops = createVaultOpsController({
+      getSession: async () => ({ serverUrl: BASE, accessToken: TOKEN, userKey: personalKey }),
+      getOrgKey: async (id) => (id === 'org-1' ? orgKey : null),
+      listOrgCollections: async () => collections,
+      fetchCipher: async () => currentCipher,
+      sendCipher: async (_s, _t, _id, body) => {
+        sendCount++;
+        sentBody = JSON.parse(body) as Record<string, unknown>;
+        return { id: 'org-f1', refusal: null, status: 200 };
+      },
+    });
+
+    // Missing orgKey fails closed (never falls back to personalKey).
+    currentCipher = { ...currentCipher, organizationId: 'org-missing' };
+    assert.deepEqual(
+      await ops.saveCustomFields('org-f1', [{ name: 'Note', value: 'v', type: FIELD_TYPE_TEXT }]),
+      { ok: false, code: 'org_key_missing' },
+    );
+    assert.equal(sendCount, 0);
+
+    // Read-only collection refused.
+    currentCipher = { ...currentCipher, organizationId: 'org-1', collectionIds: ['col-ro'] };
+    assert.deepEqual(
+      await ops.saveCustomFields('org-f1', [{ name: 'Note', value: 'v', type: FIELD_TYPE_TEXT }]),
+      { ok: false, code: 'org_cipher_read_only' },
+    );
+    assert.equal(sendCount, 0);
+
+    // edit:false refused.
+    currentCipher = { ...currentCipher, collectionIds: ['col-w'], edit: false };
+    assert.deepEqual(
+      await ops.saveCustomFields('org-f1', [{ name: 'Note', value: 'v', type: FIELD_TYPE_TEXT }]),
+      { ok: false, code: 'org_cipher_read_only' },
+    );
+    assert.equal(sendCount, 0);
+
+    // hidePasswords:true collection refused.
+    currentCipher = { ...currentCipher, collectionIds: ['col-hp'], edit: true, viewPassword: true };
+    assert.deepEqual(
+      await ops.saveCustomFields('org-f1', [{ name: 'Secret', value: hiddenSecret, type: FIELD_TYPE_HIDDEN }]),
+      { ok: false, code: 'org_password_hidden' },
+    );
+    assert.equal(sendCount, 0);
+
+    // viewPassword:false refused.
+    currentCipher = { ...currentCipher, collectionIds: ['col-w'], edit: true, viewPassword: false };
+    assert.deepEqual(
+      await ops.saveCustomFields('org-f1', [{ name: 'Note', value: 'v', type: FIELD_TYPE_TEXT }]),
+      { ok: false, code: 'org_password_hidden' },
+    );
+    assert.equal(sendCount, 0);
+
+    // Writable org cipher encrypts strictly with orgKey (decrypts with orgKey, fails with personalKey).
+    currentCipher = { ...currentCipher, collectionIds: ['col-w'], edit: true, viewPassword: true };
+    const okRes = await ops.saveCustomFields('org-f1', [
+      { name: 'Recovery', value: hiddenSecret, type: FIELD_TYPE_HIDDEN },
+    ]);
+    assert.deepEqual(okRes, { ok: true, id: 'org-f1', fieldCount: 1 });
+    assert.equal(sendCount, 1);
+    const encFields = sentBody!.fields as Array<{ name: string; value: string; type: number }>;
+    assert.equal((await decryptCustomField(encFields[0]!, orgKey)).value, hiddenSecret);
+    await assert.rejects(() => decryptCustomField(encFields[0]!, personalKey));
+  });
+
+  it('defaultSendOrgCreate sends credentials: omit alongside redirect: manual and cache: no-store', async () => {
+    const orgKey = makeV1Key();
+    let seenInit: RequestInit | undefined;
+    const ops = createVaultOpsController({
+      getSession: async () => ({ serverUrl: BASE, accessToken: TOKEN, userKey: makeV1Key() }),
+      getOrgKey: async () => orgKey,
+      listOrgCollections: async () => [
+        { id: 'col-w', organizationId: 'org-1', readOnly: false, hidePasswords: false },
+      ],
+      fetch: (async (_input, init) => {
+        seenInit = init;
+        return jsonRes({ id: 'org-created-1' });
+      }) as typeof fetch,
+    });
+
+    const res = await ops.createOrgLogin({
+      organizationId: 'org-1',
+      collectionIds: ['col-w'],
+      name: 'Shared',
+    });
+    assert.deepEqual(res, { ok: true, id: 'org-created-1' });
+    assert.equal(seenInit?.credentials, 'omit');
+    assert.equal(seenInit?.redirect, 'manual');
+    assert.equal(seenInit?.cache, 'no-store');
+  });
 });

@@ -11,6 +11,8 @@ import {
   createInlineUi,
   INLINE_DWELL_MS,
   INLINE_ICON_SIZE,
+  INLINE_KEY_ICON_SVG,
+  INLINE_KEY_MARK_PATH,
   isOpacityValueVisible,
   isRectInsideViewport,
   isStyleVisible,
@@ -255,8 +257,27 @@ describe('v2 inline UI guards (pure)', () => {
 
     const btnSvgRule = css.match(/\.nk-btn\s+svg[\s\S]*?\{[^}]*\}/);
     assert.ok(btnSvgRule, 'missing .nk-btn svg rule');
+    assert.match(btnSvgRule[0], /width:\s*16px/);
+    assert.match(btnSvgRule[0], /height:\s*16px/);
     assert.match(btnSvgRule[0], /color:\s*var\(--nk-ink\)/);
     assert.match(btnSvgRule[0], /fill:\s*var\(--nk-ink\)/);
+
+    // CSS `d: path(...)` must be set explicitly on Shadow DOM SVG paths so `all: initial`
+    // in Chromium/Firefox cannot reset SVG `d` presentation attributes to `none`.
+    const markPathRule = css.match(/\.nk-btn\s+\.nk-mark\s+path\s*\{[^}]*\}/);
+    assert.ok(markPathRule, 'missing .nk-btn .nk-mark path rule');
+    assert.match(markPathRule[0], /fill-rule:\s*evenodd/);
+    assert.ok(markPathRule[0].includes(`d: path("${INLINE_KEY_MARK_PATH}")`), '.nk-mark path must set CSS d: path(...)');
+    assert.match(css, /\.nk-ic-search\s+path\s*\{[^}]*d:\s*path\(/);
+    assert.match(css, /\.nk-ic-check\s+path\s*\{[^}]*d:\s*path\(/);
+    assert.match(css, /\.nk-ic-sparkle\s+path\s*\{[^}]*d:\s*path\(/);
+    assert.match(css, /\.nk-ic-refresh\s+path\s*\{[^}]*d:\s*path\(/);
+
+    // Notch mark SVG uses opposite winding (CCW hole inside CW contour) + explicit fill-rule="evenodd".
+    assert.match(INLINE_KEY_ICON_SVG, /width="16"\s+height="16"\s+viewBox="0 0 32 32"/);
+    assert.match(INLINE_KEY_ICON_SVG, /fill-rule="evenodd"/);
+    assert.ok(INLINE_KEY_ICON_SVG.includes(INLINE_KEY_MARK_PATH));
+    assert.match(INLINE_KEY_MARK_PATH, /A5\.2 5\.2 0 1 0 12 21\.2A5\.2 5\.2 0 1 0 12 10\.8Z$/);
 
     const svgGeomRule = css.match(/svg\s+path,\s*svg\s+circle\s*\{[^}]*\}/);
     assert.ok(svgGeomRule, 'missing svg path, svg circle inherit rule');

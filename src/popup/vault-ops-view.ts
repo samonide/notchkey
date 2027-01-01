@@ -1106,21 +1106,20 @@ function renderSharedOrgSection(ctx: VaultOpsRenderContext): HTMLElement {
       card.appendChild(sFld);
     }
     if (hidePasswords) {
-      const notice = el(doc, 'div', 'v3-card warn');
-      notice.appendChild(
-        el(
-          doc,
-          'p',
-          undefined,
-          'Hidden by organisation policy (viewPassword: false). Password and 2FA cannot be edited here.',
-        ),
+      const notice = el(
+        doc,
+        'div',
+        'tools-msg',
+        'Hidden by organisation policy (viewPassword: false). Password and 2FA cannot be edited here.',
       );
       card.appendChild(notice);
     }
     if (readOnlyItem && targetShared) {
-      const ro = el(doc, 'div', 'v3-card bad');
-      ro.appendChild(
-        el(doc, 'p', undefined, 'This shared item is currently locked or unreadable and cannot be edited.'),
+      const ro = el(
+        doc,
+        'div',
+        'tools-msg bad',
+        'This shared item is currently locked or unreadable and cannot be edited.',
       );
       card.appendChild(ro);
     }

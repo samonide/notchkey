@@ -369,7 +369,8 @@ export function shouldKeepViewOnSync(view: string, nextScreen: string): boolean 
       view === 'settings' ||
       view === 'generator' ||
       view === 'form' ||
-      view === 'tools')
+      view === 'tools' ||
+      view === 'vaultOps')
   );
 }
 

@@ -50,6 +50,8 @@ import type {
   BgToolRequest,
   BgToolResponse,
   BgTotpResponse,
+  BgVaultOpsRequest,
+  BgVaultOpsResponse,
   BgVerifyRepromptResponse,
   CopyTarget,
   CoreMatchResultItem,
@@ -179,6 +181,20 @@ import {
   type ToolsActions,
   type ToolsTab,
 } from './tools-view.js';
+import {
+  buildVaultOpsView,
+  clearVaultOpsTransientSecrets,
+  createDraftField,
+  createDraftUri,
+  createVaultOpsState,
+  isVaultOpsTab,
+  renderVaultOpsSettingsEntry,
+  resetVaultOpsState,
+  toPlainCustomFields,
+  toUriMatchEntries,
+  type VaultOpsActions,
+  type VaultOpsTab,
+} from './vault-ops-view.js';
 
 const app = document.getElementById('app')!;
 
@@ -194,6 +210,7 @@ type View =
   | 'form'
   | 'settings'
   | 'tools'
+  | 'vaultOps'
   | 'generator'
   | 'unreadable';
 
@@ -706,6 +723,7 @@ function clearHomeMemory(): void {
   clearHomeReprompt();
   clearInlineUiMemory();
   resetToolsState(toolsState);
+  resetVaultOpsState(vaultOpsState);
   ui.copiedKey = null;
   ui.copySeq++;
   tabTracker.invalidate();
@@ -4550,6 +4568,441 @@ function mountToolsScreen(st: PopupStateSnapshot, focusSelector?: string | null)
   focusScreen(focusSelector || '[data-act=toolsBack]');
 }
 
+const vaultOpsState = createVaultOpsState();
+
+async function sendVaultOps(req: BgVaultOpsRequest): Promise<BgVaultOpsResponse> {
+  try {
+    const res = await ext.runtime.sendMessage<BgVaultOpsResponse | undefined>(req);
+    if (!res || typeof res !== 'object') {
+      return { ok: false, code: 'network_error', error: 'No response from extension background.' };
+    }
+    return res;
+  } catch {
+    return { ok: false, code: 'network_error', error: 'Could not reach extension background.' };
+  }
+}
+
+function handleVaultOpsFailure(res: Extract<BgVaultOpsResponse, { ok: false }>): void {
+  if (res.code === 'locked') {
+    resetVaultOpsState(vaultOpsState);
+    vaultOpsState.locked = true;
+    vaultOpsState.error = '';
+    return;
+  }
+  vaultOpsState.error = res.error || 'Action failed.';
+  vaultOpsState.notice = '';
+}
+
+function setVaultOpsNotice(text: string, kind: 'info' | 'good' | 'bad' = 'good'): void {
+  vaultOpsState.error = '';
+  vaultOpsState.notice = text;
+  vaultOpsState.noticeKind = kind;
+}
+
+function closeVaultOpsToSettings(): void {
+  resetVaultOpsState(vaultOpsState);
+  ui.view = 'settings';
+  render();
+}
+
+function rerenderVaultOpsIfActive(focusSelector?: string | null): void {
+  if (ui.view !== 'vaultOps' || !ui.state) return;
+  mountVaultOpsScreen(ui.state, focusSelector);
+}
+
+async function runVaultOpsTask(fn: (started: number) => Promise<void>): Promise<void> {
+  if (vaultOpsState.busy) return;
+  const started = visit;
+  vaultOpsState.busy = true;
+  vaultOpsState.error = '';
+  rerenderVaultOpsIfActive(null);
+  try {
+    await fn(started);
+  } finally {
+    if (started === visit) {
+      vaultOpsState.busy = false;
+      rerenderVaultOpsIfActive(null);
+    }
+  }
+}
+
+function openVaultOps(tab: VaultOpsTab): void {
+  clearStatusBanner();
+  vaultOpsState.tab = tab;
+  vaultOpsState.locked = false;
+  vaultOpsState.error = '';
+  vaultOpsState.notice = '';
+  const items = ui.state?.items ?? [];
+  if (!vaultOpsState.editorItemId && items.length > 0) {
+    vaultOpsState.editorItemId = items[0]!.id;
+  }
+  if (!vaultOpsState.metaItemId && items.length > 0) {
+    vaultOpsState.metaItemId = items[0]!.id;
+  }
+  if (!vaultOpsState.orgId && ui.state?.organizations?.length) {
+    const openOrg = ui.state.organizations.find((o) => o.state === 'open');
+    if (openOrg) vaultOpsState.orgId = openOrg.id;
+  }
+  ui.view = 'vaultOps';
+  render();
+}
+
+const vaultOpsActions: VaultOpsActions = {
+  onBack: () => closeVaultOpsToSettings(),
+  onSelectTab: (tab) => {
+    if (vaultOpsState.tab === tab) return;
+    clearVaultOpsTransientSecrets(vaultOpsState);
+    vaultOpsState.tab = tab;
+    vaultOpsState.error = '';
+    vaultOpsState.notice = '';
+    rerenderVaultOpsIfActive(`[data-vo-tab="${tab}"]`);
+  },
+  onRenderOnly: () => {
+    rerenderVaultOpsIfActive(null);
+  },
+
+  // Trash
+  onTrashItem: (itemId) => {
+    if (!itemId) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({ type: 'vaultTrashCipher', itemId });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else {
+        if (!vaultOpsState.trashTrackedIds.includes(itemId)) {
+          vaultOpsState.trashTrackedIds.push(itemId);
+        }
+        setVaultOpsNotice('Moved item to Trash.');
+      }
+    });
+  },
+  onRestoreCipher: (itemId) => {
+    if (!itemId) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({ type: 'vaultRestoreCipher', itemId });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else {
+        vaultOpsState.trashTrackedIds = vaultOpsState.trashTrackedIds.filter((id) => id !== itemId);
+        if (vaultOpsState.trashTargetId.trim() === itemId) vaultOpsState.trashTargetId = '';
+        if (vaultOpsState.trashConfirmId === itemId) vaultOpsState.trashConfirmId = '';
+        setVaultOpsNotice('Item restored from Trash.');
+      }
+    });
+  },
+  onRequestPermanentDelete: (itemId) => {
+    if (!itemId) return;
+    vaultOpsState.trashConfirmId = itemId;
+    vaultOpsState.error = '';
+    rerenderVaultOpsIfActive('#vo-trash-confirm-no');
+  },
+  onCancelPermanentDelete: () => {
+    vaultOpsState.trashConfirmId = '';
+    rerenderVaultOpsIfActive(null);
+  },
+  onConfirmPermanentDelete: (itemId) => {
+    if (!itemId) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({
+        type: 'vaultPermanentDeleteCipher',
+        itemId,
+        confirmed: true,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else {
+        vaultOpsState.trashTrackedIds = vaultOpsState.trashTrackedIds.filter((id) => id !== itemId);
+        if (vaultOpsState.trashTargetId.trim() === itemId) vaultOpsState.trashTargetId = '';
+        vaultOpsState.trashConfirmId = '';
+        setVaultOpsNotice('Item permanently deleted.', 'info');
+      }
+    });
+  },
+
+  // Folders
+  onCreateFolder: (name) => {
+    if (!name) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({ type: 'vaultCreateFolder', name });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else if ('folder' in res) {
+        vaultOpsState.folders.push(res.folder);
+        vaultOpsState.newFolderName = '';
+        setVaultOpsNotice('Folder created.');
+      }
+    });
+  },
+  onStartRenameFolder: (folderId) => {
+    const f = vaultOpsState.folders.find((item) => item.id === folderId);
+    if (!f) return;
+    vaultOpsState.renameFolderId = f.id;
+    vaultOpsState.renameFolderDraft = f.name;
+    vaultOpsState.error = '';
+    rerenderVaultOpsIfActive('#vo-folder-rename-input');
+  },
+  onCancelRenameFolder: () => {
+    vaultOpsState.renameFolderId = '';
+    vaultOpsState.renameFolderDraft = '';
+    rerenderVaultOpsIfActive(null);
+  },
+  onSaveRenameFolder: (folderId, name) => {
+    if (!folderId || !name) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({ type: 'vaultRenameFolder', folderId, name });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else if ('folder' in res) {
+        vaultOpsState.folders = vaultOpsState.folders.map((f) =>
+          f.id === folderId ? res.folder : f,
+        );
+        vaultOpsState.renameFolderId = '';
+        vaultOpsState.renameFolderDraft = '';
+        setVaultOpsNotice('Folder renamed.');
+      }
+    });
+  },
+  onRequestDeleteFolder: (folderId) => {
+    vaultOpsState.deleteFolderConfirmId = folderId;
+    vaultOpsState.error = '';
+    rerenderVaultOpsIfActive('#vo-folder-confirm-no');
+  },
+  onCancelDeleteFolder: () => {
+    vaultOpsState.deleteFolderConfirmId = '';
+    rerenderVaultOpsIfActive(null);
+  },
+  onConfirmDeleteFolder: (folderId) => {
+    if (!folderId) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({
+        type: 'vaultDeleteFolder',
+        folderId,
+        confirmed: true,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else {
+        vaultOpsState.folders = vaultOpsState.folders.filter((f) => f.id !== folderId);
+        if (vaultOpsState.metaFolderId === folderId) vaultOpsState.metaFolderId = '';
+        vaultOpsState.deleteFolderConfirmId = '';
+        setVaultOpsNotice('Folder deleted. Items kept under No folder.');
+      }
+    });
+  },
+  onApplyCipherMeta: (itemId, folderId, favorite) => {
+    if (!itemId) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({
+        type: 'vaultSetCipherMeta',
+        itemId,
+        patch: { folderId, favorite },
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else setVaultOpsNotice('Item folder and favourite saved.');
+    });
+  },
+
+  // Editor: custom fields & URI match modes
+  onSelectEditorMode: (mode) => {
+    if (vaultOpsState.editorMode === mode) return;
+    vaultOpsState.editorMode = mode;
+    vaultOpsState.orgPassword = '';
+    vaultOpsState.orgTotp = '';
+    vaultOpsState.orgPasswordRevealed = false;
+    vaultOpsState.error = '';
+    vaultOpsState.notice = '';
+    rerenderVaultOpsIfActive(null);
+  },
+  onSelectEditorItem: (itemId) => {
+    vaultOpsState.editorItemId = itemId;
+    vaultOpsState.fields = [];
+    vaultOpsState.uris = [];
+    vaultOpsState.uriMatchResults = null;
+    vaultOpsState.orgPassword = '';
+    vaultOpsState.orgTotp = '';
+    vaultOpsState.orgPasswordRevealed = false;
+    const item = (ui.state?.items ?? []).find((i) => i.id === itemId);
+    if (item && vaultOpsState.editorMode === 'org' && vaultOpsState.orgAction === 'edit') {
+      vaultOpsState.orgName = item.name || '';
+      vaultOpsState.orgUsername = item.username || '';
+    }
+    rerenderVaultOpsIfActive(null);
+  },
+  onAddField: () => {
+    vaultOpsState.fields.push(createDraftField(0));
+    rerenderVaultOpsIfActive(null);
+  },
+  onRemoveField: (localId) => {
+    vaultOpsState.fields = vaultOpsState.fields.filter((f) => f.localId !== localId);
+    rerenderVaultOpsIfActive(null);
+  },
+  onToggleFieldReveal: (localId) => {
+    const f = vaultOpsState.fields.find((item) => item.localId === localId);
+    if (!f) return;
+    f.revealed = !f.revealed;
+    rerenderVaultOpsIfActive(null);
+  },
+  onSaveCustomFields: () => {
+    const itemId = vaultOpsState.editorItemId || ui.state?.items?.[0]?.id || '';
+    if (!itemId) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({
+        type: 'vaultSaveCustomFields',
+        itemId,
+        fields: toPlainCustomFields(vaultOpsState.fields),
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else {
+        vaultOpsState.fields = vaultOpsState.fields.map((f) => ({ ...f, revealed: false }));
+        setVaultOpsNotice('Custom fields saved.');
+      }
+    });
+  },
+  onAddUri: () => {
+    vaultOpsState.uris.push(createDraftUri('', null));
+    rerenderVaultOpsIfActive(null);
+  },
+  onRemoveUri: (localId) => {
+    vaultOpsState.uris = vaultOpsState.uris.filter((u) => u.localId !== localId);
+    vaultOpsState.uriMatchResults = null;
+    rerenderVaultOpsIfActive(null);
+  },
+  onTestUriMatch: () => {
+    const uris = toUriMatchEntries(vaultOpsState.uris);
+    if (uris.length === 0) return;
+    void runVaultOpsTask(async (started) => {
+      const res = await sendVaultOps({
+        type: 'vaultMatchItemUris',
+        uris,
+        pageUrl: vaultOpsState.uriTestUrl.trim() || undefined,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleVaultOpsFailure(res);
+      else if ('results' in res) {
+        vaultOpsState.uriMatchResults = res.results;
+        setVaultOpsNotice(res.matched ? 'URI matched test page.' : 'No URI matched test page.', 'info');
+      }
+    });
+  },
+
+  // Shared org login
+  onSelectOrgAction: (action) => {
+    if (vaultOpsState.orgAction === action) return;
+    vaultOpsState.orgAction = action;
+    vaultOpsState.orgPassword = '';
+    vaultOpsState.orgTotp = '';
+    vaultOpsState.orgPasswordRevealed = false;
+    vaultOpsState.error = '';
+    vaultOpsState.notice = '';
+    if (action === 'edit') {
+      const shared = (ui.state?.items ?? []).find((i) => i.shared && i.id === vaultOpsState.editorItemId)
+        ?? (ui.state?.items ?? []).find((i) => i.shared);
+      if (shared) {
+        vaultOpsState.editorItemId = shared.id;
+        vaultOpsState.orgName = shared.name || '';
+        vaultOpsState.orgUsername = shared.username || '';
+      }
+    } else {
+      vaultOpsState.orgName = '';
+      vaultOpsState.orgUsername = '';
+      vaultOpsState.orgNotes = '';
+      vaultOpsState.orgUri = '';
+      vaultOpsState.orgUriMatch = null;
+    }
+    rerenderVaultOpsIfActive(null);
+  },
+  onToggleOrgPasswordReveal: () => {
+    vaultOpsState.orgPasswordRevealed = !vaultOpsState.orgPasswordRevealed;
+    rerenderVaultOpsIfActive('#vo-org-pw-reveal');
+  },
+  onSubmitOrgLogin: () => {
+    const uri = vaultOpsState.orgUri.trim();
+    const uris = uri ? [{ uri, match: vaultOpsState.orgUriMatch }] : undefined;
+    if (vaultOpsState.orgAction === 'create') {
+      const draft = {
+        organizationId: vaultOpsState.orgId.trim(),
+        collectionIds: [vaultOpsState.orgCollectionId.trim()],
+        name: vaultOpsState.orgName.trim(),
+        username: vaultOpsState.orgUsername.trim() || null,
+        password: vaultOpsState.orgPassword || null,
+        notes: vaultOpsState.orgNotes.trim() || null,
+        uris,
+        favorite: vaultOpsState.orgFavorite,
+      };
+      void runVaultOpsTask(async (started) => {
+        const res = await sendVaultOps({ type: 'vaultCreateOrgLogin', draft });
+        vaultOpsState.orgPassword = '';
+        vaultOpsState.orgTotp = '';
+        vaultOpsState.orgPasswordRevealed = false;
+        if (started !== visit) return;
+        if (!res.ok) handleVaultOpsFailure(res);
+        else {
+          vaultOpsState.orgName = '';
+          vaultOpsState.orgUsername = '';
+          vaultOpsState.orgNotes = '';
+          vaultOpsState.orgUri = '';
+          vaultOpsState.orgUriMatch = null;
+          setVaultOpsNotice('Shared login created.');
+        }
+      });
+    } else {
+      const shared = (ui.state?.items ?? []).find((i) => i.shared && i.id === vaultOpsState.editorItemId)
+        ?? (ui.state?.items ?? []).find((i) => i.shared);
+      if (!shared) return;
+      const hidePw = shared.viewPassword === false;
+      const changes: {
+        name?: string;
+        username?: string | null;
+        password?: string | null;
+        notes?: string | null;
+        uris?: Array<{ uri: string; match?: number | null }>;
+      } = {
+        name: vaultOpsState.orgName.trim(),
+        username: vaultOpsState.orgUsername.trim() || null,
+        notes: vaultOpsState.orgNotes.trim() || null,
+        uris,
+      };
+      if (!hidePw && vaultOpsState.orgPassword.length > 0) {
+        changes.password = vaultOpsState.orgPassword;
+      }
+      void runVaultOpsTask(async (started) => {
+        const res = await sendVaultOps({
+          type: 'vaultEditOrgLogin',
+          itemId: shared.id,
+          changes,
+        });
+        vaultOpsState.orgPassword = '';
+        vaultOpsState.orgTotp = '';
+        vaultOpsState.orgPasswordRevealed = false;
+        if (started !== visit) return;
+        if (!res.ok) handleVaultOpsFailure(res);
+        else setVaultOpsNotice('Shared login updated.');
+      });
+    }
+  },
+};
+
+function mountVaultOpsScreen(st: PopupStateSnapshot, focusSelector?: string | null): void {
+  clearAfterPointerUp();
+  ui.homeMounted = false;
+  const view = buildVaultOpsView({
+    doc: document,
+    state: vaultOpsState,
+    items: st.items ?? [],
+    organizations: st.organizations ?? [],
+    actions: vaultOpsActions,
+  });
+  const tpl = document.createElement('template');
+  tpl.innerHTML = renderFooter(st).trim();
+  const foot = tpl.content.firstElementChild;
+  if (foot) view.appendChild(foot);
+  app.replaceChildren(view);
+  if (focusSelector === null) return;
+  focusScreen(focusSelector || '[data-act=vaultOpsBack]');
+}
+
 function renderSettings(st: PopupStateSnapshot): string {
   const theme = currentTheme();
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
@@ -4614,6 +5067,7 @@ function renderSettings(st: PopupStateSnapshot): string {
       ${renderInlineSettings()}
       ${renderPowerToolsSettings(st)}
       ${renderToolsSettingsEntry()}
+      ${renderVaultOpsSettingsEntry()}
       ${renderPinSettings(st)}
       <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
         ${
@@ -4806,6 +5260,10 @@ function render(focusSelector?: string | null): void {
     mountToolsScreen(st!, focusSelector);
     return;
   }
+  else if (ui.view === 'vaultOps') {
+    mountVaultOpsScreen(st!, focusSelector);
+    return;
+  }
   else if (ui.view === 'generator') html = renderGenerator(st!);
 
   clearAfterPointerUp();
@@ -4829,6 +5287,7 @@ function render(focusSelector?: string | null): void {
     form: '#e-name',
     settings: saveUi.askOut ? '[data-act=nout]' : '[data-act=back]',
     tools: '[data-act=toolsBack]',
+    vaultOps: '[data-act=vaultOpsBack]',
     generator: '[data-act=copyGen]',
     unreadable: '[data-act=retryInit]',
   };
@@ -7385,6 +7844,12 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'openVaultOps') {
+    const rawTab = btn.dataset.x;
+    openVaultOps(isVaultOpsTab(rawTab) ? rawTab : 'trash');
+    return;
+  }
+
   if (act === 'unpauseInlineSite') {
     const siteKey = btn.dataset.x;
     if (siteKey) {
@@ -7917,6 +8382,11 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     if (ui.view === 'tools') {
       e.preventDefault();
       closeToolsToSettings();
+      return;
+    }
+    if (ui.view === 'vaultOps') {
+      e.preventDefault();
+      closeVaultOpsToSettings();
       return;
     }
     if (ui.view === 'generator') {

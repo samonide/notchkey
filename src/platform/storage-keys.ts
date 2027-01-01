@@ -14,4 +14,5 @@ export const LOCAL_SAVE_NEVER = 'saveNever';
 export const LOCAL_PIN_WRAP = 'pinWrap';
 export const LOCAL_PIN_META = 'pinMeta';
 export const LOCAL_ALIAS_KEYS = 'aliasApiKeys';
+export const LOCAL_PASSKEY_SETTINGS = 'nk_passkey_settings';
 export const SESSION_PIN_WRAP = 'pinWrap';

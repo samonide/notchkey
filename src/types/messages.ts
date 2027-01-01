@@ -10,6 +10,7 @@ import type { ImportCommitResult, ImportPreviewSummary } from '../background/imp
 import type { UriMatchEntry, VaultOpsErrorCode } from '../background/vault-ops.js';
 import type { SaveItemDraft, SaveItemKind, SaveItemsErrorCode } from '../background/save-items.js';
 import type { CardWarning } from '../crypto/save-items.js';
+import type { PublicFido2Summary } from '../passkeys/fido2-record.js';
 import type { UriMatchResult } from '../core/uri-match.js';
 import type { PlainCustomField } from '../crypto/custom-fields.js';
 import type { CipherOrgMetaPatch } from '../crypto/folders.js';
@@ -572,3 +573,40 @@ export type BgSaveItemsResponse =
   | BgSaveItemsErrorResponse
   | { ok: true; id: string | null; warnings?: CardWarning[] }
   | { ok: true; tabId: number; origin: string };
+
+/** Typed requests for opt-in WebAuthn passkeys settings and consent prompts. */
+export type BgPendingPasskeyPrompt = {
+  promptId: string;
+  op: 'create' | 'get';
+  origin: string;
+  rpId: string;
+  rpName?: string | null;
+  userName?: string | null;
+  candidates?: Array<{
+    cipherId: string;
+    name: string;
+    summary: PublicFido2Summary;
+  }>;
+  createdAt: number;
+};
+
+export type BgPasskeyPopupRequest =
+  | { type: 'getPasskeySettings' }
+  | { type: 'setPasskeySettings'; enabled?: boolean; excludedSites?: string[] }
+  | { type: 'getPendingPasskeyPrompt' }
+  | {
+      type: 'resolvePasskeyPrompt';
+      promptId: string;
+      action: 'approve' | 'native' | 'cancel';
+      credentialId?: string;
+      targetCipherId?: string;
+    };
+
+export type BgPasskeyPopupResponse =
+  | { ok: true; enabled: boolean; excludedSites: string[] }
+  | { ok: true; prompt: BgPendingPasskeyPrompt | null }
+  | { ok: true; resolved: boolean }
+  | {
+      ok: false;
+      error: 'storage_failed' | 'script_failed' | 'invalid_prompt' | 'no_pending_prompt';
+    };

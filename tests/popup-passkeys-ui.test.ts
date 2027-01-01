@@ -94,7 +94,7 @@ describe('v3.1 popup passkey approval prompt banner', () => {
     });
     assert.ok(html.includes('Save passkey?'));
     assert.ok(html.includes('example.test'));
-    assert.ok(html.includes('https://app.example.test'));
+    assert.ok(html.includes('<span class="pk-origin">https://app.example.test</span>'));
     assert.ok(html.includes('Example &lt;App&gt;'));
     assert.ok(html.includes('ada@example.test'));
     assert.ok(html.includes('id="pk-target-cipher"'));

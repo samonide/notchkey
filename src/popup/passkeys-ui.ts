@@ -148,7 +148,7 @@ export function renderPasskeyPromptBannerHtml(opts: {
       </div>
       <div class="pk-meta">
         ${rpNameLabel ? `<div class="pk-meta-line"><span class="pk-k">Site</span><span class="trunc">${rpNameLabel}</span></div>` : ''}
-        <div class="pk-meta-line"><span class="pk-k">Origin</span><span class="trunc">${safeOrigin}</span></div>
+        <div class="pk-meta-line"><span class="pk-k">Origin</span><span class="pk-origin">${safeOrigin}</span></div>
         ${userLabel ? `<div class="pk-meta-line"><span class="pk-k">Account</span><span class="trunc">${userLabel}</span></div>` : ''}
       </div>
       ${targetSelectHtml}
@@ -191,7 +191,7 @@ export function renderPasskeyPromptBannerHtml(opts: {
       <span class="pk-rp trunc">${safeRpId}</span>
     </div>
     <div class="pk-meta">
-      <div class="pk-meta-line"><span class="pk-k">Origin</span><span class="trunc">${safeOrigin}</span></div>
+      <div class="pk-meta-line"><span class="pk-k">Origin</span><span class="pk-origin">${safeOrigin}</span></div>
     </div>
     <div class="pk-cand-list" role="radiogroup" aria-label="Matching passkeys">${listHtml}</div>
     ${errHtml}

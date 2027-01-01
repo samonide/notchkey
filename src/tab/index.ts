@@ -1,0 +1,1733 @@
+// Production full-tab desktop vault dashboard (tab.html).
+// Uses design/css/tokens.css + design/css/tab-dashboard.css exclusively.
+// Zero inline styles, zero hardcoded colors, zero query-string parsing, zero private-key handling.
+
+import type { HibpCheckSummary } from '../background/health-controller.js';
+import type { ImportPreviewSummary } from '../background/import-export.js';
+import type { LoginAuthKind } from '../core/hygiene.js';
+import type { ImportFormat } from '../core/import-parsers.js';
+import type { LoginChanges } from '../crypto/save.js';
+import { ext } from '../platform/ext.js';
+import type {
+  BgInlineResponse,
+  BgInlineStateSnapshot,
+  InlineOpenMode,
+} from '../types/inline.js';
+import type {
+  BgCopyValueResponse,
+  BgItemDetailResponse,
+  BgOpenFormResponse,
+  BgPasskeyPopupResponse,
+  BgRevealSecretResponse,
+  BgSaveItemsResponse,
+  BgToolResponse,
+  BgTotpResponse,
+  BgVaultOpsResponse,
+  BgVerifyRepromptResponse,
+  CopyTarget,
+  PopupStateSnapshot,
+  SaveResult,
+} from '../types/messages.js';
+import type { StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
+import {
+  colorPw,
+  computeDashboardOverview,
+  createEmptyTransientSecrets,
+  cutEdge,
+  esc,
+  filterDashboardItems,
+  formatSyncLabel,
+  glyphForItemType,
+  hueClass,
+  ic,
+  keyTile,
+  labelForItemType,
+  safeLaunchUrl,
+  sortModeFromDashboard,
+  wipeDashboardState,
+  type DashboardSection,
+  type DashboardSort,
+} from './helpers.js';
+
+const TAB_ORIGIN_ID = `tab-${Math.random().toString(36).slice(2, 10)}`;
+
+const rootEl = document.getElementById('root')!;
+const secrets = createEmptyTransientSecrets();
+
+const ui = {
+  state: null as PopupStateSnapshot | null,
+  section: 'start' as DashboardSection,
+  viewMode: 'grid' as 'grid' | 'list',
+  query: '',
+  sort: 'used' as DashboardSort,
+  selectedId: null as string | null,
+  mobileNavOpen: false,
+  toast: '',
+  busy: false,
+  error: '',
+  authUsePin: false,
+  authServerUrl: '',
+  authEmail: '',
+  authTotp: '',
+  authNeeds2fa: false,
+  revealPwTimer: null as ReturnType<typeof setTimeout> | null,
+  totpTimer: null as ReturnType<typeof setInterval> | null,
+  toastTimer: null as ReturnType<typeof setTimeout> | null,
+  folders: [] as Array<{ id: string; name: string }>,
+  newFolderName: '',
+  authKinds: {} as Record<string, LoginAuthKind>,
+  hibpOptIn: false,
+  hibpResult: null as HibpCheckSummary | null,
+  healthBusy: false,
+  genMode: 'random' as 'random' | 'words',
+  genLen: 22,
+  genWords: 4,
+  genCaps: true,
+  genNum: true,
+  genSym: true,
+  genExcludeAmbig: true,
+  inlineState: null as BgInlineStateSnapshot | null,
+  passkeyEnabled: false,
+  passkeyExcluded: [] as string[],
+  passkeyExcludeInput: '',
+  passkeySelectedCredId: null as string | null,
+  passkeyTargetCipherId: '',
+  exportMode: 'json-enc' as 'json-enc' | 'csv',
+  csvAck: false,
+  importFormat: 'bitwarden-json' as ImportFormat,
+  importPreview: null as ImportPreviewSummary | null,
+  importMsg: '',
+  signOutConfirm: false,
+  loadSeq: 0,
+};
+
+async function rpc<T>(req: unknown): Promise<T | null> {
+  try {
+    return ((await ext.runtime.sendMessage(req)) as T | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function clearTimers(): void {
+  if (ui.revealPwTimer) {
+    clearTimeout(ui.revealPwTimer);
+    ui.revealPwTimer = null;
+  }
+  if (ui.totpTimer) {
+    clearInterval(ui.totpTimer);
+    ui.totpTimer = null;
+  }
+  if (ui.toastTimer) {
+    clearTimeout(ui.toastTimer);
+    ui.toastTimer = null;
+  }
+}
+
+function wipeAllSecrets(): void {
+  clearTimers();
+  wipeDashboardState(secrets);
+  ui.selectedId = null;
+  ui.error = '';
+  ui.authTotp = '';
+  ui.authNeeds2fa = false;
+  ui.folders = [];
+  ui.authKinds = {};
+  ui.hibpResult = null;
+  ui.importPreview = null;
+  ui.importMsg = '';
+  ui.passkeySelectedCredId = null;
+  ui.passkeyTargetCipherId = '';
+  ui.signOutConfirm = false;
+}
+
+function applyTheme(theme: ThemeMode | null): void {
+  if (theme === 'dark') {
+    document.documentElement.dataset.theme = 'dark';
+  } else if (theme === 'light') {
+    document.documentElement.dataset.theme = 'light';
+  } else {
+    const dark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  }
+}
+
+function showToast(msg: string): void {
+  ui.toast = msg;
+  render();
+  if (ui.toastTimer) clearTimeout(ui.toastTimer);
+  ui.toastTimer = setTimeout(() => {
+    ui.toast = '';
+    const el = document.querySelector('.td-toast');
+    if (el) el.remove();
+  }, 2200);
+}
+
+async function copyText(text: string, label: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    void rpc({ type: 'scheduleClipboardClear' });
+    showToast(`${label} copied`);
+  } catch {
+    showToast(`Could not copy ${label.toLowerCase()}`);
+  }
+}
+
+async function copyItemTarget(itemId: string, target: CopyTarget, label: string): Promise<void> {
+  const res = await rpc<BgCopyValueResponse>({ type: 'copyItemValue', itemId, target });
+  if (!res) {
+    showToast(`Could not copy ${label.toLowerCase()}`);
+    return;
+  }
+  if (!res.ok) {
+    showToast(res.error || `Could not copy ${label.toLowerCase()}`);
+    return;
+  }
+  await copyText(res.value, label);
+}
+
+function itemTile(item: VaultItemSummary, size = 32): string {
+  const g = glyphForItemType(item.type);
+  if (g) return keyTile('', '', { blank: true, glyph: g, size });
+  const initial = (item.name.trim()[0] || 'N').toUpperCase();
+  return keyTile(item.host, initial, { size });
+}
+
+function formatTotpDisplay(code: string): string {
+  const clean = code.replace(/\s+/g, '');
+  if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  if (clean.length === 8) return `${clean.slice(0, 4)} ${clean.slice(4)}`;
+  return clean;
+}
+
+async function loadAuxiliaryData(): Promise<void> {
+  if (!ui.state || ui.state.screen !== 'unlocked') return;
+  const seq = ui.loadSeq;
+  const [foldersRes, healthRes, hygieneRes, inlineRes, pkSettingsRes, pkPromptRes] =
+    await Promise.all([
+      rpc<BgVaultOpsResponse>({ type: 'vaultListFolders' }),
+      rpc<BgToolResponse>({ type: 'healthAudit' }),
+      rpc<BgToolResponse>({ type: 'hygieneClassifyLogins' }),
+      rpc<BgInlineResponse>({ type: 'getInlineState' }),
+      rpc<BgPasskeyPopupResponse>({ type: 'getPasskeySettings' }),
+      rpc<BgPasskeyPopupResponse>({ type: 'getPendingPasskeyPrompt' }),
+    ]);
+  if (seq !== ui.loadSeq) return;
+  if (foldersRes?.ok && 'folders' in foldersRes) {
+    ui.folders = foldersRes.folders;
+  }
+  if (healthRes?.ok && 'audit' in healthRes) {
+    secrets.health = healthRes.audit;
+  }
+  if (hygieneRes?.ok && 'authKinds' in hygieneRes) {
+    ui.authKinds = hygieneRes.authKinds;
+  }
+  if (inlineRes?.ok) {
+    ui.inlineState = inlineRes;
+  }
+  if (pkSettingsRes?.ok && 'enabled' in pkSettingsRes) {
+    ui.passkeyEnabled = pkSettingsRes.enabled;
+    ui.passkeyExcluded = pkSettingsRes.excludedSites;
+  }
+  if (pkPromptRes?.ok && 'prompt' in pkPromptRes) {
+    secrets.passkeyPrompt = pkPromptRes.prompt;
+    if (pkPromptRes.prompt?.op === 'get') {
+      ui.passkeySelectedCredId = pkPromptRes.prompt.candidates?.[0]?.summary.credentialId ?? null;
+    }
+  }
+  render();
+}
+
+async function refreshState(loadAux = true): Promise<void> {
+  const prevScreen = ui.state?.screen ?? null;
+  const res = await rpc<{ ok: true; state: PopupStateSnapshot }>({ type: 'getState' });
+  if (!res?.ok || !res.state) return;
+  const next = res.state;
+  const becameLocked = next.screen !== 'unlocked';
+  if (becameLocked && prevScreen === 'unlocked') {
+    wipeAllSecrets();
+  }
+  ui.state = next;
+  ui.loadSeq++;
+  applyTheme(next.theme);
+  if (next.screen === 'locked') {
+    ui.authUsePin = Boolean(next.pinAvailable);
+  }
+  if (next.screen === 'unlocked' && next.sortMode) {
+    ui.sort = next.sortMode;
+  }
+  render();
+  if (loadAux && next.screen === 'unlocked') {
+    void loadAuxiliaryData();
+  }
+}
+
+async function loadDetail(itemId: string): Promise<void> {
+  if (ui.totpTimer) {
+    clearInterval(ui.totpTimer);
+    ui.totpTimer = null;
+  }
+  if (ui.revealPwTimer) {
+    clearTimeout(ui.revealPwTimer);
+    ui.revealPwTimer = null;
+  }
+  ui.selectedId = itemId;
+  secrets.detail = null;
+  secrets.revealedPassword = null;
+  secrets.revealedFields = {};
+  secrets.totpCode = null;
+  secrets.editOpen = false;
+  secrets.confirmDeleteId = null;
+  secrets.repromptOpen = false;
+  secrets.repromptGranted = false;
+  ui.error = '';
+  render();
+
+  const res = await rpc<BgItemDetailResponse>({ type: 'getItemDetail', itemId });
+  if (ui.selectedId !== itemId) return;
+  if (!res || !res.ok) {
+    ui.error = res?.error || 'Could not load item details.';
+    render();
+    return;
+  }
+  secrets.detail = res.detail;
+  secrets.repromptGranted = res.repromptGranted;
+  if (res.detail.hasTotp && (!res.detail.reprompt || res.repromptGranted)) {
+    void loadTotp(itemId);
+  }
+  render();
+}
+
+async function loadTotp(itemId: string): Promise<void> {
+  const res = await rpc<BgTotpResponse>({ type: 'getItemTotp', itemId });
+  if (ui.selectedId !== itemId || !res?.ok) return;
+  secrets.totpCode = res.code;
+  secrets.totpPeriod = res.period;
+  secrets.totpValidUntil = res.validUntil;
+  if (ui.totpTimer) clearInterval(ui.totpTimer);
+  ui.totpTimer = setInterval(() => {
+    if (ui.selectedId !== itemId || ui.state?.screen !== 'unlocked') {
+      if (ui.totpTimer) clearInterval(ui.totpTimer);
+      ui.totpTimer = null;
+      return;
+    }
+    const left = Math.max(0, Math.ceil((secrets.totpValidUntil - Date.now()) / 1000));
+    const prog = document.getElementById('td-totp-prog') as HTMLProgressElement | null;
+    const lbl = document.getElementById('td-totp-rem');
+    if (prog) prog.value = left;
+    if (lbl) lbl.textContent = `${left}s`;
+    if (left <= 0) {
+      void loadTotp(itemId);
+    }
+  }, 1000);
+  render();
+}
+
+async function revealPassword(): Promise<void> {
+  const d = secrets.detail;
+  if (!d) return;
+  if (secrets.revealedPassword !== null) {
+    secrets.revealedPassword = null;
+    if (ui.revealPwTimer) clearTimeout(ui.revealPwTimer);
+    ui.revealPwTimer = null;
+    render();
+    return;
+  }
+  const res = await rpc<BgRevealSecretResponse>({
+    type: 'revealItemSecret',
+    itemId: d.id,
+    target: { kind: 'password' },
+  });
+  if (!res?.ok) {
+    if (res?.reason === 'reprompt_required') {
+      secrets.repromptOpen = true;
+      render();
+      return;
+    }
+    showToast(res?.error || 'Could not reveal password');
+    return;
+  }
+  secrets.revealedPassword = res.value;
+  if (ui.revealPwTimer) clearTimeout(ui.revealPwTimer);
+  ui.revealPwTimer = setTimeout(() => {
+    secrets.revealedPassword = null;
+    ui.revealPwTimer = null;
+    render();
+  }, 30_000);
+  render();
+}
+
+async function openNewItem(kind: 'login' | 'note' | 'card' | 'identity'): Promise<void> {
+  ui.selectedId = '__new__';
+  secrets.detail = null;
+  secrets.revealedPassword = null;
+  secrets.totpCode = null;
+  secrets.confirmDeleteId = null;
+  secrets.editOpen = true;
+  secrets.editKind = kind;
+  secrets.editFormId = null;
+  secrets.editRev = 0;
+  secrets.editBase = null;
+  secrets.editName = '';
+  secrets.editUsername = '';
+  secrets.editPassword = '';
+  secrets.editTotp = '';
+  secrets.editUri = '';
+  secrets.editNotes = '';
+  secrets.editCardNumber = '';
+  secrets.editCardCode = '';
+  secrets.editCardHolder = '';
+  secrets.editCardExpMonth = '';
+  secrets.editCardExpYear = '';
+  secrets.editIdentityEmail = '';
+  secrets.editIdentityPhone = '';
+  secrets.editIdentityFirst = '';
+  secrets.editIdentityLast = '';
+  ui.error = '';
+
+  if (kind === 'login') {
+    const res = await rpc<BgOpenFormResponse>({ type: 'openForm', itemId: null });
+    if (res?.ok) {
+      secrets.editFormId = res.form;
+      secrets.editRev = res.rev;
+      secrets.editBase = res.revision;
+    }
+  }
+  render();
+}
+
+async function openEditCurrent(): Promise<void> {
+  const d = secrets.detail;
+  if (!d) return;
+  const item = ui.state?.items.find((x) => x.id === d.id);
+  const kind: 'login' | 'note' | 'card' | 'identity' =
+    item?.type === 2 ? 'note' : item?.type === 3 ? 'card' : item?.type === 4 ? 'identity' : 'login';
+  secrets.editOpen = true;
+  secrets.editKind = kind;
+  secrets.editName = d.name;
+  secrets.editUsername = d.username;
+  secrets.editPassword = '';
+  secrets.editTotp = '';
+  secrets.editUri = d.uris[0]?.uri ?? '';
+  secrets.editNotes = d.notes;
+  secrets.editCardNumber = '';
+  secrets.editCardCode = '';
+  secrets.editCardHolder = '';
+  secrets.editCardExpMonth = '';
+  secrets.editCardExpYear = '';
+  secrets.editIdentityEmail = '';
+  secrets.editIdentityPhone = '';
+  secrets.editIdentityFirst = '';
+  secrets.editIdentityLast = '';
+  ui.error = '';
+
+  if (kind === 'login') {
+    const res = await rpc<BgOpenFormResponse>({ type: 'openForm', itemId: d.id });
+    if (res?.ok) {
+      secrets.editFormId = res.form;
+      secrets.editRev = res.rev;
+      secrets.editBase = res.revision;
+    }
+  }
+  render();
+}
+
+async function saveEditor(): Promise<void> {
+  if (ui.busy) return;
+  const name = secrets.editName.trim();
+  if (!name) {
+    ui.error = 'Name is required.';
+    render();
+    return;
+  }
+  ui.busy = true;
+  ui.error = '';
+  render();
+
+  try {
+    if (secrets.editKind === 'login') {
+      const formId = secrets.editFormId ?? 'new';
+      const changes: LoginChanges = {
+        name,
+        username: secrets.editUsername,
+        notes: secrets.editNotes,
+        ...(secrets.editUri.trim() ? { uris: [{ was: null, uri: secrets.editUri.trim() }] } : {}),
+        ...(secrets.editPassword ? { password: secrets.editPassword } : {}),
+        ...(secrets.editTotp.trim() ? { totp: secrets.editTotp.trim() } : {}),
+      };
+      const res = await rpc<SaveResult>({
+        type: 'save',
+        form: formId,
+        rev: secrets.editRev,
+        base: secrets.editBase,
+        changes,
+      });
+      if (!res || res.kind !== 'saved') {
+        ui.error = 'Could not save login.';
+        return;
+      }
+      secrets.editOpen = false;
+      secrets.editPassword = '';
+      secrets.editTotp = '';
+      await refreshState(true);
+      showToast('Login saved');
+      if (ui.selectedId === '__new__') ui.selectedId = null;
+      return;
+    }
+
+    const isEdit = Boolean(secrets.detail && ui.selectedId !== '__new__');
+    const draft =
+      secrets.editKind === 'note'
+        ? { name, notes: secrets.editNotes }
+        : secrets.editKind === 'card'
+          ? {
+              name,
+              notes: secrets.editNotes,
+              ...(secrets.editCardHolder.trim() ? { cardholderName: secrets.editCardHolder.trim() } : {}),
+              ...(secrets.editCardNumber.trim() ? { number: secrets.editCardNumber.replace(/\s+/g, '') } : {}),
+              ...(secrets.editCardExpMonth.trim() ? { expMonth: secrets.editCardExpMonth.trim() } : {}),
+              ...(secrets.editCardExpYear.trim() ? { expYear: secrets.editCardExpYear.trim() } : {}),
+              ...(secrets.editCardCode.trim() ? { code: secrets.editCardCode.trim() } : {}),
+            }
+          : {
+              name,
+              notes: secrets.editNotes,
+              ...(secrets.editIdentityFirst.trim() ? { firstName: secrets.editIdentityFirst.trim() } : {}),
+              ...(secrets.editIdentityLast.trim() ? { lastName: secrets.editIdentityLast.trim() } : {}),
+              ...(secrets.editIdentityEmail.trim() ? { email: secrets.editIdentityEmail.trim() } : {}),
+              ...(secrets.editIdentityPhone.trim() ? { phone: secrets.editIdentityPhone.trim() } : {}),
+            };
+    const res = await rpc<BgSaveItemsResponse>(
+      isEdit && secrets.detail
+        ? { type: 'vaultEditItem', itemId: secrets.detail.id, kind: secrets.editKind, draft }
+        : { type: 'vaultCreateItem', kind: secrets.editKind, draft },
+    );
+    if (!res?.ok) {
+      ui.error = res?.error || 'Could not save item.';
+      return;
+    }
+    secrets.editOpen = false;
+    secrets.editCardNumber = '';
+    secrets.editCardCode = '';
+    await refreshState(true);
+    showToast('Item saved');
+    if (ui.selectedId === '__new__') ui.selectedId = null;
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+async function trashItem(itemId: string): Promise<void> {
+  const res = await rpc<BgVaultOpsResponse>({ type: 'vaultTrashCipher', itemId });
+  if (!res?.ok) {
+    ui.error = res?.error || 'Could not move item to Trash.';
+    render();
+    return;
+  }
+  secrets.confirmDeleteId = null;
+  ui.selectedId = null;
+  secrets.detail = null;
+  await refreshState(true);
+  showToast('Moved to Trash');
+}
+
+async function generateValue(): Promise<void> {
+  const res = await rpc<{ ok: true; value: string } | { ok: false; error: string }>({
+    type: 'generatePassword',
+    options:
+      ui.genMode === 'words'
+        ? { kind: 'words', words: ui.genWords, separator: '-', capitalize: ui.genCaps, includeNumber: ui.genNum }
+        : {
+            kind: 'random',
+            length: ui.genLen,
+            lower: true,
+            caps: ui.genCaps,
+            num: ui.genNum,
+            sym: ui.genSym,
+            excludeAmbiguous: ui.genExcludeAmbig,
+          },
+  });
+  if (res?.ok) {
+    secrets.genValue = res.value;
+    render();
+  }
+}
+
+function renderSidebar(st: PopupStateSnapshot): string {
+  const ov = computeDashboardOverview(st.items, secrets.health, ui.authKinds);
+  const navBtn = (id: DashboardSection, iconName: string, label: string, count?: number) =>
+    `<button type="button" class="td-nav-btn" data-nav="${esc(id)}"${ui.section === id ? ' aria-current="page"' : ''}>
+      ${ic(iconName, 16)}<span class="td-trunc">${esc(label)}</span>${count !== undefined ? `<span class="td-nav-cnt">${count}</span>` : ''}
+    </button>`;
+
+  const folderHtml =
+    ui.folders.length > 0
+      ? ui.folders.map((f) => navBtn(`folder:${f.id}`, 'folder', f.name)).join('')
+      : '<p class="td-nav-label">No folders yet</p>';
+
+  return `<aside class="td-sidebar${ui.mobileNavOpen ? ' open' : ''}" aria-label="Vault navigation">
+    <div class="td-brand">
+      ${keyTile('', '', { own: true, size: 30 })}
+      <div class="td-brand-tx">
+        <span class="td-brand-name">notchkey</span>
+        <span class="td-acct-pill td-trunc">${esc(st.email || st.serverHost || '')}</span>
+      </div>
+    </div>
+    <div class="td-nav-scroll">
+      <div class="td-nav-group">
+        ${navBtn('start', 'home', 'Start Page')}
+        ${navBtn('all', 'list', 'All Items', ov.total)}
+        ${navBtn('login', 'key', 'Logins', ov.logins)}
+        ${navBtn('card', 'credit-card', 'Cards', ov.cards)}
+        ${navBtn('identity', 'id', 'Identities', ov.identities)}
+        ${navBtn('note', 'note', 'Notes', ov.notes)}
+        ${navBtn('passkeys', 'fingerprint', 'Passkeys', ov.passkeys)}
+        ${navBtn('fav', 'star', 'Favorites', ov.favs)}
+      </div>
+      <div class="td-nav-group">
+        <div class="td-nav-label">Folders</div>
+        ${folderHtml}
+      </div>
+      <div class="td-nav-group">
+        <div class="td-nav-label">Tools</div>
+        ${navBtn('generator', 'dice', 'Generator')}
+        ${navBtn('security', 'shield', 'Security Center', ov.weakCount + ov.reusedCount)}
+        ${navBtn('import', 'file-import', 'Import / Export')}
+      </div>
+    </div>
+    <div class="td-sidebar-foot">
+      <button type="button" class="td-foot-btn" data-nav="settings"${ui.section === 'settings' ? ' aria-current="page"' : ''}>${ic('settings', 15)}Settings</button>
+      <button type="button" class="td-foot-btn" data-act="lock">${ic('lock', 15)}Lock</button>
+    </div>
+  </aside>`;
+}
+
+function renderTopbar(st: PopupStateSnapshot): string {
+  const isDark = document.documentElement.dataset.theme === 'dark';
+  const showItemControls =
+    ui.section !== 'generator' &&
+    ui.section !== 'security' &&
+    ui.section !== 'import' &&
+    ui.section !== 'settings';
+  return `<header class="td-topbar">
+    <button type="button" class="td-menu-btn" data-act="toggleNav" aria-label="Toggle navigation">${ic('menu', 18)}</button>
+    <label class="td-search">
+      ${ic('search', 16)}
+      <input id="td-q" type="text" value="${esc(ui.query)}" placeholder="Search vault..." aria-label="Search vault" autocomplete="off" spellcheck="false">
+      <span class="td-kbd">/</span>
+    </label>
+    <div class="td-topbar-right">
+      ${
+        showItemControls
+          ? `<div class="td-select-wrap">
+              <select class="td-select" id="td-sort" aria-label="Sort items">
+                <option value="used"${ui.sort === 'used' ? ' selected' : ''}>Most used</option>
+                <option value="name"${ui.sort === 'name' ? ' selected' : ''}>Name A-Z</option>
+                <option value="site"${ui.sort === 'site' ? ' selected' : ''}>Site</option>
+                <option value="recent"${ui.sort === 'recent' ? ' selected' : ''}>Recent</option>
+              </select>
+              ${ic('chevron-down', 14)}
+            </div>
+            <div class="td-seg" role="group" aria-label="View mode">
+              <button type="button" data-act="viewMode" data-x="grid" aria-pressed="${ui.viewMode === 'grid'}" aria-label="Grid view">${ic('layout-grid', 15)}</button>
+              <button type="button" data-act="viewMode" data-x="list" aria-pressed="${ui.viewMode === 'list'}" aria-label="List view">${ic('list', 15)}</button>
+            </div>`
+          : ''
+      }
+      <button type="button" class="td-btn solid" data-act="newItem">${ic('plus', 15)}New Item</button>
+      <button type="button" class="td-sync-pill" data-act="syncNow" title="Sync vault now">
+        <span class="td-sync-dot"></span>
+        <span>${esc(formatSyncLabel(st.syncedAt, st.offline, st.syncing))}</span>
+      </button>
+      <button type="button" class="td-ib" data-act="toggleTheme" aria-label="Switch theme">${ic(isDark ? 'sun' : 'moon', 17)}</button>
+    </div>
+  </header>`;
+}
+
+function renderOverviewStrip(st: PopupStateSnapshot): string {
+  const ov = computeDashboardOverview(st.items, secrets.health, ui.authKinds);
+  const scoreVal = ov.score !== null ? `${ov.score}%` : '--';
+  const scoreCls = ov.score === null ? '' : ov.score >= 80 ? ' good' : ' bad';
+  return `<div class="td-overview">
+    <button type="button" class="td-stat-btn" data-nav="security">
+      <span class="td-stat-meta"><span class="td-stat-val${scoreCls}">${esc(scoreVal)}</span><span class="td-stat-lbl">Vault Score</span></span>
+      ${ic('chevron-right', 16)}
+    </button>
+    <button type="button" class="td-stat-btn" data-nav="security">
+      <span class="td-stat-meta"><span class="td-stat-val${ov.weakCount > 0 ? ' bad' : ''}">${ov.weakCount}</span><span class="td-stat-lbl">Weak passwords</span></span>
+      ${ic('chevron-right', 16)}
+    </button>
+    <button type="button" class="td-stat-btn" data-nav="security">
+      <span class="td-stat-meta"><span class="td-stat-val${ov.reusedCount > 0 ? ' bad' : ''}">${ov.reusedCount}</span><span class="td-stat-lbl">Reused passwords</span></span>
+      ${ic('chevron-right', 16)}
+    </button>
+    <button type="button" class="td-stat-btn" data-nav="passkeys">
+      <span class="td-stat-meta"><span class="td-stat-val">${ov.passkeys}</span><span class="td-stat-lbl">Passkeys</span></span>
+      ${ic('chevron-right', 16)}
+    </button>
+  </div>`;
+}
+
+function renderItemWorkspace(st: PopupStateSnapshot): string {
+  const items = filterDashboardItems(st.items, {
+    section: ui.section,
+    query: ui.query,
+    sort: ui.sort,
+    authKinds: ui.authKinds,
+    usageById: st.usageById,
+    recentIds: st.recentIds,
+  });
+
+  const heading =
+    ui.section === 'start'
+      ? 'Start Page'
+      : ui.section === 'all'
+        ? 'All Items'
+        : ui.section === 'login'
+          ? 'Logins'
+          : ui.section === 'card'
+            ? 'Cards'
+            : ui.section === 'identity'
+              ? 'Identities'
+              : ui.section === 'note'
+                ? 'Notes'
+                : ui.section === 'fav'
+                  ? 'Favorites'
+                  : ui.section.startsWith('folder:')
+                    ? ui.folders.find((f) => `folder:${f.id}` === ui.section)?.name || 'Folder'
+                    : 'Items';
+
+  const body =
+    items.length === 0
+      ? `<div class="td-empty"><h2>No items match</h2><p>Try a different search or create a new item.</p><button type="button" class="td-btn solid" data-act="newItem">${ic('plus', 15)}New Item</button></div>`
+      : ui.viewMode === 'grid'
+        ? `<div class="td-grid">${items
+            .map((it) => {
+              const launch = safeLaunchUrl(it.host);
+              const selected = ui.selectedId === it.id;
+              const tags = [
+                it.hasTotp ? '<span class="td-pill good">2FA</span>' : '',
+                ui.authKinds[it.id] === 'passkey' ? '<span class="td-pill">Passkey</span>' : '',
+                it.shared && it.organisation
+                  ? `<span class="td-pill">${esc(it.organisation)}</span>`
+                  : '',
+              ].join('');
+              return `<article class="td-card${selected ? ' selected' : ''}">
+                <div class="td-card-head hue ${hueClass(it.host)}" data-open="${esc(it.id)}">
+                  ${itemTile(it, 30)}
+                  <span class="td-card-dom td-trunc">${esc(it.host || labelForItemType(it.type))}</span>
+                  ${launch ? `<a class="td-ib sm" href="${esc(launch)}" target="_blank" rel="noopener noreferrer" aria-label="Launch ${esc(it.name)}">${ic('external-link', 14)}</a>` : ''}
+                </div>
+                <div class="td-card-body" data-open="${esc(it.id)}">
+                  <div class="td-card-title td-trunc">${esc(it.name)}</div>
+                  <div class="td-card-user">${esc(it.username || labelForItemType(it.type))}</div>
+                  ${tags ? `<div class="td-card-tags">${tags}</div>` : ''}
+                </div>
+                <div class="td-card-acts">
+                  ${it.username ? `<button type="button" class="td-btn sm" data-act="copyUser" data-x="${esc(it.id)}">User</button>` : ''}
+                  ${it.type === 1 && it.viewPassword !== false && !it.noPassword ? `<button type="button" class="td-btn sm" data-act="copyPass" data-x="${esc(it.id)}">Pass</button>` : ''}
+                  <button type="button" class="td-btn sm" data-open="${esc(it.id)}">Open</button>
+                </div>
+              </article>`;
+            })
+            .join('')}</div>`
+        : `<div class="td-list">${items
+            .map((it) => {
+              const launch = safeLaunchUrl(it.host);
+              const selected = ui.selectedId === it.id;
+              return `<div class="td-list-row${selected ? ' selected' : ''}" data-open="${esc(it.id)}">
+                <div class="td-list-main">
+                  ${itemTile(it, 28)}
+                  <span class="td-list-title td-trunc">${esc(it.name)}</span>
+                </div>
+                <span class="td-list-user td-trunc">${esc(it.username || '')}</span>
+                <div class="td-list-meta">
+                  <span class="td-pill">${esc(labelForItemType(it.type))}</span>
+                  ${it.hasTotp ? '<span class="td-pill good">2FA</span>' : ''}
+                  ${ui.authKinds[it.id] === 'passkey' ? '<span class="td-pill">Passkey</span>' : ''}
+                </div>
+                <div class="td-list-acts">
+                  ${launch ? `<a class="td-ib sm" href="${esc(launch)}" target="_blank" rel="noopener noreferrer" aria-label="Launch ${esc(it.name)}">${ic('external-link', 14)}</a>` : ''}
+                  ${it.username ? `<button type="button" class="td-ib sm" data-act="copyUser" data-x="${esc(it.id)}" aria-label="Copy username">${ic('user', 14)}</button>` : ''}
+                  ${it.type === 1 && it.viewPassword !== false && !it.noPassword ? `<button type="button" class="td-ib sm" data-act="copyPass" data-x="${esc(it.id)}" aria-label="Copy password">${ic('copy', 14)}</button>` : ''}
+                </div>
+              </div>`;
+            })
+            .join('')}</div>`;
+
+  return `<div class="td-container">
+    <div class="td-page-hd">
+      <div><h1>${esc(heading)}</h1><p>${items.length} item${items.length === 1 ? '' : 's'}</p></div>
+    </div>
+    ${ui.section === 'start' ? renderOverviewStrip(st) : ''}
+    ${body}
+  </div>`;
+}
+
+function renderPasskeysView(st: PopupStateSnapshot): string {
+  const prompt = secrets.passkeyPrompt;
+  const passkeyItems = st.items.filter((it) => ui.authKinds[it.id] === 'passkey');
+
+  const promptHtml = prompt
+    ? `<div class="td-panel wide">
+        <h2>${ic('fingerprint', 18)}${prompt.op === 'create' ? 'Pending request: Save passkey' : 'Pending request: Sign in with passkey'}</h2>
+        <p class="td-sub">RP ID: <span class="td-mono">${esc(prompt.rpId)}</span> &middot; Origin: <span class="td-mono">${esc(prompt.origin)}</span></p>
+        ${prompt.userName ? `<p class="td-sub">Account: ${esc(prompt.userName)}</p>` : ''}
+        ${
+          prompt.op === 'get' && prompt.candidates && prompt.candidates.length > 0
+            ? `<div class="td-form-grid">${prompt.candidates
+                .map(
+                  (c) => `<label class="td-opt">
+                    <span class="td-opt-tx"><b>${esc(c.name)}</b><small>${esc(c.summary.userName || c.summary.rpId)}</small></span>
+                    <input type="radio" name="td-pk-cand" value="${esc(c.summary.credentialId)}"${ui.passkeySelectedCredId === c.summary.credentialId ? ' checked' : ''}>
+                  </label>`,
+                )
+                .join('')}</div>`
+            : ''
+        }
+        <div class="td-gen-acts">
+          <button type="button" class="td-btn solid" data-act="resolvePk" data-x="approve">${prompt.op === 'create' ? 'Save passkey' : 'Use passkey'}</button>
+          <button type="button" class="td-btn quiet" data-act="resolvePk" data-x="native">Use device passkey</button>
+          <button type="button" class="td-btn bare" data-act="resolvePk" data-x="cancel">Cancel</button>
+        </div>
+      </div>`
+    : '';
+
+  return `<div class="td-container">
+    <div class="td-page-hd"><div><h1>Passkeys</h1><p>Opt-in WebAuthn ES256 passkeys with instant device fallback.</p></div></div>
+    <div class="td-panel-grid">
+      ${promptHtml}
+      <section class="td-panel">
+        <h2>${ic('settings', 18)}Passkey settings</h2>
+        <label class="td-opt">
+          <span class="td-opt-tx"><b>Enable WebAuthn passkeys</b><small>Off by default. Falls back instantly when locked or declined.</small></span>
+          <input type="checkbox" class="td-switch" id="td-pk-enabled"${ui.passkeyEnabled ? ' checked' : ''}>
+        </label>
+        <div class="td-fld">
+          <label for="td-pk-ex">Excluded sites</label>
+          <div class="td-inp-row">
+            <input class="td-inp" id="td-pk-ex" type="text" value="${esc(ui.passkeyExcludeInput)}" placeholder="example.com">
+            <button type="button" class="td-btn quiet" data-act="pkExcludeAdd">Exclude</button>
+          </div>
+        </div>
+        ${ui.passkeyExcluded
+          .map(
+            (site) => `<div class="td-opt"><span class="td-opt-tx"><b>${esc(site)}</b></span><button type="button" class="td-btn bare sm" data-act="pkExcludeRemove" data-x="${esc(site)}">Remove</button></div>`,
+          )
+          .join('')}
+      </section>
+      <section class="td-panel">
+        <h2>${ic('fingerprint', 18)}Saved passkeys (${passkeyItems.length})</h2>
+        ${
+          passkeyItems.length === 0
+            ? '<p class="td-sub">No passkey logins found in this vault yet.</p>'
+            : passkeyItems
+                .map(
+                  (it) => `<div class="td-opt"><span class="td-opt-tx"><b>${esc(it.name)}</b><small>${esc(it.username || it.host)}</small></span><button type="button" class="td-btn quiet sm" data-open="${esc(it.id)}">Open</button></div>`,
+                )
+                .join('')
+        }
+      </section>
+    </div>
+  </div>`;
+}
+
+function renderGeneratorView(): string {
+  return `<div class="td-container">
+    <div class="td-page-hd"><div><h1>Generator</h1><p>Generated locally in background memory.</p></div></div>
+    <div class="td-panel">
+      <div class="td-gen-plate hue own">
+        <div class="td-gen-out td-mono">${secrets.genValue ? colorPw(secrets.genValue) : 'Press Generate to create a password'}</div>
+        <div class="td-gen-acts">
+          <button type="button" class="td-btn solid" data-act="genRun">Generate</button>
+          ${secrets.genValue ? `<button type="button" class="td-btn quiet" data-act="genCopy">${ic('copy', 15)}Copy</button>` : ''}
+        </div>
+      </div>
+      <div class="td-seg" role="group" aria-label="Generator mode">
+        <button type="button" data-act="genMode" data-x="random" aria-pressed="${ui.genMode === 'random'}">Random</button>
+        <button type="button" data-act="genMode" data-x="words" aria-pressed="${ui.genMode === 'words'}">Words</button>
+      </div>
+      ${
+        ui.genMode === 'random'
+          ? `<div class="td-fld"><label for="td-gen-len">Length: ${ui.genLen}</label><input id="td-gen-len" class="td-range" type="range" min="8" max="64" value="${ui.genLen}"></div>`
+          : `<div class="td-fld"><label for="td-gen-words">Words: ${ui.genWords}</label><input id="td-gen-words" class="td-range" type="range" min="3" max="8" value="${ui.genWords}"></div>`
+      }
+      <label class="td-opt"><span class="td-opt-tx"><b>Uppercase letters</b></span><input type="checkbox" class="td-switch" id="td-gen-caps"${ui.genCaps ? ' checked' : ''}></label>
+      <label class="td-opt"><span class="td-opt-tx"><b>Numbers</b></span><input type="checkbox" class="td-switch" id="td-gen-num"${ui.genNum ? ' checked' : ''}></label>
+      ${ui.genMode === 'random' ? `<label class="td-opt"><span class="td-opt-tx"><b>Symbols</b></span><input type="checkbox" class="td-switch" id="td-gen-sym"${ui.genSym ? ' checked' : ''}></label>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderSecurityView(st: PopupStateSnapshot): string {
+  const ov = computeDashboardOverview(st.items, secrets.health, ui.authKinds);
+  const byId = new Map(st.items.map((x) => [x.id, x]));
+  const findings = secrets.health?.findings ?? [];
+  return `<div class="td-container">
+    <div class="td-page-hd">
+      <div><h1>Security Center</h1><p>Local password audit with optional opt-in breach lookup.</p></div>
+      <button type="button" class="td-btn solid" data-act="runHealth"${ui.healthBusy ? ' disabled' : ''}>Run audit</button>
+    </div>
+    ${renderOverviewStrip(st)}
+    <div class="td-panel-grid">
+      <section class="td-panel">
+        <h2>${ic('shield', 18)}Findings (${findings.length})</h2>
+        ${
+          findings.length === 0
+            ? '<p class="td-sub">No issues flagged by the local audit.</p>'
+            : findings
+                .slice(0, 40)
+                .map((f) => {
+                  const item = byId.get(f.id);
+                  if (!item) return '';
+                  const badges = [
+                    f.weakReasons.length > 0 ? '<span class="td-pill bad">Weak</span>' : '',
+                    f.reused ? '<span class="td-pill bad">Reused</span>' : '',
+                    f.old ? '<span class="td-pill warn">Old</span>' : '',
+                    f.noTotp ? '<span class="td-pill">No 2FA</span>' : '',
+                  ].join('');
+                  return `<div class="td-opt"><span class="td-opt-tx"><b>${esc(item.name)}</b><small>${esc(item.username || item.host)}</small></span><div class="td-list-meta">${badges}<button type="button" class="td-btn quiet sm" data-open="${esc(item.id)}">Open</button></div></div>`;
+                })
+                .join('')
+        }
+      </section>
+      <section class="td-panel">
+        <h2>${ic('alert-triangle', 18)}Breach check (opt-in)</h2>
+        <p class="td-sub">Sends only 5-character SHA-1 prefixes to Have I Been Pwned. Off unless checked.</p>
+        <label class="td-opt">
+          <span class="td-opt-tx"><b>Allow prefix-only HIBP network check</b></span>
+          <input type="checkbox" class="td-switch" id="td-hibp-opt"${ui.hibpOptIn ? ' checked' : ''}>
+        </label>
+        <button type="button" class="td-btn quiet" data-act="runHibp"${ui.hibpOptIn && !ui.healthBusy ? '' : ' disabled'}>Check breaches</button>
+        ${
+          ui.hibpResult
+            ? `<div class="td-notice${ui.hibpResult.breachedItemIds.length > 0 ? ' bad' : ''}"><div><b>Checked ${ui.hibpResult.checkedCount} logins</b>${ui.hibpResult.breachedItemIds.length} found in known breaches.</div></div>`
+            : ''
+        }
+      </section>
+    </div>
+  </div>`;
+}
+
+function renderImportExportView(): string {
+  return `<div class="td-container">
+    <div class="td-page-hd"><div><h1>Import / Export</h1><p>Encrypted JSON backups and CSV/JSON import with preview.</p></div></div>
+    <div class="td-panel-grid">
+      <section class="td-panel">
+        <h2>${ic('download', 18)}Export vault</h2>
+        <div class="td-seg" role="group" aria-label="Export format">
+          <button type="button" data-act="exportMode" data-x="json-enc" aria-pressed="${ui.exportMode === 'json-enc'}">Encrypted JSON</button>
+          <button type="button" data-act="exportMode" data-x="csv" aria-pressed="${ui.exportMode === 'csv'}">Plaintext CSV</button>
+        </div>
+        ${
+          ui.exportMode === 'json-enc'
+            ? `<div class="td-fld"><label for="td-exp-pw">Backup password</label><input class="td-inp" id="td-exp-pw" type="password" value="${esc(secrets.exportPassword)}" autocomplete="new-password"></div>`
+            : `<div class="td-notice bad"><div><b>Unencrypted CSV</b>Anyone with this file can read all passwords.</div></div>
+               <label class="td-opt"><span class="td-opt-tx"><b>I understand this export is plaintext</b></span><input type="checkbox" class="td-switch" id="td-csv-ack"${ui.csvAck ? ' checked' : ''}></label>`
+        }
+        <button type="button" class="td-btn solid" data-act="runExport">Download export</button>
+      </section>
+      <section class="td-panel">
+        <h2>${ic('upload', 18)}Import items</h2>
+        <div class="td-fld">
+          <label for="td-imp-fmt">Format</label>
+          <select class="td-select" id="td-imp-fmt">
+            <option value="bitwarden-json"${ui.importFormat === 'bitwarden-json' ? ' selected' : ''}>Bitwarden JSON</option>
+            <option value="bitwarden-csv"${ui.importFormat === 'bitwarden-csv' ? ' selected' : ''}>Bitwarden CSV</option>
+            <option value="chrome-csv"${ui.importFormat === 'chrome-csv' ? ' selected' : ''}>Chrome CSV</option>
+            <option value="lastpass-csv"${ui.importFormat === 'lastpass-csv' ? ' selected' : ''}>LastPass CSV</option>
+            <option value="1password-csv"${ui.importFormat === '1password-csv' ? ' selected' : ''}>1Password CSV</option>
+          </select>
+        </div>
+        <div class="td-fld">
+          <label for="td-imp-raw">Paste file content</label>
+          <textarea class="td-textarea" id="td-imp-raw" placeholder="Paste JSON or CSV here...">${esc(secrets.importRaw)}</textarea>
+        </div>
+        <div class="td-gen-acts">
+          <button type="button" class="td-btn quiet" data-act="importPreview">Preview import</button>
+          ${ui.importPreview ? '<button type="button" class="td-btn solid" data-act="importCommit">Commit import</button>' : ''}
+        </div>
+        ${ui.importMsg ? `<p class="td-sub">${esc(ui.importMsg)}</p>` : ''}
+      </section>
+    </div>
+  </div>`;
+}
+
+function renderSettingsView(st: PopupStateSnapshot): string {
+  const inlineOn = Boolean(ui.inlineState?.enabled);
+  const openMode: InlineOpenMode = ui.inlineState?.openMode === 'icon' ? 'icon' : 'auto';
+  return `<div class="td-container">
+    <div class="td-page-hd"><div><h1>Settings</h1><p>Preferences for this browser profile.</p></div></div>
+    <div class="td-panel-grid">
+      <section class="td-panel">
+        <h2>${ic('settings', 18)}General &amp; Security</h2>
+        <div class="td-opt">
+          <span class="td-opt-tx"><b>Theme</b><small>Applies to popup and dashboard</small></span>
+          <select class="td-select" id="td-set-theme">
+            <option value="light"${st.theme !== 'dark' ? ' selected' : ''}>Light</option>
+            <option value="dark"${st.theme === 'dark' ? ' selected' : ''}>Dark</option>
+          </select>
+        </div>
+        <div class="td-opt">
+          <span class="td-opt-tx"><b>Auto-lock</b><small>Lock vault after inactivity window</small></span>
+          <select class="td-select" id="td-set-lock">
+            <option value="browser"${st.stayDuration === 'browser' ? ' selected' : ''}>Browser close</option>
+            <option value="15m"${st.stayDuration === '15m' ? ' selected' : ''}>15 minutes</option>
+            <option value="1h"${st.stayDuration === '1h' ? ' selected' : ''}>1 hour</option>
+            <option value="4h"${st.stayDuration === '4h' ? ' selected' : ''}>4 hours</option>
+            <option value="12h"${st.stayDuration === '12h' ? ' selected' : ''}>12 hours</option>
+            <option value="24h"${st.stayDuration === '24h' ? ' selected' : ''}>24 hours</option>
+            <option value="7d"${st.stayDuration === '7d' ? ' selected' : ''}>7 days</option>
+          </select>
+        </div>
+        <label class="td-opt">
+          <span class="td-opt-tx"><b>Inline autofill</b><small>Show suggestions inside login forms</small></span>
+          <input type="checkbox" class="td-switch" id="td-set-inline"${inlineOn ? ' checked' : ''}>
+        </label>
+        ${
+          inlineOn
+            ? `<div class="td-opt">
+                <span class="td-opt-tx"><b>Inline menu trigger</b></span>
+                <select class="td-select" id="td-set-inline-mode">
+                  <option value="auto"${openMode === 'auto' ? ' selected' : ''}>Click or Tab</option>
+                  <option value="icon"${openMode === 'icon' ? ' selected' : ''}>Icon click only</option>
+                </select>
+              </div>`
+            : ''
+        }
+      </section>
+      <section class="td-panel">
+        <h2>${ic('folder', 18)}Folders</h2>
+        <div class="td-inp-row">
+          <input class="td-inp" id="td-new-folder" type="text" value="${esc(ui.newFolderName)}" placeholder="New folder name">
+          <button type="button" class="td-btn quiet" data-act="createFolder">Add</button>
+        </div>
+        ${ui.folders
+          .map(
+            (f) => `<div class="td-opt"><span class="td-opt-tx"><b>${esc(f.name)}</b></span><button type="button" class="td-btn bare sm" data-act="deleteFolder" data-x="${esc(f.id)}">Delete</button></div>`,
+          )
+          .join('')}
+      </section>
+      <section class="td-panel wide">
+        <h2>${ic('user', 18)}Account &amp; Sync</h2>
+        <div class="td-opt">
+          <span class="td-opt-tx"><b>${esc(st.email || '')}</b><small>${esc(st.serverHost || '')} &middot; ${esc(formatSyncLabel(st.syncedAt, st.offline, st.syncing))}</small></span>
+          <div class="td-gen-acts">
+            <button type="button" class="td-btn quiet" data-act="syncNow">${ic('refresh', 15)}Sync now</button>
+            ${
+              ui.signOutConfirm
+                ? '<button type="button" class="td-btn danger-solid" data-act="signOutConfirmed">Confirm sign out</button><button type="button" class="td-btn quiet" data-act="signOutCancel">Cancel</button>'
+                : '<button type="button" class="td-btn danger" data-act="signOutAsk">Sign out</button>'
+            }
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>`;
+}
+
+function renderDrawer(): string {
+  if (!ui.selectedId) return '';
+  if (secrets.editOpen) {
+    const isNew = ui.selectedId === '__new__';
+    return `<div class="td-drawer-scrim" data-act="closeDrawer"></div>
+      <aside class="td-drawer" role="dialog" aria-label="${isNew ? 'New item' : 'Edit item'}">
+        <div class="td-drawer-plate hue own">
+          <div class="td-drawer-top">
+            <span class="td-sp"></span>
+            <button type="button" class="td-ib" data-act="closeDrawer" aria-label="Close">${ic('x', 18)}</button>
+          </div>
+          <div class="td-drawer-hd"><h2>${isNew ? 'New item' : 'Edit item'}</h2></div>
+          ${cutEdge('', { own: true })}
+        </div>
+        <div class="td-drawer-scroll">
+          ${
+            isNew
+              ? `<div class="td-seg" role="group" aria-label="Item type">
+                  <button type="button" data-act="editKind" data-x="login" aria-pressed="${secrets.editKind === 'login'}">Login</button>
+                  <button type="button" data-act="editKind" data-x="card" aria-pressed="${secrets.editKind === 'card'}">Card</button>
+                  <button type="button" data-act="editKind" data-x="identity" aria-pressed="${secrets.editKind === 'identity'}">Identity</button>
+                  <button type="button" data-act="editKind" data-x="note" aria-pressed="${secrets.editKind === 'note'}">Note</button>
+                </div>`
+              : ''
+          }
+          ${ui.error ? `<div class="td-notice bad"><div>${esc(ui.error)}</div></div>` : ''}
+          <div class="td-form-grid">
+            <div class="td-fld"><label for="td-ed-name">Name</label><input class="td-inp" id="td-ed-name" value="${esc(secrets.editName)}"></div>
+            ${
+              secrets.editKind === 'login'
+                ? `<div class="td-fld"><label for="td-ed-user">Username or email</label><input class="td-inp" id="td-ed-user" value="${esc(secrets.editUsername)}"></div>
+                   <div class="td-fld"><label for="td-ed-pw">Password${isNew ? '' : ' (leave blank to keep)'}</label><input class="td-inp td-mono" id="td-ed-pw" type="password" value="${esc(secrets.editPassword)}" autocomplete="new-password"></div>
+                   <div class="td-fld"><label for="td-ed-uri">Website URL</label><input class="td-inp" id="td-ed-uri" value="${esc(secrets.editUri)}" placeholder="https://example.com"></div>
+                   <div class="td-fld"><label for="td-ed-totp">2FA key (optional)</label><input class="td-inp td-mono" id="td-ed-totp" type="password" value="${esc(secrets.editTotp)}" autocomplete="off"></div>`
+                : secrets.editKind === 'card'
+                  ? `<div class="td-fld"><label for="td-ed-ch">Cardholder</label><input class="td-inp" id="td-ed-ch" value="${esc(secrets.editCardHolder)}"></div>
+                     <div class="td-fld"><label for="td-ed-cn">Card number</label><input class="td-inp td-mono" id="td-ed-cn" type="password" value="${esc(secrets.editCardNumber)}" autocomplete="off"></div>
+                     <div class="td-inp-row">
+                       <div class="td-fld"><label for="td-ed-cm">Month</label><input class="td-inp" id="td-ed-cm" value="${esc(secrets.editCardExpMonth)}" placeholder="08"></div>
+                       <div class="td-fld"><label for="td-ed-cy">Year</label><input class="td-inp" id="td-ed-cy" value="${esc(secrets.editCardExpYear)}" placeholder="2030"></div>
+                       <div class="td-fld"><label for="td-ed-cc">CVV</label><input class="td-inp td-mono" id="td-ed-cc" type="password" value="${esc(secrets.editCardCode)}" autocomplete="off"></div>
+                     </div>`
+                  : secrets.editKind === 'identity'
+                    ? `<div class="td-inp-row">
+                         <div class="td-fld"><label for="td-ed-if">First name</label><input class="td-inp" id="td-ed-if" value="${esc(secrets.editIdentityFirst)}"></div>
+                         <div class="td-fld"><label for="td-ed-il">Last name</label><input class="td-inp" id="td-ed-il" value="${esc(secrets.editIdentityLast)}"></div>
+                       </div>
+                       <div class="td-fld"><label for="td-ed-ie">Email</label><input class="td-inp" id="td-ed-ie" value="${esc(secrets.editIdentityEmail)}"></div>
+                       <div class="td-fld"><label for="td-ed-ip">Phone</label><input class="td-inp" id="td-ed-ip" value="${esc(secrets.editIdentityPhone)}"></div>`
+                    : ''
+            }
+            <div class="td-fld"><label for="td-ed-notes">Notes</label><textarea class="td-textarea" id="td-ed-notes">${esc(secrets.editNotes)}</textarea></div>
+          </div>
+        </div>
+        <div class="td-drawer-foot">
+          <button type="button" class="td-btn quiet" data-act="closeDrawer">Cancel</button>
+          <span class="td-sp"></span>
+          <button type="button" class="td-btn solid" data-act="saveEditor"${ui.busy ? ' disabled' : ''}>Save</button>
+        </div>
+      </aside>`;
+  }
+
+  const d = secrets.detail;
+  const item = ui.state?.items.find((x) => x.id === ui.selectedId);
+  const title = d?.name || item?.name || 'Loading...';
+  const host = d?.host || item?.host || '';
+  const launch = safeLaunchUrl(d?.uris[0]?.uri ?? host);
+  const totpLeft = Math.max(0, Math.ceil((secrets.totpValidUntil - Date.now()) / 1000));
+
+  return `<div class="td-drawer-scrim" data-act="closeDrawer"></div>
+    <aside class="td-drawer" role="dialog" aria-label="${esc(title)}">
+      <div class="td-drawer-plate hue ${hueClass(host)}">
+        <div class="td-drawer-top">
+          ${d && !d.organisation ? `<button type="button" class="td-btn sm" data-act="editItem">${ic('pencil', 14)}Edit</button>` : ''}
+          <span class="td-sp"></span>
+          <button type="button" class="td-ib" data-act="closeDrawer" aria-label="Close">${ic('x', 18)}</button>
+        </div>
+        <div class="td-drawer-hd">
+          ${item ? itemTile(item, 40) : keyTile(host, (title[0] || 'N').toUpperCase(), { size: 40 })}
+          <div>
+            <h2>${esc(title)}</h2>
+            ${launch ? `<a href="${esc(launch)}" target="_blank" rel="noopener noreferrer">${esc(host || launch)} ${ic('external-link', 13)}</a>` : ''}
+          </div>
+        </div>
+        ${cutEdge(host)}
+      </div>
+      <div class="td-drawer-scroll">
+        ${ui.error ? `<div class="td-notice bad"><div>${esc(ui.error)}</div></div>` : ''}
+        ${
+          !d
+            ? '<p class="td-sub">Loading item...</p>'
+            : `${
+                d.username
+                  ? `<div class="td-field-row">
+                      <div class="td-field-body"><span class="td-field-k">Username</span><span class="td-field-v">${esc(d.username)}</span></div>
+                      <button type="button" class="td-ib sm" data-act="copyUser" data-x="${esc(d.id)}" aria-label="Copy username">${ic('copy', 15)}</button>
+                    </div>`
+                  : ''
+              }
+              ${
+                d.hasPassword
+                  ? `<div class="td-field-row">
+                      <div class="td-field-body">
+                        <span class="td-field-k">Password</span>
+                        <span class="td-field-v td-mono pw">${
+                          d.viewPassword === false
+                            ? 'Hidden by organisation policy'
+                            : secrets.revealedPassword !== null
+                              ? colorPw(secrets.revealedPassword)
+                              : '••••••••••••••••'
+                        }</span>
+                      </div>
+                      ${
+                        d.viewPassword !== false
+                          ? `<button type="button" class="td-ib sm" data-act="revealPw" aria-label="Toggle password visibility">${ic(secrets.revealedPassword !== null ? 'eye-off' : 'eye', 15)}</button>
+                             <button type="button" class="td-ib sm" data-act="copyPass" data-x="${esc(d.id)}" aria-label="Copy password">${ic('copy', 15)}</button>`
+                          : ''
+                      }
+                    </div>`
+                  : ''
+              }
+              ${
+                d.hasTotp && secrets.totpCode
+                  ? `<div class="td-field-row">
+                      <div class="td-field-body">
+                        <span class="td-field-k">2FA code &middot; <span id="td-totp-rem">${totpLeft}s</span></span>
+                        <span class="td-totp-code td-num">${esc(formatTotpDisplay(secrets.totpCode))}</span>
+                        <progress class="td-progress" id="td-totp-prog" max="${secrets.totpPeriod}" value="${totpLeft}"></progress>
+                      </div>
+                      <button type="button" class="td-ib sm" data-act="copyTotp" data-x="${esc(d.id)}" aria-label="Copy 2FA code">${ic('copy', 15)}</button>
+                    </div>`
+                  : ''
+              }
+              ${d.hasPasskey ? `<div class="td-field-row"><div class="td-field-body"><span class="td-field-k">Passkey</span><span class="td-field-v">Saved in vault</span></div><span class="td-pill good">WebAuthn</span></div>` : ''}
+              ${d.fields
+                .map(
+                  (f, idx) => `<div class="td-field-row">
+                    <div class="td-field-body">
+                      <span class="td-field-k">${esc(f.name || `Field ${idx + 1}`)}</span>
+                      <span class="td-field-v">${
+                        f.type === 'hidden'
+                          ? secrets.revealedFields[idx] !== undefined
+                            ? esc(secrets.revealedFields[idx])
+                            : '••••••••'
+                          : 'value' in f
+                            ? esc(f.value)
+                            : ''
+                      }</span>
+                    </div>
+                    ${f.type === 'hidden' ? `<button type="button" class="td-ib sm" data-act="revealField" data-x="${idx}" aria-label="Reveal field">${ic(secrets.revealedFields[idx] !== undefined ? 'eye-off' : 'eye', 15)}</button>` : ''}
+                    <button type="button" class="td-ib sm" data-act="copyField" data-x="${idx}" aria-label="Copy field">${ic('copy', 15)}</button>
+                  </div>`,
+                )
+                .join('')}
+              ${d.notes ? `<div class="td-field-row"><div class="td-field-body"><span class="td-field-k">Notes</span><span class="td-field-v">${esc(d.notes)}</span></div><button type="button" class="td-ib sm" data-act="copyNotes" data-x="${esc(d.id)}" aria-label="Copy notes">${ic('copy', 15)}</button></div>` : ''}
+              ${
+                secrets.repromptOpen
+                  ? `<div class="td-field-row"><div class="td-field-body"><label class="td-field-k" for="td-rep-mp">Master password required</label><input class="td-inp" id="td-rep-mp" type="password" autocomplete="current-password"></div><button type="button" class="td-btn solid sm" data-act="submitReprompt">Unlock</button></div>`
+                  : ''
+              }`
+        }
+      </div>
+      ${
+        d && !d.organisation
+          ? `<div class="td-drawer-foot">
+              ${
+                secrets.confirmDeleteId === d.id
+                  ? `<button type="button" class="td-btn danger-solid sm" data-act="confirmTrash" data-x="${esc(d.id)}">Confirm delete</button><button type="button" class="td-btn quiet sm" data-act="cancelTrash">Cancel</button>`
+                  : `<button type="button" class="td-btn danger sm" data-act="askTrash" data-x="${esc(d.id)}">${ic('trash', 14)}Delete</button>`
+              }
+              <span class="td-sp"></span>
+              <button type="button" class="td-btn quiet sm" data-act="closeDrawer">Done</button>
+            </div>`
+          : ''
+      }
+    </aside>`;
+}
+
+function renderAuthScreen(st: PopupStateSnapshot): string {
+  const isSetup = st.screen === 'setup';
+  const title = isSetup ? 'Connect to Vaultwarden' : 'Vault is locked';
+  const subtitle = isSetup
+    ? 'Sign in to open your desktop vault dashboard.'
+    : esc(st.email || st.serverHost || 'Enter your master password to unlock.');
+
+  return `<main class="td-lock-wrap">
+    <section class="td-lock-card">
+      <div class="td-lock-plate hue own">
+        ${keyTile('', '', { own: true, size: 36 })}
+        <h1>${esc(title)}</h1>
+        <p>${subtitle}</p>
+        ${cutEdge('', { own: true })}
+      </div>
+      <form class="td-lock-body" id="td-auth-form">
+        ${ui.error ? `<div class="td-notice bad"><div>${esc(ui.error)}</div></div>` : ''}
+        ${
+          isSetup
+            ? `<div class="td-fld"><label for="td-srv">Server URL</label><input class="td-inp" id="td-srv" type="url" value="${esc(ui.authServerUrl)}" placeholder="https://vault.example.com" required></div>
+               <div class="td-fld"><label for="td-email">Email</label><input class="td-inp" id="td-email" type="email" value="${esc(ui.authEmail)}" required></div>`
+            : ''
+        }
+        ${
+          !isSetup && ui.authUsePin && st.pinAvailable
+            ? `<div class="td-fld"><label for="td-pin">PIN</label><input class="td-inp td-mono" id="td-pin" type="password" value="${esc(secrets.pinValue)}" autocomplete="off" required></div>`
+            : `<div class="td-fld"><label for="td-mp">Master password</label><input class="td-inp" id="td-mp" type="password" value="${esc(secrets.unlockPassword)}" autocomplete="current-password" required></div>`
+        }
+        ${
+          ui.authNeeds2fa
+            ? `<div class="td-fld"><label for="td-2fa">2FA code</label><input class="td-inp td-mono" id="td-2fa" type="text" value="${esc(ui.authTotp)}" inputmode="numeric" autocomplete="one-time-code"></div>`
+            : ''
+        }
+        <button type="submit" class="td-btn solid"${ui.busy ? ' disabled' : ''}>${isSetup ? 'Connect & Unlock' : 'Unlock Vault'}</button>
+        ${
+          !isSetup && st.pinAvailable
+            ? `<button type="button" class="td-btn bare sm" data-act="togglePin">${ui.authUsePin ? 'Use master password instead' : 'Use PIN instead'}</button>`
+            : ''
+        }
+      </form>
+    </section>
+  </main>`;
+}
+
+function render(): void {
+  const st = ui.state;
+  if (!st) {
+    rootEl.innerHTML = `<main class="td-lock-wrap"><section class="td-lock-card"><div class="td-lock-body"><p class="td-sub">Loading notchkey...</p></div></section></main>`;
+    return;
+  }
+  if (st.screen === 'setup' || st.screen === 'locked') {
+    rootEl.innerHTML = renderAuthScreen(st);
+    return;
+  }
+  if (st.screen === 'syncing') {
+    rootEl.innerHTML = `<main class="td-lock-wrap"><section class="td-lock-card"><div class="td-lock-body"><h2>Syncing vault...</h2><p class="td-sub">Fetching encrypted vault data.</p></div></section></main>`;
+    return;
+  }
+
+  const content =
+    ui.section === 'passkeys'
+      ? renderPasskeysView(st)
+      : ui.section === 'generator'
+        ? renderGeneratorView()
+        : ui.section === 'security'
+          ? renderSecurityView(st)
+          : ui.section === 'import'
+            ? renderImportExportView()
+            : ui.section === 'settings'
+              ? renderSettingsView(st)
+              : renderItemWorkspace(st);
+
+  rootEl.innerHTML = `<div class="td-shell">
+    ${renderSidebar(st)}
+    <div class="td-main">
+      ${renderTopbar(st)}
+      <div class="td-body">${content}</div>
+    </div>
+    ${renderDrawer()}
+    ${ui.toast ? `<div class="td-toast" role="status">${ic('check', 15)}${esc(ui.toast)}</div>` : ''}
+  </div>`;
+}
+
+rootEl.addEventListener('click', (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target) return;
+  const navBtn = target.closest<HTMLElement>('[data-nav]');
+  if (navBtn?.dataset.nav) {
+    ui.section = navBtn.dataset.nav as DashboardSection;
+    ui.mobileNavOpen = false;
+    render();
+    return;
+  }
+
+  const openEl = target.closest<HTMLElement>('[data-open]');
+  if (openEl?.dataset.open && !target.closest('a,button[data-act]')) {
+    void loadDetail(openEl.dataset.open);
+    return;
+  }
+
+  const btn = target.closest<HTMLElement>('[data-act]');
+  if (!btn) return;
+  const act = btn.dataset.act;
+  const x = btn.dataset.x ?? '';
+
+  if (act === 'toggleNav') {
+    ui.mobileNavOpen = !ui.mobileNavOpen;
+    render();
+  } else if (act === 'viewMode') {
+    ui.viewMode = x === 'list' ? 'list' : 'grid';
+    render();
+  } else if (act === 'toggleTheme') {
+    const next: ThemeMode = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    void rpc({ type: 'setTheme', theme: next });
+    render();
+  } else if (act === 'syncNow') {
+    void rpc({ type: 'sync', syncOriginId: TAB_ORIGIN_ID }).then(() => refreshState(true));
+  } else if (act === 'lock') {
+    wipeAllSecrets();
+    void rpc({ type: 'lock' }).then(() => refreshState(false));
+  } else if (act === 'newItem') {
+    void openNewItem('login');
+  } else if (act === 'editItem') {
+    void openEditCurrent();
+  } else if (act === 'editKind') {
+    secrets.editKind =
+      x === 'card' || x === 'identity' || x === 'note' ? x : 'login';
+    render();
+  } else if (act === 'saveEditor') {
+    void saveEditor();
+  } else if (act === 'closeDrawer') {
+    ui.selectedId = null;
+    secrets.detail = null;
+    secrets.revealedPassword = null;
+    secrets.revealedFields = {};
+    secrets.totpCode = null;
+    secrets.editOpen = false;
+    secrets.confirmDeleteId = null;
+    ui.error = '';
+    if (ui.totpTimer) clearInterval(ui.totpTimer);
+    if (ui.revealPwTimer) clearTimeout(ui.revealPwTimer);
+    render();
+  } else if (act === 'copyUser' && x) {
+    void copyItemTarget(x, { kind: 'username' }, 'Username');
+  } else if (act === 'copyPass' && x) {
+    void copyItemTarget(x, { kind: 'password' }, 'Password');
+  } else if (act === 'copyTotp' && x) {
+    void copyItemTarget(x, { kind: 'totp' }, '2FA code');
+  } else if (act === 'copyNotes' && x) {
+    void copyItemTarget(x, { kind: 'notes' }, 'Notes');
+  } else if (act === 'copyField') {
+    const idx = Number.parseInt(x, 10);
+    if (secrets.detail && Number.isInteger(idx)) {
+      void copyItemTarget(secrets.detail.id, { kind: 'field', index: idx }, 'Field');
+    }
+  } else if (act === 'revealPw') {
+    void revealPassword();
+  } else if (act === 'revealField' && secrets.detail) {
+    const idx = Number.parseInt(x, 10);
+    if (secrets.revealedFields[idx] !== undefined) {
+      delete secrets.revealedFields[idx];
+      render();
+    } else {
+      void rpc<BgRevealSecretResponse>({
+        type: 'revealItemSecret',
+        itemId: secrets.detail.id,
+        target: { kind: 'field', index: idx },
+      }).then((res) => {
+        if (res?.ok) {
+          secrets.revealedFields[idx] = res.value;
+          render();
+        }
+      });
+    }
+  } else if (act === 'submitReprompt' && secrets.detail) {
+    const mp = (document.getElementById('td-rep-mp') as HTMLInputElement | null)?.value ?? '';
+    void rpc<BgVerifyRepromptResponse>({
+      type: 'verifyReprompt',
+      itemId: secrets.detail.id,
+      masterPassword: mp,
+    }).then((res) => {
+      if (res?.ok) {
+        secrets.repromptOpen = false;
+        secrets.repromptGranted = true;
+        void loadTotp(secrets.detail!.id);
+        void revealPassword();
+      } else {
+        showToast(res?.error || 'Incorrect master password');
+      }
+    });
+  } else if (act === 'askTrash' && x) {
+    secrets.confirmDeleteId = x;
+    render();
+  } else if (act === 'cancelTrash') {
+    secrets.confirmDeleteId = null;
+    render();
+  } else if (act === 'confirmTrash' && x) {
+    void trashItem(x);
+  } else if (act === 'genMode') {
+    ui.genMode = x === 'words' ? 'words' : 'random';
+    render();
+  } else if (act === 'genRun') {
+    void generateValue();
+  } else if (act === 'genCopy' && secrets.genValue) {
+    void copyText(secrets.genValue, 'Password');
+  } else if (act === 'runHealth') {
+    ui.healthBusy = true;
+    render();
+    void rpc<BgToolResponse>({ type: 'healthAudit' }).then((res) => {
+      ui.healthBusy = false;
+      if (res?.ok && 'audit' in res) secrets.health = res.audit;
+      render();
+    });
+  } else if (act === 'runHibp' && ui.hibpOptIn) {
+    ui.healthBusy = true;
+    render();
+    void rpc<BgToolResponse>({ type: 'healthHibpCheck', confirmedNetworkOptIn: true }).then((res) => {
+      ui.healthBusy = false;
+      if (res?.ok && 'hibp' in res) ui.hibpResult = res.hibp;
+      render();
+    });
+  } else if (act === 'resolvePk' && secrets.passkeyPrompt) {
+    const action = x === 'approve' || x === 'native' ? x : 'cancel';
+    const prompt = secrets.passkeyPrompt;
+    void rpc<BgPasskeyPopupResponse>({
+      type: 'resolvePasskeyPrompt',
+      promptId: prompt.promptId,
+      action,
+      ...(action === 'approve' && prompt.op === 'get' && ui.passkeySelectedCredId
+        ? { credentialId: ui.passkeySelectedCredId }
+        : {}),
+      ...(action === 'approve' && prompt.op === 'create' && ui.passkeyTargetCipherId
+        ? { targetCipherId: ui.passkeyTargetCipherId }
+        : {}),
+    }).then(() => {
+      secrets.passkeyPrompt = null;
+      render();
+      showToast(action === 'approve' ? 'Passkey confirmed' : 'Using device passkey');
+    });
+  } else if (act === 'pkExcludeAdd') {
+    const host = ui.passkeyExcludeInput.trim().toLowerCase();
+    if (!host) return;
+    const next = Array.from(new Set([...ui.passkeyExcluded, host])).sort();
+    void rpc<BgPasskeyPopupResponse>({ type: 'setPasskeySettings', excludedSites: next }).then((res) => {
+      if (res?.ok && 'excludedSites' in res) {
+        ui.passkeyExcluded = res.excludedSites;
+        ui.passkeyExcludeInput = '';
+        render();
+      }
+    });
+  } else if (act === 'pkExcludeRemove' && x) {
+    const next = ui.passkeyExcluded.filter((s) => s !== x);
+    void rpc<BgPasskeyPopupResponse>({ type: 'setPasskeySettings', excludedSites: next }).then((res) => {
+      if (res?.ok && 'excludedSites' in res) {
+        ui.passkeyExcluded = res.excludedSites;
+        render();
+      }
+    });
+  } else if (act === 'createFolder') {
+    const name = ui.newFolderName.trim();
+    if (!name) return;
+    void rpc<BgVaultOpsResponse>({ type: 'vaultCreateFolder', name }).then((res) => {
+      if (res?.ok) {
+        ui.newFolderName = '';
+        void loadAuxiliaryData();
+        showToast('Folder created');
+      }
+    });
+  } else if (act === 'deleteFolder' && x) {
+    void rpc<BgVaultOpsResponse>({ type: 'vaultDeleteFolder', folderId: x, confirmed: true }).then((res) => {
+      if (res?.ok) {
+        if (ui.section === `folder:${x}`) ui.section = 'all';
+        void loadAuxiliaryData();
+        showToast('Folder deleted');
+      }
+    });
+  } else if (act === 'exportMode') {
+    ui.exportMode = x === 'csv' ? 'csv' : 'json-enc';
+    render();
+  } else if (act === 'runExport') {
+    const req =
+      ui.exportMode === 'json-enc'
+        ? { type: 'exportEncryptedJson', password: secrets.exportPassword }
+        : { type: 'exportPlaintextCsv', allowPlaintextCsv: ui.csvAck };
+    void rpc<BgToolResponse>(req).then((res) => {
+      const payload =
+        res && res.ok
+          ? 'serialized' in res
+            ? res.serialized
+            : 'csv' in res
+              ? res.csv
+              : null
+          : null;
+      if (payload === null) {
+        showToast('Export failed');
+        return;
+      }
+      const blob = new Blob([payload], { type: ui.exportMode === 'csv' ? 'text/csv' : 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = ui.exportMode === 'csv' ? 'notchkey-export.csv' : 'notchkey-export.encrypted.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      secrets.exportPassword = '';
+      render();
+      showToast('Export downloaded');
+    });
+  } else if (act === 'importPreview') {
+    void rpc<BgToolResponse>({
+      type: 'importPreview',
+      format: ui.importFormat,
+      raw: secrets.importRaw,
+    }).then((res) => {
+      if (res?.ok && 'preview' in res) {
+        ui.importPreview = res.preview;
+        ui.importMsg = `Ready: ${res.preview.uniqueCount} new, ${res.preview.duplicateCount} duplicates skipped.`;
+      } else {
+        ui.importMsg = 'Could not parse import file.';
+      }
+      render();
+    });
+  } else if (act === 'importCommit') {
+    void rpc<BgToolResponse>({
+      type: 'importCommit',
+      format: ui.importFormat,
+      raw: secrets.importRaw,
+      confirmed: true,
+    }).then((res) => {
+      if (res?.ok && 'result' in res) {
+        secrets.importRaw = '';
+        ui.importPreview = null;
+        ui.importMsg = `Imported ${res.result.createdCount} items.`;
+        void refreshState(true);
+      } else {
+        ui.importMsg = 'Import failed.';
+        render();
+      }
+    });
+  } else if (act === 'togglePin') {
+    ui.authUsePin = !ui.authUsePin;
+    ui.error = '';
+    render();
+  } else if (act === 'signOutAsk') {
+    ui.signOutConfirm = true;
+    render();
+  } else if (act === 'signOutCancel') {
+    ui.signOutConfirm = false;
+    render();
+  } else if (act === 'signOutConfirmed') {
+    wipeAllSecrets();
+    void rpc({ type: 'signOut' }).then(() => refreshState(false));
+  }
+});
+
+rootEl.addEventListener('input', (ev) => {
+  const el = ev.target as HTMLInputElement | HTMLTextAreaElement | null;
+  if (!el) return;
+  if (el.id === 'td-q') {
+    ui.query = el.value;
+    const body = rootEl.querySelector('.td-body');
+    if (body && ui.state?.screen === 'unlocked') {
+      body.innerHTML = renderItemWorkspace(ui.state);
+    }
+  } else if (el.id === 'td-srv') ui.authServerUrl = el.value;
+  else if (el.id === 'td-email') ui.authEmail = el.value;
+  else if (el.id === 'td-mp') secrets.unlockPassword = el.value;
+  else if (el.id === 'td-pin') secrets.pinValue = el.value;
+  else if (el.id === 'td-2fa') ui.authTotp = el.value;
+  else if (el.id === 'td-ed-name') secrets.editName = el.value;
+  else if (el.id === 'td-ed-user') secrets.editUsername = el.value;
+  else if (el.id === 'td-ed-pw') secrets.editPassword = el.value;
+  else if (el.id === 'td-ed-uri') secrets.editUri = el.value;
+  else if (el.id === 'td-ed-totp') secrets.editTotp = el.value;
+  else if (el.id === 'td-ed-ch') secrets.editCardHolder = el.value;
+  else if (el.id === 'td-ed-cn') secrets.editCardNumber = el.value;
+  else if (el.id === 'td-ed-cm') secrets.editCardExpMonth = el.value;
+  else if (el.id === 'td-ed-cy') secrets.editCardExpYear = el.value;
+  else if (el.id === 'td-ed-cc') secrets.editCardCode = el.value;
+  else if (el.id === 'td-ed-if') secrets.editIdentityFirst = el.value;
+  else if (el.id === 'td-ed-il') secrets.editIdentityLast = el.value;
+  else if (el.id === 'td-ed-ie') secrets.editIdentityEmail = el.value;
+  else if (el.id === 'td-ed-ip') secrets.editIdentityPhone = el.value;
+  else if (el.id === 'td-ed-notes') secrets.editNotes = el.value;
+  else if (el.id === 'td-pk-ex') ui.passkeyExcludeInput = el.value;
+  else if (el.id === 'td-new-folder') ui.newFolderName = el.value;
+  else if (el.id === 'td-exp-pw') secrets.exportPassword = el.value;
+  else if (el.id === 'td-imp-raw') secrets.importRaw = el.value;
+  else if (el.id === 'td-gen-len') {
+    ui.genLen = Number.parseInt(el.value, 10) || 22;
+    render();
+  } else if (el.id === 'td-gen-words') {
+    ui.genWords = Number.parseInt(el.value, 10) || 4;
+    render();
+  }
+});
+
+rootEl.addEventListener('change', (ev) => {
+  const el = ev.target as HTMLInputElement | HTMLSelectElement | null;
+  if (!el) return;
+  if (el.id === 'td-sort') {
+    ui.sort = el.value as DashboardSort;
+    void rpc({ type: 'setSortMode', sortMode: sortModeFromDashboard(ui.sort) });
+    render();
+  } else if (el.id === 'td-set-theme') {
+    const next = el.value as ThemeMode;
+    applyTheme(next);
+    void rpc({ type: 'setTheme', theme: next });
+  } else if (el.id === 'td-set-lock') {
+    void rpc({ type: 'setStayDuration', stayDuration: el.value as StayDuration });
+  } else if (el.id === 'td-set-inline') {
+    const enabled = (el as HTMLInputElement).checked;
+    void rpc<BgInlineResponse>({ type: 'setInlineSettings', enabled }).then((res) => {
+      if (res?.ok) {
+        ui.inlineState = res;
+        render();
+      }
+    });
+  } else if (el.id === 'td-set-inline-mode') {
+    const openMode = el.value as InlineOpenMode;
+    void rpc<BgInlineResponse>({ type: 'setInlineSettings', openMode }).then((res) => {
+      if (res?.ok) {
+        ui.inlineState = res;
+        render();
+      }
+    });
+  } else if (el.id === 'td-pk-enabled') {
+    const enabled = (el as HTMLInputElement).checked;
+    void rpc<BgPasskeyPopupResponse>({ type: 'setPasskeySettings', enabled }).then((res) => {
+      if (res?.ok && 'enabled' in res) {
+        ui.passkeyEnabled = res.enabled;
+        ui.passkeyExcluded = res.excludedSites;
+        render();
+      }
+    });
+  } else if (el.getAttribute('name') === 'td-pk-cand') {
+    ui.passkeySelectedCredId = el.value;
+  } else if (el.id === 'td-gen-caps') {
+    ui.genCaps = (el as HTMLInputElement).checked;
+  } else if (el.id === 'td-gen-num') {
+    ui.genNum = (el as HTMLInputElement).checked;
+  } else if (el.id === 'td-gen-sym') {
+    ui.genSym = (el as HTMLInputElement).checked;
+  } else if (el.id === 'td-hibp-opt') {
+    ui.hibpOptIn = (el as HTMLInputElement).checked;
+    render();
+  } else if (el.id === 'td-csv-ack') {
+    ui.csvAck = (el as HTMLInputElement).checked;
+  } else if (el.id === 'td-imp-fmt') {
+    ui.importFormat = el.value as ImportFormat;
+  }
+});
+
+rootEl.addEventListener('submit', (ev) => {
+  const form = ev.target as HTMLFormElement | null;
+  if (!form || form.id !== 'td-auth-form' || !ui.state) return;
+  ev.preventDefault();
+  ui.busy = true;
+  ui.error = '';
+  render();
+
+  const isSetup = ui.state.screen === 'setup';
+  const req = isSetup
+    ? {
+        type: 'connect',
+        serverUrl: ui.authServerUrl.trim(),
+        email: ui.authEmail.trim(),
+        masterPassword: secrets.unlockPassword,
+        ...(ui.authTotp.trim() ? { totp: ui.authTotp.trim() } : {}),
+      }
+    : ui.authUsePin && ui.state.pinAvailable
+      ? { type: 'unlockWithPin', pin: secrets.pinValue }
+      : {
+          type: 'unlock',
+          masterPassword: secrets.unlockPassword,
+          ...(ui.authTotp.trim() ? { totp: ui.authTotp.trim() } : {}),
+        };
+
+  void rpc<{ ok: boolean; error?: string; needs2fa?: boolean; state?: PopupStateSnapshot }>(req).then(
+    (res) => {
+      ui.busy = false;
+      secrets.unlockPassword = '';
+      secrets.pinValue = '';
+      if (!res?.ok) {
+        if (res?.needs2fa) ui.authNeeds2fa = true;
+        ui.error = res?.error || 'Could not unlock vault.';
+        render();
+        return;
+      }
+      ui.authTotp = '';
+      ui.authNeeds2fa = false;
+      void refreshState(true);
+    },
+  );
+});
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+    const q = document.getElementById('td-q') as HTMLInputElement | null;
+    if (q) {
+      ev.preventDefault();
+      q.focus();
+    }
+  } else if (ev.key === 'Escape' && ui.selectedId) {
+    ui.selectedId = null;
+    secrets.detail = null;
+    secrets.revealedPassword = null;
+    secrets.editOpen = false;
+    render();
+  }
+});
+
+window.addEventListener('beforeunload', () => {
+  wipeAllSecrets();
+});
+
+ext.runtime.onMessage?.addListener((msg: unknown, sender: { id?: string; tab?: unknown }) => {
+  if (sender.id !== ext.runtime.id || sender.tab) return;
+  const ev = msg as { type?: string; source?: string; originId?: string } | null;
+  if (ev?.type !== 'stateChanged') return;
+  if (ev.source === 'sync' && ev.originId === TAB_ORIGIN_ID) return;
+  void refreshState(true);
+});
+
+void refreshState(true);

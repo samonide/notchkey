@@ -16,7 +16,7 @@ import {
 describe('full-tab pop-out workspace mode detection', () => {
   it('detects #tab hash fragment and hides pop-out button only in tab mode', () => {
     assert.equal(WORKSPACE_TAB_HASH, '#tab');
-    assert.equal(WORKSPACE_TAB_PATH, 'popup.html#tab');
+    assert.equal(WORKSPACE_TAB_PATH, 'tab.html');
     assert.equal(isWorkspaceTabMode('#tab'), true);
     assert.equal(isWorkspaceTabMode(' #tab '), true);
     assert.equal(isWorkspaceTabMode(''), false);

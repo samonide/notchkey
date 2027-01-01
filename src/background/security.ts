@@ -1,7 +1,7 @@
 // Fail-closed sender check for runtime.onMessage (H4).
 // Allows only our own extension ID and known extension pages (whether in a popup or a tab).
 
-const ALLOWED_EXTENSION_PAGES = new Set(['popup.html']);
+const ALLOWED_EXTENSION_PAGES = new Set(['popup.html', 'tab.html']);
 
 export interface MessageSenderLike {
   id?: string;

@@ -78,14 +78,24 @@ function checkShippedManifests() {
   assert(!cm.host_permissions.includes('<all_urls>'), 'Chrome manifest must not include <all_urls>');
   assert(!fm.host_permissions.includes('<all_urls>'), 'Firefox manifest must not include <all_urls>');
   assert(!cm.optional_host_permissions, 'Chrome manifest should not duplicate optional_host_permissions');
+  const expectedOptional = JSON.stringify(['idle', 'contextMenus', 'clipboardWrite']);
   assert(
-    JSON.stringify(cm.optional_permissions) === JSON.stringify(['idle']),
+    JSON.stringify(cm.optional_permissions) === expectedOptional,
     `Unexpected Chrome optional_permissions: ${JSON.stringify(cm.optional_permissions)}`,
   );
   assert(
-    JSON.stringify(fm.optional_permissions) === JSON.stringify(['idle']),
+    JSON.stringify(fm.optional_permissions) === expectedOptional,
     `Unexpected Firefox optional_permissions: ${JSON.stringify(fm.optional_permissions)}`,
   );
+  for (const [label, m] of [['Chrome', cm], ['Firefox', fm]]) {
+    assert(!m.permissions.includes('contextMenus'), `${label} must not declare contextMenus in install-time permissions`);
+    assert(!m.permissions.includes('clipboardWrite'), `${label} must not declare clipboardWrite in install-time permissions`);
+    assert(!m.permissions.includes('clipboardRead'), `${label} must not declare clipboardRead`);
+    assert(!m.optional_permissions.includes('clipboardRead'), `${label} must not declare clipboardRead in optional_permissions`);
+    const cmdEntries = Object.values(m.commands || {});
+    const suggestedCount = cmdEntries.filter((c) => c && c.suggested_key).length;
+    assert(suggestedCount <= 4, `${label} manifest must have <= 4 suggested_key commands, got ${suggestedCount}`);
+  }
   assert(!cm.content_scripts, 'Chrome manifest must not declare persistent content_scripts');
   assert(!fm.content_scripts, 'Firefox manifest must not declare persistent content_scripts');
   const expectedVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
@@ -106,8 +116,14 @@ function checkShippedManifests() {
   }
   assert(!cm.web_accessible_resources, 'Chrome manifest must not expose WASM via web_accessible_resources');
   assert(!fm.web_accessible_resources, 'Firefox manifest must not expose WASM via web_accessible_resources');
-  assert(JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']), `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`);
-  assert(JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']), `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`);
+  assert(
+    JSON.stringify(cm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting', 'offscreen']),
+    `Unexpected Chrome permissions: ${JSON.stringify(cm.permissions)}`,
+  );
+  assert(
+    JSON.stringify(fm.permissions) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']),
+    `Unexpected Firefox permissions: ${JSON.stringify(fm.permissions)}`,
+  );
   assert(!cm.permissions.includes('http://*/*'), 'Chrome must not declare http://*/* in permissions');
   assert(!fm.permissions.includes('http://*/*'), 'Firefox must not declare http://*/* in permissions');
   console.log('  [ok] Shipped manifests use install-time https/http host permissions (no <all_urls>), wasm-unsafe-eval CSP only, and no web_accessible_resources');

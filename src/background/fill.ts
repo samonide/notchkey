@@ -51,7 +51,7 @@ export interface FillDeps<Snap> {
   /** Good for this one fill: never opens Copy or Show. */
   verifyPassword(itemId: string, masterPassword: string): Promise<BgVerifyRepromptResponse>;
   /** Optional hook notified with filled values so auto-save can hash-suppress unchanged submits. */
-  onFilled?(info: { tabId: number; url: string; username: string; password: string | null }): void;
+  onFilled?(info: { itemId: string; tabId: number; url: string; username: string; password: string | null }): void;
 }
 
 interface Session<Snap> {
@@ -319,7 +319,7 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
     // No answer here means the page moved on with the values, for example because it signed in by itself
     const kept = await run(s.tabId, { mode: 'kept' });
     if (kept && 'kept' in kept && !kept.kept) return stop('gone');
-    deps.onFilled?.({ tabId: s.tabId, url: page.url, username: username ?? '', password });
+    deps.onFilled?.({ itemId: req.itemId, tabId: s.tabId, url: page.url, username: username ?? '', password });
     const what: FillDone = !page.hasPassword
       ? 'userStep'
       : !page.hasUser
@@ -487,7 +487,7 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
 
     const kept = await run(tabId, { mode: 'kept' });
     if (kept && 'kept' in kept && !kept.kept) return { kind: 'stop', code: 'gone' };
-    deps.onFilled?.({ tabId, url: page.url, username: username ?? '', password });
+    deps.onFilled?.({ itemId, tabId, url: page.url, username: username ?? '', password });
     if (!page.hasPassword) return { kind: 'userStep' };
     if (!page.hasUser) return { kind: 'passStep' };
     if (password === null) return { kind: 'filled', code: 'no_pass' };

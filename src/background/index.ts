@@ -55,15 +55,19 @@ void controller.resumeSaves().catch(() => {});
 void controller.reconcileInlineRegistration().catch(() => {});
 void controller.sweepAutoSavePending().catch(() => {});
 void controller.syncIdleWatcher().catch(() => {});
+void controller.syncMenus().catch(() => {});
+controller.attachCommands();
 
 ext.runtime.onInstalled?.addListener((details) => {
   handleInstalled(ext, details);
   void controller.reconcileInlineRegistration().catch(() => {});
+  void controller.syncMenus().catch(() => {});
 });
 
 ext.runtime.onStartup?.addListener(() => {
   void controller.clearReloadMark();
   void controller.reconcileInlineRegistration().catch(() => {});
+  void controller.syncMenus().catch(() => {});
 });
 
 ext.alarms.onAlarm.addListener((alarm) => {

@@ -3,6 +3,7 @@ import type { MatchStrength } from '../core/url-parts.js';
 import type { LoginChanges, LoginFormValues, LoginPart, SaveRefusal } from '../crypto/save.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import type {
+  ClipboardClearSetting,
   KdfParams,
   LockReason,
   SharedOrganisationSummary,
@@ -12,6 +13,12 @@ import type {
   VaultItemSummary,
   VaultSortMode,
 } from './vault.js';
+
+export interface ShortcutSummary {
+  name: string;
+  description: string;
+  shortcut: string;
+}
 
 export type ScreenState = 'setup' | 'locked' | 'syncing' | 'unlocked';
 
@@ -55,6 +62,14 @@ export interface PopupStateSnapshot {
   pinAvailable?: boolean;
   pinConfigured?: boolean;
   pinLockOnRestart?: boolean;
+  /** Opt-in right-click context menu state (gated on live `contextMenus` permission). */
+  contextMenusEnabled?: boolean;
+  /** Opt-in auto-copy 2FA code after login fill. */
+  autoCopyTotp?: boolean;
+  /** Opt-in clipboard auto-clear duration. */
+  clipboardClear?: ClipboardClearSetting;
+  /** Live shortcut bindings from the browser `commands` API. */
+  shortcuts?: ShortcutSummary[];
 }
 
 export interface CoreMatchResultItem {
@@ -115,6 +130,9 @@ export type BgRequest =
   | { type: 'sync'; syncOriginId?: string }
   | { type: 'setStayDuration'; stayDuration: StayDuration; customLockMinutes?: number }
   | { type: 'setIdleLock'; enabled: boolean; minutes?: number }
+  | { type: 'setContextMenus'; enabled: boolean }
+  | { type: 'setClipboardSettings'; autoCopyTotp?: boolean; clipboardClear?: ClipboardClearSetting }
+  | { type: 'scheduleClipboardClear' }
   | { type: 'setTheme'; theme: ThemeMode }
   | { type: 'setSortMode'; sortMode: VaultSortMode }
   | { type: 'setPin'; masterPassword: string; pin: string; lockOnRestart: boolean }

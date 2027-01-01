@@ -429,7 +429,7 @@ describe('T2 #7: Expanded auto-lock presets & custom validation', () => {
       '#idle-lock-enabled must have an explicit label',
     );
     const buildSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'build.mjs'), 'utf8');
-    assert.match(buildSrc, /optional_permissions:\s*\['idle'\]/);
+    assert.match(buildSrc, /optional_permissions:\s*\[[^\]]*'idle'[^\]]*\]/);
     assert.equal(/(?:^|[\s,{])permissions:\s*\[[^\]]*'idle'/.test(buildSrc), false, 'idle must not be required at install');
     void utf8ToBytes;
   });

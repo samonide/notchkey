@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { isAllowedSender } from '../src/background/security.js';
+import {
+  colorPw,
+  computeDashboardOverview,
+  createEmptyTransientSecrets,
+  cutEdge,
+  esc,
+  filterDashboardItems,
+  hueClass,
+  keyTile,
+  safeLaunchUrl,
+  wipeDashboardState,
+} from '../src/tab/helpers.js';
+import type { VaultItemSummary } from '../src/types/vault.js';
+
+const SAMPLE_ITEMS: VaultItemSummary[] = [
+  { id: '1', type: 1, name: 'GitHub', username: 'ada@example.test', host: 'github.com', favorite: true, hasTotp: true },
+  { id: '2', type: 1, name: 'Mail', username: 'ada@mail.test', host: 'mail.test', hasTotp: false },
+  { id: '3', type: 3, name: 'Corporate Card', username: '4242', host: '' },
+  { id: '4', type: 4, name: 'Ada Identity', username: 'ada@example.test', host: '' },
+  { id: '5', type: 2, name: 'Recovery Note', username: '', host: '' },
+];
+
+describe('full-tab dashboard security, build, and token hygiene', () => {
+  it('allows tab.html in ALLOWED_EXTENSION_PAGES while rejecting untrusted pages', () => {
+    const ownId = 'ext-nk-id';
+    const ownOrigin = 'chrome-extension://ext-nk-id/';
+    assert.equal(isAllowedSender({ id: ownId, url: `${ownOrigin}tab.html` }, ownId, ownOrigin), true);
+    assert.equal(isAllowedSender({ id: ownId, url: `${ownOrigin}tab.html#settings` }, ownId, ownOrigin), true);
+    assert.equal(isAllowedSender({ id: ownId, url: `${ownOrigin}popup.html` }, ownId, ownOrigin), true);
+    assert.equal(isAllowedSender({ id: ownId, url: `${ownOrigin}evil.html` }, ownId, ownOrigin), false);
+    assert.equal(isAllowedSender({ id: 'other', url: `${ownOrigin}tab.html` }, ownId, ownOrigin), false);
+  });
+
+  it('wires tab.html, tab.js, and tab-dashboard.css into scripts/build.mjs for Chrome and Firefox', () => {
+    const buildSrc = fs.readFileSync(path.join(process.cwd(), 'scripts/build.mjs'), 'utf8');
+    assert.ok(buildSrc.includes("'tab-dashboard.css'"));
+    assert.ok(buildSrc.includes("'src', 'tab', 'index.html'"));
+    assert.ok(buildSrc.includes("'src', 'tab', 'index.ts'"));
+    assert.ok(buildSrc.includes("'tab.html'"));
+    assert.ok(buildSrc.includes("'tab.js'"));
+  });
+
+  it('enforces zero inline styles, zero hardcoded colors, zero URLSearchParams, and zero keyValue access', () => {
+    const html = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.html'), 'utf8');
+    const helpers = fs.readFileSync(path.join(process.cwd(), 'src/tab/helpers.ts'), 'utf8');
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    const css = fs.readFileSync(path.join(process.cwd(), 'design/css/tab-dashboard.css'), 'utf8');
+
+    for (const src of [html, helpers, index]) {
+      assert.equal(/style\s*=/i.test(src), false, 'src/tab must have zero inline style attributes');
+      assert.equal(/URLSearchParams/.test(src), false, 'src/tab must not use URLSearchParams');
+      assert.equal(/\bkeyValue\b/.test(src), false, 'src/tab must never reference private keyValue');
+    }
+    assert.equal(/#[0-9a-f]{3,8}\b/i.test(css), false, 'tab-dashboard.css must not hardcode hex colors');
+    assert.equal(/\b(?:rgb|hsl|oklch)\(\s*\d/i.test(css), false, 'tab-dashboard.css must use tokens only');
+  });
+
+  it('keeps generator output contrast, narrow sidebar scrim, and list usernames accessible', () => {
+    const css = fs.readFileSync(path.join(process.cwd(), 'design/css/tab-dashboard.css'), 'utf8');
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+
+    assert.ok(css.includes('.td-gen-out .d{color:var(--plate-ink);font-weight:700}'));
+    assert.ok(
+      css.includes(
+        '.td-gen-out .s{color:var(--plate-ink);text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1.5px}',
+      ),
+    );
+    assert.ok(css.includes('.td-nav-scrim{display:none}'));
+    assert.ok(css.includes('.td-nav-scrim{display:block;position:fixed;inset:0;'));
+    assert.ok(index.includes('class="td-nav-scrim" data-act="closeNav"'));
+    assert.ok(index.includes("act === 'closeNav'"));
+
+    assert.ok(index.includes('class="td-list-user td-trunc"${it.username ? ` title="${esc(it.username)}"` : \'\'}'));
+    assert.equal(/\.td-list-user,\.td-list-meta\{display:none\}/.test(css), false);
+    assert.ok(css.includes('.td-list-user{grid-column:1;grid-row:2;'));
+  });
+});
+
+describe('full-tab dashboard helpers and secret wipe', () => {
+  it('escapes HTML, blocks unsafe launch URLs, and emits token-class SVG tiles', () => {
+    assert.equal(esc('<script>"\'&</script>'), '&lt;script&gt;&quot;&#39;&amp;&lt;/script&gt;');
+    assert.equal(safeLaunchUrl('javascript:alert(1)'), null);
+    assert.equal(safeLaunchUrl('data:text/html,<svg>'), null);
+    assert.equal(safeLaunchUrl('https://github.com/login'), 'https://github.com/login');
+    assert.equal(safeLaunchUrl('example.test'), 'https://example.test/');
+
+    assert.match(hueClass('github.com'), /^hue-[0-9]$/);
+    assert.equal(hueClass(''), 'blank');
+    assert.equal(keyTile('github.com', '<G>').includes('<G>'), false);
+    assert.equal(keyTile('github.com', 'G').includes('style='), false);
+    assert.equal(cutEdge('github.com').includes('style='), false);
+    assert.equal(colorPw('a1!<x>'), 'a<span class="d">1</span><span class="s">!</span><span class="s">&lt;</span>x<span class="s">&gt;</span>');
+  });
+
+  it('filters by section/query, sorts deterministically, and computes overview metrics', () => {
+    const logins = filterDashboardItems(SAMPLE_ITEMS, { section: 'login', query: '', sort: 'name' });
+    assert.deepEqual(logins.map((x) => x.id), ['1', '2']);
+
+    const favs = filterDashboardItems(SAMPLE_ITEMS, { section: 'fav', query: '', sort: 'name' });
+    assert.deepEqual(favs.map((x) => x.id), ['1']);
+
+    const pks = filterDashboardItems(SAMPLE_ITEMS, {
+      section: 'passkeys',
+      query: '',
+      sort: 'name',
+      authKinds: { '1': 'passkey' },
+    });
+    assert.deepEqual(pks.map((x) => x.id), ['1']);
+
+    const search = filterDashboardItems(SAMPLE_ITEMS, { section: 'all', query: 'mail.test', sort: 'name' });
+    assert.deepEqual(search.map((x) => x.id), ['2']);
+
+    const ov = computeDashboardOverview(
+      SAMPLE_ITEMS,
+      {
+        summary: { scannedCount: 2, weakCount: 1, reusedItemCount: 0, reusedGroupCount: 0, oldCount: 0, noTotpCount: 1 },
+        findings: [],
+        reusedGroups: [],
+      },
+      { '1': 'passkey' },
+    );
+    assert.equal(ov.total, 5);
+    assert.equal(ov.logins, 2);
+    assert.equal(ov.cards, 1);
+    assert.equal(ov.identities, 1);
+    assert.equal(ov.notes, 1);
+    assert.equal(ov.passkeys, 1);
+    assert.equal(ov.weakCount, 1);
+    assert.ok(ov.score !== null && ov.score >= 0 && ov.score <= 100);
+  });
+
+  it('wipes all in-memory transient secrets on lock/sign-out/unload', () => {
+    const s = createEmptyTransientSecrets();
+    s.revealedPassword = 'secret-password';
+    s.revealedFields = { 0: 'hidden-val' };
+    s.totpCode = '123456';
+    s.editPassword = 'draft-password';
+    s.editCardNumber = '4000000000004242';
+    s.editCardCode = '842';
+    s.genValue = 'Generated!99';
+    s.exportPassword = 'backup-password';
+    s.importRaw = '{"items":[]}';
+    s.unlockPassword = 'master-password';
+    s.pinValue = '987654';
+    s.confirmDeleteId = '1';
+
+    wipeDashboardState(s);
+    assert.equal(s.revealedPassword, null);
+    assert.deepEqual(s.revealedFields, {});
+    assert.equal(s.totpCode, null);
+    assert.equal(s.editPassword, '');
+    assert.equal(s.editCardNumber, '');
+    assert.equal(s.editCardCode, '');
+    assert.equal(s.genValue, '');
+    assert.equal(s.exportPassword, '');
+    assert.equal(s.importRaw, '');
+    assert.equal(s.unlockPassword, '');
+    assert.equal(s.pinValue, '');
+    assert.equal(s.confirmDeleteId, null);
+  });
+});

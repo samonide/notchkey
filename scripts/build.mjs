@@ -197,7 +197,7 @@ function copyDesignAssets(outDir) {
   fs.mkdirSync(fontsDir, { recursive: true });
   fs.mkdirSync(iconsDir, { recursive: true });
 
-  for (const file of ['tokens.css', 'components.css', 'popup.css']) {
+  for (const file of ['tokens.css', 'components.css', 'popup.css', 'tab-dashboard.css']) {
     fs.copyFileSync(path.join(DESIGN, 'css', file), path.join(cssDir, file));
   }
   fs.copyFileSync(path.join(ROOT, 'src', 'popup', 'home.css'), path.join(cssDir, 'home.css'));
@@ -209,6 +209,7 @@ function copyDesignAssets(outDir) {
     fs.writeFileSync(path.join(iconsDir, `icon-${size}.png`), makeIconPng(size));
   }
   fs.copyFileSync(path.join(ROOT, 'src', 'popup', 'index.html'), path.join(outDir, 'popup.html'));
+  fs.copyFileSync(path.join(ROOT, 'src', 'tab', 'index.html'), path.join(outDir, 'tab.html'));
 }
 
 async function bundleTarget(target) {
@@ -237,6 +238,12 @@ async function bundleTarget(target) {
     ...common,
     entryPoints: [path.join(ROOT, 'src', 'popup', 'index.ts')],
     outfile: path.join(outDir, 'popup.js'),
+  });
+
+  await esbuild.build({
+    ...common,
+    entryPoints: [path.join(ROOT, 'src', 'tab', 'index.ts')],
+    outfile: path.join(outDir, 'tab.js'),
   });
 
   await esbuild.build({
@@ -306,6 +313,7 @@ async function bundleTarget(target) {
 
   const bgSize = fs.statSync(path.join(outDir, 'background.js')).size;
   const popSize = fs.statSync(path.join(outDir, 'popup.js')).size;
+  const tabSize = fs.statSync(path.join(outDir, 'tab.js')).size;
   const inlineSize = fs.statSync(path.join(outDir, 'content-inline.js')).size;
   const autoSaveSize = fs.statSync(path.join(outDir, 'content-autosave.js')).size;
   const cardFillSize = fs.statSync(path.join(outDir, 'content-card-fill.js')).size;
@@ -315,7 +323,7 @@ async function bundleTarget(target) {
   const pslSize = fs.statSync(path.join(outDir, 'psl.bin')).size;
   const wlSize = fs.statSync(path.join(outDir, 'wordlist.bin')).size;
   console.log(
-    `Built ${target}: background.js ${(bgSize / 1024).toFixed(1)} KB, popup.js ${(popSize / 1024).toFixed(1)} KB, content-inline.js ${(inlineSize / 1024).toFixed(1)} KB, content-autosave.js ${(autoSaveSize / 1024).toFixed(1)} KB, content-card-fill.js ${(cardFillSize / 1024).toFixed(1)} KB, content-passkeys-main.js ${(pkMainSize / 1024).toFixed(1)} KB, content-passkeys-bridge.js ${(pkBridgeSize / 1024).toFixed(1)} KB, notchkey_core.wasm ${(wasmSize / 1024).toFixed(1)} KB, psl.bin ${(pslSize / 1024).toFixed(1)} KB, wordlist.bin ${(wlSize / 1024).toFixed(1)} KB`,
+    `Built ${target}: background.js ${(bgSize / 1024).toFixed(1)} KB, popup.js ${(popSize / 1024).toFixed(1)} KB, tab.js ${(tabSize / 1024).toFixed(1)} KB, content-inline.js ${(inlineSize / 1024).toFixed(1)} KB, content-autosave.js ${(autoSaveSize / 1024).toFixed(1)} KB, content-card-fill.js ${(cardFillSize / 1024).toFixed(1)} KB, content-passkeys-main.js ${(pkMainSize / 1024).toFixed(1)} KB, content-passkeys-bridge.js ${(pkBridgeSize / 1024).toFixed(1)} KB, notchkey_core.wasm ${(wasmSize / 1024).toFixed(1)} KB, psl.bin ${(pslSize / 1024).toFixed(1)} KB, wordlist.bin ${(wlSize / 1024).toFixed(1)} KB`,
   );
 }
 

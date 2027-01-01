@@ -3,7 +3,7 @@
 // Uses hash fragment (#tab) rather than query parameters so shipped popup.js adds zero query-string reads.
 
 export const WORKSPACE_TAB_HASH = '#tab';
-export const WORKSPACE_TAB_PATH = `popup.html${WORKSPACE_TAB_HASH}`;
+export const WORKSPACE_TAB_PATH = 'tab.html';
 
 export interface WorkspaceTabInfo {
   id?: number;
@@ -59,7 +59,7 @@ function isMatchingWorkspaceUrl(tabUrl: string | undefined, targetUrl: string): 
   try {
     const a = new URL(tabUrl);
     const b = new URL(targetUrl);
-    return a.origin === b.origin && a.pathname === b.pathname && a.hash === WORKSPACE_TAB_HASH;
+    return a.origin === b.origin && a.pathname === b.pathname && (!b.hash || a.hash === b.hash);
   } catch {
     return false;
   }

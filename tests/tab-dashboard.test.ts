@@ -59,6 +59,26 @@ describe('full-tab dashboard security, build, and token hygiene', () => {
     assert.equal(/#[0-9a-f]{3,8}\b/i.test(css), false, 'tab-dashboard.css must not hardcode hex colors');
     assert.equal(/\b(?:rgb|hsl|oklch)\(\s*\d/i.test(css), false, 'tab-dashboard.css must use tokens only');
   });
+
+  it('keeps generator output contrast, narrow sidebar scrim, and list usernames accessible', () => {
+    const css = fs.readFileSync(path.join(process.cwd(), 'design/css/tab-dashboard.css'), 'utf8');
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+
+    assert.ok(css.includes('.td-gen-out .d{color:var(--plate-ink);font-weight:700}'));
+    assert.ok(
+      css.includes(
+        '.td-gen-out .s{color:var(--plate-ink);text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1.5px}',
+      ),
+    );
+    assert.ok(css.includes('.td-nav-scrim{display:none}'));
+    assert.ok(css.includes('.td-nav-scrim{display:block;position:fixed;inset:0;'));
+    assert.ok(index.includes('class="td-nav-scrim" data-act="closeNav"'));
+    assert.ok(index.includes("act === 'closeNav'"));
+
+    assert.ok(index.includes('class="td-list-user td-trunc"${it.username ? ` title="${esc(it.username)}"` : \'\'}'));
+    assert.equal(/\.td-list-user,\.td-list-meta\{display:none\}/.test(css), false);
+    assert.ok(css.includes('.td-list-user{grid-column:1;grid-row:2;'));
+  });
 });
 
 describe('full-tab dashboard helpers and secret wipe', () => {

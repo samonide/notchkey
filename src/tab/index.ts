@@ -566,7 +566,7 @@ function renderSidebar(st: PopupStateSnapshot): string {
       ? ui.folders.map((f) => navBtn(`folder:${f.id}`, 'folder', f.name)).join('')
       : '<p class="td-nav-label">No folders yet</p>';
 
-  return `<aside class="td-sidebar${ui.mobileNavOpen ? ' open' : ''}" aria-label="Vault navigation">
+  return `${ui.mobileNavOpen ? '<div class="td-nav-scrim" data-act="closeNav" aria-hidden="true"></div>' : ''}<aside class="td-sidebar${ui.mobileNavOpen ? ' open' : ''}" aria-label="Vault navigation">
     <div class="td-brand">
       ${keyTile('', '', { own: true, size: 30 })}
       <div class="td-brand-tx">
@@ -741,7 +741,7 @@ function renderItemWorkspace(st: PopupStateSnapshot): string {
                   ${itemTile(it, 28)}
                   <span class="td-list-title td-trunc">${esc(it.name)}</span>
                 </div>
-                <span class="td-list-user td-trunc">${esc(it.username || '')}</span>
+                <span class="td-list-user td-trunc"${it.username ? ` title="${esc(it.username)}"` : ''}>${esc(it.username || '')}</span>
                 <div class="td-list-meta">
                   <span class="td-pill">${esc(labelForItemType(it.type))}</span>
                   ${it.hasTotp ? '<span class="td-pill good">2FA</span>' : ''}
@@ -1313,6 +1313,9 @@ rootEl.addEventListener('click', (ev) => {
   if (act === 'toggleNav') {
     ui.mobileNavOpen = !ui.mobileNavOpen;
     render();
+  } else if (act === 'closeNav') {
+    ui.mobileNavOpen = false;
+    render();
   } else if (act === 'viewMode') {
     ui.viewMode = x === 'list' ? 'list' : 'grid';
     render();
@@ -1714,6 +1717,9 @@ window.addEventListener('keydown', (ev) => {
     secrets.detail = null;
     secrets.revealedPassword = null;
     secrets.editOpen = false;
+    render();
+  } else if (ev.key === 'Escape' && ui.mobileNavOpen) {
+    ui.mobileNavOpen = false;
     render();
   }
 });

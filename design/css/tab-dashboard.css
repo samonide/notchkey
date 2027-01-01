@@ -40,6 +40,7 @@ h1,h2,h3,p{margin:0}
 .td-shell{display:grid;grid-template-columns:240px minmax(0,1fr);height:100vh;width:100%;overflow:hidden;background:var(--sunk)}
 
 /* Left Sidebar */
+.td-nav-scrim{display:none}
 .td-sidebar{display:flex;flex-direction:column;height:100vh;background:var(--bg);border-right:1px solid var(--line);overflow:hidden;z-index:20}
 .td-brand{display:flex;align-items:center;gap:10px;padding:16px 14px 12px;border-bottom:1px solid var(--line);flex:none}
 .td-brand-tx{min-width:0;flex:1}
@@ -233,8 +234,8 @@ h1,h2,h3,p{margin:0}
 /* Generator Output Plate */
 .td-gen-plate{padding:20px;border-radius:var(--r-md);background:var(--plate);color:var(--plate-ink);display:grid;gap:14px}
 .td-gen-out{font:600 22px/1.35 var(--mono);overflow-wrap:anywhere;min-height:60px;display:flex;align-items:center}
-.td-gen-out .d{color:var(--digit)}
-.td-gen-out .s{color:var(--symbol)}
+.td-gen-out .d{color:var(--plate-ink);font-weight:700}
+.td-gen-out .s{color:var(--plate-ink);text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1.5px}
 .td-gen-acts{display:flex;gap:8px;flex-wrap:wrap}
 .td-gen-plate .td-btn.solid{background:var(--plate-ink);color:var(--on-plate-ink)}
 .td-gen-plate .td-btn.quiet{background:color-mix(in oklch,var(--plate-ink) 14%,transparent);color:var(--plate-ink)}
@@ -259,6 +260,7 @@ h1,h2,h3,p{margin:0}
 /* Responsive Collapse (< 900px) */
 @media (max-width:899.98px){
   .td-shell{grid-template-columns:1fr}
+  .td-nav-scrim{display:block;position:fixed;inset:0;background:color-mix(in oklch,var(--ink) 24%,transparent);z-index:15}
   .td-sidebar{position:fixed;top:0;left:0;bottom:0;width:256px;transform:translateX(-100%);transition:transform var(--cut) var(--ease);box-shadow:var(--shadow)}
   .td-sidebar.open{transform:translateX(0)}
   .td-menu-btn{display:inline-flex}
@@ -266,6 +268,10 @@ h1,h2,h3,p{margin:0}
   .td-body{padding:16px 14px 32px}
   .td-overview{grid-template-columns:repeat(2,minmax(0,1fr))}
   .td-panel-grid{grid-template-columns:1fr}
-  .td-list-row{grid-template-columns:1fr auto;gap:8px}
-  .td-list-user,.td-list-meta{display:none}
+  .td-list-row{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;gap:2px 8px;padding:10px 14px}
+  .td-list-main{grid-column:1;grid-row:1}
+  .td-list-user{grid-column:1;grid-row:2;padding-left:39px;font-size:var(--t-xs);white-space:normal;overflow:visible;overflow-wrap:anywhere}
+  .td-list-user:empty{display:none}
+  .td-list-acts{grid-column:2;grid-row:1 / span 2}
+  .td-list-meta{display:none}
 }

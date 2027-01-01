@@ -1046,4 +1046,35 @@ describe('inline hide-before-fill replay (PR #72 prod bug)', () => {
       (globalThis as Record<string, unknown>).MutationObserver = prevMO;
     }
   });
+
+  it('uses translucent frosted glass backdrop on .nk-menu in both light and dark themes while keeping --nk-bg opaque', () => {
+    const css = buildShadowStyles();
+    const menuMatch = css.match(/\.nk-menu\s*\{([^}]*)\}/);
+    assert.ok(menuMatch, 'expected .nk-menu rule');
+    const menuBlock = menuMatch[1]!;
+    assert.match(menuBlock, /background:\s*var\(--nk-menu-bg\)/);
+    assert.match(menuBlock, /-webkit-backdrop-filter:\s*blur\(12px\)\s+saturate\(1\.2\)/);
+    assert.match(menuBlock, /backdrop-filter:\s*blur\(12px\)\s+saturate\(1\.2\)/);
+
+    const filterWrapMatch = css.match(/\.nk-filter-wrap\s*\{([^}]*)\}/);
+    assert.ok(filterWrapMatch, 'expected .nk-filter-wrap rule');
+    assert.match(filterWrapMatch[1]!, /background:\s*var\(--nk-plate-glass\)/);
+
+    const darkSplit = css.split('@media (prefers-color-scheme: dark)');
+    assert.equal(darkSplit.length, 2, 'expected dark theme block');
+    const [lightCss, darkCss] = darkSplit as [string, string];
+
+    const lightBg = lightCss.match(/--nk-menu-bg:\s*rgba\(\s*255,\s*255,\s*255,\s*(0\.\d+)\s*\)/);
+    const darkBg = darkCss.match(/--nk-menu-bg:\s*rgba\(\s*31,\s*30,\s*27,\s*(0\.\d+)\s*\)/);
+    assert.ok(lightBg, 'expected translucent light --nk-menu-bg');
+    assert.ok(darkBg, 'expected translucent dark --nk-menu-bg');
+    const lightAlpha = Number(lightBg[1]);
+    const darkAlpha = Number(darkBg[1]);
+    assert.ok(lightAlpha >= 0.82 && lightAlpha <= 0.86, `unexpected light alpha ${lightAlpha}`);
+    assert.ok(darkAlpha >= 0.82 && darkAlpha <= 0.86, `unexpected dark alpha ${darkAlpha}`);
+
+    // Opaque --nk-bg remains intact for high-contrast consumers.
+    assert.match(lightCss, /--nk-bg:\s*#ffffff;/);
+    assert.match(darkCss, /--nk-bg:\s*#1f1e1b;/);
+  });
 });

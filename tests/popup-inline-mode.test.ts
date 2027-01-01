@@ -149,4 +149,21 @@ describe('v3.1 popup default & per-site inline mode helpers', () => {
     const block = cssSrc.slice(idx);
     assert.equal(/#[0-9a-f]{3,8}\b/i.test(block), false, 'new inline mode CSS must use anchor tokens only');
   });
+
+  it('uses zero-specificity :where(.v button) reset so segmented buttons keep padding, background, and centered text', () => {
+    const componentsCss = fs.readFileSync(
+      path.join(process.cwd(), 'design/css/components.css'),
+      'utf8',
+    );
+    const homeCss = fs.readFileSync(
+      path.join(process.cwd(), 'src/popup/home.css'),
+      'utf8',
+    );
+    assert.equal(/(^|\n)\.v button\s*[,{]/.test(componentsCss), false, 'raw .v button reset must not outrank single-class buttons');
+    assert.match(componentsCss, /:where\(\.v button\),\s*\.v input/);
+    assert.match(componentsCss, /:where\(\.v button\)\{background:none;border:0;padding:0;cursor:pointer;text-align:left\}/);
+    assert.match(homeCss, /\.inline-seg-btn\{[^}]*padding:0 10px[^}]*text-align:center/);
+    assert.match(homeCss, /\.inline-plate-seg\{[^}]*gap:3px;padding:3px/);
+    assert.match(homeCss, /\.inline-plate-btn\{[^}]*padding:0 10px[^}]*text-align:center/);
+  });
 });

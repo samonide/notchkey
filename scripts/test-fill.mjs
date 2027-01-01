@@ -227,7 +227,17 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
   const popupHtml = path.join(ext, 'popup.html');
   fs.writeFileSync(popupHtml, fs.readFileSync(popupHtml, 'utf8').replace('<script', '<script type="module" src="agent.js"></script><script'));
   const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
-  same(manifest.permissions, ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'], 'permissions');
+  const expectedPerms =
+    BROWSER === 'chrome'
+      ? ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting', 'offscreen']
+      : ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'];
+  same(manifest.permissions, expectedPerms, 'permissions');
+  if (BROWSER !== 'chrome') {
+    same(manifest.permissions.includes('offscreen'), false, 'firefox must not request offscreen');
+  }
+  for (const opt of ['clipboardRead', 'clipboardWrite', 'contextMenus', 'idle']) {
+    same(manifest.permissions.includes(opt), false, `must not request ${opt} at install`);
+  }
   // The headed run gets no access to the test pages here: that has to come from the click on the button
   manifest.host_permissions = ['http://127.0.0.1/*', ...(headed ? [] : ['*://*.test/*'])];
   if (headed) {

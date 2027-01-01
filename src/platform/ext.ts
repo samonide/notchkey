@@ -34,6 +34,47 @@ export interface IdleApi {
   };
 }
 
+export interface ContextMenuClickInfo {
+  menuItemId: string | number;
+  pageUrl?: string;
+}
+
+export interface ContextMenuCreateProps {
+  id: string;
+  parentId?: string;
+  title: string;
+  contexts: string[];
+  documentUrlPatterns?: string[];
+}
+
+export interface ContextMenusApi {
+  create(props: ContextMenuCreateProps, callback?: () => void): unknown;
+  removeAll(): Promise<void> | void;
+  onClicked: {
+    addListener(cb: (info: ContextMenuClickInfo, tab?: TabInfo) => void): void;
+    removeListener?(cb: (info: ContextMenuClickInfo, tab?: TabInfo) => void): void;
+  };
+}
+
+export interface CommandInfo {
+  name: string;
+  description?: string;
+  shortcut?: string;
+}
+
+export interface CommandsApi {
+  getAll?(): Promise<CommandInfo[]>;
+  onCommand: {
+    addListener(cb: (command: string, tab?: TabInfo) => void): void;
+    removeListener?(cb: (command: string, tab?: TabInfo) => void): void;
+  };
+}
+
+export interface OffscreenApi {
+  createDocument(opts: { url: string; reasons: string[]; justification: string }): Promise<void>;
+  closeDocument(): Promise<void>;
+}
+
 export interface ExtSender {
   id?: string;
   url?: string;
@@ -77,6 +118,7 @@ interface ScriptingApi {
 interface RuntimeApi {
   sendMessage<T = unknown>(message: unknown): Promise<T>;
   getURL(path: string): string;
+  getContexts?(filter: { contextTypes?: string[] }): Promise<Array<Record<string, unknown>>>;
   getPlatformInfo?: () => Promise<unknown>;
   reload?: () => void;
   onMessage: {
@@ -141,6 +183,9 @@ export interface WebExtApi {
   alarms: AlarmsApi;
   permissions: PermissionsApi;
   idle?: IdleApi;
+  contextMenus?: ContextMenusApi;
+  commands?: CommandsApi;
+  offscreen?: OffscreenApi;
   action?: {
     openPopup?(): Promise<void>;
   };

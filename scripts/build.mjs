@@ -127,9 +127,31 @@ function buildManifest(target) {
     // unlimitedStorage: Chrome stops an extension at 10 MB without it. No warning at install.
     // activeTab: reads the current tab address only while the user opens the popup from the toolbar. No warning at install.
     // scripting: fills the current tab after a press in the popup. Only together with activeTab. No warning at install.
-    permissions: ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'],
-    // Opt-in idle detection: requested only if the user enables "Lock when idle" in Settings.
-    optional_permissions: ['idle'],
+    // offscreen (Chrome only): minimal hidden doc to write/clear clipboard without keeping a page open. No warning at install.
+    permissions:
+      target === 'chrome'
+        ? ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting', 'offscreen']
+        : ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'],
+    // Opt-in permissions: requested only when the user enables the matching feature in Settings.
+    optional_permissions: ['idle', 'contextMenus', 'clipboardWrite'],
+    commands: {
+      'autofill-login': {
+        suggested_key: { default: 'Ctrl+Shift+L', mac: 'Command+Shift+L' },
+        description: 'Autofill matching login on the current tab',
+      },
+      'lock-vault': {
+        suggested_key: { default: 'Alt+Shift+K', mac: 'Alt+Shift+K' },
+        description: 'Lock the vault',
+      },
+      'copy-totp': {
+        suggested_key: { default: 'Alt+Shift+T', mac: 'Alt+Shift+T' },
+        description: 'Copy 2FA code for the current tab',
+      },
+      'generate-password': {
+        suggested_key: { default: 'Alt+Shift+G', mac: 'Alt+Shift+G' },
+        description: 'Generate a strong password and copy it',
+      },
+    },
     // Install-time host permissions avoid a separate connect-time permission popup;
     // plain non-localhost HTTP still stops behind an explicit warning gate.
     host_permissions: ['https://*/*', 'http://*/*'],
@@ -230,6 +252,18 @@ async function bundleTarget(target) {
     entryPoints: [path.join(ROOT, 'src', 'content', 'autosave.ts')],
     outfile: path.join(outDir, 'content-autosave.js'),
   });
+
+  if (target === 'chrome') {
+    await esbuild.build({
+      ...common,
+      entryPoints: [path.join(ROOT, 'src', 'offscreen', 'clipboard.ts')],
+      outfile: path.join(outDir, 'offscreen.js'),
+    });
+    fs.copyFileSync(
+      path.join(ROOT, 'src', 'offscreen', 'clipboard.html'),
+      path.join(outDir, 'offscreen.html'),
+    );
+  }
 
   copyDesignAssets(outDir);
   fs.copyFileSync(DEFAULT_WASM_OUT, path.join(outDir, 'notchkey_core.wasm'));

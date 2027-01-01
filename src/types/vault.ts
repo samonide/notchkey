@@ -23,6 +23,8 @@ export type ThemeMode = 'light' | 'dark';
 
 export type VaultSortMode = 'name' | 'site' | 'recent' | 'used';
 
+export type ClipboardClearSetting = 'off' | '30s' | '60s' | '120s';
+
 export interface UsageInfo {
   at: number;
   count: number;
@@ -98,4 +100,10 @@ export interface StoredPrefs {
   idleLockMinutes?: number;
   theme: ThemeMode | null;
   sortMode?: VaultSortMode;
+  /** Opt-in right-click context menu (requires optional `contextMenus` permission). */
+  contextMenusEnabled?: boolean;
+  /** Opt-in auto-copy of TOTP code after login fill (default off). */
+  autoCopyTotp?: boolean;
+  /** Opt-in clipboard auto-clear interval after background/secret copy (default off). */
+  clipboardClear?: ClipboardClearSetting;
 }

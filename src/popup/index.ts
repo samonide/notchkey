@@ -113,7 +113,14 @@ import {
   renderSaveUris,
   renderSignOutAsk,
 } from './save-view.js';
-import type { KdfParams, StayDuration, ThemeMode, VaultItemSummary, VaultSortMode } from '../types/vault.js';
+import type {
+  ClipboardClearSetting,
+  KdfParams,
+  StayDuration,
+  ThemeMode,
+  VaultItemSummary,
+  VaultSortMode,
+} from '../types/vault.js';
 import {
   activeLetterAt,
   buildRecentList,
@@ -1868,7 +1875,18 @@ function indexItemsById(items: VaultItemSummary[]): void {
 
 /** Saves a setting. Always ends showing what is really in force, also after leaving Settings. */
 async function saveSetting(
-  req: Extract<BgRequest, { type: 'setStayDuration' | 'setTheme' | 'setSortMode' | 'setIdleLock' }>,
+  req: Extract<
+    BgRequest,
+    {
+      type:
+        | 'setStayDuration'
+        | 'setTheme'
+        | 'setSortMode'
+        | 'setIdleLock'
+        | 'setContextMenus'
+        | 'setClipboardSettings';
+    }
+  >,
   focus: string,
 ): Promise<void> {
   ui.saveError = '';
@@ -3855,6 +3873,68 @@ function renderPinSettings(st: PopupStateSnapshot): string {
       </div>${restartToggle}${formHtml}`;
 }
 
+function formatShortcutKbd(shortcut: string): string {
+  const parts = shortcut
+    .split('+')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return '<kbd>Not set</kbd>';
+  return parts.map((p) => `<kbd>${esc(p)}</kbd>`).join('');
+}
+
+function renderPowerToolsSettings(st: PopupStateSnapshot): string {
+  const clearVal: ClipboardClearSetting =
+    st.clipboardClear === '30s' || st.clipboardClear === '60s' || st.clipboardClear === '120s'
+      ? st.clipboardClear
+      : 'off';
+  const fallbackShortcuts = [
+    { name: 'autofill-login', description: 'Autofill login', shortcut: 'Ctrl+Shift+L' },
+    { name: 'lock-vault', description: 'Lock vault', shortcut: 'Alt+Shift+K' },
+    { name: 'copy-totp', description: 'Copy 2FA code', shortcut: 'Alt+Shift+T' },
+    { name: 'generate-password', description: 'Password generator', shortcut: 'Alt+Shift+G' },
+  ];
+  const labels: Record<string, string> = {
+    'autofill-login': 'Autofill login',
+    'lock-vault': 'Lock vault',
+    'copy-totp': 'Copy 2FA code',
+    'generate-password': 'Password generator',
+  };
+  const rows =
+    st.shortcuts && st.shortcuts.length > 0 ? st.shortcuts : fallbackShortcuts;
+  const shortcutRowsHtml = rows
+    .map(
+      (s) =>
+        `<div class="kbd-row"><span>${esc(labels[s.name] ?? s.description)}</span><span class="kbd-combo">${formatShortcutKbd(s.shortcut)}</span></div>`,
+    )
+    .join('');
+
+  return `<div class="opt" style="min-height:56px">
+        <label class="g" for="context-menus-enabled">Right-click context menu<small>${st.contextMenusEnabled ? 'Fill or copy from page menus' : 'Optional — asks for contextMenus permission'}</small></label>
+        <input type="checkbox" class="sw" id="context-menus-enabled" ${st.contextMenusEnabled ? 'checked' : ''}>
+      </div>
+      <div class="opt" style="min-height:56px">
+        <label class="g" for="auto-copy-totp">Auto-copy 2FA code after fill<small>Copies 2FA code on login fill (optional clipboardWrite)</small></label>
+        <input type="checkbox" class="sw" id="auto-copy-totp" ${st.autoCopyTotp ? 'checked' : ''}>
+      </div>
+      <div class="opt" style="min-height:56px">
+        <label class="g" for="clipboard-clear">Clear clipboard after<small>Opt-in wipe for copied secrets</small></label>
+        <span class="sel">
+          <select id="clipboard-clear">
+            <option value="off" ${clearVal === 'off' ? 'selected' : ''}>Off</option>
+            <option value="30s" ${clearVal === '30s' ? 'selected' : ''}>30 seconds</option>
+            <option value="60s" ${clearVal === '60s' ? 'selected' : ''}>60 seconds</option>
+            <option value="120s" ${clearVal === '120s' ? 'selected' : ''}>2 minutes</option>
+          </select>
+          ${icon('chevron-down', 15)}
+        </span>
+      </div>
+      <div class="v3-card" aria-label="Keyboard shortcuts">
+        <h3>${icon('key', 16)} Keyboard shortcuts</h3>
+        <div>${shortcutRowsHtml}</div>
+        <button class="btn bare" style="font-size:12px;justify-self:start;padding:0;margin-left:-10px" type="button" data-act="openShortcuts">Customize in browser shortcuts</button>
+      </div>`;
+}
+
 function renderSettings(st: PopupStateSnapshot): string {
   const theme = currentTheme();
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
@@ -3917,6 +3997,7 @@ function renderSettings(st: PopupStateSnapshot): string {
         </span>
       </div>
       ${renderInlineSettings()}
+      ${renderPowerToolsSettings(st)}
       ${renderPinSettings(st)}
       <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
         ${
@@ -5404,6 +5485,13 @@ async function performCopy(opts: {
   }
 
   if (isStale()) return;
+  if (
+    (target.kind === 'password' || target.kind === 'totp' || target.kind === 'field') &&
+    ui.state?.clipboardClear &&
+    ui.state.clipboardClear !== 'off'
+  ) {
+    void send({ type: 'scheduleClipboardClear' });
+  }
   recordRecentOptimistic(itemId);
   void sendItemRequest({ type: 'recordRecent', itemId });
   flashStatus(copiedLabel, focusSelector, copyKey);
@@ -6081,6 +6169,21 @@ app.addEventListener('click', (e) => {
       { type: 'setStayDuration', stayDuration: 'custom', customLockMinutes: parsed },
       '#stay',
     );
+    return;
+  }
+
+  if (act === 'openShortcuts') {
+    void (async () => {
+      if (typeof navigator !== 'undefined' && /Firefox/i.test(navigator.userAgent)) {
+        flashStatus('Open Add-ons settings to customize shortcuts.', '[data-act=openShortcuts]', null);
+        return;
+      }
+      try {
+        await ext.tabs?.create?.({ url: 'chrome://extensions/shortcuts' });
+      } catch {
+        flashStatus('Open browser extension shortcuts settings to customize.', '[data-act=openShortcuts]', null);
+      }
+    })();
     return;
   }
 
@@ -6985,6 +7088,93 @@ app.addEventListener('change', (e) => {
         }
         const mins = clampLockMinutes(ui.state?.idleLockMinutes, DEFAULT_IDLE_LOCK_MINUTES);
         await saveSetting({ type: 'setIdleLock', enabled: true, minutes: mins }, '#idle-lock-enabled');
+      })();
+    }
+  } else if (el.id === 'context-menus-enabled') {
+    const want = (el as unknown as HTMLInputElement).checked;
+    if (!want) {
+      void saveSetting({ type: 'setContextMenus', enabled: false }, '#context-menus-enabled');
+    } else {
+      void (async () => {
+        let granted = false;
+        try {
+          granted = await ext.permissions.request({ permissions: ['contextMenus'] });
+        } catch {
+          granted = false;
+        }
+        if (!granted) {
+          try {
+            granted = await ext.permissions.contains({ permissions: ['contextMenus'] });
+          } catch {
+            granted = false;
+          }
+        }
+        if (!granted) {
+          ui.saveError = 'Context menu permission was not granted. Menu stayed off.';
+          render('#context-menus-enabled');
+          return;
+        }
+        await saveSetting({ type: 'setContextMenus', enabled: true }, '#context-menus-enabled');
+      })();
+    }
+  } else if (el.id === 'auto-copy-totp') {
+    const want = (el as unknown as HTMLInputElement).checked;
+    if (!want) {
+      void saveSetting({ type: 'setClipboardSettings', autoCopyTotp: false }, '#auto-copy-totp');
+    } else {
+      void (async () => {
+        let granted = true;
+        if (typeof ext.permissions?.request === 'function') {
+          try {
+            granted = await ext.permissions.request({ permissions: ['clipboardWrite'] });
+          } catch {
+            granted = false;
+          }
+          if (!granted) {
+            try {
+              granted = await ext.permissions.contains({ permissions: ['clipboardWrite'] });
+            } catch {
+              granted = false;
+            }
+          }
+        }
+        if (!granted) {
+          ui.saveError = 'Clipboard permission was not granted. Auto-copy stayed off.';
+          render('#auto-copy-totp');
+          return;
+        }
+        await saveSetting({ type: 'setClipboardSettings', autoCopyTotp: true }, '#auto-copy-totp');
+      })();
+    }
+  } else if (el.id === 'clipboard-clear') {
+    const nextVal = (
+      el.value === '30s' || el.value === '60s' || el.value === '120s' ? el.value : 'off'
+    ) as ClipboardClearSetting;
+    if (nextVal === 'off') {
+      void saveSetting({ type: 'setClipboardSettings', clipboardClear: 'off' }, '#clipboard-clear');
+    } else {
+      void (async () => {
+        let granted = true;
+        if (typeof ext.permissions?.request === 'function') {
+          try {
+            granted = await ext.permissions.request({ permissions: ['clipboardWrite'] });
+          } catch {
+            granted = false;
+          }
+          if (!granted) {
+            try {
+              granted = await ext.permissions.contains({ permissions: ['clipboardWrite'] });
+            } catch {
+              granted = false;
+            }
+          }
+        }
+        if (!granted) {
+          ui.saveError = 'Clipboard permission was not granted. Auto-clear stayed off.';
+          render('#clipboard-clear');
+          return;
+        }
+        await saveSetting({ type: 'setClipboardSettings', clipboardClear: nextVal }, '#clipboard-clear');
       })();
     }
   } else if (el.id === 'theme') {

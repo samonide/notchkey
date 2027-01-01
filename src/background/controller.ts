@@ -119,6 +119,14 @@ import {
   maskUsername,
 } from './inline.js';
 import { createAutoSaveHandler, type AutoSaveTargetCandidate } from './autosave.js';
+import {
+  ALARM_CLIPBOARD_CLEAR,
+  clipboardClearSeconds,
+  createClipboardManager,
+  parseClipboardClearSetting,
+} from './clipboard.js';
+import { createCommandsManager } from './commands.js';
+import { createMenusManager, type MenuCopyKind } from './menus.js';
 import { ALARM_AUTOSAVE_SWEEP, SESSION_AUTOSAVE_PENDING } from '../types/autosave.js';
 import { createSaver, layOver, readAhead, SAVE_SEEN_KEY, SAVE_SESSION_KEYS, setAhead, withItem, type SaveSession } from './save.js';
 import { createStorageHealer } from './storage-heal.js';
@@ -149,6 +157,7 @@ import type {
   LockReason,
   SharedOrganisationSummary,
   StayDuration,
+  ClipboardClearSetting,
   StoredAccount,
   StoredPrefs,
   StoredSyncCache,
@@ -349,6 +358,10 @@ export function createBackgroundController(
   let autoSaveNotify: (() => void) | null = null;
   let autoSaveReset: (() => Promise<void>) | null = null;
   let autoSaveSyncEnabled: ((enabled: boolean) => Promise<void>) | null = null;
+  let syncMenusNow: ((unlockedOverride?: boolean) => void) | null = null;
+  let clearClipboardIfArmedNow: (() => void) | null = null;
+  let clearClipboardIfArmedAsync: (() => Promise<void>) | null = null;
+  let unlockedFlag = false;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = (source?: 'sync', originId?: string) => {
     const payload: { type: 'stateChanged'; source?: 'sync'; originId?: string } = {
@@ -359,6 +372,7 @@ export function createBackgroundController(
     void ext.runtime.sendMessage?.(payload).catch?.(() => {});
     inlineNotify?.();
     autoSaveNotify?.();
+    syncMenusNow?.();
   };
   // Browsers stop an idle background part, and waiting for the network counts as idle.
   // Any extension call restarts that clock. Only new requests and arriving data do this, so a
@@ -753,6 +767,10 @@ export function createBackgroundController(
       customLockMinutes: DEFAULT_CUSTOM_LOCK_MINUTES,
       idleLockEnabled: false,
       idleLockMinutes: DEFAULT_IDLE_LOCK_MINUTES,
+      contextMenusEnabled: false,
+      autoCopyTotp: false,
+      clipboardClear: 'off',
+      shortcuts: [],
       lockAt: null,
       lockReason: null,
       syncedAt: null,
@@ -1112,6 +1130,15 @@ export function createBackgroundController(
       ...(isValidCustomLockMinutes(prefsRaw?.idleLockMinutes)
         ? { idleLockMinutes: prefsRaw.idleLockMinutes }
         : {}),
+      ...(typeof prefsRaw?.contextMenusEnabled === 'boolean'
+        ? { contextMenusEnabled: prefsRaw.contextMenusEnabled }
+        : {}),
+      ...(typeof prefsRaw?.autoCopyTotp === 'boolean'
+        ? { autoCopyTotp: prefsRaw.autoCopyTotp }
+        : {}),
+      ...(prefsRaw?.clipboardClear !== undefined
+        ? { clipboardClear: parseClipboardClearSetting(prefsRaw.clipboardClear) }
+        : {}),
       theme: prefsRaw?.theme ?? null,
       ...(prefsRaw?.sortMode ? { sortMode: normalizeStoredSort(prefsRaw.sortMode) } : {}),
     };
@@ -1212,6 +1239,9 @@ export function createBackgroundController(
       lockReason: nextReason,
       signingOut: kept?.signingOut,
     });
+    unlockedFlag = false;
+    syncMenusNow?.(false);
+    clearClipboardIfArmedNow?.();
     if (!cleared) await reloadIfSessionStuckInQueue();
     if (cleared) notifyStateChanged();
     return cleared;
@@ -1349,6 +1379,8 @@ export function createBackgroundController(
     try {
       kept = await readUnsaved().catch(() => null);
     } finally {
+      // Clear armed clipboard BEFORE wiping session storage (where the clear marker lives).
+      await clearClipboardIfArmedAsync?.();
       // Clear session key FIRST. A sync that is still running stops at the new epoch.
       cleared = await clearSessionRaw();
     }
@@ -1388,6 +1420,15 @@ export function createBackgroundController(
       ...(isValidCustomLockMinutes(prefsRaw?.idleLockMinutes)
         ? { idleLockMinutes: prefsRaw.idleLockMinutes }
         : {}),
+      ...(typeof prefsRaw?.contextMenusEnabled === 'boolean'
+        ? { contextMenusEnabled: prefsRaw.contextMenusEnabled }
+        : {}),
+      ...(typeof prefsRaw?.autoCopyTotp === 'boolean'
+        ? { autoCopyTotp: prefsRaw.autoCopyTotp }
+        : {}),
+      ...(prefsRaw?.clipboardClear !== undefined
+        ? { clipboardClear: parseClipboardClearSetting(prefsRaw.clipboardClear) }
+        : {}),
       theme: prefsRaw?.theme ?? null,
       ...(prefsRaw?.sortMode ? { sortMode: normalizeStoredSort(prefsRaw.sortMode) } : {}),
     };
@@ -1403,6 +1444,9 @@ export function createBackgroundController(
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR, sessionStuck: true };
     }
+    unlockedFlag = false;
+    syncMenusNow?.(false);
+    clearClipboardIfArmedNow?.();
     void inlineReset?.().catch(() => {});
     void autoSaveReset?.().catch(() => {});
     notifyStateChanged();
@@ -1435,6 +1479,8 @@ export function createBackgroundController(
   async function resetLocalInQueue(): Promise<BgResponse> {
     sessionGen++;
     closeShared();
+    // Clear armed clipboard BEFORE wiping session storage (where the clear marker lives).
+    await clearClipboardIfArmedAsync?.();
     // Clear session key FIRST and cancel every running sign-in.
     const cleared = await clearSessionRaw();
     for (const entry of runningSignIns.values()) {
@@ -1538,6 +1584,9 @@ export function createBackgroundController(
     if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
       return { ok: false, error: SESSION_CLEAR_ERROR };
     }
+    unlockedFlag = false;
+    syncMenusNow?.(false);
+    clearClipboardIfArmedNow?.();
     void inlineReset?.().catch(() => {});
     void autoSaveReset?.().catch(() => {});
     notifyStateChanged();
@@ -1813,6 +1862,9 @@ export function createBackgroundController(
     const effectiveLockReason = signingOut ? null : resolved.lockReason;
     const pinStatus = await readPinStatus(account, effectiveLockReason, signingOut, syncStopped);
     const idlePermitted = prefs.idleLockEnabled ? await hasIdlePermission() : false;
+    const contextMenusPermitted = prefs.contextMenusEnabled ? await menus.hasPermission() : false;
+    const shortcuts = await commands.listShortcuts();
+    unlockedFlag = screen === 'unlocked';
 
     return {
       screen,
@@ -1827,6 +1879,10 @@ export function createBackgroundController(
           : (prefs.customLockMinutes ?? DEFAULT_CUSTOM_LOCK_MINUTES),
       idleLockEnabled: Boolean(prefs.idleLockEnabled && idlePermitted),
       idleLockMinutes: clampLockMinutes(prefs.idleLockMinutes, DEFAULT_IDLE_LOCK_MINUTES),
+      contextMenusEnabled: Boolean(prefs.contextMenusEnabled && contextMenusPermitted),
+      autoCopyTotp: Boolean(prefs.autoCopyTotp),
+      clipboardClear: parseClipboardClearSetting(prefs.clipboardClear),
+      shortcuts,
       lockAt: resolved.state === 'unlocked' ? session.lockAt : null,
       lockReason: effectiveLockReason,
       syncedAt: syncCache?.syncedAt ?? null,
@@ -3913,6 +3969,73 @@ export function createBackgroundController(
           return { ok: true, state: await buildSnapshotInQueue() };
         });
 
+      case 'setContextMenus':
+        return enqueueWrite(async () => {
+          const s = await readSessionRaw();
+          const loc = await readLocalAndRecoverRaw(s.userKey);
+          if (req.enabled && !(await menus.hasPermission())) {
+            return {
+              ok: false,
+              error: 'Context menu permission is required to enable right-click actions.',
+            };
+          }
+          const nextPrefs: StoredPrefs = {
+            ...loc.prefs,
+            contextMenusEnabled: Boolean(req.enabled),
+          };
+          const failed = await savePrefs(nextPrefs);
+          if (failed) return failed;
+          const state = await buildSnapshotInQueue();
+          await menus.sync({
+            enabled: Boolean(nextPrefs.contextMenusEnabled),
+            unlocked: state.screen === 'unlocked',
+          });
+          return { ok: true, state };
+        });
+
+      case 'setClipboardSettings': {
+        const nextClearRaw = req.clipboardClear;
+        if (
+          nextClearRaw !== undefined &&
+          nextClearRaw !== 'off' &&
+          nextClearRaw !== '30s' &&
+          nextClearRaw !== '60s' &&
+          nextClearRaw !== '120s'
+        ) {
+          return { ok: false, error: 'Choose a valid clipboard clear timer.' };
+        }
+        return enqueueWrite(async () => {
+          const s = await readSessionRaw();
+          const loc = await readLocalAndRecoverRaw(s.userKey);
+          const nextClear: ClipboardClearSetting =
+            nextClearRaw !== undefined
+              ? nextClearRaw
+              : parseClipboardClearSetting(loc.prefs.clipboardClear);
+          const nextPrefs: StoredPrefs = {
+            ...loc.prefs,
+            ...(req.autoCopyTotp !== undefined ? { autoCopyTotp: Boolean(req.autoCopyTotp) } : {}),
+            clipboardClear: nextClear,
+          };
+          const failed = await savePrefs(nextPrefs);
+          if (failed) return failed;
+          if (nextClear === 'off') {
+            await clipboard.cancelClear();
+          }
+          return { ok: true, state: await buildSnapshotInQueue() };
+        });
+      }
+
+      case 'scheduleClipboardClear':
+        return enqueueWrite(async () => {
+          const s = await readSessionRaw();
+          const loc = await readLocalAndRecoverRaw(s.userKey);
+          const secs = clipboardClearSeconds(parseClipboardClearSetting(loc.prefs.clipboardClear));
+          if (secs > 0) {
+            await clipboard.scheduleClear(secs);
+          }
+          return { ok: true, state: await buildSnapshotInQueue() };
+        });
+
       case 'setTheme':
         return enqueueWrite(async () => {
           const s = await readSessionRaw();
@@ -3938,6 +4061,7 @@ export function createBackgroundController(
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
+          await clearClipboardIfArmedAsync?.();
           await clearSessionRaw();
         }
         return enqueueWrite(signOutReply);
@@ -3950,6 +4074,7 @@ export function createBackgroundController(
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
+          await clearClipboardIfArmedAsync?.();
           await clearSessionRaw();
         }
         return enqueueWrite(resetLocalInQueue);
@@ -3957,6 +4082,10 @@ export function createBackgroundController(
   }
 
   async function handleAlarm(alarmName: string): Promise<void> {
+    if (alarmName === ALARM_CLIPBOARD_CLEAR) {
+      await clipboard.handleAlarm(alarmName);
+      return;
+    }
     if (alarmName === ALARM_AUTOSAVE_SWEEP) {
       await autoSave.sweepExpired();
       return;
@@ -4796,6 +4925,7 @@ export function createBackgroundController(
     verifyPassword: (itemId, masterPassword) => verifyMasterPassword(itemId, masterPassword, false),
     onFilled: (info) => {
       void autoSave.recordFill(info).catch(() => {});
+      void maybeAutoCopyTotpAfterFill(info.itemId).catch(() => {});
     },
   });
 
@@ -5038,6 +5168,183 @@ export function createBackgroundController(
     await autoSave.notifyStateChanged();
   };
 
+  const clipboard = createClipboardManager(ext, { now: nowFn });
+
+  async function readClipboardPrefs(): Promise<{ autoCopyTotp: boolean; clearSeconds: number }> {
+    try {
+      const raw = await ext.storage.local.get(LOCAL_PREFS);
+      const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
+      return {
+        autoCopyTotp: Boolean(prefsRaw?.autoCopyTotp),
+        clearSeconds: clipboardClearSeconds(parseClipboardClearSetting(prefsRaw?.clipboardClear)),
+      };
+    } catch {
+      return { autoCopyTotp: false, clearSeconds: 0 };
+    }
+  }
+
+  async function writeSecretAndMaybeClear(value: string, isSecret: boolean): Promise<boolean> {
+    const ok = await clipboard.write(value);
+    if (ok && isSecret) {
+      const { clearSeconds } = await readClipboardPrefs();
+      if (clearSeconds > 0) await clipboard.scheduleClear(clearSeconds);
+    }
+    return ok;
+  }
+
+  async function maybeAutoCopyTotpAfterFill(itemId: string): Promise<boolean> {
+    const { autoCopyTotp, clearSeconds } = await readClipboardPrefs();
+    if (!autoCopyTotp) return false;
+    const res = (await handleItemMessage({
+      type: 'copyItemValue',
+      itemId,
+      target: { kind: 'totp' },
+    })) as BgCopyValueResponse | undefined;
+    if (!res || !res.ok) return false;
+    const copied = await clipboard.write(res.value);
+    if (copied && clearSeconds > 0) await clipboard.scheduleClear(clearSeconds);
+    return copied;
+  }
+
+  async function isUnlockedForAction(): Promise<boolean> {
+    try {
+      const st = await handleMessage({ type: 'getState' });
+      const open = Boolean(st.ok && st.state.screen === 'unlocked');
+      unlockedFlag = open;
+      return open;
+    } catch {
+      return false;
+    }
+  }
+
+  async function resolveActiveTab(tab?: { id?: number; url?: string }) {
+    if (tab?.id !== undefined && tab.url) return { id: tab.id, url: tab.url };
+    const [active] = (await ext.tabs?.query({ active: true, lastFocusedWindow: true })) ?? [];
+    return active?.id !== undefined && active.url ? { id: active.id, url: active.url } : null;
+  }
+
+  async function fillActiveTabAction(tab?: { id?: number; url?: string }): Promise<boolean> {
+    if (!(await isUnlockedForAction())) return false;
+    const target = await resolveActiveTab(tab);
+    if (!target || !parsePageUrl(target.url)) return false;
+    const matched = await handleCoreQuery({ type: 'queryCore', pageUrl: target.url, pageOnly: true });
+    if (!matched.coreAvailable || matched.matches.length === 0) return false;
+    const first = matched.matches[0]!;
+    const second = matched.matches[1];
+    if (second && first.siteStrength <= second.siteStrength) return false;
+    const res = await fillFromInline(target.id, target.url, first.id);
+    return res.kind === 'filled' || res.kind === 'userStep' || res.kind === 'passStep';
+  }
+
+  async function copyFromActiveTabAction(
+    tab: { id?: number; url?: string } | undefined,
+    kind: MenuCopyKind,
+  ): Promise<boolean> {
+    if (!(await isUnlockedForAction())) return false;
+    const target = await resolveActiveTab(tab);
+    if (!target || !parsePageUrl(target.url)) return false;
+    const matched = await handleCoreQuery({ type: 'queryCore', pageUrl: target.url, pageOnly: true });
+    if (!matched.coreAvailable || matched.matches.length === 0) return false;
+    const first = matched.matches[0]!;
+    const second = matched.matches[1];
+    if (second && first.siteStrength <= second.siteStrength) return false;
+    const res = (await handleItemMessage({
+      type: 'copyItemValue',
+      itemId: first.id,
+      target: { kind },
+    })) as BgCopyValueResponse | undefined;
+    if (!res || !res.ok) return false;
+    return writeSecretAndMaybeClear(res.value, kind !== 'username');
+  }
+
+  async function generateAndCopyAction(): Promise<boolean> {
+    if (!(await isUnlockedForAction())) return false;
+    const gen = opts?.generate;
+    if (!gen) return false;
+    const generated = await gen({
+      kind: 'random',
+      length: 20,
+      lower: true,
+      caps: true,
+      num: true,
+      sym: true,
+    });
+    if (!generated.ok) return false;
+    return writeSecretAndMaybeClear(generated.value, true);
+  }
+
+  const menus = createMenusManager(ext, {
+    isUnlocked: () => isUnlockedForAction(),
+    onPermissionRemoved: async () => {
+      await enqueueWrite(async () => {
+        try {
+          const s = await readSessionRaw();
+          const loc = await readLocalAndRecoverRaw(s.userKey);
+          if (!loc.prefs.contextMenusEnabled) return;
+          await savePrefs({ ...loc.prefs, contextMenusEnabled: false });
+        } catch {
+          // Best-effort cleanup when contextMenus permission is revoked.
+        }
+      });
+    },
+    fillActiveTab: (tab) => fillActiveTabAction(tab),
+    copyFromActiveTab: (tab, kind) => copyFromActiveTabAction(tab, kind),
+    generateAndCopy: () => generateAndCopyAction(),
+  });
+
+  const commands = createCommandsManager(ext, {
+    isUnlocked: () => isUnlockedForAction(),
+    lockVault: () => handleMessage({ type: 'lock' }),
+    autofillActiveTab: () => fillActiveTabAction(),
+    copyActiveTabTotp: () => copyFromActiveTabAction(undefined, 'totp'),
+    generateAndCopy: () => generateAndCopyAction(),
+  });
+
+  async function syncMenus(unlockedOverride?: boolean): Promise<boolean> {
+    if (unlockedOverride === false) {
+      unlockedFlag = false;
+      await menus.removeAll();
+      return false;
+    }
+    try {
+      const s = await readSessionRaw();
+      const raw = await ext.storage.local.get([LOCAL_ACCOUNT, LOCAL_PREFS, LOCAL_LOCK_REASON]);
+      const prefsRaw = raw[LOCAL_PREFS] as Partial<StoredPrefs> | undefined;
+      const resolved = resolveSessionStatus({
+        hasAccount: Boolean(raw[LOCAL_ACCOUNT]),
+        hasSessionKey: Boolean(s.userKey),
+        lockAt: s.lockAt,
+        stayDuration: s.stayDuration ?? prefsRaw?.stayDuration ?? '12h',
+        customLockMinutes: s.customLockMinutes ?? prefsRaw?.customLockMinutes,
+        storedLockReason: (raw[LOCAL_LOCK_REASON] as LockReason | undefined) ?? null,
+      });
+      const isUnlockedNow =
+        unlockedOverride !== undefined ? unlockedOverride : resolved.state === 'unlocked';
+      unlockedFlag = isUnlockedNow;
+      return await menus.sync({
+        enabled: Boolean(prefsRaw?.contextMenusEnabled),
+        unlocked: isUnlockedNow,
+      });
+    } catch {
+      await menus.removeAll();
+      return false;
+    }
+  }
+
+  syncMenusNow = (unlockedOverride) => {
+    void syncMenus(unlockedOverride).catch(() => {});
+  };
+  clearClipboardIfArmedNow = () => {
+    void clipboard.clearIfArmed().catch(() => {});
+  };
+  clearClipboardIfArmedAsync = async () => {
+    try {
+      await clipboard.clearIfArmed();
+    } catch {
+      // Best-effort clipboard clear before session wipe.
+    }
+  };
+
   return {
     handleSaveMessage: saver.handleMessage,
     resumeSaves: saver.resume,
@@ -5060,6 +5367,13 @@ export function createBackgroundController(
     handleAutoSavePort: autoSave.handleAutoSavePort,
     sweepAutoSavePending: autoSave.sweepExpired,
     syncIdleWatcher: () => syncIdleWatcher(),
+    syncMenus,
+    attachMenus: () => menus.attach(),
+    handleMenuClick: (info: { menuItemId: string | number; pageUrl?: string }, tab?: { id?: number; url?: string }) =>
+      menus.handleClick(info, tab),
+    attachCommands: () => commands.attach(),
+    handleCommand: (cmd: string) => commands.handleCommand(cmd),
+    clipboard,
     handleAlarm,
     coreIndex,
   };

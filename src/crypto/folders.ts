@@ -1,8 +1,9 @@
 // Crypto & pure payload helpers for Folders, Favourites, and Trash (T1 #6).
 // Zero plaintext or key echo in errors; non-mutating and prototype-pollution-safe.
 
-import { utf8ToBytes } from './bytes.js';
-import { decryptV1String, encryptV1 } from './enc-v1.js';
+import { bytesToBase64, bytesToUtf8, utf8ToBytes } from './bytes.js';
+import { decryptV1String, encryptV1, parseEncString } from './enc-v1.js';
+import { decryptV2, encryptV2Text, isV2Key } from './cose.js';
 import type { UnwrappedUserKey } from './vault.js';
 
 export const MAX_FOLDER_NAME_LENGTH = 256;
@@ -56,29 +57,47 @@ function safeClone(value: unknown): unknown {
   return value;
 }
 
-function assertV1UserKey(userKey: UnwrappedUserKey): void {
-  if (!userKey || userKey.version !== 1 || !(userKey.rawKey instanceof Uint8Array) || userKey.rawKey.length !== 64) {
+function assertSupportedUserKey(userKey: UnwrappedUserKey): void {
+  if (!userKey || !(userKey.rawKey instanceof Uint8Array)) {
     throw new FolderError('unsupported_key_version');
   }
+  if (userKey.version === 1) {
+    if (userKey.rawKey.length !== 64) throw new FolderError('unsupported_key_version');
+    return;
+  }
+  if (userKey.version === 2) {
+    if (!isV2Key(userKey.rawKey)) throw new FolderError('unsupported_key_version');
+    return;
+  }
+  throw new FolderError('unsupported_key_version');
 }
 
-/** Encrypts a trimmed folder name using the account's V1 symmetric user key. */
+/** Encrypts a trimmed folder name using the account's V1 (2.) or V2 (7.) user key. */
 export async function encryptFolderName(name: string, userKey: UnwrappedUserKey): Promise<string> {
   if (typeof name !== 'string') throw new FolderError('invalid_input');
   const trimmed = name.trim();
   if (trimmed.length === 0) throw new FolderError('empty_name');
   if (trimmed.length > MAX_FOLDER_NAME_LENGTH) throw new FolderError('name_too_long');
-  assertV1UserKey(userKey);
+  assertSupportedUserKey(userKey);
+  if (userKey.version === 2) {
+    return `7.${bytesToBase64(await encryptV2Text(trimmed, userKey.rawKey))}`;
+  }
   return encryptV1(utf8ToBytes(trimmed), userKey.rawKey);
 }
 
-/** Decrypts a folder name encrypted with the account's V1 symmetric user key. */
+/** Decrypts a folder name encrypted with the account's V1 (2.) or V2 (7.) user key. */
 export async function decryptFolderName(cipherString: string, userKey: UnwrappedUserKey): Promise<string> {
   if (typeof cipherString !== 'string' || cipherString.length === 0) {
     throw new FolderError('invalid_input');
   }
-  assertV1UserKey(userKey);
+  assertSupportedUserKey(userKey);
   try {
+    const parsed = parseEncString(cipherString);
+    if (userKey.version === 2) {
+      if (parsed.type !== 7 || !parsed.raw) throw new FolderError('decrypt_failed');
+      return bytesToUtf8(await decryptV2(parsed.raw, userKey.rawKey));
+    }
+    if (parsed.type !== 2) throw new FolderError('decrypt_failed');
     return await decryptV1String(cipherString, userKey.rawKey);
   } catch {
     throw new FolderError('decrypt_failed');

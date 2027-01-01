@@ -22,6 +22,7 @@ import {
   partitionByTrash,
 } from '../src/crypto/folders.js';
 import type { UnwrappedUserKey } from '../src/crypto/vault.js';
+import { makeV2UserKey } from './v2-account-keys.js';
 
 const BASE = 'https://vault.example.test';
 const TOKEN = 'secret-bearer-token-value-12345';
@@ -64,6 +65,7 @@ const jsonRes = (data: unknown, status = 200) =>
   });
 
 const makeV1Key = (): UnwrappedUserKey => ({ version: 1, rawKey: randomBytes(64) });
+const makeV2Key = (): UnwrappedUserKey => ({ version: 2, rawKey: makeV2UserKey() });
 
 describe('T1 #6 API client: Trash & Folders CRUD', () => {
   it('calls exact methods, paths, auth headers, and encodes IDs', async () => {
@@ -208,15 +210,54 @@ describe('T1 #6 folder name encryption & org metadata helpers', () => {
       return true;
     });
 
-    const v2Key: UnwrappedUserKey = { version: 2, rawKey: randomBytes(32) };
-    await assert.rejects(
-      () => encryptFolderName('Work', v2Key),
-      (e: unknown) => e instanceof FolderError && e.code === 'unsupported_key_version',
-    );
-    await assert.rejects(
-      () => decryptFolderName(enc, v2Key),
-      (e: unknown) => e instanceof FolderError && e.code === 'unsupported_key_version',
-    );
+    const badV2Key: UnwrappedUserKey = { version: 2, rawKey: randomBytes(32) };
+    const badV1Key: UnwrappedUserKey = { version: 1, rawKey: randomBytes(32) };
+    const badVerKey = { version: 3, rawKey: randomBytes(64) } as unknown as UnwrappedUserKey;
+    for (const badKey of [badV2Key, badV1Key, badVerKey]) {
+      await assert.rejects(
+        () => encryptFolderName('Work', badKey),
+        (e: unknown) => e instanceof FolderError && e.code === 'unsupported_key_version',
+      );
+      await assert.rejects(
+        () => decryptFolderName(enc, badKey),
+        (e: unknown) => e instanceof FolderError && e.code === 'unsupported_key_version',
+      );
+    }
+  });
+
+  it('round-trips V2 (7.) folder names and rejects wrong keys and V1/V2 cross-version mismatches without leaking plaintext', async () => {
+    const v1Key = makeV1Key();
+    const v2Key = makeV2Key();
+    const otherV2Key = makeV2Key();
+    const secret = 'V2ConfidentialFolder-999';
+
+    const encV2 = await encryptFolderName(`  ${secret}  `, v2Key);
+    assert.ok(encV2.startsWith('7.'));
+    assert.equal(encV2.includes(secret), false);
+    assert.equal(await decryptFolderName(encV2, v2Key), secret);
+
+    const uni = '暗号フォルダ 🔐';
+    const encUni = await encryptFolderName(uni, v2Key);
+    assert.equal(await decryptFolderName(encUni, v2Key), uni);
+
+    await assert.rejects(() => decryptFolderName(encV2, otherV2Key), (e: unknown) => {
+      assert.ok(e instanceof FolderError && e.code === 'decrypt_failed');
+      assert.equal(e.message.includes(secret), false);
+      assert.equal(e.message.includes(encV2), false);
+      return true;
+    });
+
+    const encV1 = await encryptFolderName(secret, v1Key);
+    await assert.rejects(() => decryptFolderName(encV2, v1Key), (e: unknown) => {
+      assert.ok(e instanceof FolderError && e.code === 'decrypt_failed');
+      assert.equal(e.message.includes(secret), false);
+      return true;
+    });
+    await assert.rejects(() => decryptFolderName(encV1, v2Key), (e: unknown) => {
+      assert.ok(e instanceof FolderError && e.code === 'decrypt_failed');
+      assert.equal(e.message.includes(secret), false);
+      return true;
+    });
   });
 
   it('patches favorite & folderId without mutation, preserving unknown fields/attachments/fido2Credentials and stripping pollution keys', () => {

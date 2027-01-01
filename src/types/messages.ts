@@ -524,6 +524,7 @@ export type BgVaultOpsRequest =
   | { type: 'vaultTrashCipher'; itemId: string }
   | { type: 'vaultRestoreCipher'; itemId: string }
   | { type: 'vaultPermanentDeleteCipher'; itemId: string; confirmed: boolean }
+  | { type: 'vaultListFolders' }
   | { type: 'vaultCreateFolder'; name: string }
   | { type: 'vaultRenameFolder'; folderId: string; name: string }
   | { type: 'vaultDeleteFolder'; folderId: string; confirmed: boolean }
@@ -549,6 +550,7 @@ export type BgVaultOpsResponse =
   | BgVaultOpsErrorResponse
   | { ok: true }
   | { ok: true; cipher: Record<string, unknown> | null }
+  | { ok: true; folders: Array<{ id: string; name: string }> }
   | { ok: true; folder: { id: string; name: string; revisionDate?: string | null } }
   | { ok: true; id: string }
   | { ok: true; id: string; fieldCount: number }

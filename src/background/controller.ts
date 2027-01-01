@@ -5512,14 +5512,13 @@ export function createBackgroundController(
     return out;
   }
 
-  let activeToolSession: ToolSession | null = null;
-
   const healthController = createHealthController({
     now: nowFn,
     fetch: fetchImpl,
     getEntries: async () => {
-      if (!activeToolSession) return [];
-      const rows = await decryptPersonalLoginsForTools(activeToolSession);
+      const liveSession = await openToolSession();
+      if (!liveSession) return [];
+      const rows = await decryptPersonalLoginsForTools(liveSession);
       return rows.map((r) => r.health);
     },
   });
@@ -5527,27 +5526,29 @@ export function createBackgroundController(
   const aliasController = createAliasController({
     fetch: fetchImpl,
     sealApiKey: async (provider, apiKey) => {
-      if (!activeToolSession) throw new AliasControllerError('api_key_missing');
+      const liveSession = await openToolSession();
+      if (!liveSession) throw new AliasControllerError('api_key_missing');
       const box = await sealForDevice(
         `${ALIAS_KEY_PURPOSE}:${provider}`,
         apiKey,
-        activeToolSession.userKey,
-        activeToolSession.binding,
+        liveSession.userKey,
+        liveSession.binding,
       );
       const map = await readAliasKeyMap();
       map[provider] = box;
       await ext.storage.local.set({ [LOCAL_ALIAS_KEYS]: map });
     },
     openApiKey: async (provider) => {
-      if (!activeToolSession) return null;
+      const liveSession = await openToolSession();
+      if (!liveSession) return null;
       const map = await readAliasKeyMap();
       const box = map[provider];
       if (!box) return null;
       return openForDevice(
         `${ALIAS_KEY_PURPOSE}:${provider}`,
         box,
-        activeToolSession.userKey,
-        activeToolSession.binding,
+        liveSession.userKey,
+        liveSession.binding,
       );
     },
     deleteApiKey: async (provider) => {
@@ -5572,12 +5573,14 @@ export function createBackgroundController(
     storage: toolStoragePort,
     seal: {
       seal: async (purpose, plaintext) => {
-        if (!activeToolSession) throw new Error('locked');
-        return sealForDevice(purpose, plaintext, activeToolSession.userKey, activeToolSession.binding);
+        const liveSession = await openToolSession();
+        if (!liveSession) throw new Error('locked');
+        return sealForDevice(purpose, plaintext, liveSession.userKey, liveSession.binding);
       },
       open: async (purpose, box) => {
-        if (!activeToolSession) throw new Error('locked');
-        return openForDevice(purpose, box, activeToolSession.userKey, activeToolSession.binding);
+        const liveSession = await openToolSession();
+        if (!liveSession) throw new Error('locked');
+        return openForDevice(purpose, box, liveSession.userKey, liveSession.binding);
       },
     },
     saveMergedCipher:
@@ -5594,7 +5597,6 @@ export function createBackgroundController(
   });
 
   resetToolsMemoryNow = () => {
-    activeToolSession = null;
     healthController.reset();
     aliasController.reset();
   };
@@ -5609,10 +5611,7 @@ export function createBackgroundController(
     if (!session) {
       return { ok: false, reason: 'locked', error: 'Vault is locked.' };
     }
-    const prevSession = activeToolSession;
-    activeToolSession = session;
-    try {
-      switch (req.type) {
+    switch (req.type) {
         case 'healthAudit': {
           const audit = await healthController.runLocalAudit({
             minLength: req.minLength,
@@ -5894,9 +5893,6 @@ export function createBackgroundController(
           const pruned = await iconsController.pruneOrphans(validIds);
           return { ok: true, removedIds: pruned.removedIds, remainingCount: pruned.remainingCount };
         }
-      }
-    } finally {
-      activeToolSession = prevSession;
     }
   }
 

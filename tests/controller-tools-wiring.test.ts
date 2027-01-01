@@ -25,11 +25,17 @@ const EXPORT_PW = 'ExportPassphrase!2027';
 const TINY_PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=';
 
-function createMockExt() {
+function createMockExt(opts?: {
+  onLocalGet?: (keys?: string | string[] | null) => Promise<void> | void;
+}) {
   const local = new Map<string, unknown>();
   const session = new Map<string, unknown>();
-  const makeStore = (map: Map<string, unknown>) => ({
+  const makeStore = (
+    map: Map<string, unknown>,
+    onGet?: (keys?: string | string[] | null) => Promise<void> | void,
+  ) => ({
     async get(keys?: string | string[] | null) {
+      if (onGet) await onGet(keys);
       const out: Record<string, unknown> = {};
       if (keys == null) {
         for (const [k, v] of map) out[k] = structuredClone(v);
@@ -52,7 +58,7 @@ function createMockExt() {
   });
 
   const ext: WebExtApi = {
-    storage: { local: makeStore(local), session: makeStore(session) },
+    storage: { local: makeStore(local, opts?.onLocalGet), session: makeStore(session) },
     alarms: { create() {}, async clear() { return true; }, onAlarm: { addListener() {} } },
     permissions: { async contains() { return false; }, async request() { return false; } },
     runtime: {
@@ -352,5 +358,156 @@ describe('Wave 3/4/5 background controller message wiring', () => {
     assert.equal(mock.local.has(LOCAL_ARCHIVED_IDS_KEY), false);
     assert.equal(mock.local.has(LOCAL_CUSTOM_ICONS_KEY), false);
     assert.ok(fetchUrls.length >= 2);
+  });
+
+  it('does not clobber concurrent tool calls when an overlapping call finishes first', async () => {
+    const now = Date.parse('2027-01-01T00:00:00Z');
+    const mock = createMockExt();
+    await seedUnlockedVault(mock, now);
+    const { prefix: weakPrefix, suffix: weakSuffix } = hibpPrefixAndSuffix(DEMO_PW);
+    const { suffix: strongSuffix } = hibpPrefixAndSuffix(DEMO_STRONG_PW);
+
+    let markFetchStarted!: () => void;
+    const fetchStarted = new Promise<void>((r) => { markFetchStarted = r; });
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((r) => { releaseFetch = r; });
+    let gatedOnce = false;
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      async (input) => {
+        const url = String(input);
+        if (url.includes('pwnedpasswords.com/range/')) {
+          if (!gatedOnce) {
+            gatedOnce = true;
+            markFetchStarted();
+            await fetchGate;
+          }
+          return new Response(
+            url.endsWith(weakPrefix) ? `${weakSuffix}:42\r\n` : `${strongSuffix}:0\r\n`,
+            { status: 200 },
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+      { now: () => now },
+    );
+
+    const callA = ctrl.handleToolMessage({ type: 'healthHibpCheck', confirmedNetworkOptIn: true });
+    await fetchStarted;
+
+    // Call B completes while Call A is still awaiting fetch.
+    const callB = await ctrl.handleToolMessage({ type: 'healthAudit' });
+    assert.equal(callB.ok, true);
+
+    // Subsequent overlapping calls while Call A is still in flight must keep working.
+    const callC = await ctrl.handleToolMessage({
+      type: 'hygieneSetArchived',
+      itemId: 'item-1',
+      archived: true,
+    });
+    assert.equal(callC.ok, true);
+    assert.ok(mock.local.has(LOCAL_ARCHIVED_IDS_KEY));
+
+    const callD = await ctrl.handleToolMessage({
+      type: 'aliasSaveApiKey',
+      provider: 'simplelogin',
+      apiKey: DEMO_ALIAS_KEY,
+    });
+    assert.equal(callD.ok, true);
+
+    releaseFetch();
+    const resA = await callA;
+    assert.equal(resA.ok, true);
+    if (resA.ok && 'hibp' in resA) {
+      assert.deepEqual(resA.hibp.breachedItemIds.sort(), ['item-1', 'item-2']);
+    }
+  });
+
+  it('does not resurrect session or seal with stale keys when locked mid-flight under concurrency', async () => {
+    const now = Date.parse('2027-01-01T00:00:00Z');
+    let markArchiveReadStarted!: () => void;
+    const archiveReadStarted = new Promise<void>((r) => { markArchiveReadStarted = r; });
+    let releaseArchiveRead!: () => void;
+    const archiveReadGate = new Promise<void>((r) => { releaseArchiveRead = r; });
+    let pausedArchiveOnce = false;
+
+    const mock = createMockExt({
+      onLocalGet: async (keys) => {
+        if (keys === LOCAL_ARCHIVED_IDS_KEY && !pausedArchiveOnce) {
+          pausedArchiveOnce = true;
+          markArchiveReadStarted();
+          await archiveReadGate;
+        }
+      },
+    });
+    await seedUnlockedVault(mock, now);
+    const { prefix: weakPrefix, suffix: weakSuffix } = hibpPrefixAndSuffix(DEMO_PW);
+    const { suffix: strongSuffix } = hibpPrefixAndSuffix(DEMO_STRONG_PW);
+
+    let markFetchStarted!: () => void;
+    const fetchStarted = new Promise<void>((r) => { markFetchStarted = r; });
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((r) => { releaseFetch = r; });
+    let pausedFetchOnce = false;
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      async (input) => {
+        const url = String(input);
+        if (url.includes('pwnedpasswords.com/range/')) {
+          if (!pausedFetchOnce) {
+            pausedFetchOnce = true;
+            markFetchStarted();
+            await fetchGate;
+          }
+          return new Response(
+            url.endsWith(weakPrefix) ? `${weakSuffix}:7\r\n` : `${strongSuffix}:0\r\n`,
+            { status: 200 },
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      },
+      { now: () => now },
+    );
+
+    // Call A holds an unlocked session context while awaiting HIBP fetch.
+    const callA = ctrl.handleToolMessage({ type: 'healthHibpCheck', confirmedNetworkOptIn: true });
+    await fetchStarted;
+
+    // Call B passes the initial lock guard and pauses right before seal.seal().
+    const callB = ctrl.handleToolMessage({
+      type: 'hygieneSetArchived',
+      itemId: 'item-1',
+      archived: true,
+    });
+    await archiveReadStarted;
+
+    // Lock the vault while both Call A and Call B are mid-flight.
+    const lockRes = await ctrl.handleMessage({ type: 'lock' });
+    assert.equal((lockRes as { ok?: boolean }).ok, true);
+
+    // Call B resumes after lock: live openToolSession() must fail closed, never seal with stale userKey.
+    releaseArchiveRead();
+    const resB = await callB;
+    assert.equal(resB.ok, false);
+    assert.equal(mock.local.has(LOCAL_ARCHIVED_IDS_KEY), false);
+
+    // Call A finishes after lock: must NOT restore any stale session.
+    releaseFetch();
+    await callA;
+
+    for (const req of [
+      { type: 'healthAudit' } as const,
+      { type: 'aliasSaveApiKey', provider: 'simplelogin', apiKey: DEMO_ALIAS_KEY } as const,
+      { type: 'hygieneSetArchived', itemId: 'item-2', archived: true } as const,
+      { type: 'hygieneListArchived' } as const,
+    ]) {
+      const afterLock = await ctrl.handleToolMessage(req);
+      assert.equal(afterLock.ok, false, `${req.type} must stay locked after overlapping calls`);
+      if (!afterLock.ok) assert.equal(afterLock.reason, 'locked');
+    }
+    assert.equal(mock.local.has(LOCAL_ARCHIVED_IDS_KEY), false);
+    assert.equal(mock.local.has(LOCAL_ALIAS_KEYS), false);
   });
 });

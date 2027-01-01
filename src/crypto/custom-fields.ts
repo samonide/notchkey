@@ -2,8 +2,9 @@
 // (type 0 Text, 1 Hidden, 2 Boolean, 3 Linked).
 // Non-mutating, prototype-pollution-safe, zero plaintext secret echo in errors.
 
-import { utf8ToBytes } from './bytes.js';
-import { decryptV1String, encryptV1 } from './enc-v1.js';
+import { bytesToBase64, bytesToUtf8, utf8ToBytes } from './bytes.js';
+import { decryptV2, encryptV2Text, isV2Key } from './cose.js';
+import { decryptV1String, encryptV1, parseEncString } from './enc-v1.js';
 import type { UnwrappedUserKey } from './vault.js';
 
 export const FIELD_TYPE_TEXT = 0 as const;
@@ -96,15 +97,40 @@ function assertValidFieldType(type: unknown): asserts type is CustomFieldType {
   }
 }
 
-function extractV1KeyBytes(key: Uint8Array | UnwrappedUserKey): Uint8Array {
+function resolveKey(key: Uint8Array | UnwrappedUserKey): { version: 1 | 2; rawKey: Uint8Array } {
   if (key instanceof Uint8Array) {
-    if (key.length !== 64) throw new CustomFieldError('unsupported_key_version');
-    return key;
+    if (key.length === 64) return { version: 1, rawKey: key };
+    if (isV2Key(key)) return { version: 2, rawKey: key };
+    throw new CustomFieldError('unsupported_key_version');
   }
-  if (key && key.version === 1 && key.rawKey instanceof Uint8Array && key.rawKey.length === 64) {
-    return key.rawKey;
+  if (key && key.rawKey instanceof Uint8Array) {
+    if (key.version === 1 && key.rawKey.length === 64) return { version: 1, rawKey: key.rawKey };
+    if (key.version === 2 && isV2Key(key.rawKey)) return { version: 2, rawKey: key.rawKey };
   }
   throw new CustomFieldError('unsupported_key_version');
+}
+
+async function encryptText(
+  text: string,
+  resolved: { version: 1 | 2; rawKey: Uint8Array },
+): Promise<string> {
+  if (resolved.version === 2) {
+    return `7.${bytesToBase64(await encryptV2Text(text, resolved.rawKey))}`;
+  }
+  return encryptV1(utf8ToBytes(text), resolved.rawKey);
+}
+
+async function decryptText(
+  enc: string,
+  resolved: { version: 1 | 2; rawKey: Uint8Array },
+): Promise<string> {
+  const parsed = parseEncString(enc);
+  if (resolved.version === 2) {
+    if (parsed.type !== 7 || !parsed.raw) throw new CustomFieldError('decrypt_failed');
+    return bytesToUtf8(await decryptV2(parsed.raw, resolved.rawKey));
+  }
+  if (parsed.type !== 2) throw new CustomFieldError('decrypt_failed');
+  return decryptV1String(enc, resolved.rawKey);
 }
 
 /** Normalizes a type-2 Boolean custom field value to `'true'` or `'false'`. */
@@ -130,7 +156,7 @@ export async function encryptCustomField(
 ): Promise<RawEncryptedCustomField> {
   if (!isPlainObject(field)) throw new CustomFieldError('invalid_input');
   assertValidFieldType(field.type);
-  const rawKey = extractV1KeyBytes(key);
+  const resolved = resolveKey(key);
 
   let plainName: string | null;
   if (field.name === null || field.name === undefined) {
@@ -169,8 +195,8 @@ export async function encryptCustomField(
     }
   }
 
-  const encName = plainName === null ? null : await encryptV1(utf8ToBytes(plainName), rawKey);
-  const encValue = plainValue === null ? null : await encryptV1(utf8ToBytes(plainValue), rawKey);
+  const encName = plainName === null ? null : await encryptText(plainName, resolved);
+  const encValue = plainValue === null ? null : await encryptText(plainValue, resolved);
 
   const out: RawEncryptedCustomField = {
     type: field.type,
@@ -199,18 +225,18 @@ export async function decryptCustomField(
 ): Promise<PlainCustomField> {
   if (!isPlainObject(raw)) throw new CustomFieldError('invalid_input');
   assertValidFieldType(raw.type);
-  const rawKey = extractV1KeyBytes(key);
+  const resolved = resolveKey(key);
 
   let name: string | null = null;
   let value: string | null = null;
   try {
     if (raw.name !== undefined && raw.name !== null) {
       if (typeof raw.name !== 'string') throw new CustomFieldError('invalid_input');
-      name = await decryptV1String(raw.name, rawKey);
+      name = await decryptText(raw.name, resolved);
     }
     if (raw.value !== undefined && raw.value !== null) {
       if (typeof raw.value !== 'string') throw new CustomFieldError('invalid_input');
-      value = await decryptV1String(raw.value, rawKey);
+      value = await decryptText(raw.value, resolved);
     }
   } catch (err) {
     if (err instanceof CustomFieldError) throw err;

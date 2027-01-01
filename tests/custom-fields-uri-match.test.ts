@@ -19,6 +19,7 @@ import {
   type RawEncryptedCustomField,
 } from '../src/crypto/custom-fields.js';
 import type { UnwrappedUserKey } from '../src/crypto/vault.js';
+import { makeV2UserKey } from './v2-account-keys.js';
 
 // Minimal test PSL resolver covering .example.test and multi-label .co.uk.
 const testRegDomain = (host: string): string | null => {
@@ -266,11 +267,52 @@ describe('T1 #7 custom fields encrypt/decrypt & additive patch', () => {
       return true;
     });
 
-    const v2Key: UnwrappedUserKey = { version: 2, rawKey: randomBytes(32) };
+    const badV2Key: UnwrappedUserKey = { version: 2, rawKey: randomBytes(32) };
     await assert.rejects(
-      () => encryptCustomField({ name: 'k', value: 'v', type: FIELD_TYPE_TEXT }, v2Key),
+      () => encryptCustomField({ name: 'k', value: 'v', type: FIELD_TYPE_TEXT }, badV2Key),
       (e: unknown) => e instanceof CustomFieldError && e.code === 'unsupported_key_version',
     );
+  });
+
+  it('round-trips V2 (7.) custom fields and rejects wrong-key and V1/V2 cross-version mismatches without echo', async () => {
+    const v1Key: UnwrappedUserKey = { version: 1, rawKey: randomBytes(64) };
+    const v2Raw = makeV2UserKey();
+    const v2Key: UnwrappedUserKey = { version: 2, rawKey: v2Raw };
+    const otherV2Key: UnwrappedUserKey = { version: 2, rawKey: makeV2UserKey() };
+    const secret = 'V2HiddenToken-445566!';
+
+    const encV2 = await encryptCustomField(
+      { name: 'API Token', value: secret, type: FIELD_TYPE_HIDDEN, linkedId: 101 },
+      v2Key,
+    );
+    assert.ok(encV2.name?.startsWith('7.'));
+    assert.ok(encV2.value?.startsWith('7.'));
+    assert.equal(encV2.value?.includes(secret), false);
+    assert.deepEqual(await decryptCustomField(encV2, v2Raw), {
+      type: FIELD_TYPE_HIDDEN,
+      name: 'API Token',
+      value: secret,
+      linkedId: 101,
+    });
+
+    await assert.rejects(() => decryptCustomField(encV2, otherV2Key), (e: unknown) => {
+      assert.ok(e instanceof CustomFieldError && e.code === 'decrypt_failed');
+      assert.equal(e.message.includes(secret), false);
+      assert.equal(e.message.includes(encV2.value ?? ''), false);
+      return true;
+    });
+
+    const encV1 = await encryptCustomField({ name: 'k', value: secret, type: FIELD_TYPE_HIDDEN }, v1Key);
+    await assert.rejects(() => decryptCustomField(encV2, v1Key), (e: unknown) => {
+      assert.ok(e instanceof CustomFieldError && e.code === 'decrypt_failed');
+      assert.equal(e.message.includes(secret), false);
+      return true;
+    });
+    await assert.rejects(() => decryptCustomField(encV1, v2Key), (e: unknown) => {
+      assert.ok(e instanceof CustomFieldError && e.code === 'decrypt_failed');
+      assert.equal(e.message.includes(secret), false);
+      return true;
+    });
   });
 
   it('patches cipher fields non-mutatingly, preserving unknown fields/attachments/fido2Credentials and stripping pollution keys', () => {

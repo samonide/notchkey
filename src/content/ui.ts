@@ -40,8 +40,18 @@ export interface AncestorStyleLike {
   filter?: string;
 }
 
+// Clockwise 3-notch key-plate outer contour + counter-clockwise circular bow cutout
+// (punches cleanly under both nonzero and evenodd fill rules, matching scripts/build.mjs).
+export const INLINE_KEY_MARK_PATH =
+  'M8 1H25.5Q31 1 31 5.5L24.2 8V9.6L31 12.1V14.3L27.2 15.8V17.2L31 18.7V21L25.6 23V24.6L31 26.6Q31 31 25.5 31H8Q1 31 1 24V8Q1 1 8 1ZM12 10.8A5.2 5.2 0 1 0 12 21.2A5.2 5.2 0 1 0 12 10.8Z';
+
+const INLINE_SEARCH_PATH = 'M11 4a7 7 0 1 0 0 14a7 7 0 1 0 0-14Zm5.7 12.7L21 21';
+const INLINE_CHECK_PATH = 'M20 6 9 17l-5-5';
+const INLINE_SPARKLE_PATH = 'M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z';
+const INLINE_REFRESH_PATH = 'M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6';
+
 export const INLINE_KEY_ICON_SVG =
-  '<svg class="nk-mark" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M8 2H25Q30 2 30 7V8.4L26.2 10.2V11.8L30 13.6V15.4L27.5 16.6V18.2L30 19.4V21.2L26.6 22.8V24.4L30 25.8V25Q30 30 25 30H8Q2 30 2 24V8Q2 2 8 2ZM12.5 11.5A4.5 4.5 0 1 0 12.5 20.5A4.5 4.5 0 1 0 12.5 11.5Z"/></svg>';
+  `<svg class="nk-mark" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="${INLINE_KEY_MARK_PATH}"/></svg>`;
 
 const HOST_CRITICAL_STYLES: ReadonlyArray<readonly [string, string]> = [
   ['all', 'initial'],
@@ -357,16 +367,29 @@ svg path, svg circle {
 }
 .nk-btn svg,
 .nk-btn .nk-mark {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   color: var(--nk-ink);
   fill: var(--nk-ink);
   stroke: none;
 }
 .nk-btn .nk-mark path {
+  d: path("${INLINE_KEY_MARK_PATH}");
   fill: inherit;
   stroke: none;
   fill-rule: evenodd;
+}
+.nk-ic-search path {
+  d: path("${INLINE_SEARCH_PATH}");
+}
+.nk-ic-check path {
+  d: path("${INLINE_CHECK_PATH}");
+}
+.nk-ic-sparkle path {
+  d: path("${INLINE_SPARKLE_PATH}");
+}
+.nk-ic-refresh path {
+  d: path("${INLINE_REFRESH_PATH}");
 }
 .nk-btn:hover {
   background: var(--nk-btn-hover);
@@ -813,24 +836,22 @@ function createKeyIconSvg(): SVGSVGElement {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
   svg.setAttribute('class', 'nk-mark');
-  svg.setAttribute('width', '14');
-  svg.setAttribute('height', '14');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
   svg.setAttribute('viewBox', '0 0 32 32');
   svg.setAttribute('fill', 'currentColor');
   svg.setAttribute('aria-hidden', 'true');
   const path = document.createElementNS(ns, 'path');
   path.setAttribute('fill-rule', 'evenodd');
-  path.setAttribute(
-    'd',
-    'M8 2H25Q30 2 30 7V8.4L26.2 10.2V11.8L30 13.6V15.4L27.5 16.6V18.2L30 19.4V21.2L26.6 22.8V24.4L30 25.8V25Q30 30 25 30H8Q2 30 2 24V8Q2 2 8 2ZM12.5 11.5A4.5 4.5 0 1 0 12.5 20.5A4.5 4.5 0 1 0 12.5 11.5Z',
-  );
+  path.setAttribute('d', INLINE_KEY_MARK_PATH);
   svg.appendChild(path);
   return svg;
 }
 
-function createInlineSvg(size: number, paths: readonly string[]): SVGSVGElement {
+function createInlineSvg(size: number, cls: string, pathData: string): SVGSVGElement {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', cls);
   svg.setAttribute('width', String(size));
   svg.setAttribute('height', String(size));
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -840,34 +861,26 @@ function createInlineSvg(size: number, paths: readonly string[]): SVGSVGElement 
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
-  for (const d of paths) {
-    const p = document.createElementNS(ns, 'path');
-    p.setAttribute('d', d);
-    svg.appendChild(p);
-  }
+  const p = document.createElementNS(ns, 'path');
+  p.setAttribute('d', pathData);
+  svg.appendChild(p);
   return svg;
 }
 
 function createCheckSvg(): SVGSVGElement {
-  return createInlineSvg(13, ['M20 6 9 17l-5-5']);
+  return createInlineSvg(13, 'nk-ic-check', INLINE_CHECK_PATH);
 }
 
 function createSparkleSvg(): SVGSVGElement {
-  return createInlineSvg(15, ['M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z']);
+  return createInlineSvg(15, 'nk-ic-sparkle', INLINE_SPARKLE_PATH);
 }
 
 function createRefreshSvg(): SVGSVGElement {
-  return createInlineSvg(13, ['M21 12a9 9 0 1 1-2.64-6.36', 'M21 3v6h-6']);
+  return createInlineSvg(13, 'nk-ic-refresh', INLINE_REFRESH_PATH);
 }
 
 function createSearchSvg(): SVGSVGElement {
-  const svg = createInlineSvg(14, ['m21 21-4.3-4.3']);
-  const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-  c.setAttribute('cx', '11');
-  c.setAttribute('cy', '11');
-  c.setAttribute('r', '7');
-  svg.appendChild(c);
-  return svg;
+  return createInlineSvg(14, 'nk-ic-search', INLINE_SEARCH_PATH);
 }
 
 export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController {

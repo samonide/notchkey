@@ -89,6 +89,12 @@ function start(): void {
         });
       });
       p.onDisconnect.addListener(() => {
+        const g = globalThis as {
+          chrome?: { runtime?: { lastError?: unknown } };
+          browser?: { runtime?: { lastError?: unknown } };
+        };
+        void g.chrome?.runtime?.lastError;
+        void g.browser?.runtime?.lastError;
         port = null;
         failAllPending();
       });
@@ -126,6 +132,7 @@ function start(): void {
     }
 
     if (data.op === 'cancel') {
+      if (pendingNonces.get(data.requestId) !== data.nonce) return;
       pendingNonces.delete(data.requestId);
       sendToBg({ t: 'cancel', requestId: data.requestId });
       return;

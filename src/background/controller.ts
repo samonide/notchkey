@@ -25,7 +25,7 @@ import {
   utf8ToBytes,
 } from '../crypto/bytes.js';
 import { cborDecode, decryptV2, wrapV1KeyWithV2 } from '../crypto/cose.js';
-import { decryptV1, encryptV1 } from '../crypto/enc-v1.js';
+import { decryptV1, decryptV1String, encryptV1 } from '../crypto/enc-v1.js';
 import { decryptFolderName } from '../crypto/folders.js';
 import {
   assertKdfNotWeakened,
@@ -103,6 +103,7 @@ import {
   LOCAL_PIN_WRAP,
   LOCAL_PREFS,
   LOCAL_ALIAS_KEYS,
+  LOCAL_PASSKEY_SETTINGS,
   LOCAL_RECENT,
   LOCAL_RELOAD_ATTEMPT,
   LOCAL_SAVE_NEVER,
@@ -161,6 +162,17 @@ import {
   type SaveItemsScriptingPort,
   type SaveItemsTabsPort,
 } from './save-items.js';
+import {
+  PASSKEY_SCRIPT_ISOLATED_ID,
+  PASSKEY_SCRIPT_MAIN_ID,
+} from '../passkeys/protocol.js';
+import {
+  createPasskeyService,
+  normalizePasskeySettings,
+  type PasskeyUserDecision,
+  type StoredPasskeyItem,
+} from './passkeys.js';
+import { parseFido2Credential, type Fido2CredentialRecord } from '../passkeys/fido2-record.js';
 import type { OrgCollectionAccess } from '../crypto/org-save.js';
 import { AliasError } from '../core/alias.js';
 import type { HealthLoginEntry } from '../core/health.js';
@@ -184,6 +196,9 @@ import type {
   BgItemDetailResponse,
   BgItemRequest,
   BgItemResponse,
+  BgPasskeyPopupRequest,
+  BgPasskeyPopupResponse,
+  BgPendingPasskeyPrompt,
   BgRequest,
   BgResponse,
   BgRevealSecretResponse,
@@ -465,6 +480,8 @@ export function createBackgroundController(
   let syncStampSeq = 0;
   let inlineNotify: (() => void) | null = null;
   let inlineReset: (() => Promise<void>) | null = null;
+  let passkeyCancelPendingNow: (() => void) | null = null;
+  let passkeyReset: (() => Promise<void>) | null = null;
   let autoSaveNotify: (() => void) | null = null;
   let autoSaveReset: (() => Promise<void>) | null = null;
   let autoSaveSyncEnabled: ((enabled: boolean) => Promise<void>) | null = null;
@@ -1074,6 +1091,7 @@ export function createBackgroundController(
   // and a concurrent signOut can never have its cleared saves written back.
   async function clearSessionRaw(keepSaves = false): Promise<boolean> {
     // Refuse queries synchronously before wiping and hold the refusal until key removal completes.
+    passkeyCancelPendingNow?.();
     clearRepromptState();
     closeShared();
     coreIndex.beginSessionClear();
@@ -1404,6 +1422,7 @@ export function createBackgroundController(
         LOCAL_PIN_WRAP,
         LOCAL_PIN_META,
         LOCAL_INLINE_PAUSED,
+        LOCAL_PASSKEY_SETTINGS,
         LOCAL_SAVE_NEVER,
       ]);
       return Object.keys(left).length === 0;
@@ -1564,6 +1583,7 @@ export function createBackgroundController(
     wipeToolsStorageNow?.();
     void inlineReset?.().catch(() => {});
     void autoSaveReset?.().catch(() => {});
+    void passkeyReset?.().catch(() => {});
     notifyStateChanged();
     return erased.status !== 'ok' ? { ok: false, error: signOutNoteFor(erased.status, erased.status === 'storage') } : { ok: true };
   }
@@ -1647,6 +1667,7 @@ export function createBackgroundController(
         LOCAL_PIN_WRAP,
         LOCAL_PIN_META,
         LOCAL_INLINE_PAUSED,
+        LOCAL_PASSKEY_SETTINGS,
         LOCAL_SAVE_NEVER,
       ]);
       storageGone = Object.keys(left).length === 0;
@@ -1677,6 +1698,7 @@ export function createBackgroundController(
       }
       void inlineReset?.().catch(() => {});
       void autoSaveReset?.().catch(() => {});
+      void passkeyReset?.().catch(() => {});
       notifyStateChanged();
       const error = storageGone
         ? signOutNoteFor(reason, false)
@@ -1706,6 +1728,7 @@ export function createBackgroundController(
     wipeToolsStorageNow?.();
     void inlineReset?.().catch(() => {});
     void autoSaveReset?.().catch(() => {});
+    void passkeyReset?.().catch(() => {});
     notifyStateChanged();
     let state: PopupStateSnapshot;
     try {
@@ -2427,6 +2450,7 @@ export function createBackgroundController(
             LOCAL_LOCK_REASON,
             LOCAL_SIGNING_OUT,
             LOCAL_ALIAS_KEYS,
+  LOCAL_PASSKEY_SETTINGS,
   LOCAL_RECENT,
           ])
           .catch(async () => {
@@ -6656,6 +6680,447 @@ export function createBackgroundController(
     }
   }
 
+  let pendingPasskeyPrompt: {
+    prompt: BgPendingPasskeyPrompt;
+    resolve: (decision: PasskeyUserDecision) => void;
+  } | null = null;
+
+  const cancelPendingPasskeyPrompt = () => {
+    const current = pendingPasskeyPrompt;
+    if (!current) return;
+    pendingPasskeyPrompt = null;
+    current.resolve({ action: 'native' });
+  };
+  passkeyCancelPendingNow = cancelPendingPasskeyPrompt;
+
+  async function encryptFido2Entry(
+    record: Fido2CredentialRecord,
+    itemKey: Uint8Array,
+  ): Promise<Record<string, string | null>> {
+    const encReq = (val: string) => encryptV1(utf8ToBytes(val), itemKey);
+    const encOpt = async (val: string | null) =>
+      val === null ? null : encryptV1(utf8ToBytes(val), itemKey);
+    return {
+      credentialId: await encReq(record.credentialId),
+      keyType: await encReq(record.keyType),
+      keyAlgorithm: await encReq(record.keyAlgorithm),
+      keyCurve: await encReq(record.keyCurve),
+      keyValue: await encReq(record.keyValue),
+      rpId: await encReq(record.rpId),
+      userHandle: await encOpt(record.userHandle),
+      userName: await encOpt(record.userName),
+      counter: await encReq(record.counter),
+      rpName: await encOpt(record.rpName),
+      userDisplayName: await encOpt(record.userDisplayName),
+      discoverable: await encReq(record.discoverable),
+      creationDate: record.creationDate,
+    };
+  }
+
+  async function decryptFido2Entry(
+    raw: Record<string, unknown>,
+    itemKey: Uint8Array,
+  ): Promise<Fido2CredentialRecord | null> {
+    const decReq = async (val: unknown): Promise<string | null> => {
+      if (typeof val !== 'string' || val.length === 0) return null;
+      return decryptV1String(val, itemKey);
+    };
+    const decOpt = async (val: unknown): Promise<string | null> => {
+      if (val === null || val === undefined) return null;
+      if (typeof val !== 'string') return null;
+      return decryptV1String(val, itemKey);
+    };
+    try {
+      const [
+        credentialId,
+        keyType,
+        keyAlgorithm,
+        keyCurve,
+        keyValue,
+        rpId,
+        userHandle,
+        userName,
+        counter,
+        rpName,
+        userDisplayName,
+        discoverable,
+      ] = await Promise.all([
+        decReq(raw.credentialId),
+        decReq(raw.keyType),
+        decReq(raw.keyAlgorithm),
+        decReq(raw.keyCurve),
+        decReq(raw.keyValue),
+        decReq(raw.rpId),
+        decOpt(raw.userHandle),
+        decOpt(raw.userName),
+        decReq(raw.counter),
+        decOpt(raw.rpName),
+        decOpt(raw.userDisplayName),
+        decReq(raw.discoverable),
+      ]);
+      const creationDate = typeof raw.creationDate === 'string' ? raw.creationDate : '';
+      return parseFido2Credential({
+        credentialId,
+        keyType,
+        keyAlgorithm,
+        keyCurve,
+        keyValue,
+        rpId,
+        userHandle,
+        userName,
+        counter,
+        rpName,
+        userDisplayName,
+        discoverable,
+        creationDate,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  const passkeyService = createPasskeyService({
+    ext,
+    now: nowFn,
+    async isUnlocked() {
+      if (coreIndex.isClearBlocked()) return false;
+      const s = await readSessionRaw().catch(() => null);
+      if (!s?.userKey) return false;
+      return !isSessionExpired(s.lockAt, nowFn());
+    },
+    getLockGen: () => `${sessionGen}:${coreIndex.getLockWipeGen()}`,
+    registrableDomain: (host) => coreIndex.registrableDomain(host) ?? null,
+    promptUser(req) {
+      cancelPendingPasskeyPrompt();
+      const promptId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : bytesToBase64(randomBytes(12));
+      const prompt: BgPendingPasskeyPrompt =
+        req.op === 'create'
+          ? {
+              promptId,
+              op: 'create',
+              origin: req.origin,
+              rpId: req.rpId,
+              rpName: req.rpName,
+              userName: req.userName,
+              createdAt: nowFn(),
+            }
+          : {
+              promptId,
+              op: 'get',
+              origin: req.origin,
+              rpId: req.rpId,
+              candidates: req.candidates,
+              createdAt: nowFn(),
+            };
+      return new Promise<PasskeyUserDecision>((resolve) => {
+        pendingPasskeyPrompt = { prompt, resolve };
+        notifyStateChanged();
+      });
+    },
+    async listStoredCredentials() {
+      const startSessionGen = sessionGen;
+      const startLockWipeGen = coreIndex.getLockWipeGen();
+      const stillOpen = () =>
+        !coreIndex.isClearBlocked() &&
+        sessionGen === startSessionGen &&
+        coreIndex.getLockWipeGen() === startLockWipeGen;
+      const live = await openVaultOpsSession();
+      if (!live || !stillOpen()) return [];
+      const localData = await ext.storage.local.get(LOCAL_SYNC_CACHE).catch(() => null);
+      if (!stillOpen()) return [];
+      const cache = localData?.[LOCAL_SYNC_CACHE] as { ciphers?: unknown } | undefined;
+      const ciphers = Array.isArray(cache?.ciphers) ? (cache.ciphers as RawCipher[]) : [];
+      const archivedIds = new Set(await hygieneController.listLocalArchivedIds().catch(() => []));
+      if (!stillOpen()) return [];
+      const out: StoredPasskeyItem[] = [];
+      for (const cipher of ciphers) {
+        if (!stillOpen()) return [];
+        if (!cipher || typeof cipher !== 'object' || typeof cipher.id !== 'string') continue;
+        if (cipher.type !== 1 || isSharedCipher(cipher)) continue;
+        if (cipher.deletedDate) continue;
+        const archivedDate = (cipher as { archivedDate?: string | null }).archivedDate ?? null;
+        if (archivedDate || archivedIds.has(cipher.id)) continue;
+        const rawFido = cipher.login?.fido2Credentials;
+        if (!Array.isArray(rawFido) || rawFido.length === 0) continue;
+        let itemKey: Uint8Array;
+        let ownsItemKey = false;
+        try {
+          if (typeof cipher.key === 'string' && cipher.key.length > 0) {
+            itemKey = await unwrapCipherKey(cipher.key, live.userKey);
+            ownsItemKey = true;
+          } else if (live.userKey.version === 1) {
+            itemKey = live.userKey.rawKey;
+          } else {
+            continue;
+          }
+          const [row] = await decryptVaultForCore([cipher], live.userKey, live.userKey.version).catch(
+            () => [],
+          );
+          const itemName = row && !row.failed ? row.name : '';
+          for (const entry of rawFido) {
+            if (!stillOpen()) return [];
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+            const parsed = await decryptFido2Entry(entry as Record<string, unknown>, itemKey);
+            if (!parsed) continue;
+            out.push({
+              cipherId: cipher.id,
+              name: itemName,
+              record: parsed,
+              deletedDate: cipher.deletedDate ?? null,
+              archivedDate,
+            });
+          }
+        } catch {
+          continue;
+        } finally {
+          if (ownsItemKey) itemKey!.fill(0);
+        }
+      }
+      return stillOpen() ? out : [];
+    },
+    async saveCreatedCredential(input) {
+      const startSessionGen = sessionGen;
+      const startLockWipeGen = coreIndex.getLockWipeGen();
+      const stillOpen = () =>
+        !coreIndex.isClearBlocked() &&
+        sessionGen === startSessionGen &&
+        coreIndex.getLockWipeGen() === startLockWipeGen;
+      const live = await openVaultOpsSession();
+      if (!live || !stillOpen()) return { ok: false as const, error: 'Vault is locked.' };
+
+      if (input.cipherId) {
+        try {
+          const raw = await apiFetchCipher(
+            live.serverUrl,
+            live.accessToken,
+            input.cipherId,
+            vaultOpsFetch,
+          );
+          if (!raw || !stillOpen()) return { ok: false as const, error: 'Could not save passkey.' };
+          if (isSharedCipher(raw as unknown as RawCipher) || raw.type !== 1) {
+            return { ok: false as const, error: 'Could not save passkey.' };
+          }
+          let itemKey: Uint8Array;
+          let ownsItemKey = false;
+          if (typeof raw.key === 'string' && raw.key.length > 0) {
+            itemKey = await unwrapCipherKey(raw.key, live.userKey);
+            ownsItemKey = true;
+          } else if (live.userKey.version === 1) {
+            itemKey = live.userKey.rawKey;
+          } else {
+            return { ok: false as const, error: 'Could not save passkey.' };
+          }
+          try {
+            const patched = structuredClone(raw) as Record<string, unknown>;
+            const rawLogin =
+              patched.login && typeof patched.login === 'object' && !Array.isArray(patched.login)
+                ? (patched.login as Record<string, unknown>)
+                : {};
+            const existingFido = Array.isArray(rawLogin.fido2Credentials)
+              ? [...(rawLogin.fido2Credentials as unknown[])]
+              : [];
+            const encEntry = await encryptFido2Entry(input.record, itemKey);
+            rawLogin.fido2Credentials = [...existingFido, encEntry];
+            patched.login = rawLogin;
+            if (!stillOpen()) return { ok: false as const, error: 'Vault is locked.' };
+            const res = await apiSendCipher(
+              live.serverUrl,
+              live.accessToken,
+              input.cipherId,
+              JSON.stringify(patched),
+              vaultOpsFetch,
+            );
+            if (!stillOpen()) return { ok: false as const, error: 'Vault is locked.' };
+            if (res.status < 200 || res.status >= 300 || res.refusal !== null) {
+              return { ok: false as const, error: 'Could not save passkey.' };
+            }
+            if (await openToolSession()) {
+              await handleSync().catch(() => {});
+            }
+            return { ok: true as const, cipherId: res.id ?? input.cipherId };
+          } finally {
+            if (ownsItemKey) itemKey.fill(0);
+          }
+        } catch {
+          return { ok: false as const, error: 'Could not save passkey.' };
+        }
+      }
+
+      const itemKey = randomBytes(64);
+      try {
+        const wrappedKey =
+          live.userKey.version === 2
+            ? `7.${bytesToBase64(await wrapV1KeyWithV2(itemKey, live.userKey.rawKey))}`
+            : await encryptV1(itemKey, live.userKey.rawKey);
+        const encEntry = await encryptFido2Entry(input.record, itemKey);
+        const body = {
+          type: 1,
+          folderId: null,
+          favorite: false,
+          reprompt: 0,
+          key: wrappedKey,
+          name: await encryptV1(utf8ToBytes(input.rpName || input.rpId), itemKey),
+          login: {
+            username: input.record.userName
+              ? await encryptV1(utf8ToBytes(input.record.userName), itemKey)
+              : null,
+            password: null,
+            uris: [{ uri: await encryptV1(utf8ToBytes(input.origin), itemKey), match: null }],
+            fido2Credentials: [encEntry],
+          },
+        };
+        if (!stillOpen()) return { ok: false as const, error: 'Vault is locked.' };
+        const res = await apiSendCipher(
+          live.serverUrl,
+          live.accessToken,
+          null,
+          JSON.stringify(body),
+          vaultOpsFetch,
+        );
+        if (!stillOpen()) return { ok: false as const, error: 'Vault is locked.' };
+        if (res.status < 200 || res.status >= 300 || res.refusal !== null || !res.id) {
+          return { ok: false as const, error: 'Could not save passkey.' };
+        }
+        if (await openToolSession()) {
+          await handleSync().catch(() => {});
+        }
+        return { ok: true as const, cipherId: res.id };
+      } catch {
+        return { ok: false as const, error: 'Could not save passkey.' };
+      } finally {
+        itemKey.fill(0);
+      }
+    },
+    async updateCredentialCounter(input) {
+      const startSessionGen = sessionGen;
+      const startLockWipeGen = coreIndex.getLockWipeGen();
+      const stillOpen = () =>
+        !coreIndex.isClearBlocked() &&
+        sessionGen === startSessionGen &&
+        coreIndex.getLockWipeGen() === startLockWipeGen;
+      const live = await openVaultOpsSession();
+      if (!live || !stillOpen()) return;
+      try {
+        const raw = await apiFetchCipher(
+          live.serverUrl,
+          live.accessToken,
+          input.cipherId,
+          vaultOpsFetch,
+        );
+        if (!raw || !stillOpen() || raw.type !== 1) return;
+        let itemKey: Uint8Array;
+        let ownsItemKey = false;
+        if (typeof raw.key === 'string' && raw.key.length > 0) {
+          itemKey = await unwrapCipherKey(raw.key, live.userKey);
+          ownsItemKey = true;
+        } else if (live.userKey.version === 1) {
+          itemKey = live.userKey.rawKey;
+        } else {
+          return;
+        }
+        try {
+          const patched = structuredClone(raw) as Record<string, unknown>;
+          const rawLogin =
+            patched.login && typeof patched.login === 'object' && !Array.isArray(patched.login)
+              ? (patched.login as Record<string, unknown>)
+              : null;
+          if (!rawLogin || !Array.isArray(rawLogin.fido2Credentials)) return;
+          let updated = false;
+          for (const entry of rawLogin.fido2Credentials) {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+            const rec = entry as Record<string, unknown>;
+            const parsed = await decryptFido2Entry(rec, itemKey);
+            if (!parsed || parsed.credentialId !== input.credentialId) continue;
+            rec.counter = await encryptV1(utf8ToBytes(input.nextCounter), itemKey);
+            updated = true;
+            break;
+          }
+          if (!updated || !stillOpen()) return;
+          const res = await apiSendCipher(
+            live.serverUrl,
+            live.accessToken,
+            input.cipherId,
+            JSON.stringify(patched),
+            vaultOpsFetch,
+          );
+          if (stillOpen() && res.status >= 200 && res.status < 300 && res.refusal === null) {
+            if (await openToolSession()) {
+              await handleSync().catch(() => {});
+            }
+          }
+        } finally {
+          if (ownsItemKey) itemKey.fill(0);
+        }
+      } catch {
+        // Non-fatal counter update failure; never echo key material.
+      }
+    },
+  });
+
+  passkeyReset = async () => {
+    cancelPendingPasskeyPrompt();
+    const ids = [PASSKEY_SCRIPT_MAIN_ID, PASSKEY_SCRIPT_ISOLATED_ID];
+    const existing = ext.scripting?.getRegisteredContentScripts
+      ? await ext.scripting.getRegisteredContentScripts({ ids }).catch(() => null)
+      : null;
+    if (Array.isArray(existing) && existing.length === 0) return;
+    await passkeyService.reset();
+  };
+
+  async function handlePasskeyMessage(
+    req: BgPasskeyPopupRequest,
+  ): Promise<BgPasskeyPopupResponse> {
+    switch (req.type) {
+      case 'getPasskeySettings':
+        return passkeyService.handleMessage({ type: 'getPasskeyState' });
+      case 'setPasskeySettings':
+        return passkeyService.handleMessage({
+          type: 'setPasskeySettings',
+          ...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
+          ...(req.excludedSites !== undefined ? { excludedSites: req.excludedSites } : {}),
+        });
+      case 'getPendingPasskeyPrompt':
+        return { ok: true, prompt: pendingPasskeyPrompt?.prompt ?? null };
+      case 'resolvePasskeyPrompt': {
+        const current = pendingPasskeyPrompt;
+        if (!current || current.prompt.promptId !== req.promptId) {
+          return { ok: false, error: 'no_pending_prompt' };
+        }
+        if (req.action !== 'approve' && req.action !== 'native' && req.action !== 'cancel') {
+          return { ok: false, error: 'invalid_prompt' };
+        }
+        pendingPasskeyPrompt = null;
+        if (req.action === 'approve') {
+          current.resolve({
+            action: 'approve',
+            ...(typeof req.credentialId === 'string' && req.credentialId.length > 0
+              ? { credentialId: req.credentialId }
+              : {}),
+            ...(typeof req.targetCipherId === 'string' && req.targetCipherId.length > 0
+              ? { targetCipherId: req.targetCipherId }
+              : {}),
+          });
+        } else {
+          current.resolve({ action: req.action });
+        }
+        return { ok: true, resolved: true };
+      }
+    }
+  }
+
+  async function reconcilePasskeyRegistration(): Promise<boolean> {
+    try {
+      const raw = await ext.storage.local.get(LOCAL_PASSKEY_SETTINGS);
+      const settings = normalizePasskeySettings(raw[LOCAL_PASSKEY_SETTINGS]);
+      return passkeyService.syncScriptRegistration(settings.enabled);
+    } catch {
+      return passkeyService.syncScriptRegistration(false);
+    }
+  }
+
   return {
     handleSaveMessage: saver.handleMessage,
     resumeSaves: saver.resume,
@@ -6671,6 +7136,63 @@ export function createBackgroundController(
     handleToolMessage,
     handleVaultOpsMessage,
     handleSaveItemsMessage,
+    handlePasskeyPort: (port: Parameters<typeof passkeyService.handlePort>[0]) => {
+      const wrapped: Parameters<typeof passkeyService.handlePort>[0] = {
+        name: port.name,
+        sender: port.sender,
+        postMessage: (msg: unknown) => port.postMessage(msg),
+        disconnect: () => port.disconnect(),
+        onDisconnect: port.onDisconnect,
+        onMessage: {
+          addListener(cb: (msg: unknown) => void) {
+            port.onMessage.addListener((raw: unknown) => {
+              const url = port.sender?.url;
+              if (!raw || typeof raw !== 'object' || (raw as { t?: string }).t === 'cancel') {
+                cb(raw);
+                return;
+              }
+              void (async () => {
+                const rawSettings = await ext.storage.local
+                  .get(LOCAL_PASSKEY_SETTINGS)
+                  .catch(() => ({} as Record<string, unknown>));
+                const settings = normalizePasskeySettings(rawSettings[LOCAL_PASSKEY_SETTINGS]);
+                if (!settings.enabled) {
+                  cb(raw);
+                  return;
+                }
+                const reqId = (raw as { requestId?: unknown }).requestId;
+                const s = await readSessionRaw().catch(() => null);
+                if (
+                  coreIndex.isClearBlocked() ||
+                  !s?.userKey ||
+                  isSessionExpired(s.lockAt, nowFn())
+                ) {
+                  if (typeof reqId === 'string' && reqId.length > 0) {
+                    try {
+                      port.postMessage({
+                        t: 'reply',
+                        requestId: reqId,
+                        reply: { kind: 'fallback', reason: 'locked' },
+                      });
+                    } catch {}
+                  }
+                  return;
+                }
+                if (url) {
+                  await handleCoreQuery({ type: 'queryCore', pageUrl: url, pageOnly: true }).catch(
+                    () => {},
+                  );
+                }
+                cb(raw);
+              })();
+            });
+          },
+        },
+      };
+      passkeyService.handlePort(wrapped);
+    },
+    handlePasskeyMessage,
+    reconcilePasskeyRegistration,
     reconcileInlineRegistration: async () => {
       const [a, b] = await Promise.all([
         inline.reconcileScriptRegistration(),

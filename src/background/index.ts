@@ -1,11 +1,13 @@
 import { ext } from '../platform/ext.js';
 import { AUTOSAVE_PORT, type BgAutoSaveRequest } from '../types/autosave.js';
 import { INLINE_PORT, type BgInlineRequest } from '../types/inline.js';
+import { PASSKEY_PORT } from '../passkeys/protocol.js';
 import {
   FILL_PORT,
   type BgCoreRequest,
   type BgGeneratorRequest,
   type BgItemRequest,
+  type BgPasskeyPopupRequest,
   type BgRequest,
   type BgSaveRequest,
   type BgSaveItemsRequest,
@@ -98,11 +100,19 @@ const SAVE_ITEMS_REQUEST_TYPES = new Set([
   'fillIdentityItem',
 ]);
 
+const PASSKEY_REQUEST_TYPES = new Set([
+  'getPasskeySettings',
+  'setPasskeySettings',
+  'getPendingPasskeyPrompt',
+  'resolvePasskeyPrompt',
+]);
+
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
 const controller = createBackgroundController(ext, undefined, { generate: (options) => generator.generate(options) });
 void controller.ensureTrustedSessionAccess();
 void controller.resumeSaves().catch(() => {});
 void controller.reconcileInlineRegistration().catch(() => {});
+void controller.reconcilePasskeyRegistration().catch(() => {});
 void controller.sweepAutoSavePending().catch(() => {});
 void controller.syncIdleWatcher().catch(() => {});
 controller.attachMenus();
@@ -112,12 +122,14 @@ void controller.syncMenus().catch(() => {});
 ext.runtime.onInstalled?.addListener((details) => {
   handleInstalled(ext, details);
   void controller.reconcileInlineRegistration().catch(() => {});
+  void controller.reconcilePasskeyRegistration().catch(() => {});
   void controller.syncMenus().catch(() => {});
 });
 
 ext.runtime.onStartup?.addListener(() => {
   void controller.clearReloadMark();
   void controller.reconcileInlineRegistration().catch(() => {});
+  void controller.reconcilePasskeyRegistration().catch(() => {});
   void controller.syncMenus().catch(() => {});
 });
 
@@ -134,6 +146,9 @@ ext.runtime.onConnect?.addListener((port) => {
   } else if (port.name === AUTOSAVE_PORT) {
     // Strictly validated (top frame, HTTP(S), tab origin match) inside handleAutoSavePort.
     controller.handleAutoSavePort(port);
+  } else if (port.name === PASSKEY_PORT) {
+    // Strictly validated (top frame, HTTP(S), tab origin match) inside handlePasskeyPort.
+    controller.handlePasskeyPort(port);
   } else {
     port.disconnect();
   }
@@ -168,7 +183,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     ? controller.handleVaultOpsMessage(req as unknown as BgVaultOpsRequest)
                     : SAVE_ITEMS_REQUEST_TYPES.has(req.type)
                       ? controller.handleSaveItemsMessage(req as unknown as BgSaveItemsRequest)
-                      : controller.handleMessage(req as BgRequest);
+                      : PASSKEY_REQUEST_TYPES.has(req.type)
+                        ? controller.handlePasskeyMessage(req as unknown as BgPasskeyPopupRequest)
+                        : controller.handleMessage(req as BgRequest);
   if (req.type === 'unlock' || req.type === 'unlockWithPin') {
     void pending.then(() => controller.resumeSaves()).catch(() => {});
   }

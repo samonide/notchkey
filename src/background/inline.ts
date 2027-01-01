@@ -55,7 +55,7 @@ export interface InlineDeps {
   /** Changes on every lock/wipe/session change so stale menu selections cannot fill. */
   getLockGen?(): string | number;
   matchPage(pageUrl: string): Promise<BgCoreResponse>;
-  /** Returns non-secret masked menu entries only. */
+  /** Returns non-secret menu entries (never passwords, notes, or TOTP secrets). */
   listMenuItems?(pageUrl: string): Promise<InlineMenuItem[] | null>;
   /** Shared background fill entry (isolated world, top frame, non-secret result code). */
   fillItem?(
@@ -84,20 +84,9 @@ export interface InlineDeps {
   onSettingsChanged?(settings: InlineSettings): Promise<void> | void;
 }
 
-/** Masks a username so full usernames never cross into content scripts. */
+/** Normalizes a username/email for readable display in the closed Shadow DOM inline menu (capped at 120 chars; CSS handles overflow). */
 export function maskUsername(raw: string): string {
-  const s = raw.trim();
-  if (!s) return '';
-  const at = s.lastIndexOf('@');
-  if (at > 0 && at < s.length - 1) {
-    const local = s.slice(0, at);
-    const domain = s.slice(at + 1);
-    const prefix = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
-    return `${prefix}…@${domain}`;
-  }
-  if (s.length <= 1) return '…';
-  if (s.length === 2) return `${s.slice(0, 1)}…`;
-  return `${s.slice(0, 2)}…`;
+  return raw.trim().slice(0, 120);
 }
 
 function sanitizeMenuItem(item: InlineMenuItem): InlineMenuItem {

@@ -237,6 +237,7 @@ export function computeMenuPosition(
 }
 
 export function resultMessageFor(kind: InlineResultKind, code?: string): string {
+  if (kind === 'filled' && code === 'totp_filled') return '2FA code filled';
   if (kind === 'filled') return 'Filled';
   if (kind === 'userStep') return 'Username filled';
   if (kind === 'passStep') return 'Password filled';
@@ -254,6 +255,12 @@ export function resultMessageFor(kind: InlineResultKind, code?: string): string 
       return 'Blocked: form sends elsewhere';
     case 'unsaved':
       return 'No matching login field value';
+    case 'no_totp':
+      return 'No 2FA code for this login';
+    case 'no_otp':
+      return 'No 2FA field found';
+    case 'invalid_code':
+      return 'Could not generate 2FA code';
     case 'expired':
     case 'stale':
     case 'changed':
@@ -625,6 +632,18 @@ svg path, svg circle {
   outline: 2px solid var(--nk-ink);
   outline-offset: 2px;
 }
+.nk-2fa-badge {
+  flex: none;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: var(--nk-sunk);
+  color: var(--nk-ink-2);
+  border: 1px solid var(--nk-edge);
+}
 .nk-filled-bar {
   display: flex;
   align-items: center;
@@ -767,13 +786,14 @@ svg path, svg circle {
 export interface InlineUiCallbacks {
   onOpenMenu(): void;
   onSelect(itemId: string): void;
+  onSelectTotp?(itemId: string): void;
   onSuggest?(regen: boolean): void;
   onClose(): void;
 }
 
 export interface InlineUiController {
   showIcon(anchor: HTMLInputElement): void;
-  showMenu(items: InlineMenuItem[]): void;
+  showMenu(items: InlineMenuItem[], opts?: { mode?: 'fill' | 'otp' }): void;
   showSuggest(anchor: HTMLInputElement): void;
   showSuggestFilled(length: number, strength: InlinePasswordStrength, fillCount: number): void;
   showSuggestError(code?: string): void;
@@ -896,6 +916,7 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
   let capturedRect: RectLike | null = null;
   let lastAnchorRect: RectLike | null = null;
   let menuOpen = false;
+  let menuMode: 'fill' | 'otp' = 'fill';
   let suggestOpen = false;
   let activeMenuIndex = -1;
   let filteredItems: InlineMenuItem[] = [];
@@ -1007,6 +1028,7 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     clearTimers();
     detachViewportListeners();
     menuOpen = false;
+    menuMode = 'fill';
     suggestOpen = false;
     activeMenuIndex = -1;
     filteredItems = [];
@@ -1242,8 +1264,13 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     }
   };
 
-  const showMenu = (items: InlineMenuItem[]): void => {
-    if (!anchor || !anchor.isConnected || items.length === 0) {
+  const showMenu = (items: InlineMenuItem[], opts?: { mode?: 'fill' | 'otp' }): void => {
+    const requestedMode: 'fill' | 'otp' = opts?.mode === 'otp' ? 'otp' : 'fill';
+    const eligibleItems =
+      requestedMode === 'otp'
+        ? items.slice(0, 50).filter((it) => it.hasTotp === true)
+        : items.slice(0, 50);
+    if (!anchor || !anchor.isConnected || eligibleItems.length === 0) {
       hide();
       return;
     }
@@ -1256,14 +1283,15 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       toastEl.remove();
       toastEl = null;
     }
-    menuItems = items.slice(0, 50);
+    menuMode = requestedMode;
+    menuItems = eligibleItems;
     filteredItems = [...menuItems];
     activeMenuIndex = filteredItems.length > 0 ? 0 : -1;
 
     const list = document.createElement('div');
     list.className = 'nk-menu';
     list.setAttribute('role', 'listbox');
-    list.setAttribute('aria-label', 'notchkey logins');
+    list.setAttribute('aria-label', menuMode === 'otp' ? 'notchkey 2FA codes' : 'notchkey logins');
     if (typeof (list as HTMLDivElement & { showPopover?: unknown }).showPopover === 'function') {
       list.setAttribute('popover', 'manual');
     }
@@ -1321,13 +1349,26 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
         nameEl.className = 'nk-name';
         nameEl.textContent = labelText;
         tx.appendChild(nameEl);
-        if (item.usernameMasked) {
+        if (menuMode === 'otp') {
+          const userEl = document.createElement('span');
+          userEl.className = 'nk-user';
+          userEl.textContent = item.usernameMasked
+            ? `${item.usernameMasked} \u00b7 Fill 2FA code`
+            : 'Fill 2FA code';
+          tx.appendChild(userEl);
+        } else if (item.usernameMasked) {
           const userEl = document.createElement('span');
           userEl.className = 'nk-user';
           userEl.textContent = item.usernameMasked;
           tx.appendChild(userEl);
         }
         row.appendChild(tx);
+        if (item.hasTotp === true) {
+          const badge = document.createElement('span');
+          badge.className = 'nk-2fa-badge';
+          badge.textContent = '2FA';
+          row.appendChild(badge);
+        }
         row.addEventListener('pointerdown', (ev) => {
           if (!ev.isTrusted || !dwell.isReady()) {
             ev.preventDefault();
@@ -1346,7 +1387,11 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
           ev.preventDefault();
           ev.stopPropagation();
           if (!verifySafeAtEvent(ev, true)) return;
-          callbacks.onSelect(item.itemId);
+          if (menuMode === 'otp') {
+            callbacks.onSelectTotp?.(item.itemId);
+          } else {
+            callbacks.onSelect(item.itemId);
+          }
         });
         rowsWrap.appendChild(row);
       });
@@ -1374,7 +1419,12 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
         }
         ev.preventDefault();
         ev.stopPropagation();
-        callbacks.onSelect(filteredItems[activeMenuIndex]!.itemId);
+        const chosenId = filteredItems[activeMenuIndex]!.itemId;
+        if (menuMode === 'otp') {
+          callbacks.onSelectTotp?.(chosenId);
+        } else {
+          callbacks.onSelect(chosenId);
+        }
       }
     };
 

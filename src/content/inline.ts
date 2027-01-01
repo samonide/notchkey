@@ -9,6 +9,8 @@
 import {
   INLINE_PORT,
   type BgToInlineMessage,
+  type InlineFieldKind,
+  type InlineSiteMode,
   type InlineToBgMessage,
 } from '../types/inline.js';
 import {
@@ -19,6 +21,7 @@ import {
 } from './card-identity-fill.js';
 import {
   classifyField,
+  classifyOtpField,
   classifySuggestField,
   extractFieldPasswordBounds,
   snapshotInputElement,
@@ -26,6 +29,87 @@ import {
 import { createInlineUi } from './ui.js';
 
 export { resolveElementIdentifierChoices };
+
+export const AUTO_OPEN_GESTURE_WINDOW_MS = 600;
+
+export interface AutoOpenTracker {
+  recordTabKey(ev: { key?: string; isTrusted?: boolean } | null | undefined): void;
+  recordPointerDown(target: unknown, ev: { isTrusted?: boolean } | null | undefined): boolean;
+  shouldAutoOpen(target: unknown, siteMode: InlineSiteMode): boolean;
+  suppress(target: unknown): void;
+  clearSuppressionOnBlur(target: unknown): void;
+  isSuppressed(target: unknown): boolean;
+  clear(): void;
+}
+
+/**
+ * Pure gesture tracker for Click/Tab-to-Open inline dropdown.
+ * - Requires a real trusted Tab keydown or pointerdown/mousedown on the target input.
+ * - Never auto-opens on page-load autofocus without a user gesture.
+ * - Suppresses immediate re-open on the same focus after Escape or outside dismiss.
+ */
+export function createAutoOpenTracker(opts?: {
+  gestureWindowMs?: number;
+  now?: () => number;
+}): AutoOpenTracker {
+  const windowMs = opts?.gestureWindowMs ?? AUTO_OPEN_GESTURE_WINDOW_MS;
+  const now = opts?.now ?? (() => Date.now());
+  let lastTabKeyAt = -Infinity;
+  let lastPointerTarget: unknown = null;
+  let lastPointerAt = -Infinity;
+  let suppressedTarget: unknown = null;
+
+  return {
+    recordTabKey(ev) {
+      if (!ev || ev.isTrusted !== true || ev.key !== 'Tab') return;
+      lastTabKeyAt = now();
+    },
+    recordPointerDown(target, ev) {
+      if (!target || !ev || ev.isTrusted !== true) return false;
+      lastPointerTarget = target;
+      lastPointerAt = now();
+      if (suppressedTarget === target) {
+        suppressedTarget = null;
+      }
+      return true;
+    },
+    shouldAutoOpen(target, siteMode) {
+      if (!target || siteMode !== 'auto') return false;
+      if (suppressedTarget === target) return false;
+      const t = now();
+      const hasTab = t - lastTabKeyAt <= windowMs;
+      const hasPointer = lastPointerTarget === target && t - lastPointerAt <= windowMs;
+      if (!hasTab && !hasPointer) return false;
+      // Consume gesture token so later programmatic focus() calls cannot spoof it.
+      if (hasTab) lastTabKeyAt = -Infinity;
+      if (hasPointer) {
+        lastPointerTarget = null;
+        lastPointerAt = -Infinity;
+      }
+      return true;
+    },
+    suppress(target) {
+      if (target) suppressedTarget = target;
+      lastTabKeyAt = -Infinity;
+      lastPointerTarget = null;
+      lastPointerAt = -Infinity;
+    },
+    clearSuppressionOnBlur(target) {
+      if (suppressedTarget === target) {
+        suppressedTarget = null;
+      }
+    },
+    isSuppressed(target) {
+      return target !== null && target !== undefined && suppressedTarget === target;
+    },
+    clear() {
+      lastTabKeyAt = -Infinity;
+      lastPointerTarget = null;
+      lastPointerAt = -Infinity;
+      suppressedTarget = null;
+    },
+  };
+}
 
 interface MinimalPort {
   postMessage(message: unknown): void;
@@ -85,6 +169,7 @@ function start(): void {
   let paused = true;
   let locked = true;
   let honorBwIgnore = false;
+  let siteMode: InlineSiteMode = 'off';
   let listenersInstalled = false;
   let pendingIdle = false;
   let lastTarget: HTMLInputElement | null = null;
@@ -94,10 +179,13 @@ function start(): void {
   let pendingRequestId: string | null = null;
   let pendingSuggestRequestId: string | null = null;
   let awaitingFieldNonce: string | null = null;
-  let activeMode: 'fill' | 'suggest' = 'fill';
+  let autoOpenPending = false;
+  let activeMode: 'fill' | 'suggest' | 'otp' = 'fill';
+  let activeFieldKind: InlineFieldKind = 'username';
   let fieldObserver: MutationObserver | null = null;
   let fieldObserverTimer: number | null = null;
   let activeIdentifierKind: ReturnType<typeof classifyLiveIdentifierElement> = null;
+  const autoOpen = createAutoOpenTracker();
   const removeCardIdentityListener = installCardIdentityFillListener(runtime, document);
 
   const consumeLastError = (): void => {
@@ -126,7 +214,7 @@ function start(): void {
 
   const ui = createInlineUi({
     onOpenMenu() {
-      if (!enabled || paused || locked || !port || !activeInput || !activeInput.isConnected || !formNonce) {
+      if (!enabled || paused || locked || siteMode === 'off' || !port || !activeInput || !activeInput.isConnected || !formNonce) {
         ui.hide();
         return;
       }
@@ -138,6 +226,7 @@ function start(): void {
         formNonce,
         origin: window.location.origin,
         requestId: reqId,
+        fieldKind: activeMode === 'otp' ? 'otp' : activeFieldKind,
       });
     },
     onSelect(itemId) {
@@ -157,8 +246,24 @@ function start(): void {
         itemId,
       });
     },
+    onSelectTotp(itemId) {
+      if (!pendingRequestId || !port) {
+        ui.hide();
+        return;
+      }
+      const reqId = pendingRequestId;
+      pendingRequestId = null;
+      // Hide our closed-Shadow-DOM menu before background TOTP fill hits the OTP input.
+      ui.hide();
+      send({
+        t: 'fillTotp',
+        docId,
+        requestId: reqId,
+        itemId,
+      });
+    },
     onSuggest() {
-      if (!enabled || paused || locked || !port || !activeInput || !activeInput.isConnected || !formNonce) {
+      if (!enabled || paused || locked || siteMode === 'off' || !port || !activeInput || !activeInput.isConnected || !formNonce) {
         ui.hide();
         return;
       }
@@ -178,6 +283,10 @@ function start(): void {
     onClose() {
       pendingRequestId = null;
       pendingSuggestRequestId = null;
+      autoOpenPending = false;
+      if (activeInput) {
+        autoOpen.suppress(activeInput);
+      }
     },
   });
 
@@ -186,8 +295,10 @@ function start(): void {
     pendingRequestId = null;
     pendingSuggestRequestId = null;
     awaitingFieldNonce = null;
+    autoOpenPending = false;
     activeInput = null;
     activeMode = 'fill';
+    activeFieldKind = 'username';
     activeIdentifierKind = null;
     ui.hide();
   };
@@ -200,7 +311,7 @@ function start(): void {
       if (fieldObserverTimer !== null) return;
       fieldObserverTimer = window.setTimeout(() => {
         fieldObserverTimer = null;
-        if (!enabled || paused || locked || !activeInput) {
+        if (!enabled || paused || locked || siteMode === 'off' || !activeInput) {
           clearActiveUi();
           return;
         }
@@ -213,7 +324,9 @@ function start(): void {
           snap &&
           (activeMode === 'suggest'
             ? classifySuggestField(snap, { honorBwIgnore }).eligible
-            : classifyField(snap, { honorBwIgnore }).eligible);
+            : activeMode === 'otp'
+              ? classifyOtpField(snap, { honorBwIgnore }).eligible
+              : classifyField(snap, { honorBwIgnore }).eligible);
         if (!stillEligible) {
           clearActiveUi();
           return;
@@ -234,7 +347,7 @@ function start(): void {
     pendingIdle = true;
     const run = () => {
       pendingIdle = false;
-      if (!enabled || paused || locked || !port || document.hidden) return;
+      if (!enabled || paused || locked || siteMode === 'off' || !port || document.hidden) return;
       const target = lastTarget;
       lastTarget = null;
       if (!target || !target.isConnected) {
@@ -247,8 +360,12 @@ function start(): void {
         return;
       }
       const result = classifyField(snap, { honorBwIgnore });
-      const suggestResult = !result.eligible ? classifySuggestField(snap, { honorBwIgnore }) : null;
-      if (!result.eligible && !suggestResult?.eligible) {
+      const otpResult = !result.eligible ? classifyOtpField(snap, { honorBwIgnore }) : null;
+      const suggestResult =
+        !result.eligible && !otpResult?.eligible
+          ? classifySuggestField(snap, { honorBwIgnore })
+          : null;
+      if (!result.eligible && !otpResult?.eligible && !suggestResult?.eligible) {
         clearActiveUi();
         return;
       }
@@ -259,7 +376,12 @@ function start(): void {
         pendingSuggestRequestId = null;
       }
       activeInput = target;
-      activeMode = result.eligible ? 'fill' : 'suggest';
+      activeMode = result.eligible ? 'fill' : otpResult?.eligible ? 'otp' : 'suggest';
+      activeFieldKind = result.eligible
+        ? result.kind
+        : otpResult?.eligible
+          ? 'otp'
+          : 'password';
       activeIdentifierKind =
         result.eligible && result.kind !== 'password'
           ? classifyLiveIdentifierElement(target, document)
@@ -276,11 +398,11 @@ function start(): void {
         t: 'field',
         docId,
         formNonce,
-        kind: result.eligible ? result.kind : 'password',
+        kind: activeFieldKind,
         hasPassword: snap.hasPassword,
         isSignup: snap.isSignup,
         isPasswordChange: snap.isPasswordChange,
-        isSuggest: !result.eligible && Boolean(suggestResult?.eligible),
+        isSuggest: !result.eligible && !otpResult?.eligible && Boolean(suggestResult?.eligible),
       });
     };
 
@@ -294,10 +416,54 @@ function start(): void {
     }
   };
 
+  const resolveEventInput = (ev: Event): HTMLInputElement | null => {
+    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+    const raw = path[0] ?? ev.target;
+    if (raw instanceof HTMLInputElement) return raw;
+    return null;
+  };
+
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (!enabled || paused || locked || siteMode === 'off' || document.hidden) return;
+    autoOpen.recordTabKey(ev);
+  };
+
+  const onPointerDown = (ev: Event): void => {
+    if (!enabled || paused || locked || siteMode === 'off' || document.hidden) return;
+    const target = resolveEventInput(ev);
+    if (!target) return;
+    if (!autoOpen.recordPointerDown(target, ev as { isTrusted?: boolean })) return;
+    // Clicking an already-focused input will not fire focusin again; auto-open directly.
+    if (
+      activeInput === target &&
+      activeMode !== 'suggest' &&
+      siteMode === 'auto' &&
+      ui.isVisible() &&
+      !ui.isMenuOpen() &&
+      !ui.isSuggestOpen() &&
+      !pendingRequestId &&
+      formNonce
+    ) {
+      if (autoOpen.shouldAutoOpen(target, siteMode)) {
+        const reqId = randomId();
+        pendingRequestId = reqId;
+        send({
+          t: 'openMenu',
+          docId,
+          formNonce,
+          origin: window.location.origin,
+          requestId: reqId,
+          fieldKind: activeMode === 'otp' ? 'otp' : activeFieldKind,
+        });
+      }
+    }
+  };
+
   const onFocusIn = (ev: FocusEvent): void => {
-    if (!enabled || paused || locked || document.hidden) return;
+    if (!enabled || paused || locked || siteMode === 'off' || document.hidden) return;
     const target = resolveFocusedInput(ev);
     if (!target) return;
+    autoOpenPending = autoOpen.shouldAutoOpen(target, siteMode);
     lastTarget = target;
     scheduleEval();
   };
@@ -308,6 +474,7 @@ function start(): void {
     const host = ui.getHost();
     if (next && (next === activeInput || (host && next === host))) return;
     if (ui.isMenuOpen() || ui.isSuggestOpen()) return;
+    autoOpen.clearSuppressionOnBlur(activeInput);
     clearActiveUi();
   };
 
@@ -315,6 +482,7 @@ function start(): void {
     if (document.hidden) {
       clearActiveUi();
     } else if (enabled && !paused && !locked && document.activeElement instanceof HTMLInputElement) {
+      autoOpenPending = false;
       lastTarget = document.activeElement;
       scheduleEval();
     }
@@ -323,11 +491,15 @@ function start(): void {
   const onRouteChange = (): void => {
     formNonce = '';
     lastForm = null;
+    autoOpen.clear();
     clearActiveUi();
   };
 
   const installListeners = (): void => {
     if (listenersInstalled) return;
+    document.addEventListener('keydown', onKeyDown, { capture: true, passive: true });
+    document.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
+    document.addEventListener('mousedown', onPointerDown, { capture: true, passive: true });
     document.addEventListener('focusin', onFocusIn, { capture: true, passive: true });
     document.addEventListener('focusout', onFocusOut, { capture: true, passive: true });
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -339,6 +511,9 @@ function start(): void {
 
   const removeListeners = (): void => {
     if (!listenersInstalled) return;
+    document.removeEventListener('keydown', onKeyDown, { capture: true });
+    document.removeEventListener('pointerdown', onPointerDown, { capture: true });
+    document.removeEventListener('mousedown', onPointerDown, { capture: true });
     document.removeEventListener('focusin', onFocusIn, { capture: true });
     document.removeEventListener('focusout', onFocusOut, { capture: true });
     document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -348,6 +523,7 @@ function start(): void {
     listenersInstalled = false;
     lastTarget = null;
     pendingIdle = false;
+    autoOpen.clear();
   };
 
   const onBfcacheRestore = (ev: PageTransitionEvent): void => {
@@ -398,9 +574,17 @@ function start(): void {
       paused = Boolean(msg.paused);
       locked = Boolean(msg.locked);
       honorBwIgnore = Boolean(msg.honorBwIgnore);
-      if (enabled && !paused && !locked) {
+      siteMode =
+        msg.openMode === 'auto' || msg.openMode === 'icon' || msg.openMode === 'off'
+          ? msg.openMode
+          : paused
+            ? 'off'
+            : 'auto';
+      if (siteMode === 'off') paused = true;
+      if (enabled && !paused && !locked && siteMode !== 'off') {
         installListeners();
         if (!document.hidden && document.activeElement instanceof HTMLInputElement) {
+          autoOpenPending = false;
           lastTarget = document.activeElement;
           scheduleEval();
         }
@@ -409,13 +593,28 @@ function start(): void {
         clearActiveUi();
       }
     } else if (msg.t === 'field') {
-      if (!enabled || paused || locked || document.hidden) {
+      if (!enabled || paused || locked || siteMode === 'off' || document.hidden) {
         clearActiveUi();
         return;
       }
       if (msg.state === 'available' && activeInput && activeInput.isConnected && awaitingFieldNonce === formNonce) {
+        const shouldOpen = autoOpenPending && siteMode === 'auto' && !autoOpen.isSuppressed(activeInput);
+        autoOpenPending = false;
         ui.showIcon(activeInput);
+        if (shouldOpen && !pendingRequestId && port && formNonce) {
+          const reqId = randomId();
+          pendingRequestId = reqId;
+          send({
+            t: 'openMenu',
+            docId,
+            formNonce,
+            origin: window.location.origin,
+            requestId: reqId,
+            fieldKind: activeMode === 'otp' ? 'otp' : activeFieldKind,
+          });
+        }
       } else if (msg.state === 'suggest' && activeInput && activeInput.isConnected && awaitingFieldNonce === formNonce) {
+        autoOpenPending = false;
         ui.showSuggest(activeInput);
       } else {
         clearActiveUi();
@@ -423,7 +622,7 @@ function start(): void {
     } else if (msg.t === 'suggested') {
       if (!pendingSuggestRequestId || msg.requestId !== pendingSuggestRequestId) return;
       pendingSuggestRequestId = null;
-      if (!enabled || paused || locked || document.hidden || !activeInput || !activeInput.isConnected) {
+      if (!enabled || paused || locked || siteMode === 'off' || document.hidden || !activeInput || !activeInput.isConnected) {
         ui.hide();
         return;
       }
@@ -434,7 +633,7 @@ function start(): void {
       }
     } else if (msg.t === 'menu') {
       if (!pendingRequestId || msg.requestId !== pendingRequestId) return;
-      if (!enabled || paused || locked || document.hidden || !activeInput || !activeInput.isConnected) {
+      if (!enabled || paused || locked || siteMode === 'off' || document.hidden || !activeInput || !activeInput.isConnected) {
         pendingRequestId = null;
         ui.hide();
         return;
@@ -444,7 +643,7 @@ function start(): void {
         ui.hide();
         return;
       }
-      ui.showMenu(msg.items);
+      ui.showMenu(msg.items, { mode: activeMode === 'otp' ? 'otp' : 'fill' });
     } else if (msg.t === 'result') {
       pendingRequestId = null;
       ui.showResult(msg.kind, msg.code, activeInput);

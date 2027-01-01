@@ -26,9 +26,11 @@ import {
   type BgToInlineMessage,
   type InlineFieldKind,
   type InlineMenuItem,
+  type InlineOpenMode,
   type InlinePasswordStrength,
   type InlineResultKind,
   type InlineSettings,
+  type InlineSiteMode,
   type InlineToBgMessage,
 } from '../types/inline.js';
 import type { BgCoreResponse } from '../types/messages.js';
@@ -41,7 +43,10 @@ const MAX_REQUEST_ID_LEN = 128;
 const MAX_ITEM_ID_LEN = 128;
 const MAX_SITE_KEY_LEN = 253;
 
-const FIELD_KINDS = new Set<InlineFieldKind>(['username', 'password', 'username-only']);
+const FIELD_KINDS = new Set<InlineFieldKind>(['username', 'password', 'username-only', 'otp']);
+const SITE_MODES = new Set<InlineSiteMode>(['auto', 'icon', 'off']);
+const OPEN_MODES = new Set<InlineOpenMode>(['auto', 'icon']);
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface InlineDeps {
   ext: WebExtApi;
@@ -54,6 +59,12 @@ export interface InlineDeps {
   listMenuItems?(pageUrl: string): Promise<InlineMenuItem[] | null>;
   /** Shared background fill entry (isolated world, top frame, non-secret result code). */
   fillItem?(
+    tabId: number,
+    expectedUrl: string,
+    itemId: string,
+  ): Promise<{ kind: InlineResultKind; code?: string }>;
+  /** On-demand TOTP fill (isolated world, top frame). Must compute the live code ONLY on explicit click and never return it. */
+  fillTotp?(
     tabId: number,
     expectedUrl: string,
     itemId: string,
@@ -94,6 +105,7 @@ function sanitizeMenuItem(item: InlineMenuItem): InlineMenuItem {
     itemId: String(item.itemId).slice(0, MAX_ITEM_ID_LEN),
     name: String(item.name ?? '').slice(0, 120),
     usernameMasked: String(item.usernameMasked ?? '').slice(0, 120),
+    ...(item.hasTotp === true ? { hasTotp: true } : {}),
   };
 }
 
@@ -105,6 +117,7 @@ interface PendingMenuRequest {
   lockGen: string | number;
   createdAt: number;
   allowedItemIds: Set<string>;
+  totpAllowedItemIds: Set<string>;
 }
 
 interface PortSession {
@@ -140,15 +153,85 @@ function isBoundedString(v: unknown, maxLen: number): v is string {
   return typeof v === 'string' && v.length > 0 && v.length <= maxLen;
 }
 
+export function normalizeSiteModes(raw: unknown): Record<string, InlineSiteMode> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries: Array<[string, InlineSiteMode]> = [];
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (UNSAFE_OBJECT_KEYS.has(k)) continue;
+    const key = normalizeRawSiteKey(k);
+    if (!key || typeof v !== 'string' || !SITE_MODES.has(v as InlineSiteMode)) continue;
+    entries.push([key, v as InlineSiteMode]);
+    if (entries.length >= INLINE_PAUSED_MAX) break;
+  }
+  return Object.fromEntries(entries);
+}
+
 export function normalizeInlineSettings(raw: unknown): InlineSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ...DEFAULT_INLINE_SETTINGS };
   }
   const obj = raw as Record<string, unknown>;
-  return {
+  const out: InlineSettings = {
     enabled: obj.enabled === true,
     honorBwIgnore: obj.honorBwIgnore === true,
   };
+  if (typeof obj.openMode === 'string' && OPEN_MODES.has(obj.openMode as InlineOpenMode)) {
+    out.openMode = obj.openMode as InlineOpenMode;
+  }
+  if (obj.siteModes && typeof obj.siteModes === 'object' && !Array.isArray(obj.siteModes)) {
+    const modes = normalizeSiteModes(obj.siteModes);
+    if (Object.keys(modes).length > 0) {
+      out.siteModes = modes;
+    }
+  }
+  return out;
+}
+
+/**
+ * Resolves effective per-site inline mode while staying backwards-compatible with pausedHosts.
+ * Precedence: invalid/missing site or pausedHosts -> 'off'; explicit siteModes -> mode; else openMode (default 'auto').
+ */
+export function resolveSiteInlineMode(
+  settings: InlineSettings,
+  siteKey: string | null,
+  host: string | null,
+  pausedList: readonly string[],
+): InlineSiteMode {
+  if (!siteKey && !host) return 'off';
+  if (isSitePaused(siteKey, host, pausedList)) return 'off';
+  const modes = settings.siteModes;
+  if (modes) {
+    const key = siteKey?.toLowerCase() ?? null;
+    const h = host?.toLowerCase() ?? null;
+    if (key && !UNSAFE_OBJECT_KEYS.has(key) && Object.prototype.hasOwnProperty.call(modes, key)) {
+      const m = modes[key];
+      if (m && SITE_MODES.has(m)) return m;
+    }
+    if (h && !UNSAFE_OBJECT_KEYS.has(h) && Object.prototype.hasOwnProperty.call(modes, h)) {
+      const m = modes[h];
+      if (m && SITE_MODES.has(m)) return m;
+    }
+  }
+  return settings.openMode === 'icon' ? 'icon' : 'auto';
+}
+
+export function updateSiteModes(
+  current: Record<string, InlineSiteMode> | undefined,
+  siteKey: string,
+  mode: InlineSiteMode,
+): { ok: true; siteModes: Record<string, InlineSiteMode> } | { ok: false; error: 'limit_reached' } {
+  const key = normalizeRawSiteKey(siteKey);
+  if (!key || UNSAFE_OBJECT_KEYS.has(key)) {
+    return { ok: true, siteModes: normalizeSiteModes(current) };
+  }
+  const base = normalizeSiteModes(current);
+  const exists = Object.prototype.hasOwnProperty.call(base, key);
+  if (!exists && Object.keys(base).length >= INLINE_PAUSED_MAX) {
+    return { ok: false, error: 'limit_reached' };
+  }
+  const nextEntries = Object.entries(base).filter(([k]) => k !== key);
+  nextEntries.push([key, mode]);
+  return { ok: true, siteModes: Object.fromEntries(nextEntries) };
 }
 
 export function normalizePausedList(raw: unknown): string[] {
@@ -428,6 +511,9 @@ export function parseInlineMessage(raw: unknown): InlineToBgMessage | null {
         formNonce: m.formNonce,
         origin: m.origin,
         requestId: m.requestId,
+        ...(typeof m.fieldKind === 'string' && FIELD_KINDS.has(m.fieldKind as InlineFieldKind)
+          ? { fieldKind: m.fieldKind as InlineFieldKind }
+          : {}),
       };
 
     case 'select':
@@ -440,6 +526,21 @@ export function parseInlineMessage(raw: unknown): InlineToBgMessage | null {
       }
       return {
         t: 'select',
+        docId: m.docId,
+        requestId: m.requestId,
+        itemId: m.itemId,
+      };
+
+    case 'fillTotp':
+      if (
+        !isBoundedString(m.docId, MAX_DOC_ID_LEN) ||
+        !isBoundedString(m.requestId, MAX_REQUEST_ID_LEN) ||
+        !isBoundedString(m.itemId, MAX_ITEM_ID_LEN)
+      ) {
+        return null;
+      }
+      return {
+        t: 'fillTotp',
         docId: m.docId,
         requestId: m.requestId,
         itemId: m.itemId,
@@ -637,7 +738,11 @@ export function createInlineHandler(deps: InlineDeps) {
     const [settings, pausedList] = await Promise.all([readSettings(), readPausedList()]);
     const parsed = parsePageUrl(pageUrl);
     const siteKey = parsed ? inlineSiteKeyFromUrl(pageUrl, deps.registrableDomain) : null;
-    const paused = parsed ? isSitePaused(siteKey, parsed.host, pausedList) : false;
+    const openMode: InlineOpenMode = settings.openMode === 'icon' ? 'icon' : 'auto';
+    const siteMode: InlineSiteMode = parsed
+      ? resolveSiteInlineMode(settings, siteKey, parsed.host, pausedList)
+      : openMode;
+    const paused = parsed ? siteMode === 'off' : false;
     return {
       enabled: settings.enabled,
       honorBwIgnore: settings.honorBwIgnore,
@@ -645,6 +750,9 @@ export function createInlineHandler(deps: InlineDeps) {
       pausedList,
       siteKey,
       paused,
+      openMode,
+      siteMode,
+      ...(settings.siteModes ? { siteModes: settings.siteModes } : {}),
     };
   }
 
@@ -660,7 +768,8 @@ export function createInlineHandler(deps: InlineDeps) {
     }
     for (const [port, s] of [...sessions]) {
       const siteKey = inlineSiteKeyFromUrl(s.origin, deps.registrableDomain);
-      const paused = isSitePaused(siteKey, s.host, pausedList);
+      const siteMode = resolveSiteInlineMode(settings, siteKey, s.host, pausedList);
+      const paused = siteMode === 'off';
       if (paused) clearPendingForPort(port);
       post(port, {
         t: 'state',
@@ -668,6 +777,9 @@ export function createInlineHandler(deps: InlineDeps) {
         paused,
         locked: !unlocked,
         honorBwIgnore: settings.honorBwIgnore,
+        ...(siteMode !== 'auto' || settings.openMode !== undefined || settings.siteModes !== undefined
+          ? { openMode: siteMode }
+          : {}),
       });
       if (!settings.enabled) {
         post(port, { t: 'close' });
@@ -834,13 +946,17 @@ export function createInlineHandler(deps: InlineDeps) {
               deps.isUnlocked().catch(() => false),
             ]);
             const siteKey = inlineSiteKeyFromUrl(freshUrl, deps.registrableDomain);
-            const paused = isSitePaused(siteKey, session.host, pausedList);
+            const siteMode = resolveSiteInlineMode(settings, siteKey, session.host, pausedList);
+            const paused = siteMode === 'off';
             post(port, {
               t: 'state',
               enabled: settings.enabled,
               paused,
               locked: !unlocked,
               honorBwIgnore: settings.honorBwIgnore,
+              ...(siteMode !== 'auto' || settings.openMode !== undefined || settings.siteModes !== undefined
+                ? { openMode: siteMode }
+                : {}),
             });
             return;
           }
@@ -862,12 +978,13 @@ export function createInlineHandler(deps: InlineDeps) {
                 paused: true,
                 locked: !unlocked,
                 honorBwIgnore: settings.honorBwIgnore,
+                openMode: 'off',
               });
               post(port, { t: 'field', state: 'none' });
               return;
             }
             const preSiteKey = inlineSiteKeyFromUrl(freshUrl, deps.registrableDomain);
-            if (isSitePaused(preSiteKey, session.host, pausedList)) {
+            if (resolveSiteInlineMode(settings, preSiteKey, session.host, pausedList) === 'off') {
               post(port, { t: 'field', state: 'paused' });
               return;
             }
@@ -890,16 +1007,16 @@ export function createInlineHandler(deps: InlineDeps) {
               });
               return;
             }
-            // Re-check pause list after coreIndex warms so PSL domain keys are honored on first wake.
+            // Re-check pause/mode after coreIndex warms so PSL domain keys are honored on first wake.
             const postSiteKey =
               typeof matched.pageDomain === 'string' && matched.pageDomain.length > 0
                 ? matched.pageDomain.toLowerCase()
                 : session.host;
-            if (isSitePaused(postSiteKey, session.host, pausedList)) {
+            if (resolveSiteInlineMode(settings, postSiteKey, session.host, pausedList) === 'off') {
               post(port, { t: 'field', state: 'paused' });
               return;
             }
-            // PR 1 dark: metadata/state only — never return item IDs, names, usernames, or secrets.
+            // Metadata/state only: never return item IDs, names, usernames, TOTP codes, or secrets.
             post(port, {
               t: 'field',
               state: matched.totalMatched > 0 ? 'available' : 'none',
@@ -921,7 +1038,11 @@ export function createInlineHandler(deps: InlineDeps) {
               deps.isUnlocked().catch(() => false),
             ]);
             const preSiteKey = inlineSiteKeyFromUrl(freshUrl, deps.registrableDomain);
-            if (!settings.enabled || !unlocked || isSitePaused(preSiteKey, session.host, pausedList)) {
+            if (
+              !settings.enabled ||
+              !unlocked ||
+              resolveSiteInlineMode(settings, preSiteKey, session.host, pausedList) === 'off'
+            ) {
               post(port, { t: 'menu', requestId: msg.requestId, items: [] });
               return;
             }
@@ -934,7 +1055,7 @@ export function createInlineHandler(deps: InlineDeps) {
               typeof matched.pageDomain === 'string' && matched.pageDomain.length > 0
                 ? matched.pageDomain.toLowerCase()
                 : session.host;
-            if (isSitePaused(postSiteKey, session.host, pausedList)) {
+            if (resolveSiteInlineMode(settings, postSiteKey, session.host, pausedList) === 'off') {
               post(port, { t: 'menu', requestId: msg.requestId, items: [] });
               return;
             }
@@ -948,7 +1069,12 @@ export function createInlineHandler(deps: InlineDeps) {
               post(port, { t: 'menu', requestId: msg.requestId, items: [] });
               return;
             }
-            const items = rawItems.slice(0, 50).map(sanitizeMenuItem);
+            const sanitized = rawItems.slice(0, 50).map(sanitizeMenuItem);
+            const items = msg.fieldKind === 'otp' ? sanitized.filter((x) => x.hasTotp === true) : sanitized;
+            if (items.length === 0) {
+              post(port, { t: 'menu', requestId: msg.requestId, items: [] });
+              return;
+            }
             pendingRequests.set(msg.requestId, {
               port,
               tabId: session.tabId,
@@ -957,12 +1083,13 @@ export function createInlineHandler(deps: InlineDeps) {
               lockGen: lockGenBefore,
               createdAt: nowFn(),
               allowedItemIds: new Set(items.map((x) => x.itemId)),
+              totpAllowedItemIds: new Set(items.filter((x) => x.hasTotp === true).map((x) => x.itemId)),
             });
             post(port, { t: 'menu', requestId: msg.requestId, items });
             return;
           }
 
-          if (msg.t === 'select') {
+          if (msg.t === 'select' || msg.t === 'fillTotp') {
             sweepExpiredRequests();
             const entry = pendingRequests.get(msg.requestId);
             // Single-use: consume immediately even before awaiting fill.
@@ -971,13 +1098,14 @@ export function createInlineHandler(deps: InlineDeps) {
               post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'expired' });
               return;
             }
+            const allowedSet = msg.t === 'fillTotp' ? entry.totpAllowedItemIds : entry.allowedItemIds;
             if (
               entry.port !== port ||
               entry.tabId !== session.tabId ||
               entry.docId !== msg.docId ||
               entry.origin !== session.origin ||
               nowFn() - entry.createdAt > INLINE_REQUEST_TTL_MS ||
-              !entry.allowedItemIds.has(msg.itemId)
+              !allowedSet.has(msg.itemId)
             ) {
               post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'changed' });
               return;
@@ -996,11 +1124,12 @@ export function createInlineHandler(deps: InlineDeps) {
               return;
             }
             const preSiteKey = inlineSiteKeyFromUrl(freshUrl, deps.registrableDomain);
-            if (isSitePaused(preSiteKey, session.host, pausedList)) {
+            if (resolveSiteInlineMode(settings, preSiteKey, session.host, pausedList) === 'off') {
               post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'paused' });
               return;
             }
-            if (!deps.fillItem) {
+            const handler = msg.t === 'fillTotp' ? deps.fillTotp : deps.fillItem;
+            if (!handler) {
               post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'unavailable' });
               return;
             }
@@ -1008,7 +1137,7 @@ export function createInlineHandler(deps: InlineDeps) {
               post(port, { t: 'result', requestId: msg.requestId, kind: 'stop', code: 'locked' });
               return;
             }
-            const res = await deps.fillItem(session.tabId, freshUrl, msg.itemId);
+            const res = await handler(session.tabId, freshUrl, msg.itemId);
             post(port, {
               t: 'result',
               requestId: msg.requestId,
@@ -1034,7 +1163,7 @@ export function createInlineHandler(deps: InlineDeps) {
               post(port, { t: 'suggested', requestId: msg.requestId, ok: false, code: 'locked' });
               return;
             }
-            if (isSitePaused(preSiteKey, session.host, pausedList)) {
+            if (resolveSiteInlineMode(settings, preSiteKey, session.host, pausedList) === 'off') {
               post(port, { t: 'suggested', requestId: msg.requestId, ok: false, code: 'paused' });
               return;
             }
@@ -1083,6 +1212,12 @@ export function createInlineHandler(deps: InlineDeps) {
         enabled: typeof req.enabled === 'boolean' ? req.enabled : current.enabled,
         honorBwIgnore:
           typeof req.honorBwIgnore === 'boolean' ? req.honorBwIgnore : current.honorBwIgnore,
+        ...(typeof req.openMode === 'string' && OPEN_MODES.has(req.openMode)
+          ? { openMode: req.openMode }
+          : current.openMode
+            ? { openMode: current.openMode }
+            : {}),
+        ...(current.siteModes ? { siteModes: current.siteModes } : {}),
       };
       if (next.enabled !== current.enabled) {
         const regOk = await syncScriptRegistration(next.enabled);
@@ -1123,6 +1258,39 @@ export function createInlineHandler(deps: InlineDeps) {
       }
       try {
         await ext.storage.local.set({ [LOCAL_INLINE_PAUSED]: updated.list });
+      } catch {
+        return { ok: false, error: 'storage_failed' };
+      }
+      await broadcastState();
+      return { ok: true, ...(await buildSnapshot(req.pageUrl)) };
+    }
+
+    if (req.type === 'setInlineSiteMode') {
+      const key =
+        req.pageUrl !== undefined
+          ? inlineSiteKeyFromUrl(req.pageUrl, deps.registrableDomain)
+          : normalizeRawSiteKey(req.siteKey);
+      if (!key || typeof req.mode !== 'string' || !SITE_MODES.has(req.mode)) {
+        return { ok: false, error: 'invalid_site' };
+      }
+      const [current, pausedList] = await Promise.all([readSettings(), readPausedList()]);
+      const updated = updateSiteModes(current.siteModes, key, req.mode);
+      if (!updated.ok) {
+        return { ok: false, error: updated.error };
+      }
+      const next: InlineSettings = {
+        ...current,
+        siteModes: updated.siteModes,
+      };
+      const updates: Record<string, unknown> = { [LOCAL_INLINE_SETTINGS]: next };
+      if (req.mode !== 'off' && isSitePaused(key, key, pausedList)) {
+        const unpaused = updatePausedList(pausedList, key, false);
+        if (unpaused.ok) {
+          updates[LOCAL_INLINE_PAUSED] = unpaused.list;
+        }
+      }
+      try {
+        await ext.storage.local.set(updates);
       } catch {
         return { ok: false, error: 'storage_failed' };
       }

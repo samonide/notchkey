@@ -28,11 +28,25 @@ const assets = {
   pslBytes: new Uint8Array(fs.readFileSync(path.join(ROOT, 'out/core/psl.bin'))),
 };
 
-async function flush(ticks = 6): Promise<void> {
-  for (let i = 0; i < ticks; i++) {
-    await new Promise((r) => setTimeout(r, 0));
+async function waitFor<T>(
+  check: () => T | undefined | false,
+  label: string,
+  timeoutMs = 5000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = check();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 1));
   }
+  throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
 }
+
+const waitForMsg = (
+  port: { sent: Array<Record<string, unknown>> },
+  pred: (m: Record<string, unknown>) => boolean,
+  label: string,
+) => waitFor(() => port.sent.find(pred), label);
 
 interface ExecCall {
   target: { tabId: number; allFrames?: boolean };
@@ -281,7 +295,7 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
     const port = makeMockPort();
     ctrl.handleInlinePort(port.port);
     port.emit({ t: 'hello', docId: 'd1', origin: PAGE_ORIGIN });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'state', 'initial state');
 
     port.emit({
       t: 'openMenu',
@@ -291,9 +305,11 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-user',
       fieldKind: 'username',
     });
-    await flush();
-    const userMenu = port.sent.find((m) => m.t === 'menu' && m.requestId === 'r-user');
-    assert.ok(userMenu);
+    const userMenu = await waitForMsg(
+      port,
+      (m) => m.t === 'menu' && m.requestId === 'r-user',
+      'menu r-user',
+    );
     const userItems = userMenu.items as Array<Record<string, unknown>>;
     assert.equal(userItems.length, 2);
     assert.equal(userItems.find((i) => i.itemId === 'item-totp')?.hasTotp, true);
@@ -312,9 +328,11 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-otp',
       fieldKind: 'otp',
     });
-    await flush();
-    const otpMenu = port.sent.find((m) => m.t === 'menu' && m.requestId === 'r-otp');
-    assert.ok(otpMenu);
+    const otpMenu = await waitForMsg(
+      port,
+      (m) => m.t === 'menu' && m.requestId === 'r-otp',
+      'menu r-otp',
+    );
     const otpItems = otpMenu.items as Array<Record<string, unknown>>;
     assert.equal(otpItems.length, 1);
     assert.equal(otpItems[0]?.itemId, 'item-totp');
@@ -346,7 +364,7 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
     const port = makeMockPort();
     ctrl.handleInlinePort(port.port);
     port.emit({ t: 'hello', docId: 'd1', origin: PAGE_ORIGIN });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'state', 'initial state');
     port.emit({
       t: 'openMenu',
       docId: 'd1',
@@ -355,9 +373,13 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-otp',
       fieldKind: 'otp',
     });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'menu' && m.requestId === 'r-otp', 'menu r-otp');
     port.emit({ t: 'fillTotp', docId: 'd1', requestId: 'r-otp', itemId: 'item-totp' });
-    await flush();
+    const result = await waitForMsg(
+      port,
+      (m) => m.t === 'result' && m.requestId === 'r-otp',
+      'result r-otp',
+    );
 
     assert.equal(mock.execCalls.length, 2);
     const [lookCall, fillCall] = mock.execCalls;
@@ -374,7 +396,6 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       assert.equal(fillCall.args[0].code, expectedTotp.code);
     }
 
-    const result = port.sent.find((m) => m.t === 'result' && m.requestId === 'r-otp');
     assert.deepEqual(result, {
       t: 'result',
       requestId: 'r-otp',
@@ -415,7 +436,7 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
     const port = makeMockPort();
     ctrl.handleInlinePort(port.port);
     port.emit({ t: 'hello', docId: 'd1', origin: PAGE_ORIGIN });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'state', 'initial state');
 
     // Missing TOTP secret by the time fillTotp executes.
     port.emit({
@@ -426,14 +447,18 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-missing',
       fieldKind: 'otp',
     });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'menu' && m.requestId === 'r-missing', 'menu r-missing');
     await mock.ext.storage.local.set({
       [LOCAL_SYNC_CACHE]: { syncedAt: FIXED_NOW, ciphers: [withoutTotp] },
     });
     port.emit({ t: 'fillTotp', docId: 'd1', requestId: 'r-missing', itemId: 'item-totp' });
-    await flush();
+    const missingResult = await waitForMsg(
+      port,
+      (m) => m.t === 'result' && m.requestId === 'r-missing',
+      'result r-missing',
+    );
     assert.deepEqual(
-      port.sent.find((m) => m.t === 'result' && m.requestId === 'r-missing'),
+      missingResult,
       { t: 'result', requestId: 'r-missing', kind: 'stop', code: 'no_totp' },
     );
     assert.equal(mock.execCalls.some((c) => c.args[0]?.mode === 'fillOtp'), false);
@@ -450,13 +475,17 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-locked',
       fieldKind: 'otp',
     });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'menu' && m.requestId === 'r-locked', 'menu r-locked');
     await ctrl.handleMessage({ type: 'lock' });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'state' && m.locked === true, 'locked state');
     port.emit({ t: 'fillTotp', docId: 'd1', requestId: 'r-locked', itemId: 'item-totp' });
-    await flush();
+    const lockedResult = await waitForMsg(
+      port,
+      (m) => m.t === 'result' && m.requestId === 'r-locked',
+      'result r-locked',
+    );
     assert.deepEqual(
-      port.sent.find((m) => m.t === 'result' && m.requestId === 'r-locked'),
+      lockedResult,
       { t: 'result', requestId: 'r-locked', kind: 'stop', code: 'expired' },
     );
     port.emit({
@@ -467,9 +496,13 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-locked-menu',
       fieldKind: 'otp',
     });
-    await flush();
+    const lockedMenu = await waitForMsg(
+      port,
+      (m) => m.t === 'menu' && m.requestId === 'r-locked-menu',
+      'menu r-locked-menu',
+    );
     assert.deepEqual(
-      port.sent.find((m) => m.t === 'menu' && m.requestId === 'r-locked-menu'),
+      lockedMenu,
       { t: 'menu', requestId: 'r-locked-menu', items: [] },
     );
     assert.equal(mock.execCalls.some((c) => c.args[0]?.mode === 'fillOtp'), false);
@@ -505,7 +538,7 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
     const port = makeMockPort();
     ctrl.handleInlinePort(port.port);
     port.emit({ t: 'hello', docId: 'd1', origin: PAGE_ORIGIN });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'state', 'initial state');
     port.emit({
       t: 'openMenu',
       docId: 'd1',
@@ -514,20 +547,23 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-midlock',
       fieldKind: 'otp',
     });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'menu' && m.requestId === 'r-midlock', 'menu r-midlock');
 
     port.emit({ t: 'fillTotp', docId: 'd1', requestId: 'r-midlock', itemId: 'item-totp' });
-    await flush();
-    assert.equal(mock.execCalls.length, 1);
+    await waitFor(() => mock.execCalls.length === 1, 'lookOtp executeScript call');
     assert.equal(mock.execCalls[0]?.args[0]?.mode, 'lookOtp');
 
     // Lock vault while lookOtp is in flight.
     await ctrl.handleMessage({ type: 'lock' });
     resolveLook([{ result: { ok: true, kind: 'single', count: 1 } }]);
-    await flush();
+    const midlockResult = await waitForMsg(
+      port,
+      (m) => m.t === 'result' && m.requestId === 'r-midlock',
+      'result r-midlock',
+    );
 
     assert.deepEqual(
-      port.sent.find((m) => m.t === 'result' && m.requestId === 'r-midlock'),
+      midlockResult,
       { t: 'result', requestId: 'r-midlock', kind: 'stop', code: 'locked' },
     );
     assert.equal(mock.execCalls.some((c) => c.args[0]?.mode === 'fillOtp'), false);
@@ -570,7 +606,7 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
     const port = makeMockPort();
     ctrl.handleInlinePort(port.port);
     port.emit({ t: 'hello', docId: 'd1', origin: PAGE_ORIGIN });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'state', 'initial state');
 
     // Reprompt item must stop without invoking executeScript.
     port.emit({
@@ -581,11 +617,15 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-reprompt',
       fieldKind: 'otp',
     });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'menu' && m.requestId === 'r-reprompt', 'menu r-reprompt');
     port.emit({ t: 'fillTotp', docId: 'd1', requestId: 'r-reprompt', itemId: 'item-reprompt' });
-    await flush();
+    const repromptResult = await waitForMsg(
+      port,
+      (m) => m.t === 'result' && m.requestId === 'r-reprompt',
+      'result r-reprompt',
+    );
     assert.deepEqual(
-      port.sent.find((m) => m.t === 'result' && m.requestId === 'r-reprompt'),
+      repromptResult,
       { t: 'result', requestId: 'r-reprompt', kind: 'stop', code: 'reprompt' },
     );
     assert.equal(mock.execCalls.length, 0);
@@ -600,11 +640,15 @@ describe('inline hasTotp and fillTotp controller wiring', () => {
       requestId: 'r-nav',
       fieldKind: 'otp',
     });
-    await flush();
+    await waitForMsg(port, (m) => m.t === 'menu' && m.requestId === 'r-nav', 'menu r-nav');
     port.emit({ t: 'fillTotp', docId: 'd1', requestId: 'r-nav', itemId: 'item-normal' });
-    await flush();
+    const navResult = await waitForMsg(
+      port,
+      (m) => m.t === 'result' && m.requestId === 'r-nav',
+      'result r-nav',
+    );
     assert.deepEqual(
-      port.sent.find((m) => m.t === 'result' && m.requestId === 'r-nav'),
+      navResult,
       { t: 'result', requestId: 'r-nav', kind: 'stop', code: 'changed' },
     );
     assert.equal(mock.execCalls.some((c) => c.args[0]?.mode === 'fillOtp'), false);

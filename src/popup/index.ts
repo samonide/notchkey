@@ -3931,7 +3931,7 @@ function renderPowerToolsSettings(st: PopupStateSnapshot): string {
       <div class="v3-card" aria-label="Keyboard shortcuts">
         <h3>${icon('key', 16)} Keyboard shortcuts</h3>
         <div>${shortcutRowsHtml}</div>
-        <button class="btn bare" style="font-size:12px;justify-self:start;padding:0" type="button" data-act="openShortcuts">Customize in browser shortcuts</button>
+        <button class="btn bare" style="font-size:12px;justify-self:start;padding:0;margin-left:-10px" type="button" data-act="openShortcuts">Customize in browser shortcuts</button>
       </div>`;
 }
 

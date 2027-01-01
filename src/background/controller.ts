@@ -360,6 +360,7 @@ export function createBackgroundController(
   let autoSaveSyncEnabled: ((enabled: boolean) => Promise<void>) | null = null;
   let syncMenusNow: ((unlockedOverride?: boolean) => void) | null = null;
   let clearClipboardIfArmedNow: (() => void) | null = null;
+  let clearClipboardIfArmedAsync: (() => Promise<void>) | null = null;
   let unlockedFlag = false;
   // Bare signal (no vault data) so an open popup can re-read state after a late background change.
   const notifyStateChanged = (source?: 'sync', originId?: string) => {
@@ -1378,6 +1379,8 @@ export function createBackgroundController(
     try {
       kept = await readUnsaved().catch(() => null);
     } finally {
+      // Clear armed clipboard BEFORE wiping session storage (where the clear marker lives).
+      await clearClipboardIfArmedAsync?.();
       // Clear session key FIRST. A sync that is still running stops at the new epoch.
       cleared = await clearSessionRaw();
     }
@@ -1476,6 +1479,8 @@ export function createBackgroundController(
   async function resetLocalInQueue(): Promise<BgResponse> {
     sessionGen++;
     closeShared();
+    // Clear armed clipboard BEFORE wiping session storage (where the clear marker lives).
+    await clearClipboardIfArmedAsync?.();
     // Clear session key FIRST and cancel every running sign-in.
     const cleared = await clearSessionRaw();
     for (const entry of runningSignIns.values()) {
@@ -4056,6 +4061,7 @@ export function createBackgroundController(
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
+          await clearClipboardIfArmedAsync?.();
           await clearSessionRaw();
         }
         return enqueueWrite(signOutReply);
@@ -4068,6 +4074,7 @@ export function createBackgroundController(
           await readUnsaved().catch(() => null);
         } finally {
           highestEpoch++;
+          await clearClipboardIfArmedAsync?.();
           await clearSessionRaw();
         }
         return enqueueWrite(resetLocalInQueue);
@@ -5238,9 +5245,12 @@ export function createBackgroundController(
     if (!target || !parsePageUrl(target.url)) return false;
     const matched = await handleCoreQuery({ type: 'queryCore', pageUrl: target.url, pageOnly: true });
     if (!matched.coreAvailable || matched.matches.length === 0) return false;
+    const first = matched.matches[0]!;
+    const second = matched.matches[1];
+    if (second && first.siteStrength <= second.siteStrength) return false;
     const res = (await handleItemMessage({
       type: 'copyItemValue',
-      itemId: matched.matches[0]!.id,
+      itemId: first.id,
       target: { kind },
     })) as BgCopyValueResponse | undefined;
     if (!res || !res.ok) return false;
@@ -5264,7 +5274,7 @@ export function createBackgroundController(
   }
 
   const menus = createMenusManager(ext, {
-    isUnlocked: () => unlockedFlag,
+    isUnlocked: () => isUnlockedForAction(),
     onPermissionRemoved: async () => {
       await enqueueWrite(async () => {
         try {
@@ -5283,7 +5293,7 @@ export function createBackgroundController(
   });
 
   const commands = createCommandsManager(ext, {
-    isUnlocked: () => unlockedFlag,
+    isUnlocked: () => isUnlockedForAction(),
     lockVault: () => handleMessage({ type: 'lock' }),
     autofillActiveTab: () => fillActiveTabAction(),
     copyActiveTabTotp: () => copyFromActiveTabAction(undefined, 'totp'),
@@ -5327,6 +5337,13 @@ export function createBackgroundController(
   clearClipboardIfArmedNow = () => {
     void clipboard.clearIfArmed().catch(() => {});
   };
+  clearClipboardIfArmedAsync = async () => {
+    try {
+      await clipboard.clearIfArmed();
+    } catch {
+      // Best-effort clipboard clear before session wipe.
+    }
+  };
 
   return {
     handleSaveMessage: saver.handleMessage,
@@ -5351,6 +5368,9 @@ export function createBackgroundController(
     sweepAutoSavePending: autoSave.sweepExpired,
     syncIdleWatcher: () => syncIdleWatcher(),
     syncMenus,
+    attachMenus: () => menus.attach(),
+    handleMenuClick: (info: { menuItemId: string | number; pageUrl?: string }, tab?: { id?: number; url?: string }) =>
+      menus.handleClick(info, tab),
     attachCommands: () => commands.attach(),
     handleCommand: (cmd: string) => commands.handleCommand(cmd),
     clipboard,

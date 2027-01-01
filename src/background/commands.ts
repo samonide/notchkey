@@ -18,7 +18,7 @@ export type CommandResult =
   | { ok: false; reason: 'locked' | 'unknown' | 'failed' };
 
 export interface CommandsManagerDeps {
-  isUnlocked(): boolean;
+  isUnlocked(): boolean | Promise<boolean>;
   lockVault(): Promise<unknown>;
   autofillActiveTab(): Promise<unknown>;
   copyActiveTabTotp(): Promise<unknown>;
@@ -52,7 +52,7 @@ export function createCommandsManager(ext: WebExtApi, deps: CommandsManagerDeps)
         await deps.lockVault();
         return { ok: true, command };
       }
-      if (!deps.isUnlocked()) {
+      if (!(await deps.isUnlocked())) {
         return { ok: false, reason: 'locked' };
       }
       switch (command) {

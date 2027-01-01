@@ -476,6 +476,145 @@ describe('controller integration for Wave 2A', () => {
     assert.equal(mock.getLastOffscreenCopy(), '');
     assert.equal(mock.createdMenus.length, 0);
   });
+
+  it('handles cold-SW wake command & context-menu click before syncMenus() resolves without removeAll()', async () => {
+    const now = Date.now();
+    const mock = createMockExt({
+      contextMenusPerm: true,
+      withOffscreen: true,
+      activeTab: { id: 7, url: 'https://login.example.test/' },
+    });
+    await seedUnlockedAccount(mock, now);
+    const ctrl = createBackgroundController(mock.ext, undefined, {
+      now: () => now,
+      generate: async () => ({ ok: true, value: 'ColdWake-Example-42!' }),
+    });
+    ctrl.attachMenus();
+    ctrl.attachCommands();
+
+    // Cold wake: do NOT call syncMenus() or getState() first.
+    const cmdRes = await ctrl.handleCommand(COMMAND_IDS.generatePassword);
+    assert.deepEqual(cmdRes, { ok: true, command: 'generate-password' });
+    assert.equal(mock.getLastOffscreenCopy(), 'ColdWake-Example-42!');
+
+    const clickOk = await ctrl.handleMenuClick({ menuItemId: MENU_IDS.genPass });
+    assert.equal(clickOk, true);
+    assert.equal(mock.getMenuRemoveCalls(), 0, 'unlocked wake click must not call removeAll()');
+  });
+
+  it('clears armed clipboard on sign-out after SW restart before session.clear() wipes marker', async () => {
+    const now = Date.now();
+    const mock = createMockExt({ withOffscreen: true });
+    await seedUnlockedAccount(mock, now);
+    // Simulate a previous SW arming clipboard clear before restarting.
+    mock.session.set(SESSION_CLIPBOARD_CLEAR_AT, now + 30_000);
+    const ctrl = createBackgroundController(mock.ext, undefined, { now: () => now });
+
+    await ctrl.handleMessage({ type: 'signOut' });
+    assert.equal(mock.getLastOffscreenCopy(), '');
+    assert.equal(mock.session.has(SESSION_CLIPBOARD_CLEAR_AT), false);
+  });
+
+  it('offscreen empty-string copy installs one-shot copy listener setting text/plain to empty string', async () => {
+    const offscreenSrc = fs.readFileSync(path.join(ROOT, 'src', 'offscreen', 'clipboard.ts'), 'utf8');
+    let listener: ((message: unknown, sender: { id?: string; tab?: unknown }, sendResponse: (r: { ok: boolean }) => void) => boolean) | null = null;
+    const docListeners = new Map<string, Array<(e: unknown) => void>>();
+    const appended: Array<{ value: string; removed: boolean; setAttribute(): void; focus(): void; select(): void; setSelectionRange(): void; remove(): void; style: Record<string, string> }> = [];
+    const setDataCalls: Array<[string, string]> = [];
+    let prevented = false;
+    let execSawNonEmptyValue = false;
+
+    const origChrome = (globalThis as Record<string, unknown>).chrome;
+    const origDocument = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: {
+        id: 'test-id',
+        onMessage: {
+          addListener(cb: typeof listener) {
+            listener = cb;
+          },
+        },
+      },
+    };
+    (globalThis as Record<string, unknown>).document = {
+      body: {
+        appendChild(el: (typeof appended)[number]) {
+          appended.push(el);
+        },
+      },
+      createElement() {
+        const el = {
+          value: '',
+          removed: false,
+          style: {},
+          setAttribute() {},
+          focus() {},
+          select() {},
+          setSelectionRange() {},
+          remove() {
+            el.removed = true;
+          },
+        };
+        return el;
+      },
+      addEventListener(name: string, cb: (e: unknown) => void) {
+        const list = docListeners.get(name) ?? [];
+        list.push(cb);
+        docListeners.set(name, list);
+      },
+      removeEventListener(name: string, cb: (e: unknown) => void) {
+        const list = docListeners.get(name) ?? [];
+        docListeners.set(name, list.filter((fn) => fn !== cb));
+      },
+      execCommand(cmd: string) {
+        assert.equal(cmd, 'copy');
+        const el = appended.at(-1)!;
+        execSawNonEmptyValue = el.value.length > 0;
+        for (const cb of docListeners.get('copy') ?? []) {
+          cb({
+            clipboardData: {
+              setData(type: string, val: string) {
+                setDataCalls.push([type, val]);
+              },
+            },
+            preventDefault() {
+              prevented = true;
+            },
+          });
+        }
+        return true;
+      },
+    };
+    try {
+      // Load the compiled offscreen script logic dynamically via Function after stripping TS annotations.
+      const compiled = fs.readFileSync(path.join(ROOT, 'dist', 'chrome', 'offscreen.js'), 'utf8');
+      assert.ok(offscreenSrc.includes("setData('text/plain', '')"));
+      new Function(compiled)();
+      type MsgListener = (message: unknown, sender: { id?: string; tab?: unknown }, sendResponse: (r: { ok: boolean }) => void) => boolean;
+      const captured = listener as MsgListener | null;
+      assert.ok(captured !== null);
+      let okVal: boolean | undefined;
+      captured(
+        { target: 'offscreen', type: 'clipboardWrite', text: '' },
+        { id: 'test-id' },
+        (res: { ok: boolean }) => {
+          okVal = res.ok;
+        },
+      );
+      assert.equal(okVal, true);
+      assert.equal(execSawNonEmptyValue, true, 'must select placeholder so Chromium fires copy');
+      assert.deepEqual(setDataCalls, [['text/plain', '']]);
+      assert.equal(prevented, true);
+      assert.equal((docListeners.get('copy') ?? []).length, 0, 'copy listener must be removed');
+      assert.equal(appended.at(-1)?.value, '', 'textarea value must be zeroed');
+      assert.equal(appended.at(-1)?.removed, true, 'textarea must be removed');
+    } finally {
+      if (origChrome === undefined) delete (globalThis as Record<string, unknown>).chrome;
+      else (globalThis as Record<string, unknown>).chrome = origChrome;
+      if (origDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = origDocument;
+    }
+  });
 });
 
 describe('manifest & Settings accessibility checks', () => {
@@ -506,5 +645,9 @@ describe('manifest & Settings accessibility checks', () => {
       );
     }
     assert.match(popupSrc, /Customize in browser shortcuts/);
+    assert.match(popupSrc, /margin-left:-10px[^>]*data-act="openShortcuts"/);
+    const bgIndexSrc = fs.readFileSync(path.join(ROOT, 'src', 'background', 'index.ts'), 'utf8');
+    assert.match(bgIndexSrc, /controller\.attachMenus\(\);/);
+    assert.match(bgIndexSrc, /controller\.attachCommands\(\);/);
   });
 });

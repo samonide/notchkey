@@ -12,7 +12,7 @@ export const MENU_IDS = {
 export type MenuCopyKind = 'username' | 'password' | 'totp';
 
 export interface MenusManagerDeps {
-  isUnlocked(): boolean;
+  isUnlocked(): boolean | Promise<boolean>;
   onPermissionRemoved(): Promise<void> | void;
   fillActiveTab(tab?: TabInfo): Promise<unknown>;
   copyFromActiveTab(tab: TabInfo | undefined, kind: MenuCopyKind): Promise<unknown>;
@@ -20,6 +20,7 @@ export interface MenusManagerDeps {
 }
 
 export interface MenusManager {
+  attach(): void;
   hasPermission(): Promise<boolean>;
   sync(opts: { enabled: boolean; unlocked: boolean }): Promise<boolean>;
   removeAll(): Promise<void>;
@@ -64,7 +65,7 @@ export function createMenusManager(ext: WebExtApi, deps: MenusManagerDeps): Menu
     }
   }
 
-  function attachListeners(): void {
+  function attach(): void {
     if (listenersAttached) return;
     ext.contextMenus?.onClicked.addListener((info, tab) => {
       void handleClick(info, tab);
@@ -82,7 +83,7 @@ export function createMenusManager(ext: WebExtApi, deps: MenusManagerDeps): Menu
       await removeAll();
       return false;
     }
-    if (!deps.isUnlocked()) {
+    if (!(await deps.isUnlocked())) {
       await removeAll();
       return false;
     }
@@ -108,7 +109,7 @@ export function createMenusManager(ext: WebExtApi, deps: MenusManagerDeps): Menu
   }
 
   async function sync(opts: { enabled: boolean; unlocked: boolean }): Promise<boolean> {
-    attachListeners();
+    attach();
     if (!ext.contextMenus) return false;
     if (!opts.enabled || !opts.unlocked) {
       await removeAll();
@@ -143,6 +144,7 @@ export function createMenusManager(ext: WebExtApi, deps: MenusManagerDeps): Menu
   }
 
   return {
+    attach,
     hasPermission,
     sync,
     removeAll,

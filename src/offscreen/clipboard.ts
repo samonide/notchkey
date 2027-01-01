@@ -26,12 +26,20 @@ const rt = (globalThis as unknown as {
 
 function copyText(text: string): boolean {
   const el = document.createElement('textarea');
-  el.value = text;
+  const isClear = text === '';
+  el.value = isClear ? ' ' : text;
   el.setAttribute('readonly', '');
   el.style.position = 'fixed';
   el.style.top = '-9999px';
   el.style.left = '-9999px';
   document.body.appendChild(el);
+  const onCopy = (e: ClipboardEvent) => {
+    e.clipboardData?.setData('text/plain', '');
+    e.preventDefault();
+  };
+  if (isClear) {
+    document.addEventListener('copy', onCopy);
+  }
   try {
     el.focus();
     el.select();
@@ -40,6 +48,9 @@ function copyText(text: string): boolean {
   } catch {
     return false;
   } finally {
+    if (isClear) {
+      document.removeEventListener('copy', onCopy);
+    }
     el.value = '';
     el.remove();
   }

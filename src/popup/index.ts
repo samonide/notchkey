@@ -35,7 +35,18 @@ import {
   type BgInlineRequest,
   type BgInlineResponse,
   type BgInlineStateSnapshot,
+  type InlineOpenMode,
+  type InlineSiteMode,
 } from '../types/inline.js';
+import {
+  effectiveInlineSiteMode,
+  normalizeInlineOpenMode,
+  normalizeInlineSiteMode,
+  renderHomeInlineSiteBarHtml,
+  renderInlineOpenModeHtml,
+  renderInlineSiteOverridesHtml,
+  visibleSiteModeOverrides,
+} from './inline-mode-helpers.js';
 import type { BgAutoSaveRequest, BgAutoSaveResponse } from '../types/autosave.js';
 import { FILL_PORT, NEW_LOGIN } from '../types/messages.js';
 import type {
@@ -2459,6 +2470,7 @@ function mountHomeShell(): void {
       ${shouldShowPopoutButton(location.hash) ? ib('popout', 'external-link', 'Open in full tab') : ''}
     </div>
     <div id="site-slot"></div>
+    <div id="inline-site-slot"></div>
     <div id="edge-slot"></div>
   </section>
   <div id="notes-slot" class="notes-slot"></div>
@@ -2532,11 +2544,29 @@ function updateHomePlate(): void {
   const edgeSlot = document.getElementById('edge-slot');
   if (!plate || !siteSlot || !edgeSlot || !ui.state) return;
 
+  const updateInlineSiteSlot = (visibleOnSite: boolean): void => {
+    const slot = document.getElementById('inline-site-slot');
+    if (!slot) return;
+    if (!visibleOnSite) {
+      slot.innerHTML = '';
+      return;
+    }
+    const s = inlineUi.state;
+    slot.innerHTML = renderHomeInlineSiteBarHtml({
+      enabled: Boolean(s?.enabled),
+      pageUrl: ui.currentPageUrl,
+      siteKey: s?.siteKey ?? null,
+      siteMode: effectiveInlineSiteMode(s),
+      busy: inlineUi.busy,
+    });
+  };
+
   if (isVaultEmpty(ui.state)) {
     if (ui.homeRepromptOpen) clearHomeReprompt();
     plate.className = 'plate hue own';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
+    updateInlineSiteSlot(false);
     edgeSlot.innerHTML = plateEdge('', 400, { own: true });
     return;
   }
@@ -2546,6 +2576,7 @@ function updateHomePlate(): void {
     plate.className = 'plate plain';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
+    updateInlineSiteSlot(false);
     edgeSlot.innerHTML = '';
     return;
   }
@@ -2562,12 +2593,14 @@ function updateHomePlate(): void {
     plate.className = 'plate plain';
     plate.removeAttribute('style');
     siteSlot.innerHTML = '';
+    updateInlineSiteSlot(false);
     edgeSlot.innerHTML = '';
     return;
   }
 
   const hostClass = `site${siteState.host.length > 28 ? ' long' : ''}`;
   const headingHtml = `<h1 class="${hostClass}" title="${esc(siteState.host)}">${hostEnd(siteState.host, ui.pageDomain)}</h1>`;
+  updateInlineSiteSlot(true);
 
   if (siteState.kind === 'loading') {
     plate.className = 'plate hue';
@@ -3670,7 +3703,25 @@ async function loadInlineState(): Promise<void> {
   }
   if (updated && ui.view === 'settings') {
     if (!whenPointerUp('settings-render', () => render())) render();
+  } else if (updated && ui.view === 'unlocked' && ui.homeMounted) {
+    refreshHomeInlineSiteSlot();
   }
+}
+
+function refreshHomeInlineSiteSlot(): void {
+  const slot = document.getElementById('inline-site-slot');
+  if (!slot || !ui.state || isVaultEmpty(ui.state) || isSearching()) {
+    if (slot) slot.innerHTML = '';
+    return;
+  }
+  const s = inlineUi.state;
+  slot.innerHTML = renderHomeInlineSiteBarHtml({
+    enabled: Boolean(s?.enabled),
+    pageUrl: ui.currentPageUrl,
+    siteKey: s?.siteKey ?? null,
+    siteMode: effectiveInlineSiteMode(s),
+    busy: inlineUi.busy,
+  });
 }
 
 async function removeSaveNeverSite(siteKey: string): Promise<void> {
@@ -3802,10 +3853,72 @@ async function setInlineSitePausedState(
   }
 }
 
+async function setInlineDefaultOpenMode(nextMode: InlineOpenMode): Promise<void> {
+  if (inlineUi.busy) return;
+  inlineUi.busy = true;
+  inlineUi.error = '';
+  const started = visit;
+  const res = await sendInlineRequest({ type: 'setInlineSettings', openMode: nextMode });
+  inlineUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    inlineUi.error = 'Couldn’t update the inline menu trigger right now.';
+  } else if (!res.ok) {
+    inlineUi.error = inlineErrorText(res.error);
+  } else {
+    const refreshed = await sendInlineRequest({
+      type: 'getInlineState',
+      pageUrl: ui.currentPageUrl ?? undefined,
+    });
+    if (started === visit) inlineUi.state = refreshed?.ok ? refreshed : res;
+  }
+  if (ui.view === 'settings') {
+    const focus = `[data-act=setInlineOpenMode][data-x="${nextMode}"]`;
+    if (!whenPointerUp('settings-render', () => render(focus))) render(focus);
+  } else if (ui.view === 'unlocked' && ui.homeMounted) {
+    refreshHomeInlineSiteSlot();
+  }
+}
+
+async function setInlineSiteModeChoice(
+  target: { pageUrl: string } | { siteKey: string },
+  mode: InlineSiteMode,
+  focus: string,
+): Promise<void> {
+  if (inlineUi.busy) return;
+  inlineUi.busy = true;
+  inlineUi.error = '';
+  const started = visit;
+  const res = await sendInlineRequest({
+    type: 'setInlineSiteMode',
+    ...target,
+    mode,
+  });
+  inlineUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    inlineUi.error = 'Couldn’t update the inline mode for this site right now.';
+  } else if (!res.ok) {
+    inlineUi.error = inlineErrorText(res.error);
+  } else {
+    const refreshed = await sendInlineRequest({
+      type: 'getInlineState',
+      pageUrl: ui.currentPageUrl ?? undefined,
+    });
+    if (started === visit) inlineUi.state = refreshed?.ok ? refreshed : res;
+  }
+  if (ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render(focus))) render(focus);
+  } else if (ui.view === 'unlocked' && ui.homeMounted) {
+    refreshHomeInlineSiteSlot();
+  }
+}
+
 function renderInlineSettings(): string {
   const s = inlineUi.state;
   const enabled = Boolean(s?.enabled);
   const honorBwIgnore = Boolean(s?.honorBwIgnore);
+  const openMode = normalizeInlineOpenMode(s?.openMode);
   const siteKey = s?.siteKey ?? null;
   const paused = Boolean(s?.paused);
   const pausedList = s?.pausedList ?? [];
@@ -3814,12 +3927,17 @@ function renderInlineSettings(): string {
   const errHtml = inlineUi.error
     ? `<p class="fine" role="alert" style="margin:6px 0 8px">${esc(inlineUi.error)}</p>`
     : '';
+  const openModeHtml = enabled ? renderInlineOpenModeHtml(openMode, inlineUi.busy) : '';
   const bwHtml = enabled
     ? `<label class="opt" style="min-height:56px"><span class="g">Honor Bitwarden ignore attributes<small>Respect data-bwignore on pages</small></span><input type="checkbox" class="sw" id="inline-bwignore" ${honorBwIgnore ? 'checked' : ''}${disabledAttr}></label>`
     : '';
   const siteHtml = siteKey
     ? `<label class="opt" style="min-height:56px"><span class="g trunc">Pause inline icon on this site<small>${esc(siteKey)}</small></span><input type="checkbox" class="sw" id="inline-pause-site" ${paused ? 'checked' : ''}${disabledAttr}></label>`
     : '';
+  const overridesHtml = renderInlineSiteOverridesHtml(
+    visibleSiteModeOverrides(s?.siteModes, openMode, pausedList),
+    inlineUi.busy,
+  );
   const listHtml =
     pausedList.length > 0
       ? pausedList
@@ -3843,7 +3961,7 @@ function renderInlineSettings(): string {
   return `<label class="opt" style="min-height:56px">
         <span class="g">Show inline autofill icon (beta)<small>Off by default</small></span>
         <input type="checkbox" class="sw" id="inline-enabled" ${enabled ? 'checked' : ''}${disabledAttr}>
-      </label>${errHtml}${bwHtml}${siteHtml}${listHtml}${neverListHtml}`;
+      </label>${errHtml}${openModeHtml}${bwHtml}${siteHtml}${overridesHtml}${listHtml}${neverListHtml}`;
 }
 
 const pinUi = {
@@ -5788,6 +5906,7 @@ async function refreshCurrentTab(): Promise<void> {
   ui.activeTabId = result.tabId;
   ui.activeWindowId = result.windowId;
   ui.currentPageUrl = result.url;
+  void loadInlineState();
   if (result.url !== prevUrl) {
     resetSelectionForSiteChange();
     ui.siteMatches = [];
@@ -8102,6 +8221,33 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'setInlineOpenMode') {
+    const mode = normalizeInlineOpenMode(btn.dataset.x);
+    void setInlineDefaultOpenMode(mode);
+    return;
+  }
+
+  if (act === 'clearInlineSiteMode') {
+    const siteKey = btn.dataset.x;
+    if (siteKey) {
+      const fallbackMode = normalizeInlineOpenMode(inlineUi.state?.openMode);
+      void setInlineSiteModeChoice({ siteKey }, fallbackMode, '#inline-enabled');
+    }
+    return;
+  }
+
+  if (act === 'setHomeInlineMode') {
+    const mode = normalizeInlineSiteMode(btn.dataset.x);
+    if (ui.currentPageUrl) {
+      void setInlineSiteModeChoice(
+        { pageUrl: ui.currentPageUrl },
+        mode,
+        `[data-act=setHomeInlineMode][data-x="${mode}"]`,
+      );
+    }
+    return;
+  }
+
   if (act === 'removeSaveNever') {
     const siteKey = btn.dataset.x;
     if (siteKey) {
@@ -8549,6 +8695,14 @@ app.addEventListener('change', (e) => {
         '#inline-pause-site',
       );
     }
+  } else if (el.dataset.inlineSiteMode) {
+    const siteKey = el.dataset.inlineSiteMode;
+    const mode = normalizeInlineSiteMode(el.value);
+    void setInlineSiteModeChoice(
+      { siteKey },
+      mode,
+      `select[data-inline-site-mode="${siteKey.replace(/"/g, '\\"')}"]`,
+    );
   }
 });
 

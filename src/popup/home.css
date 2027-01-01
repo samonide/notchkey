@@ -363,3 +363,22 @@ html[data-mode="tab"] .foot,html[data-mode="tab"] .bar{padding-left:18px;padding
 .si-grid-2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
 .si-grid-2>*{min-width:0}
 .si-detail-card{margin:10px 16px 0}
+
+/* v3.1 Default & Per-Site Inline Mode Controls */
+.inline-mode-opt{flex-direction:column;align-items:stretch;gap:8px;padding:10px 0;min-height:56px}
+.inline-seg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px;padding:3px;border-radius:var(--r-md);background:var(--sunk)}
+.inline-seg-btn{height:30px;padding:0 8px;border-radius:var(--r-sm);font:600 var(--t-xs)/1 var(--sans);color:var(--ink-2);background:transparent;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background var(--fast),color var(--fast)}
+.inline-seg-btn:hover{background:var(--hover);color:var(--ink)}
+.inline-seg-btn.on{background:var(--solid);color:var(--on-solid)}
+.inline-seg-btn:disabled{opacity:.55;cursor:default}
+.inline-ov-label{margin:10px 0 4px}
+.inline-ov-row{min-height:44px;gap:8px}
+.inline-ov-acts{display:flex;align-items:center;gap:6px;flex:none}
+.inline-mode-sel{height:30px;padding:0 8px;border-radius:var(--r-sm);border:1px solid var(--line-strong);background:var(--bg);color:var(--ink);font:500 var(--t-xs) var(--sans)}
+.inline-site-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding:5px 8px;border-radius:var(--r-md);background:color-mix(in oklch,var(--plate-ink) 10%,transparent)}
+.inline-site-lbl{flex:1;min-width:0;font:600 var(--t-xs)/1.2 var(--sans);color:var(--plate-ink-2)}
+.inline-plate-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:var(--r-sm);background:color-mix(in oklch,var(--plate-ink) 12%,transparent);flex:none}
+.inline-plate-btn{height:24px;padding:0 8px;border-radius:calc(var(--r-sm) - 1px);font:600 var(--t-xs)/1 var(--sans);color:var(--plate-ink);background:transparent;cursor:pointer;transition:background var(--fast),color var(--fast)}
+.inline-plate-btn:hover{background:color-mix(in oklch,var(--plate-ink) 16%,transparent)}
+.inline-plate-btn.on{background:var(--plate-ink);color:var(--on-plate-ink)}
+.inline-plate-btn:disabled{opacity:.55;cursor:default}

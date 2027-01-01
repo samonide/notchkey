@@ -12,12 +12,20 @@ import {
   type InlineToBgMessage,
 } from '../types/inline.js';
 import {
+  classifyLiveIdentifierElement,
+  installCardIdentityFillListener,
+  resolveElementIdentifierChoices,
+  type MinimalMessageRuntime,
+} from './card-identity-fill.js';
+import {
   classifyField,
   classifySuggestField,
   extractFieldPasswordBounds,
   snapshotInputElement,
 } from './field-policy.js';
 import { createInlineUi } from './ui.js';
+
+export { resolveElementIdentifierChoices };
 
 interface MinimalPort {
   postMessage(message: unknown): void;
@@ -26,7 +34,7 @@ interface MinimalPort {
   onDisconnect: { addListener(cb: () => void): void };
 }
 
-interface MinimalRuntime {
+interface MinimalRuntime extends MinimalMessageRuntime {
   connect?(info: { name: string }): MinimalPort;
 }
 
@@ -89,6 +97,8 @@ function start(): void {
   let activeMode: 'fill' | 'suggest' = 'fill';
   let fieldObserver: MutationObserver | null = null;
   let fieldObserverTimer: number | null = null;
+  let activeIdentifierKind: ReturnType<typeof classifyLiveIdentifierElement> = null;
+  const removeCardIdentityListener = installCardIdentityFillListener(runtime, document);
 
   const consumeLastError = (): void => {
     const gErr = globalThis as { chrome?: { runtime?: { lastError?: unknown } }; browser?: { runtime?: { lastError?: unknown } } };
@@ -178,6 +188,7 @@ function start(): void {
     awaitingFieldNonce = null;
     activeInput = null;
     activeMode = 'fill';
+    activeIdentifierKind = null;
     ui.hide();
   };
 
@@ -249,6 +260,11 @@ function start(): void {
       }
       activeInput = target;
       activeMode = result.eligible ? 'fill' : 'suggest';
+      activeIdentifierKind =
+        result.eligible && result.kind !== 'password'
+          ? classifyLiveIdentifierElement(target, document)
+          : null;
+      void activeIdentifierKind;
       const form = target.form;
       if (!formNonce || form !== lastForm) {
         lastForm = form;
@@ -342,6 +358,7 @@ function start(): void {
   };
 
   const teardown = (): void => {
+    removeCardIdentityListener();
     removeListeners();
     clearActiveUi();
     enabled = false;

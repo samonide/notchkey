@@ -315,6 +315,44 @@ html[data-tab="1"] #app{width:400px;max-width:100%;height:600px;min-height:0;mar
 .vo-btn-danger-txt{color:var(--bad)}
 .vo-field-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .v3-card.bad .btn.danger,.vo-confirm-btns .btn.danger{background:var(--bad);color:var(--bg);box-shadow:none}
+
+/* Full-tab pop-out desktop workspace (popup.html?mode=tab).
+   Strictly scoped to html[data-mode="tab"] so the 400x600 toolbar popup stays pixel-identical. */
+html[data-mode="tab"]{width:100%;height:100%;min-height:100vh;overflow:hidden;background:var(--sunk)}
+html[data-mode="tab"] body{width:100%;height:100%;min-height:100vh;margin:0;padding:20px 24px;overflow:hidden;background:var(--sunk);display:flex;flex-direction:column;align-items:center;justify-content:center;box-sizing:border-box}
+html[data-mode="tab"] #app{width:min(1040px,100%);height:100%;max-height:calc(100vh - 40px);min-height:0;border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--shadow);background:var(--bg);overflow:hidden}
+html[data-mode="tab"] .plate{padding:16px 26px 14px}
+html[data-mode="tab"] .plate .cutsvg{width:100%;height:16px}
+html[data-mode="tab"] .top{gap:8px}
+html[data-mode="tab"] .site-accts{max-height:192px}
+html[data-mode="tab"] .tabs{padding-left:22px;padding-right:22px;gap:4px}
+html[data-mode="tab"] .letter-pin{padding-left:30px;padding-right:30px}
+html[data-mode="tab"] .rows{padding:0 18px 12px}
+html[data-mode="tab"] .vlist-slice{left:18px;right:18px}
+html[data-mode="tab"] .notes-slot .note{margin-left:22px;margin-right:22px}
+html[data-mode="tab"] .dh,html[data-mode="tab"] .ttl{padding-left:0;padding-right:0}
+html[data-mode="tab"] .f{padding-left:26px;padding-right:18px}
+html[data-mode="tab"] .rule{margin-left:26px;margin-right:26px}
+html[data-mode="tab"] .prose{padding-left:26px;padding-right:26px;max-width:72ch}
+html[data-mode="tab"] .detail-reprompt{margin-left:26px;margin-right:26px;max-width:640px}
+html[data-mode="tab"] .form,html[data-mode="tab"] .form.ed{width:100%;max-width:680px;margin:0 auto;padding:28px 26px 24px}
+html[data-mode="tab"] .gform{width:100%;max-width:460px;margin:0 auto;padding:40px 24px 20px}
+html[data-mode="tab"] .tools-subtabs{padding:12px 26px 6px}
+html[data-mode="tab"] .v3-pad{width:100%;max-width:860px;margin:0 auto;padding:22px 26px 24px}
+html[data-mode="tab"] .tools-scroll .v3-pad{padding-top:14px}
+html[data-mode="tab"] .foot,html[data-mode="tab"] .bar{padding-left:18px;padding-right:18px;height:46px}
+@media (min-width:720px){
+  html[data-mode="tab"] .tools-menu-list{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+  html[data-mode="tab"] .kv{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media (max-width:720px){
+  html[data-mode="tab"] body{padding:0}
+  html[data-mode="tab"] #app{max-height:100vh;border:0;border-radius:0;box-shadow:none}
+  html[data-mode="tab"] .plate{padding:12px 14px 10px}
+  html[data-mode="tab"] .rows{padding:0 8px 8px}
+  html[data-mode="tab"] .vlist-slice{left:8px;right:8px}
+  html[data-mode="tab"] .v3-pad{padding:16px 14px 18px}
+}
 .v3-card.bad .btn.danger:hover,.vo-confirm-btns .btn.danger:hover{background:color-mix(in oklch,var(--bad) 88%,var(--ink))}
 .tools-item .btn.quiet,.vo-folder-row .btn.quiet{background:var(--bg);box-shadow:inset 0 0 0 1px var(--line)}
 .tools-item .btn.quiet:hover,.vo-folder-row .btn.quiet:hover{background:var(--hover)}

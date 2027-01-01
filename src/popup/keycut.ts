@@ -83,13 +83,18 @@ export function plateEdge(
   width = 400,
   opts: { own?: boolean; blank?: boolean } = {},
 ): string {
+  const isTabMode =
+    width === 400 &&
+    typeof document !== 'undefined' &&
+    document.documentElement?.dataset?.mode === 'tab';
+  const w = isTabMode ? 1040 : width;
   const pitch = 33;
-  const n = Math.floor((width - 24) / pitch);
+  const n = Math.floor((w - 24) / pitch);
   const src = opts.own ? OWN : cuts(domain || '', 14);
   const ds = Array.from({ length: n }, (_, i) => src[i % 14]!);
   const H = 16;
-  const x0 = (width - n * pitch) / 2 + pitch / 2;
-  let p = `M0 0H${width}V${H}`;
+  const x0 = (w - n * pitch) / 2 + pitch / 2;
+  let p = `M0 0H${w}V${H}`;
   let dash = '';
   for (let i = ds.length - 1; i >= 0; i--) {
     const c = x0 + i * pitch;
@@ -100,5 +105,6 @@ export function plateEdge(
     if (opts.blank) dash += `M${(c + f + s).toFixed(2)} ${H}${v}`;
     else p += `H${(c + f + s).toFixed(2)}${v}`;
   }
-  return `<svg class="cutsvg" width="${width}" height="${H}" viewBox="0 0 ${width} ${H}" aria-hidden="true"><path fill="currentColor" d="${p}H0Z"/>${dash && domain ? `<path class="tocut" d="${dash}"/>` : ''}</svg>`;
+  const par = isTabMode ? ' preserveAspectRatio="xMinYMin slice"' : '';
+  return `<svg class="cutsvg" width="${w}" height="${H}" viewBox="0 0 ${w} ${H}"${par} aria-hidden="true"><path fill="currentColor" d="${p}H0Z"/>${dash && domain ? `<path class="tocut" d="${dash}"/>` : ''}</svg>`;
 }

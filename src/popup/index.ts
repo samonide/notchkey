@@ -22,6 +22,12 @@ import {
   GEN_MIN_WORDS,
 } from '../core/generator.js';
 import { ext } from '../platform/ext.js';
+import {
+  applyWorkspaceMode,
+  isWorkspaceTabMode,
+  openOrFocusWorkspaceTab,
+  shouldShowPopoutButton,
+} from './workspace.js';
 import { requestHostPermissions } from './permissions.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import {
@@ -2450,6 +2456,7 @@ function mountHomeShell(): void {
         <button type="button" class="ib" id="q-clear" data-act="clear" aria-label="Clear search" title="Clear search" hidden>${icon('x')}</button>
       </label>
       ${ib('add', 'plus', SAVE_TXT.plus.t)}
+      ${shouldShowPopoutButton(location.search) ? ib('popout', 'external-link', 'Open in full tab') : ''}
     </div>
     <div id="site-slot"></div>
     <div id="edge-slot"></div>
@@ -7535,6 +7542,15 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'popout') {
+    void openOrFocusWorkspaceTab().then((res) => {
+      if (res.action !== 'unavailable' && !isWorkspaceTabMode(location.search)) {
+        window.close();
+      }
+    });
+    return;
+  }
+
   if (act === 'editItem') {
     if (ui.selectedItemId) void startEditLogin(ui.selectedItemId);
     return;
@@ -8954,6 +8970,7 @@ async function init(): Promise<void> {
   if (new URLSearchParams(location.search).get('onboarding') === '1') {
     document.documentElement.dataset.tab = '1';
   }
+  applyWorkspaceMode(document.documentElement, location.search, document);
   applyTheme(null);
   ext.tabs?.onActivated?.addListener(handleTabActivated);
   ext.tabs?.onUpdated?.addListener(handleTabUpdated);

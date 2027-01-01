@@ -113,7 +113,8 @@ jobs:
                   } else if (
                     file === "scripts/test-popup-2e2.mjs" ||
                     file === "scripts/test-popup-first-focus.mjs" ||
-                    file === "scripts/test-popup-early-typing.mjs"
+                    file === "scripts/test-popup-early-typing.mjs" ||
+                    file === "scripts/test-v3-popup.mjs"
                   ) {
                     out.browser_2e2 = true;
                   } else if (file === "scripts/test-popup-2f.mjs" || file === "scripts/test-popup-lost-click.mjs") {
@@ -496,12 +497,23 @@ jobs:
       - name: Run ${{ matrix.browser }} early-typing popup tests
         if: always()
         run: node scripts/test-popup-early-typing.mjs --browser ${{ matrix.browser }}
+      - name: Run ${{ matrix.browser }} v3 Tools and Vault Ops popup smoke tests
+        if: always()
+        run: node scripts/test-v3-popup.mjs --browser ${{ matrix.browser }} --screenshots screenshots-v3-${{ matrix.browser }}
       - name: Upload Step 2e2 ${{ matrix.browser }} screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: popup-2e2-screenshots-${{ matrix.browser }}
           path: screenshots-2e2-${{ matrix.browser }}/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Upload v3 popup smoke ${{ matrix.browser }} screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: popup-v3-screenshots-${{ matrix.browser }}
+          path: screenshots-v3-${{ matrix.browser }}/
           retention-days: 7
           if-no-files-found: warn
 

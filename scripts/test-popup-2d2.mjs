@@ -82,11 +82,19 @@ const SECRETS = {
 export function verifyManifestPermissions(distDir, label) {
   const m = JSON.parse(fs.readFileSync(path.join(distDir, 'manifest.json'), 'utf8'));
   const perms = m.permissions || [];
+  const isChrome = label === 'chrome';
   assert(!perms.includes('clipboardWrite'), `${label}: manifest must not request clipboardWrite`);
   assert(!perms.includes('clipboardRead'), `${label}: manifest must not request clipboardRead`);
-  assert(!perms.includes('offscreen'), `${label}: manifest must not request offscreen`);
+  assert(!perms.includes('contextMenus'), `${label}: manifest must not request contextMenus`);
+  assert(!perms.includes('idle'), `${label}: manifest must not request idle`);
+  if (!isChrome) {
+    assert(!perms.includes('offscreen'), `${label}: manifest must not request offscreen`);
+  }
+  const expectedPerms = isChrome
+    ? ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting', 'offscreen']
+    : ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'];
   assert(
-    JSON.stringify(perms) === JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']),
+    JSON.stringify(perms) === JSON.stringify(expectedPerms),
     `${label}: unexpected manifest permissions: ${JSON.stringify(perms)}`,
   );
 }

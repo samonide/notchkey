@@ -52,11 +52,20 @@ function checkShippedBuildClean() {
     ['firefox', DIST_FIREFOX],
   ]) {
     const m = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+    const expectedPerms =
+      name === 'chrome'
+        ? ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting', 'offscreen']
+        : ['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting'];
     assert(
-      JSON.stringify(m.permissions) ===
-        JSON.stringify(['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']),
+      JSON.stringify(m.permissions) === JSON.stringify(expectedPerms),
       `${name}: unexpected permissions ${JSON.stringify(m.permissions)}`,
     );
+    if (name !== 'chrome') {
+      assert(!m.permissions.includes('offscreen'), `${name}: must not request offscreen`);
+    }
+    for (const opt of ['clipboardRead', 'clipboardWrite', 'contextMenus', 'idle']) {
+      assert(!m.permissions.includes(opt), `${name}: must not request ${opt} at install`);
+    }
     assert(
       JSON.stringify(m.host_permissions) === JSON.stringify(['https://*/*', 'http://*/*']),
       `${name}: unexpected host_permissions ${JSON.stringify(m.host_permissions)}`,

@@ -361,6 +361,9 @@ export function createFillHandler<Snap>(deps: FillDeps<Snap>) {
       armed: null,
     };
     port.onDisconnect.addListener(() => {
+      const g = globalThis as { chrome?: { runtime?: { lastError?: unknown } }; browser?: { runtime?: { lastError?: unknown } } };
+      void g.chrome?.runtime?.lastError;
+      void g.browser?.runtime?.lastError;
       s.open = false;
       s.armed = null;
     });

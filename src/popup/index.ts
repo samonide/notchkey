@@ -1,4 +1,5 @@
 import { isNonLocalHttp, normalizeServerUrl, serverOriginPattern } from '../api/url.js';
+import { bytesToBase64 } from '../crypto/bytes.js';
 import {
   clampLockMinutes,
   CUSTOM_LOCK_MAX_MINUTES,
@@ -46,6 +47,8 @@ import type {
   BgSaveRequest,
   BgSaveResponse,
   BgSaveStatusResponse,
+  BgToolRequest,
+  BgToolResponse,
   BgTotpResponse,
   BgVerifyRepromptResponse,
   CopyTarget,
@@ -167,6 +170,15 @@ import { HomeSelection } from './home-selection.js';
 import { icon, type IconName } from './icons.js';
 import { hueStyle, plateEdge, tile } from './keycut.js';
 import { clearLocalFallback } from './reset-fallback.js';
+import {
+  buildToolsView,
+  createToolsState,
+  isToolsTab,
+  renderToolsSettingsEntry,
+  resetToolsState,
+  type ToolsActions,
+  type ToolsTab,
+} from './tools-view.js';
 
 const app = document.getElementById('app')!;
 
@@ -181,6 +193,7 @@ type View =
   | 'item'
   | 'form'
   | 'settings'
+  | 'tools'
   | 'generator'
   | 'unreadable';
 
@@ -692,6 +705,7 @@ function clearHomeMemory(): void {
   clearDetailMemory({ notifyBackground: false });
   clearHomeReprompt();
   clearInlineUiMemory();
+  resetToolsState(toolsState);
   ui.copiedKey = null;
   ui.copySeq++;
   tabTracker.invalidate();
@@ -3935,6 +3949,597 @@ function renderPowerToolsSettings(st: PopupStateSnapshot): string {
       </div>`;
 }
 
+const toolsState = createToolsState();
+
+async function sendTool(req: BgToolRequest): Promise<BgToolResponse> {
+  try {
+    const res = await ext.runtime.sendMessage<BgToolResponse | undefined>(req);
+    if (!res || typeof res !== 'object') {
+      return { ok: false, reason: 'unavailable', error: 'No response from extension background.' };
+    }
+    return res;
+  } catch {
+    return { ok: false, reason: 'unavailable', error: 'Could not reach extension background.' };
+  }
+}
+
+function handleToolFailure(res: Extract<BgToolResponse, { ok: false }>): void {
+  if (res.reason === 'locked') {
+    resetToolsState(toolsState);
+    toolsState.locked = true;
+    toolsState.error = '';
+    return;
+  }
+  toolsState.error = res.error || 'Action failed.';
+  toolsState.notice = '';
+}
+
+function triggerDownload(filename: string, content: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function setToolsNotice(text: string, kind: 'info' | 'good' | 'bad' = 'good'): void {
+  toolsState.error = '';
+  toolsState.notice = text;
+  toolsState.noticeKind = kind;
+}
+
+function getToolItems(): VaultItemSummary[] {
+  return ui.state?.items ?? [];
+}
+
+function clearToolsTransientSecrets(): void {
+  toolsState.exportPassphrase = '';
+  toolsState.aliasApiKeyInput = '';
+}
+
+function closeToolsToSettings(): void {
+  clearToolsTransientSecrets();
+  toolsState.error = '';
+  toolsState.notice = '';
+  ui.view = 'settings';
+  render();
+}
+
+function rerenderToolsIfActive(focusSelector?: string | null): void {
+  if (ui.view !== 'tools' || !ui.state) return;
+  mountToolsScreen(ui.state, focusSelector);
+}
+
+async function runToolTask(fn: (started: number) => Promise<void>): Promise<void> {
+  if (toolsState.busy) return;
+  const started = visit;
+  toolsState.busy = true;
+  toolsState.error = '';
+  rerenderToolsIfActive(null);
+  try {
+    await fn(started);
+  } finally {
+    if (started === visit) {
+      toolsState.busy = false;
+      rerenderToolsIfActive(null);
+    }
+  }
+}
+
+async function loadToolsTabData(tab: ToolsTab): Promise<void> {
+  if (tab === 'health' && !toolsState.healthAudit) {
+    await runToolTask(async (started) => {
+      const res = await sendTool({ type: 'healthAudit' });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('audit' in res) toolsState.healthAudit = res.audit;
+    });
+  } else if (tab === 'alias') {
+    if (!toolsState.aliasBaseEmail && ui.state?.email) {
+      toolsState.aliasBaseEmail = ui.state.email;
+    }
+    await runToolTask(async (started) => {
+      const res = await sendTool({ type: 'aliasListProviders' });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('configured' in res) toolsState.aliasProvidersConfigured = res.configured;
+    });
+  } else if (tab === 'hygiene') {
+    await runToolTask(async (started) => {
+      const [archRes, clsRes] = await Promise.all([
+        sendTool({ type: 'hygieneListArchived' }),
+        sendTool({ type: 'hygieneClassifyLogins' }),
+      ]);
+      if (started !== visit) return;
+      if (!archRes.ok) {
+        handleToolFailure(archRes);
+        return;
+      }
+      if ('archivedIds' in archRes) toolsState.archivedIds = archRes.archivedIds;
+      if (clsRes.ok && 'authKinds' in clsRes) toolsState.authKinds = clsRes.authKinds;
+    });
+  } else if (tab === 'icons') {
+    const items = getToolItems();
+    if (!toolsState.iconItemId && items.length > 0) {
+      toolsState.iconItemId = items[0]!.id;
+    }
+    await runToolTask(async (started) => {
+      const quotaRes = await sendTool({ type: 'iconQuota' });
+      if (started !== visit) return;
+      if (!quotaRes.ok) {
+        handleToolFailure(quotaRes);
+        return;
+      }
+      if ('quota' in quotaRes) toolsState.iconQuota = quotaRes.quota;
+      if (toolsState.iconItemId) {
+        const iconRes = await sendTool({ type: 'iconGet', itemId: toolsState.iconItemId });
+        if (started !== visit) return;
+        if (iconRes.ok && 'record' in iconRes) toolsState.iconRecord = iconRes.record;
+      }
+    });
+  }
+}
+
+function openTools(tab: ToolsTab): void {
+  clearStatusBanner();
+  toolsState.tab = tab;
+  toolsState.locked = false;
+  toolsState.error = '';
+  toolsState.notice = '';
+  if (!toolsState.aliasBaseEmail && ui.state?.email) {
+    toolsState.aliasBaseEmail = ui.state.email;
+  }
+  ui.view = 'tools';
+  render();
+  void loadToolsTabData(tab);
+}
+
+const toolsActions: ToolsActions = {
+  onBack: () => closeToolsToSettings(),
+  onSelectTab: (tab) => {
+    if (toolsState.tab === tab) return;
+    clearToolsTransientSecrets();
+    toolsState.tab = tab;
+    toolsState.error = '';
+    toolsState.notice = '';
+    rerenderToolsIfActive(`[data-tools-tab="${tab}"]`);
+    void loadToolsTabData(tab);
+  },
+  onChange: () => {
+    // Controlled local edits update state directly without stealing focus.
+  },
+
+  // Health
+  onRunHealthAudit: () => {
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'healthAudit' });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('audit' in res) {
+        toolsState.healthAudit = res.audit;
+        setToolsNotice('Local health check complete.');
+      }
+    });
+  },
+  onSelectHealthFilter: (filter) => {
+    toolsState.healthFilter = filter;
+    rerenderToolsIfActive(null);
+  },
+  onToggleHibpOptIn: (checked) => {
+    toolsState.hibpOptIn = checked;
+    if (!checked) toolsState.hibpSummary = null;
+    rerenderToolsIfActive('#tools-hibp-optin');
+  },
+  onRunHibpCheck: () => {
+    if (!toolsState.hibpOptIn) return;
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'healthHibpCheck', confirmedNetworkOptIn: true });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('hibp' in res) {
+        toolsState.hibpSummary = res.hibp;
+        setToolsNotice(
+          res.hibp.breachedItemIds.length === 0
+            ? 'No breached passwords found.'
+            : `${res.hibp.breachedItemIds.length} breached login(s) found.`,
+          res.hibp.breachedItemIds.length === 0 ? 'good' : 'bad',
+        );
+      }
+    });
+  },
+
+  // Aliases
+  onSelectAliasMode: (mode) => {
+    toolsState.aliasMode = mode;
+    toolsState.error = '';
+    rerenderToolsIfActive(null);
+  },
+  onGenerateLocalAlias: () => {
+    void runToolTask(async (started) => {
+      let req: BgToolRequest;
+      if (toolsState.aliasMode === 'plus') {
+        req = {
+          type: 'aliasGenerateLocal',
+          mode: 'plus',
+          baseEmail: toolsState.aliasBaseEmail.trim(),
+          label: toolsState.aliasLabel.trim() || undefined,
+        };
+      } else if (toolsState.aliasMode === 'catchAll') {
+        req = {
+          type: 'aliasGenerateLocal',
+          mode: 'catchAll',
+          domain: toolsState.aliasDomain.trim(),
+          prefix: toolsState.aliasPrefix.trim() || undefined,
+        };
+      } else {
+        req = {
+          type: 'aliasGenerateLocal',
+          mode: 'words',
+          domain: toolsState.aliasDomain.trim(),
+          words: toolsState.aliasWords,
+        };
+      }
+      const res = await sendTool(req);
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('alias' in res) {
+        toolsState.aliasValue = res.alias;
+        setToolsNotice('Generated locally (zero network).');
+      }
+    });
+  },
+  onCopyAlias: () => {
+    if (!toolsState.aliasValue) return;
+    void (async () => {
+      try {
+        await navigator.clipboard.writeText(toolsState.aliasValue);
+        setToolsNotice('Alias copied.');
+      } catch {
+        toolsState.error = 'Could not copy alias to clipboard.';
+      }
+      rerenderToolsIfActive(null);
+    })();
+  },
+  onToggleAliasApiOptIn: (checked) => {
+    toolsState.aliasApiOptIn = checked;
+    if (!checked) toolsState.aliasApiKeyInput = '';
+    rerenderToolsIfActive('#tools-alias-optin');
+  },
+  onSaveAliasApiKey: () => {
+    const key = toolsState.aliasApiKeyInput.trim();
+    if (!key) return;
+    void runToolTask(async (started) => {
+      const res = await sendTool({
+        type: 'aliasSaveApiKey',
+        provider: toolsState.aliasProvider,
+        apiKey: key,
+      });
+      toolsState.aliasApiKeyInput = '';
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else {
+        toolsState.aliasProvidersConfigured[toolsState.aliasProvider] = true;
+        setToolsNotice('API key sealed locally.');
+      }
+    });
+  },
+  onRemoveAliasApiKey: () => {
+    void runToolTask(async (started) => {
+      const res = await sendTool({
+        type: 'aliasRemoveApiKey',
+        provider: toolsState.aliasProvider,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else {
+        toolsState.aliasProvidersConfigured[toolsState.aliasProvider] = false;
+        setToolsNotice('API key removed.');
+      }
+    });
+  },
+  onCreateProviderAlias: () => {
+    if (!toolsState.aliasApiOptIn) return;
+    void runToolTask(async (started) => {
+      const res = await sendTool({
+        type: 'aliasCreateProvider',
+        provider: toolsState.aliasProvider,
+        confirmedNetworkOptIn: true,
+        note: toolsState.aliasNote.trim() || undefined,
+        domain: toolsState.aliasDomain.trim() || undefined,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('alias' in res) {
+        toolsState.aliasValue = res.alias;
+        setToolsNotice('Remote alias created.');
+      }
+    });
+  },
+
+  // Import / Export
+  onSelectExportFormat: (fmt) => {
+    toolsState.exportFormat = fmt;
+    toolsState.csvAck = false;
+    toolsState.error = '';
+    rerenderToolsIfActive(null);
+  },
+  onToggleCsvAck: (checked) => {
+    toolsState.csvAck = checked;
+    rerenderToolsIfActive('#tools-csv-ack');
+  },
+  onExportEncryptedJson: () => {
+    const pw = toolsState.exportPassphrase;
+    if (pw.length < 12) {
+      toolsState.error = 'Export passphrase must be at least 12 characters.';
+      rerenderToolsIfActive('#tools-export-pw');
+      return;
+    }
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'exportEncryptedJson', password: pw });
+      toolsState.exportPassphrase = '';
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('serialized' in res) {
+        triggerDownload('notchkey-export-encrypted.json', res.serialized, 'application/json');
+        setToolsNotice(`Exported encrypted JSON (${res.metadata.byteLength} bytes).`);
+      }
+    });
+  },
+  onExportPlaintextCsv: () => {
+    if (!toolsState.csvAck) return;
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'exportPlaintextCsv', allowPlaintextCsv: true });
+      toolsState.csvAck = false;
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('csv' in res) {
+        triggerDownload('notchkey-export-plaintext.csv', res.csv, 'text/csv;charset=utf-8');
+        const note =
+          res.formulaRiskCount > 0
+            ? `Exported CSV (${res.formulaRiskCount} formula-escaped cell(s)). Delete after import.`
+            : 'Exported plaintext CSV. Delete after import.';
+        setToolsNotice(note, 'info');
+      }
+    });
+  },
+  onSelectImportFile: (file) => {
+    toolsState.importPreview = null;
+    toolsState.importResult = null;
+    if (!file) {
+      toolsState.importFileName = '';
+      toolsState.importRaw = '';
+      rerenderToolsIfActive(null);
+      return;
+    }
+    toolsState.importFileName = file.name;
+    const started = visit;
+    void file.text().then(
+      (raw) => {
+        if (started !== visit) return;
+        toolsState.importRaw = raw;
+        toolsState.error = '';
+        rerenderToolsIfActive(null);
+      },
+      () => {
+        if (started !== visit) return;
+        toolsState.error = 'Could not read selected file.';
+        rerenderToolsIfActive(null);
+      },
+    );
+  },
+  onPreviewImport: () => {
+    if (!toolsState.importRaw.trim()) return;
+    void runToolTask(async (started) => {
+      const res = await sendTool({
+        type: 'importPreview',
+        format: toolsState.importFormat,
+        raw: toolsState.importRaw,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('preview' in res) {
+        toolsState.importPreview = res.preview;
+        toolsState.importResult = null;
+        setToolsNotice('Preview ready. Confirm to import.');
+      }
+    });
+  },
+  onCommitImport: () => {
+    if (!toolsState.importPreview) return;
+    void runToolTask(async (started) => {
+      const res = await sendTool({
+        type: 'importCommit',
+        format: toolsState.importFormat,
+        raw: toolsState.importRaw,
+        includeDuplicates: toolsState.importIncludeDuplicates,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('result' in res) {
+        toolsState.importResult = res.result;
+        toolsState.importPreview = null;
+        toolsState.importRaw = '';
+        toolsState.importFileName = '';
+        setToolsNotice(
+          `Imported ${res.result.createdCount} item(s).`,
+          res.result.failedCount > 0 ? 'bad' : 'good',
+        );
+      }
+    });
+  },
+
+  // Hygiene
+  onScanDuplicates: () => {
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'hygieneScanDuplicates' });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('groups' in res) {
+        toolsState.dupGroups = res.groups;
+        toolsState.mergePreview = null;
+        setToolsNotice(
+          res.groups.length === 0
+            ? 'No duplicate logins found.'
+            : `${res.groups.length} duplicate group(s) found.`,
+        );
+      }
+    });
+  },
+  onPreviewMerge: (keepId, removeIds) => {
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'hygienePreviewMerge', keepId, removeIds });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('mergePreview' in res) {
+        toolsState.mergeKeepId = keepId;
+        toolsState.mergeRemoveIds = removeIds;
+        toolsState.mergePreview = res.mergePreview;
+      }
+    });
+  },
+  onExecuteMerge: () => {
+    if (!toolsState.mergePreview || !toolsState.mergeKeepId) return;
+    void runToolTask(async (started) => {
+      const res = await sendTool({
+        type: 'hygieneExecuteMerge',
+        confirmed: true,
+        keepId: toolsState.mergeKeepId,
+        removeIds: toolsState.mergeRemoveIds,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else {
+        toolsState.mergePreview = null;
+        toolsState.mergeKeepId = '';
+        toolsState.mergeRemoveIds = [];
+        setToolsNotice('Merged safely. Duplicates moved to Trash.');
+        const scanRes = await sendTool({ type: 'hygieneScanDuplicates' });
+        if (started === visit && scanRes.ok && 'groups' in scanRes) {
+          toolsState.dupGroups = scanRes.groups;
+        }
+      }
+    });
+  },
+  onCancelMerge: () => {
+    toolsState.mergePreview = null;
+    toolsState.mergeKeepId = '';
+    toolsState.mergeRemoveIds = [];
+    rerenderToolsIfActive(null);
+  },
+  onToggleShowArchived: (checked) => {
+    toolsState.showArchivedOnly = checked;
+    rerenderToolsIfActive('#tools-show-archived');
+  },
+  onSetArchived: (itemId, archived) => {
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'hygieneSetArchived', itemId, archived });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('archivedIds' in res) {
+        toolsState.archivedIds = res.archivedIds;
+        setToolsNotice(archived ? 'Item archived locally.' : 'Item unarchived.');
+      }
+    });
+  },
+
+  // Custom Icons
+  onSelectIconItem: (itemId) => {
+    toolsState.iconItemId = itemId;
+    toolsState.iconRecord = null;
+    void runToolTask(async (started) => {
+      if (!itemId) return;
+      const res = await sendTool({ type: 'iconGet', itemId });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('record' in res) toolsState.iconRecord = res.record;
+    });
+  },
+  onUploadIconFile: (file) => {
+    const itemId = toolsState.iconItemId;
+    if (!file || !itemId) return;
+    void runToolTask(async (started) => {
+      let bytesB64: string;
+      try {
+        const buf = await file.arrayBuffer();
+        bytesB64 = bytesToBase64(new Uint8Array(buf));
+      } catch {
+        toolsState.error = 'Could not read image file.';
+        return;
+      }
+      if (started !== visit) return;
+      const res = await sendTool({
+        type: 'iconSet',
+        itemId,
+        bytesB64,
+        mime: file.type || undefined,
+      });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('record' in res) {
+        toolsState.iconRecord = res.record;
+        setToolsNotice('Custom local icon saved.');
+        const qRes = await sendTool({ type: 'iconQuota' });
+        if (started === visit && qRes.ok && 'quota' in qRes) {
+          toolsState.iconQuota = qRes.quota;
+        }
+      }
+    });
+  },
+  onRemoveIcon: () => {
+    const itemId = toolsState.iconItemId;
+    if (!itemId) return;
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'iconRemove', itemId });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else {
+        toolsState.iconRecord = null;
+        setToolsNotice('Custom icon removed.');
+        const qRes = await sendTool({ type: 'iconQuota' });
+        if (started === visit && qRes.ok && 'quota' in qRes) {
+          toolsState.iconQuota = qRes.quota;
+        }
+      }
+    });
+  },
+  onPruneOrphanIcons: () => {
+    void runToolTask(async (started) => {
+      const res = await sendTool({ type: 'iconPruneOrphans' });
+      if (started !== visit) return;
+      if (!res.ok) handleToolFailure(res);
+      else if ('removedIds' in res) {
+        setToolsNotice(`Pruned ${res.removedIds.length} orphan icon(s).`);
+        const qRes = await sendTool({ type: 'iconQuota' });
+        if (started === visit && qRes.ok && 'quota' in qRes) {
+          toolsState.iconQuota = qRes.quota;
+        }
+      }
+    });
+  },
+};
+
+function mountToolsScreen(st: PopupStateSnapshot, focusSelector?: string | null): void {
+  clearAfterPointerUp();
+  ui.homeMounted = false;
+  const view = buildToolsView({
+    doc: document,
+    state: toolsState,
+    items: st.items ?? [],
+    actions: toolsActions,
+  });
+  const tpl = document.createElement('template');
+  tpl.innerHTML = renderFooter(st).trim();
+  const foot = tpl.content.firstElementChild;
+  if (foot) view.appendChild(foot);
+  app.replaceChildren(view);
+  if (focusSelector === null) return;
+  focusScreen(focusSelector || '[data-act=toolsBack]');
+}
+
 function renderSettings(st: PopupStateSnapshot): string {
   const theme = currentTheme();
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
@@ -3998,6 +4603,7 @@ function renderSettings(st: PopupStateSnapshot): string {
       </div>
       ${renderInlineSettings()}
       ${renderPowerToolsSettings(st)}
+      ${renderToolsSettingsEntry()}
       ${renderPinSettings(st)}
       <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
         ${
@@ -4186,6 +4792,10 @@ function render(focusSelector?: string | null): void {
   else if (ui.view === 'item') html = renderItemPage();
   else if (ui.view === 'form' && saveUi.form) html = renderSaveFormShell(saveUi.form);
   else if (ui.view === 'settings') html = renderSettings(st!);
+  else if (ui.view === 'tools') {
+    mountToolsScreen(st!, focusSelector);
+    return;
+  }
   else if (ui.view === 'generator') html = renderGenerator(st!);
 
   clearAfterPointerUp();
@@ -4208,6 +4818,7 @@ function render(focusSelector?: string | null): void {
     item: '[data-act=back]',
     form: '#e-name',
     settings: saveUi.askOut ? '[data-act=nout]' : '[data-act=back]',
+    tools: '[data-act=toolsBack]',
     generator: '[data-act=copyGen]',
     unreadable: '[data-act=retryInit]',
   };
@@ -6758,6 +7369,12 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'openTools') {
+    const rawTab = btn.dataset.x;
+    openTools(isToolsTab(rawTab) ? rawTab : 'health');
+    return;
+  }
+
   if (act === 'unpauseInlineSite') {
     const siteKey = btn.dataset.x;
     if (siteKey) {
@@ -7285,6 +7902,11 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     if (ui.view === 'settings') {
       e.preventDefault();
       returnToHome();
+      return;
+    }
+    if (ui.view === 'tools') {
+      e.preventDefault();
+      closeToolsToSettings();
       return;
     }
     if (ui.view === 'generator') {

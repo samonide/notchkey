@@ -1040,6 +1040,36 @@ try {
     await popup.waitForSelector('#inline-enabled');
   };
 
+  const openFreshSettingsForFixture = async () => {
+    popup = await h.openFreshPopup();
+    await popup.wait(`document.querySelector("#home-plate .site")?.getAttribute("title") === ${JSON.stringify(HOST)}`, 8000);
+    await openSettings();
+  };
+
+  const waitForPauseSite = async (label) => {
+    try {
+      await popup.waitForSelector('#inline-pause-site');
+    } catch (err) {
+      const [popupDiag, inlineState, tabsDiag] = await Promise.all([
+        popup
+          .eval(`(() => ({
+            url: location.href,
+            h1: document.querySelector('h1')?.textContent?.trim() || '',
+            plateSite: document.querySelector('#home-plate .site')?.getAttribute('title') || null,
+            inputs: [...document.querySelectorAll('input,select,button[data-act]')].map((el) => el.id || el.getAttribute('data-act') || el.tagName).slice(0, 40),
+            alerts: [...document.querySelectorAll('[role="alert"]')].map((el) => (el.textContent || '').trim()).slice(0, 5),
+          }))()`)
+          .catch((e) => ({ evalError: String(e) })),
+        ask({ type: 'getInlineState', pageUrl: `${ORIGIN}/` }).catch((e) => ({ error: String(e) })),
+        popup
+          .eval(`${API}.tabs.query({}).then((ts) => ts.map((t) => ({ id: t.id, windowId: t.windowId, active: t.active, url: t.url })))`)
+          .catch((e) => ({ evalError: String(e) })),
+      ]);
+      console.error(`[diag:${browser}:${label}]`, JSON.stringify({ popupDiag, inlineState, tabsDiag }));
+      throw err;
+    }
+  };
+
   const hostClosedCheck = async (fixture) => {
     const info = await fixture.eval(`(() => {
       const hosts = [...document.documentElement.children].filter((e) => e.tagName.toLowerCase().startsWith('nk-ui-'));
@@ -1173,8 +1203,9 @@ try {
   ok('inline: form-less 2-column Login+Signup fills Login with zero bleed');
 
   // Per-site pause suppresses inline icon.
-  await openSettings();
-  await popup.waitForSelector('#inline-pause-site');
+  // Reopen popup fresh so ui.currentPageUrl is freshly bound after fixture navigations across windows.
+  await openFreshSettingsForFixture();
+  await waitForPauseSite('pauseSiteBeforeClick');
   await popup.click('#inline-pause-site');
   await popup.wait('document.querySelector("#inline-pause-site")?.checked === true', 6000);
   await h.openFixture(`${ORIGIN}/login`);
@@ -1187,7 +1218,8 @@ try {
     false,
     'inline icon must be suppressed while site is paused',
   );
-  await openSettings();
+  await openFreshSettingsForFixture();
+  await waitForPauseSite('unpauseSiteBeforeClick');
   await popup.click('#inline-pause-site');
   await popup.wait('document.querySelector("#inline-pause-site")?.checked === false', 6000);
   ok('inline: per-site pause suppresses icon and unpausing restores it');

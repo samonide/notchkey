@@ -313,14 +313,18 @@ describe('v2 inline UI guards (pure)', () => {
 });
 
 describe('v2 inline background protocol (openMenu, select, pause)', () => {
-  it('masks usernames so full usernames never cross to content script', () => {
+  it('keeps full trimmed usernames readable (capped at 120 chars) so multi-account logins stay distinguishable', () => {
     assert.equal(maskUsername(''), '');
-    assert.equal(maskUsername('alice@example.test'), 'al…@example.test');
-    assert.equal(maskUsername('ab@example.test'), 'a…@example.test');
-    assert.equal(maskUsername('a@example.test'), 'a…@example.test');
-    assert.equal(maskUsername('myuser'), 'my…');
-    assert.equal(maskUsername('ab'), 'a…');
-    assert.equal(maskUsername('a'), '…');
+    assert.equal(maskUsername('   '), '');
+    assert.equal(maskUsername('  alice@example.test  '), 'alice@example.test');
+    assert.equal(maskUsername('quincy@example.test'), 'quincy@example.test');
+    assert.equal(maskUsername('samuel@example.test'), 'samuel@example.test');
+    assert.equal(maskUsername('myuser'), 'myuser');
+    assert.equal(maskUsername('alpha_user'), 'alpha_user');
+    assert.equal(maskUsername('alpha_admin'), 'alpha_admin');
+    assert.equal(maskUsername('ab'), 'ab');
+    assert.equal(maskUsername('a'), 'a');
+    assert.equal(maskUsername('u'.repeat(150)).length, 120);
   });
 
   it('strips unexpected secret fields from openMenu responses and enforces single-use/TTL/origin/lockGen', async () => {

@@ -8,6 +8,8 @@ import type { ExecuteMergeResult } from '../background/hygiene.js';
 import type { IconQuotaStatus } from '../background/icons.js';
 import type { ImportCommitResult, ImportPreviewSummary } from '../background/import-export.js';
 import type { UriMatchEntry, VaultOpsErrorCode } from '../background/vault-ops.js';
+import type { SaveItemDraft, SaveItemKind, SaveItemsErrorCode } from '../background/save-items.js';
+import type { CardWarning } from '../crypto/save-items.js';
 import type { UriMatchResult } from '../core/uri-match.js';
 import type { PlainCustomField } from '../crypto/custom-fields.js';
 import type { CipherOrgMetaPatch } from '../crypto/folders.js';
@@ -556,3 +558,17 @@ export type BgVaultOpsResponse =
   | { ok: true; id: string; fieldCount: number }
   | { ok: true; matched: boolean; results: Array<UriMatchResult & { index: number }> }
   | { ok: true; id: string | null };
+
+/** Typed requests for Secure Note/Card/Identity CRUD and click-only Card/Identity fill. */
+export type BgSaveItemsRequest =
+  | { type: 'vaultCreateItem'; kind: SaveItemKind; draft: SaveItemDraft }
+  | { type: 'vaultEditItem'; itemId: string; kind: SaveItemKind; draft: SaveItemDraft }
+  | { type: 'fillCardItem'; itemId: string; tabId?: number; expectedOrigin?: string }
+  | { type: 'fillIdentityItem'; itemId: string; tabId?: number; expectedOrigin?: string };
+
+export type BgSaveItemsErrorResponse = { ok: false; code: SaveItemsErrorCode; error: string };
+
+export type BgSaveItemsResponse =
+  | BgSaveItemsErrorResponse
+  | { ok: true; id: string | null; warnings?: CardWarning[] }
+  | { ok: true; tabId: number; origin: string };

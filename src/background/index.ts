@@ -8,6 +8,7 @@ import {
   type BgItemRequest,
   type BgRequest,
   type BgSaveRequest,
+  type BgSaveItemsRequest,
   type BgToolRequest,
   type BgVaultOpsRequest,
 } from '../types/messages.js';
@@ -90,6 +91,13 @@ const VAULT_OPS_REQUEST_TYPES = new Set([
   'vaultEditOrgLogin',
 ]);
 
+const SAVE_ITEMS_REQUEST_TYPES = new Set([
+  'vaultCreateItem',
+  'vaultEditItem',
+  'fillCardItem',
+  'fillIdentityItem',
+]);
+
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
 const controller = createBackgroundController(ext, undefined, { generate: (options) => generator.generate(options) });
 void controller.ensureTrustedSessionAccess();
@@ -158,7 +166,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
                   ? controller.handleToolMessage(req as unknown as BgToolRequest)
                   : VAULT_OPS_REQUEST_TYPES.has(req.type)
                     ? controller.handleVaultOpsMessage(req as unknown as BgVaultOpsRequest)
-                    : controller.handleMessage(req as BgRequest);
+                    : SAVE_ITEMS_REQUEST_TYPES.has(req.type)
+                      ? controller.handleSaveItemsMessage(req as unknown as BgSaveItemsRequest)
+                      : controller.handleMessage(req as BgRequest);
   if (req.type === 'unlock' || req.type === 'unlockWithPin') {
     void pending.then(() => controller.resumeSaves()).catch(() => {});
   }

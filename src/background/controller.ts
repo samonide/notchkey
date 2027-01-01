@@ -150,6 +150,7 @@ import { createImportExportController, type ImportExportControllerDeps } from '.
 import { createHygieneController, type HygieneControllerDeps } from './hygiene.js';
 import { createCustomIconsController } from './icons.js';
 import { createVaultOpsController, type VaultOpsErrorCode, type VaultOpsSession } from './vault-ops.js';
+import { createSaveItemsController, saveItemsErrorMessage, type SaveItemsTabsPort } from './save-items.js';
 import type { OrgCollectionAccess } from '../crypto/org-save.js';
 import { AliasError } from '../core/alias.js';
 import type { HealthLoginEntry } from '../core/health.js';
@@ -176,6 +177,8 @@ import type {
   BgRequest,
   BgResponse,
   BgRevealSecretResponse,
+  BgSaveItemsRequest,
+  BgSaveItemsResponse,
   BgToolRequest,
   BgToolResponse,
   BgTotpResponse,
@@ -6402,6 +6405,65 @@ export function createBackgroundController(
     }
   }
 
+  const saveItemsController = createSaveItemsController({
+    getWriteSession: openVaultOpsSession,
+    getReadSession: async () => {
+      const live = await openToolSession();
+      if (!live) return null;
+      return {
+        userKey: live.userKey,
+        ciphers: live.ciphers as unknown as readonly Record<string, unknown>[],
+      };
+    },
+    fetch: vaultOpsFetch,
+    tabs: ext.tabs as SaveItemsTabsPort | undefined,
+    syncAfterWrite: async () => {
+      if (await openToolSession()) {
+        await handleSync();
+      }
+    },
+  });
+
+  async function handleSaveItemsMessage(req: BgSaveItemsRequest): Promise<BgSaveItemsResponse> {
+    const startSessionGen = sessionGen;
+    const startLockWipeGen = coreIndex.getLockWipeGen();
+    const lockedSinceStart = () =>
+      coreIndex.isClearBlocked() ||
+      sessionGen !== startSessionGen ||
+      coreIndex.getLockWipeGen() !== startLockWipeGen;
+    const live = await openToolSession();
+    if (!live || lockedSinceStart()) {
+      return { ok: false, code: 'locked', error: saveItemsErrorMessage('locked') };
+    }
+    const checkPost = (res: BgSaveItemsResponse): BgSaveItemsResponse =>
+      lockedSinceStart()
+        ? { ok: false, code: 'locked', error: saveItemsErrorMessage('locked') }
+        : res;
+
+    switch (req.type) {
+      case 'vaultCreateItem':
+        return checkPost(await saveItemsController.createItem(req.kind, req.draft));
+      case 'vaultEditItem':
+        return checkPost(await saveItemsController.editItem(req.itemId, req.kind, req.draft));
+      case 'fillCardItem':
+        return checkPost(
+          await saveItemsController.fillCardItem({
+            itemId: req.itemId,
+            tabId: req.tabId,
+            expectedOrigin: req.expectedOrigin,
+          }),
+        );
+      case 'fillIdentityItem':
+        return checkPost(
+          await saveItemsController.fillIdentityItem({
+            itemId: req.itemId,
+            tabId: req.tabId,
+            expectedOrigin: req.expectedOrigin,
+          }),
+        );
+    }
+  }
+
   return {
     handleSaveMessage: saver.handleMessage,
     resumeSaves: saver.resume,
@@ -6416,6 +6478,7 @@ export function createBackgroundController(
     handleAutoSaveMessage: autoSave.handleMessage,
     handleToolMessage,
     handleVaultOpsMessage,
+    handleSaveItemsMessage,
     reconcileInlineRegistration: async () => {
       const [a, b] = await Promise.all([
         inline.reconcileScriptRegistration(),

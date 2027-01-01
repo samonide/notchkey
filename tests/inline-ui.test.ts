@@ -6,6 +6,7 @@ import {
   buildShadowStyles,
   computeIconPosition,
   computeMenuPosition,
+  computeMenuWidth,
   createDwellGuard,
   createInlineUi,
   INLINE_DWELL_MS,
@@ -238,6 +239,40 @@ describe('v2 inline UI guards (pure)', () => {
     assert.match(css, /all:\s*initial/);
     assert.equal(/url\s*\(/i.test(css), false);
     assert.equal(/@import/i.test(css), false);
+  });
+
+  it('sets explicit color/stroke tokens on .nk-name, SVGs, and .nk-btn:hover so all: initial never leaks black in dark mode', () => {
+    const css = buildShadowStyles();
+
+    const nameRule = css.match(/\.nk-name\s*\{[^}]*\}/);
+    assert.ok(nameRule, 'missing .nk-name rule');
+    assert.match(nameRule[0], /color:\s*var\(--nk-ink\)/);
+
+    const filterSvgRule = css.match(/\.nk-filter\s+svg\s*\{[^}]*\}/);
+    assert.ok(filterSvgRule, 'missing .nk-filter svg rule');
+    assert.match(filterSvgRule[0], /color:\s*var\(--nk-ink-2\)/);
+    assert.match(filterSvgRule[0], /stroke:\s*var\(--nk-ink-2\)/);
+
+    const btnSvgRule = css.match(/\.nk-btn\s+svg[\s\S]*?\{[^}]*\}/);
+    assert.ok(btnSvgRule, 'missing .nk-btn svg rule');
+    assert.match(btnSvgRule[0], /color:\s*var\(--nk-ink\)/);
+    assert.match(btnSvgRule[0], /fill:\s*var\(--nk-ink\)/);
+
+    const svgGeomRule = css.match(/svg\s+path,\s*svg\s+circle\s*\{[^}]*\}/);
+    assert.ok(svgGeomRule, 'missing svg path, svg circle inherit rule');
+    assert.match(svgGeomRule[0], /stroke:\s*inherit/);
+    assert.match(svgGeomRule[0], /fill:\s*inherit/);
+
+    const btnHoverRule = css.match(/\.nk-btn:hover\s*\{[^}]*\}/);
+    assert.ok(btnHoverRule, 'missing .nk-btn:hover rule');
+    assert.match(btnHoverRule[0], /background:\s*var\(--nk-btn-hover\)/);
+    assert.equal(/#ebe7de/i.test(btnHoverRule[0]), false, '.nk-btn:hover must not hardcode #ebe7de');
+
+    // Tracks wide inputs smoothly up to 360px and clamps to narrow viewports.
+    assert.equal(computeMenuWidth(200, 1280), 260);
+    assert.equal(computeMenuWidth(320, 1280), 320);
+    assert.equal(computeMenuWidth(460, 1280), 360);
+    assert.equal(computeMenuWidth(460, 300), 292);
   });
 
   it('positions icon/menu inside visualViewport and flips near bottom edge', () => {

@@ -1097,10 +1097,17 @@ function start(): void {
   let observeDebounceTimer: number | null = null;
   let observeObserver: MutationObserver | null = null;
 
+  const consumeLastError = (): void => {
+    const gErr = globalThis as { chrome?: { runtime?: { lastError?: unknown } }; browser?: { runtime?: { lastError?: unknown } } };
+    void gErr.chrome?.runtime?.lastError;
+    void gErr.browser?.runtime?.lastError;
+  };
+
   const send = (msg: AutoSaveToBgMessage): void => {
     try {
       port?.postMessage(msg);
     } catch {
+      consumeLastError();
       // Port disconnected; teardown runs from onDisconnect.
     }
   };
@@ -1305,6 +1312,13 @@ function start(): void {
     listenersInstalled = false;
   };
 
+  const onBfcacheRestore = (ev: PageTransitionEvent): void => {
+    if (!ev.persisted) return;
+    window.removeEventListener('pageshow', onBfcacheRestore);
+    g[GUARD_KEY] = undefined;
+    start();
+  };
+
   const teardown = (): void => {
     removeListeners();
     stopObserving();
@@ -1315,15 +1329,22 @@ function start(): void {
     locked = true;
     port = null;
     window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('pageshow', onBfcacheRestore);
   };
 
-  const onPageHide = (): void => {
+  const onPageHide = (ev?: PageTransitionEvent): void => {
+    const persisted = Boolean(ev?.persisted);
     send({ t: 'pagehide', docId, url: window.location.href });
     const p = port;
     teardown();
+    if (persisted) {
+      window.addEventListener('pageshow', onBfcacheRestore);
+    }
     try {
       p?.disconnect();
-    } catch {}
+    } catch {
+      consumeLastError();
+    }
   };
 
   try {
@@ -1365,7 +1386,10 @@ function start(): void {
     }
   });
 
-  port.onDisconnect.addListener(teardown);
+  port.onDisconnect.addListener(() => {
+    consumeLastError();
+    teardown();
+  });
   window.addEventListener('pagehide', onPageHide);
 
   const signals = detectPageSignals();

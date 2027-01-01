@@ -191,6 +191,9 @@ export class FillSession {
       this.waiting.delete(id);
     });
     port.onDisconnect.addListener(() => {
+      const g = globalThis as { chrome?: { runtime?: { lastError?: unknown } }; browser?: { runtime?: { lastError?: unknown } } };
+      void g.chrome?.runtime?.lastError;
+      void g.browser?.runtime?.lastError;
       if (this.port === port) this.disconnect();
     });
     return port;

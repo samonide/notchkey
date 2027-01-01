@@ -1133,6 +1133,9 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     };
 
     port.onDisconnect.addListener(() => {
+      const g = globalThis as { chrome?: { runtime?: { lastError?: unknown } }; browser?: { runtime?: { lastError?: unknown } } };
+      void g.chrome?.runtime?.lastError;
+      void g.browser?.runtime?.lastError;
       closed = true;
       sessions.delete(port);
     });

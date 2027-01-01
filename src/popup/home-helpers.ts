@@ -364,7 +364,12 @@ export class PendingSearchEnter {
 export function shouldKeepViewOnSync(view: string, nextScreen: string): boolean {
   return (
     nextScreen === 'unlocked' &&
-    (view === 'unlocked' || view === 'item' || view === 'settings' || view === 'generator' || view === 'form')
+    (view === 'unlocked' ||
+      view === 'item' ||
+      view === 'settings' ||
+      view === 'generator' ||
+      view === 'form' ||
+      view === 'tools')
   );
 }
 

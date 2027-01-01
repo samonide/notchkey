@@ -128,6 +128,11 @@ import type { GeneratorOptions } from '../core/generator.js';
 import { parsePageUrl } from '../core/url-parts.js';
 import { createFillHandler } from './fill.js';
 import {
+  executeExplicitOtpFill,
+  fillOtpPage,
+  type OtpPageAnswer,
+} from '../fill/page.js';
+import {
   classifyPasswordStrength,
   computeSuggestLength,
   createInlineHandler,
@@ -5176,7 +5181,12 @@ export function createBackgroundController(
       const st = await handleMessage({ type: 'getState' });
       if (!st.ok || st.state.screen !== 'unlocked') return null;
       const byId = new Map(st.state.items.map((item) => [item.id, item]));
-      const out: Array<{ itemId: string; name: string; usernameMasked: string }> = [];
+      const out: Array<{
+        itemId: string;
+        name: string;
+        usernameMasked: string;
+        hasTotp?: boolean;
+      }> = [];
       for (const m of matched.matches) {
         const item = byId.get(m.id);
         if (!item) continue;
@@ -5184,11 +5194,179 @@ export function createBackgroundController(
           itemId: item.id,
           name: item.name,
           usernameMasked: maskUsername(item.username ?? ''),
+          ...(item.hasTotp === true ? { hasTotp: true } : {}),
         });
       }
       return out;
     },
     fillItem: (tabId, expectedUrl, itemId) => fillFromInline(tabId, expectedUrl, itemId),
+    async fillTotp(tabId, expectedUrl, itemId) {
+      const cleanHttpUrl = (raw: string | undefined): string | null => {
+        if (typeof raw !== 'string' || !parsePageUrl(raw)) return null;
+        try {
+          const u = new URL(raw);
+          u.hash = '';
+          return u.toString();
+        } catch {
+          return null;
+        }
+      };
+      const cleanExpected = cleanHttpUrl(expectedUrl);
+      if (!cleanExpected) return { kind: 'stop', code: 'blocked' };
+      const tabMatchesExpected = async (): Promise<boolean> => {
+        try {
+          const tab = await ext.tabs?.get?.(tabId);
+          return Boolean(tab && tab.active !== false && cleanHttpUrl(tab.url) === cleanExpected);
+        } catch {
+          return false;
+        }
+      };
+      if (!(await tabMatchesExpected())) return { kind: 'stop', code: 'changed' };
+
+      const found = await loadUnlockedItemInQueue(itemId);
+      if (found.status !== 'ok') {
+        if (found.status === 'locked') return { kind: 'stop', code: 'locked' };
+        if (found.status === 'not_found' || found.status === 'not_login') {
+          return { kind: 'stop', code: 'changed' };
+        }
+        return { kind: 'stop', code: 'blocked' };
+      }
+      const { snap } = found;
+      if (
+        snap.protection.reprompt &&
+        !hasValidRepromptAllowance(itemId, snap.sessionGen, snap.lockWipeGen)
+      ) {
+        return { kind: 'stop', code: 'reprompt' };
+      }
+
+      const matched = await handleCoreQuery({
+        type: 'queryCore',
+        pageUrl: cleanExpected,
+        pageOnly: true,
+      });
+      if (!matched.coreAvailable) {
+        return { kind: 'stop', code: matched.reason === 'locked' ? 'locked' : 'stale' };
+      }
+      if (!matched.matches.some((m) => m.id === itemId)) {
+        return { kind: 'stop', code: 'changed' };
+      }
+      const snapState = checkItemSnapshot(snap);
+      if (snapState !== 'ok') {
+        return { kind: 'stop', code: snapState };
+      }
+      if (!ext.scripting?.executeScript) {
+        return { kind: 'stop', code: 'unavailable' };
+      }
+
+      let abortCode: string | null = null;
+      const checkLive = (): boolean => {
+        const s = checkItemSnapshot(snap);
+        if (s !== 'ok') {
+          abortCode = s;
+          return false;
+        }
+        if (
+          snap.protection.reprompt &&
+          !hasValidRepromptAllowance(itemId, snap.sessionGen, snap.lockWipeGen)
+        ) {
+          abortCode = 'reprompt';
+          return false;
+        }
+        return true;
+      };
+
+      const res = await executeExplicitOtpFill(
+        {
+          isUnlocked: checkLive,
+          async getTotpCode() {
+            let rawTotp: string | null = null;
+            if (snap.protection.isShared) {
+              const shared = await getOrOpenShared(
+                snap.profile,
+                snap.userKey,
+                snap.sharedCacheKey,
+                snap.syncSeq,
+                snap.sessionGen,
+                snap.lockWipeGen,
+              );
+              if (!checkLive()) return null;
+              if (shared === 'stale') {
+                abortCode = 'stale';
+                return null;
+              }
+              if (!shared) {
+                abortCode = 'blocked';
+                return null;
+              }
+              try {
+                rawTotp = await shared.totpKey(snap.cipher);
+              } catch {
+                checkLive();
+                if (!abortCode) abortCode = 'blocked';
+                return null;
+              }
+            } else {
+              try {
+                rawTotp = await decryptLoginTotpKey(snap.cipher, snap.userKey);
+              } catch {
+                checkLive();
+                if (!abortCode) abortCode = 'blocked';
+                return null;
+              }
+            }
+            if (!checkLive()) {
+              rawTotp = null;
+              return null;
+            }
+            if (!rawTotp) {
+              abortCode = 'no_totp';
+              return null;
+            }
+            const totpRes = await computeTotp(rawTotp, nowFn());
+            rawTotp = null;
+            if (!checkLive()) return null;
+            if (!totpRes.ok) {
+              abortCode = 'invalid_code';
+              return null;
+            }
+            return totpRes.code;
+          },
+          async runInTab(targetTabId, args) {
+            if (!checkLive()) return null;
+            if (!(await tabMatchesExpected())) {
+              abortCode = 'changed';
+              return null;
+            }
+            if (!checkLive()) return null;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const tooLate = new Promise<null>((resolve) => {
+              timer = setTimeout(resolve, 3000, null);
+            });
+            try {
+              const answer = ext.scripting!.executeScript({
+                target: { tabId: targetTabId, allFrames: false },
+                func: fillOtpPage,
+                args: [args],
+                world: 'ISOLATED',
+                injectImmediately: true,
+              });
+              const results = await Promise.race([answer, tooLate]);
+              return (results?.[0]?.result as OtpPageAnswer | null | undefined) ?? null;
+            } catch {
+              return null;
+            } finally {
+              clearTimeout(timer);
+            }
+          },
+        },
+        { tabId, itemId, explicitUserClick: true },
+      );
+
+      if (!res.ok) {
+        return { kind: 'stop', code: abortCode ?? res.code };
+      }
+      return { kind: 'filled', code: 'totp_filled' };
+    },
     async suggestPassword(tabId, expectedUrl, bounds) {
       const lenRes = computeSuggestLength(bounds.minLength, bounds.maxLength);
       if (!lenRes.ok) return lenRes;

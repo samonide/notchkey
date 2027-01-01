@@ -1,0 +1,527 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { describe, it } from 'node:test';
+import { createBackgroundController } from '../src/background/controller.js';
+import { bytesToBase64, randomBytes, toArrayBuffer, utf8ToBytes } from '../src/crypto/bytes.js';
+import { decryptCustomField, FIELD_TYPE_HIDDEN, FIELD_TYPE_TEXT } from '../src/crypto/custom-fields.js';
+import { decryptV1String, encryptV1 } from '../src/crypto/enc-v1.js';
+import { decryptFolderName } from '../src/crypto/folders.js';
+import { LOCAL_ACCOUNT, LOCAL_SYNC_CACHE } from '../src/platform/storage-keys.js';
+import type { WebExtApi } from '../src/platform/ext.js';
+import type { BgVaultOpsRequest } from '../src/types/messages.js';
+import type { StoredAccount } from '../src/types/vault.js';
+
+const BASE = 'https://vault.example.test';
+const TOKEN = 'live-access-token-abc';
+
+const jsonRes = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+
+function createMockExt() {
+  const local = new Map<string, unknown>();
+  const session = new Map<string, unknown>();
+  const makeStore = (map: Map<string, unknown>) => ({
+    async get(keys?: string | string[] | null) {
+      const out: Record<string, unknown> = {};
+      if (keys == null) {
+        for (const [k, v] of map) out[k] = structuredClone(v);
+      } else {
+        for (const k of Array.isArray(keys) ? keys : [keys]) {
+          if (map.has(k)) out[k] = structuredClone(map.get(k));
+        }
+      }
+      return out;
+    },
+    async set(items: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(items)) map.set(k, structuredClone(v));
+    },
+    async remove(keys: string | string[]) {
+      for (const k of Array.isArray(keys) ? keys : [keys]) map.delete(k);
+    },
+    async clear() {
+      map.clear();
+    },
+  });
+
+  const ext: WebExtApi = {
+    storage: { local: makeStore(local), session: makeStore(session) },
+    alarms: { create() {}, async clear() { return true; }, onAlarm: { addListener() {} } },
+    permissions: { async contains() { return false; }, async request() { return false; } },
+    runtime: {
+      id: 'mock-ext-id',
+      getURL: (p) => `chrome-extension://mock-ext-id/${p}`,
+      async sendMessage<T = unknown>() { return undefined as T; },
+      onMessage: { addListener() {} },
+    },
+  };
+  return { ext, local, session };
+}
+
+async function createWrappedOrgFixture(userKey: Uint8Array) {
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: 'RSA-OAEP',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-1',
+    },
+    true,
+    ['encrypt', 'decrypt'],
+  );
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey));
+  const wrappedPrivateKey = await encryptV1(pkcs8, userKey);
+  const orgKey = randomBytes(64);
+  const wrappedOrgKeyBytes = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, keyPair.publicKey, toArrayBuffer(orgKey)),
+  );
+  const wrappedOrgKey = `4.${bytesToBase64(wrappedOrgKeyBytes)}`;
+  return { orgKey, wrappedPrivateKey, wrappedOrgKey };
+}
+
+async function seedUnlockedVault(
+  mock: ReturnType<typeof createMockExt>,
+  now: number,
+  opts?: {
+    accessToken?: string | null;
+    profile?: Record<string, unknown>;
+    collections?: Array<Record<string, unknown>>;
+    ciphers?: Array<Record<string, unknown>>;
+  },
+) {
+  const userKey = randomBytes(64);
+  const account: StoredAccount = {
+    serverUrl: BASE,
+    email: 'owner@example.test',
+    kdf: { kdf: 0, iterations: 600_000 },
+    wrappedUserKey: 'mock-wrapped',
+    deviceId: 'dev-1',
+    encryptedRefreshToken: null,
+  };
+  const syncCache: Record<string, unknown> = {
+    syncedAt: now,
+    ciphers: opts?.ciphers ?? [],
+    ...(opts?.profile ? { profile: opts.profile } : {}),
+    ...(opts?.collections ? { collections: opts.collections } : {}),
+  };
+  await mock.ext.storage.local.set({
+    [LOCAL_ACCOUNT]: account,
+    [LOCAL_SYNC_CACHE]: syncCache,
+  });
+  await mock.ext.storage.session.set({
+    userKeyB64: bytesToBase64(userKey),
+    userKeyVersion: 1,
+    accessToken: opts?.accessToken === undefined ? TOKEN : opts.accessToken,
+    lockAt: now + 60_000,
+    stayDuration: '12h',
+  });
+  return { userKey };
+}
+
+describe('Wave 3 vault-ops background controller wiring', () => {
+  it('registers all 11 vault-ops message types behind isAllowedSender in background/index.ts', () => {
+    const src = fs.readFileSync('src/background/index.ts', 'utf8');
+    const types = [
+      'vaultTrashCipher',
+      'vaultRestoreCipher',
+      'vaultPermanentDeleteCipher',
+      'vaultCreateFolder',
+      'vaultRenameFolder',
+      'vaultDeleteFolder',
+      'vaultSetCipherMeta',
+      'vaultSaveCustomFields',
+      'vaultMatchItemUris',
+      'vaultCreateOrgLogin',
+      'vaultEditOrgLogin',
+    ];
+    for (const t of types) {
+      assert.ok(src.includes(`'${t}'`), `Missing ${t} in background/index.ts`);
+    }
+    const guardIdx = src.indexOf('isAllowedSender(sender,');
+    const dispatchIdx = src.indexOf('VAULT_OPS_REQUEST_TYPES.has(req.type)');
+    assert.ok(guardIdx > 0 && dispatchIdx > guardIdx, 'VAULT_OPS_REQUEST_TYPES must sit behind isAllowedSender');
+  });
+
+  it('fails closed with locked on all 11 routes when vault is locked', async () => {
+    let fetchCount = 0;
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(mock.ext, (async () => {
+      fetchCount++;
+      return jsonRes({});
+    }) as typeof fetch);
+
+    const routes: BgVaultOpsRequest[] = [
+      { type: 'vaultTrashCipher', itemId: 'c1' },
+      { type: 'vaultRestoreCipher', itemId: 'c1' },
+      { type: 'vaultPermanentDeleteCipher', itemId: 'c1', confirmed: true },
+      { type: 'vaultCreateFolder', name: 'Work' },
+      { type: 'vaultRenameFolder', folderId: 'f1', name: 'Home' },
+      { type: 'vaultDeleteFolder', folderId: 'f1', confirmed: true },
+      { type: 'vaultSetCipherMeta', itemId: 'c1', patch: { favorite: true } },
+      { type: 'vaultSaveCustomFields', itemId: 'c1', fields: [] },
+      { type: 'vaultMatchItemUris', uris: [{ uri: 'https://example.test/', match: 0 }], pageUrl: 'https://example.test/' },
+      { type: 'vaultCreateOrgLogin', draft: { organizationId: 'org-1', collectionIds: ['col-w'], name: 'Shared' } },
+      { type: 'vaultEditOrgLogin', itemId: 'c1', changes: { name: 'Updated' } },
+    ];
+    for (const req of routes) {
+      const res = await ctrl.handleVaultOpsMessage(req);
+      assert.equal(res.ok, false, `Expected locked failure for ${req.type}`);
+      if (!res.ok) assert.equal(res.code, 'locked');
+    }
+    assert.equal(fetchCount, 0);
+  });
+
+  it('enforces confirmed: true on destructive deletes and executes trash/folder/meta/fields/URI happy paths', async () => {
+    const now = Date.now();
+    const mock = createMockExt();
+    const { userKey } = await seedUnlockedVault(mock, now);
+    const hiddenSecret = 'HiddenWiringSecret-77!';
+    const rawCipher: Record<string, unknown> = {
+      id: 'c-1',
+      type: 1,
+      favorite: false,
+      folderId: null,
+      unknownKeep: { flag: true },
+      attachments: [{ id: 'att-1' }],
+      login: { fido2Credentials: [{ credentialId: 'pk-1' }] },
+      fields: [],
+    };
+    const seen: Array<{ method: string; url: string; body: string | null }> = [];
+    const ctrl = createBackgroundController(
+      mock.ext,
+      (async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? init.body : null;
+        seen.push({ method, url, body });
+        if (url.endsWith('/api/sync')) {
+          return jsonRes({ ciphers: [], profile: {} });
+        }
+        if (url.endsWith('/api/folders') && method === 'POST') {
+          const parsed = JSON.parse(body!) as { name: string };
+          return jsonRes({ id: 'fld-1', name: parsed.name });
+        }
+        if (url.endsWith('/api/folders/fld-1') && method === 'PUT') {
+          const parsed = JSON.parse(body!) as { name: string };
+          return jsonRes({ id: 'fld-1', name: parsed.name });
+        }
+        if (url.endsWith('/api/ciphers/c-1') && method === 'GET') {
+          return jsonRes(rawCipher);
+        }
+        if (url.endsWith('/api/ciphers/c-1') && method === 'PUT') {
+          return jsonRes({ id: 'c-1' });
+        }
+        if (url.endsWith('/restore')) {
+          return jsonRes({ id: 'c-1', deletedDate: null });
+        }
+        return new Response(null, { status: 204 });
+      }) as typeof fetch,
+      { now: () => now },
+    );
+
+    // Unconfirmed destructive ops rejected before network.
+    const unconfDel = await ctrl.handleVaultOpsMessage({
+      type: 'vaultPermanentDeleteCipher',
+      itemId: 'c-1',
+      confirmed: false,
+    });
+    assert.deepEqual(unconfDel, {
+      ok: false,
+      code: 'confirmation_required',
+      error: 'Explicit confirmation is required for this action.',
+    });
+    const unconfFld = await ctrl.handleVaultOpsMessage({
+      type: 'vaultDeleteFolder',
+      folderId: 'fld-1',
+      confirmed: false,
+    });
+    assert.equal(unconfFld.ok, false);
+    if (!unconfFld.ok) assert.equal(unconfFld.code, 'confirmation_required');
+    assert.equal(seen.length, 0);
+
+    // Trash / restore / permanent delete (confirmed).
+    assert.equal((await ctrl.handleVaultOpsMessage({ type: 'vaultTrashCipher', itemId: 'c-1' })).ok, true);
+    assert.equal((await ctrl.handleVaultOpsMessage({ type: 'vaultRestoreCipher', itemId: 'c-1' })).ok, true);
+    assert.equal(
+      (await ctrl.handleVaultOpsMessage({ type: 'vaultPermanentDeleteCipher', itemId: 'c-1', confirmed: true })).ok,
+      true,
+    );
+
+    // Folder create / rename / delete (confirmed) with V1 decryption check.
+    const createdFld = await ctrl.handleVaultOpsMessage({ type: 'vaultCreateFolder', name: '  Work  ' });
+    assert.equal(createdFld.ok, true);
+    const fldPost = seen.find((s) => s.method === 'POST' && s.url.endsWith('/api/folders'));
+    assert.ok(fldPost?.body);
+    assert.equal(await decryptFolderName((JSON.parse(fldPost!.body!) as { name: string }).name, { version: 1, rawKey: userKey }), 'Work');
+
+    assert.equal(
+      (await ctrl.handleVaultOpsMessage({ type: 'vaultRenameFolder', folderId: 'fld-1', name: 'Ops' })).ok,
+      true,
+    );
+    assert.equal(
+      (await ctrl.handleVaultOpsMessage({ type: 'vaultDeleteFolder', folderId: 'fld-1', confirmed: true })).ok,
+      true,
+    );
+
+    // Cipher meta patch preserves unknown fields.
+    assert.equal(
+      (await ctrl.handleVaultOpsMessage({ type: 'vaultSetCipherMeta', itemId: 'c-1', patch: { favorite: true, folderId: 'fld-1' } })).ok,
+      true,
+    );
+    const metaPut = seen.find((s) => s.method === 'PUT' && s.url.endsWith('/api/ciphers/c-1'));
+    const metaJson = JSON.parse(metaPut!.body!) as Record<string, unknown>;
+    assert.equal(metaJson.favorite, true);
+    assert.equal(metaJson.folderId, 'fld-1');
+    assert.deepEqual(metaJson.unknownKeep, { flag: true });
+
+    // Custom fields encrypted with userKey and zero hidden-value echo.
+    const cfRes = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSaveCustomFields',
+      itemId: 'c-1',
+      fields: [
+        { name: 'Role', value: 'Admin', type: FIELD_TYPE_TEXT },
+        { name: 'Recovery', value: hiddenSecret, type: FIELD_TYPE_HIDDEN },
+      ],
+    });
+    assert.deepEqual(cfRes, { ok: true, id: 'c-1', fieldCount: 2 });
+    assert.equal(JSON.stringify(cfRes).includes(hiddenSecret), false);
+    const cfPut = [...seen].reverse().find((s) => s.method === 'PUT' && s.url.endsWith('/api/ciphers/c-1'));
+    assert.equal(cfPut!.body!.includes(hiddenSecret), false);
+    const encFields = (JSON.parse(cfPut!.body!) as { fields: Array<{ name: string; value: string; type: number }> }).fields;
+    assert.equal((await decryptCustomField(encFields[1]!, userKey)).value, hiddenSecret);
+
+    // URI matching disables mode 4 regex and matches exact/domain modes.
+    const matchRes = await ctrl.handleVaultOpsMessage({
+      type: 'vaultMatchItemUris',
+      uris: [
+        { uri: '.*example\\.test.*', match: 4 },
+        { uri: 'https://app.example.test/login', match: 0 },
+      ],
+      pageUrl: 'https://app.example.test/dashboard',
+    });
+    assert.equal(matchRes.ok, true);
+    if (matchRes.ok && 'results' in matchRes) {
+      assert.equal(matchRes.matched, true);
+      assert.equal(matchRes.results[0]!.matched, false);
+      assert.equal(matchRes.results[0]!.reason, 'regex_disabled');
+      assert.equal(matchRes.results[1]!.matched, true);
+    }
+  });
+
+  it('allows offline vaultMatchItemUris without accessToken while blocking writes', async () => {
+    const now = Date.now();
+    const mock = createMockExt();
+    await seedUnlockedVault(mock, now, { accessToken: null });
+    const ctrl = createBackgroundController(mock.ext, (async () => jsonRes({})) as typeof fetch, {
+      now: () => now,
+    });
+
+    const matchRes = await ctrl.handleVaultOpsMessage({
+      type: 'vaultMatchItemUris',
+      uris: [{ uri: 'https://app.example.test/', match: 0 }],
+      pageUrl: 'https://app.example.test/home',
+    });
+    assert.equal(matchRes.ok, true);
+    const writeRes = await ctrl.handleVaultOpsMessage({ type: 'vaultTrashCipher', itemId: 'c1' });
+    assert.equal(writeRes.ok, false);
+    if (!writeRes.ok) assert.equal(writeRes.code, 'locked');
+  });
+
+  it('wires shared org login create/edit and custom fields with real RSA-2048 orgKey & access gates', async () => {
+    const now = Date.now();
+    const mock = createMockExt();
+    const userKey = randomBytes(64);
+    const { orgKey, wrappedPrivateKey, wrappedOrgKey } = await createWrappedOrgFixture(userKey);
+    const encOldPw = await encryptV1(utf8ToBytes('OrgOldPw!1'), orgKey);
+    const encName = await encryptV1(utf8ToBytes('Shared App'), orgKey);
+
+    let currentCipher: Record<string, unknown> = {
+      id: 'org-c1',
+      type: 1,
+      organizationId: 'org-1',
+      collectionIds: ['col-w'],
+      viewPassword: true,
+      edit: true,
+      name: encName,
+      login: { password: encOldPw, fido2Credentials: [{ credentialId: 'org-pk' }] },
+      fields: [],
+    };
+    let createdBody: Record<string, unknown> | null = null;
+    let createInit: RequestInit | undefined;
+    let putBody: Record<string, unknown> | null = null;
+
+    const orgProfile = {
+      privateKey: wrappedPrivateKey,
+      organizations: [{ id: 'org-1', name: 'Acme', status: 2, enabled: true, key: wrappedOrgKey }],
+    };
+    const orgCollections = [
+      { id: 'col-w', organizationId: 'org-1', readOnly: false, hidePasswords: false },
+      { id: 'col-ro', organizationId: 'org-1', readOnly: true, hidePasswords: false },
+      { id: 'col-hp', organizationId: 'org-1', readOnly: false, hidePasswords: true },
+    ];
+    const seedOrgCache = async (withCollections: boolean) => {
+      await mock.ext.storage.local.set({
+        [LOCAL_SYNC_CACHE]: {
+          syncedAt: now,
+          ciphers: [],
+          profile: orgProfile,
+          ...(withCollections ? { collections: orgCollections } : {}),
+        },
+      });
+    };
+
+    await mock.ext.storage.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: BASE,
+        email: 'owner@example.test',
+        kdf: { kdf: 0, iterations: 600_000 },
+        wrappedUserKey: 'mock-wrapped',
+        deviceId: 'dev-1',
+        encryptedRefreshToken: null,
+      },
+    });
+    await seedOrgCache(true);
+    await mock.ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey),
+      userKeyVersion: 1,
+      accessToken: TOKEN,
+      lockAt: now + 60_000,
+      stayDuration: '12h',
+    });
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      (async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/sync')) return jsonRes({ ciphers: [], profile: orgProfile });
+        if (url.endsWith('/api/ciphers/create') && method === 'POST') {
+          createInit = init;
+          createdBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return jsonRes({ id: 'org-new-1' });
+        }
+        if (url.endsWith('/api/ciphers/org-c1') && method === 'GET') {
+          return jsonRes(currentCipher);
+        }
+        if (url.endsWith('/api/ciphers/org-c1') && method === 'PUT') {
+          putBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return jsonRes({ id: 'org-c1' });
+        }
+        return jsonRes({}, 404);
+      }) as typeof fetch,
+      { now: () => now },
+    );
+
+    // Org create encrypts strictly with orgKey and omits credentials.
+    const createRes = await ctrl.handleVaultOpsMessage({
+      type: 'vaultCreateOrgLogin',
+      draft: {
+        organizationId: 'org-1',
+        collectionIds: ['col-w'],
+        name: 'Team Console',
+        password: 'SharedPassword-2027!',
+      },
+    });
+    assert.deepEqual(createRes, { ok: true, id: 'org-new-1' });
+    assert.equal(createInit?.credentials, 'omit');
+    assert.equal(createInit?.redirect, 'manual');
+    const cCipher = createdBody!.cipher as { name: string };
+    assert.equal(await decryptV1String(cCipher.name, orgKey), 'Team Console');
+    await assert.rejects(() => decryptV1String(cCipher.name, userKey));
+
+    // When sync omits collections, org writes fail closed (never grant accidental write access).
+    const noColsRes = await ctrl.handleVaultOpsMessage({
+      type: 'vaultCreateOrgLogin',
+      draft: { organizationId: 'org-1', collectionIds: ['col-w'], name: 'NoCols' },
+    });
+    assert.equal(noColsRes.ok, false);
+    if (!noColsRes.ok) assert.equal(noColsRes.code, 'org_collection_read_only');
+
+    // Re-seed collections metadata for readOnly / hidePasswords / writable org checks.
+    await seedOrgCache(true);
+
+    // Read-only collection refused.
+    const roRes = await ctrl.handleVaultOpsMessage({
+      type: 'vaultCreateOrgLogin',
+      draft: { organizationId: 'org-1', collectionIds: ['col-ro'], name: 'Blocked' },
+    });
+    assert.equal(roRes.ok, false);
+    if (!roRes.ok) assert.equal(roRes.code, 'org_collection_read_only');
+
+    // Org custom fields enforce hidePasswords and encrypt strictly with orgKey.
+    currentCipher = { ...currentCipher, collectionIds: ['col-hp'] };
+    const hpRes = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSaveCustomFields',
+      itemId: 'org-c1',
+      fields: [{ name: 'Token', value: 'SecretVal!', type: FIELD_TYPE_HIDDEN }],
+    });
+    assert.equal(hpRes.ok, false);
+    if (!hpRes.ok) assert.equal(hpRes.code, 'org_password_hidden');
+
+    currentCipher = { ...currentCipher, collectionIds: ['col-w'], viewPassword: true, edit: true };
+    const okCf = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSaveCustomFields',
+      itemId: 'org-c1',
+      fields: [{ name: 'Token', value: 'OrgFieldVal!', type: FIELD_TYPE_HIDDEN }],
+    });
+    assert.deepEqual(okCf, { ok: true, id: 'org-c1', fieldCount: 1 });
+    const encFields = putBody!.fields as Array<{ name: string; value: string; type: number }>;
+    assert.equal((await decryptCustomField(encFields[0]!, orgKey)).value, 'OrgFieldVal!');
+    await assert.rejects(() => decryptCustomField(encFields[0]!, userKey));
+
+    // Missing org key fails closed.
+    const missOrg = await ctrl.handleVaultOpsMessage({
+      type: 'vaultCreateOrgLogin',
+      draft: { organizationId: 'org-unknown', collectionIds: ['col-w'], name: 'NoKey' },
+    });
+    assert.equal(missOrg.ok, false);
+    if (!missOrg.ok) assert.equal(missOrg.code, 'org_key_missing');
+  });
+
+  it('aborts queued concurrent calls and refuses to resurrect session when vault locks mid-flight', async () => {
+    const now = Date.now();
+    const mock = createMockExt();
+    await seedUnlockedVault(mock, now);
+
+    let firstStarted!: () => void;
+    let releaseFirst!: () => void;
+    const startedPromise = new Promise<void>((r) => {
+      firstStarted = r;
+    });
+    const gatePromise = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let fetchCalls = 0;
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      (async (input) => {
+        fetchCalls++;
+        if (String(input).endsWith('/api/folders')) {
+          firstStarted();
+          await gatePromise;
+          return jsonRes({ id: 'fld-late', name: 'enc' });
+        }
+        return jsonRes({ ciphers: [], profile: {} });
+      }) as typeof fetch,
+      { now: () => now },
+    );
+
+    const call1 = ctrl.handleVaultOpsMessage({ type: 'vaultCreateFolder', name: 'First' });
+    const call2 = ctrl.handleVaultOpsMessage({ type: 'vaultTrashCipher', itemId: 'c-2' });
+
+    await startedPromise;
+    await ctrl.handleMessage({ type: 'lock' });
+    releaseFirst();
+
+    const [res1, res2] = await Promise.all([call1, call2]);
+    assert.equal(res1.ok, false);
+    if (!res1.ok) assert.equal(res1.code, 'locked');
+    assert.equal(res2.ok, false);
+    if (!res2.ok) assert.equal(res2.code, 'locked');
+    // Second queued write must never reach fetch after lock.
+    assert.equal(fetchCalls, 1);
+  });
+});

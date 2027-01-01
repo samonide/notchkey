@@ -7,6 +7,11 @@ import type { HibpCheckSummary, LocalHealthAuditResult } from '../background/hea
 import type { ExecuteMergeResult } from '../background/hygiene.js';
 import type { IconQuotaStatus } from '../background/icons.js';
 import type { ImportCommitResult, ImportPreviewSummary } from '../background/import-export.js';
+import type { UriMatchEntry, VaultOpsErrorCode } from '../background/vault-ops.js';
+import type { UriMatchResult } from '../core/uri-match.js';
+import type { PlainCustomField } from '../crypto/custom-fields.js';
+import type { CipherOrgMetaPatch } from '../crypto/folders.js';
+import type { OrgCreateCipherDraft, OrgEditCipherChanges } from '../crypto/org-save.js';
 import type { MatchStrength } from '../core/url-parts.js';
 import type { LoginChanges, LoginFormValues, LoginPart, SaveRefusal } from '../crypto/save.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
@@ -513,3 +518,39 @@ export type BgToolResponse =
   | { ok: true; record: LocalIconRecord | null; evictedIds?: string[] }
   | { ok: true; quota: IconQuotaStatus }
   | { ok: true; removedIds: string[]; remainingCount: number };
+
+/** Typed request union for the Wave 3 vault-ops controller (all fail closed when locked). */
+export type BgVaultOpsRequest =
+  | { type: 'vaultTrashCipher'; itemId: string }
+  | { type: 'vaultRestoreCipher'; itemId: string }
+  | { type: 'vaultPermanentDeleteCipher'; itemId: string; confirmed: boolean }
+  | { type: 'vaultCreateFolder'; name: string }
+  | { type: 'vaultRenameFolder'; folderId: string; name: string }
+  | { type: 'vaultDeleteFolder'; folderId: string; confirmed: boolean }
+  | { type: 'vaultSetCipherMeta'; itemId: string; patch: CipherOrgMetaPatch }
+  | {
+      type: 'vaultSaveCustomFields';
+      itemId: string;
+      fields: readonly PlainCustomField[];
+      options?: { allowNullName?: boolean };
+    }
+  | {
+      type: 'vaultMatchItemUris';
+      uris: readonly UriMatchEntry[];
+      pageUrl?: string | null;
+      equivDomains?: unknown;
+    }
+  | { type: 'vaultCreateOrgLogin'; draft: OrgCreateCipherDraft }
+  | { type: 'vaultEditOrgLogin'; itemId: string; changes: OrgEditCipherChanges };
+
+export type BgVaultOpsErrorResponse = { ok: false; code: VaultOpsErrorCode; error: string };
+
+export type BgVaultOpsResponse =
+  | BgVaultOpsErrorResponse
+  | { ok: true }
+  | { ok: true; cipher: Record<string, unknown> | null }
+  | { ok: true; folder: { id: string; name: string; revisionDate?: string | null } }
+  | { ok: true; id: string }
+  | { ok: true; id: string; fieldCount: number }
+  | { ok: true; matched: boolean; results: Array<UriMatchResult & { index: number }> }
+  | { ok: true; id: string | null };

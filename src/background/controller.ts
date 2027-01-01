@@ -14,7 +14,9 @@ import {
   TwoFactorRequiredError,
 } from '../api/client.js';
 import { isNonLocalHttp, normalizeServerUrl, serverDisplayHost } from '../api/url.js';
-import { base64ToBytes, bytesToBase64, constantTimeEqual } from '../crypto/bytes.js';
+import { base64ToBytes, bytesToBase64, constantTimeEqual, toArrayBuffer } from '../crypto/bytes.js';
+import { cborDecode, decryptV2 } from '../crypto/cose.js';
+import { decryptV1 } from '../crypto/enc-v1.js';
 import {
   assertKdfNotWeakened,
   deriveMasterKey,
@@ -136,6 +138,8 @@ import type { AliasProvider } from './alias.js';
 import { createImportExportController, type ImportExportControllerDeps } from './import-export.js';
 import { createHygieneController, type HygieneControllerDeps } from './hygiene.js';
 import { createCustomIconsController } from './icons.js';
+import { createVaultOpsController, type VaultOpsErrorCode, type VaultOpsSession } from './vault-ops.js';
+import type { OrgCollectionAccess } from '../crypto/org-save.js';
 import { AliasError } from '../core/alias.js';
 import type { HealthLoginEntry } from '../core/health.js';
 import type { HygieneLoginCipher, LoginAuthKind } from '../core/hygiene.js';
@@ -164,6 +168,8 @@ import type {
   BgToolRequest,
   BgToolResponse,
   BgTotpResponse,
+  BgVaultOpsRequest,
+  BgVaultOpsResponse,
   BgVerifyRepromptResponse,
   CopyTarget,
   PopupStateSnapshot,
@@ -5896,6 +5902,266 @@ export function createBackgroundController(
     }
   }
 
+  // Wave 3 vault-ops controller (strictly live session/org-key resolution per call;
+  // zero shared mutable session closures; fail-closed when locked or unconfirmed).
+  const VAULT_OPS_ERROR_MESSAGES: Record<VaultOpsErrorCode, string> = {
+    locked: 'Vault is locked.',
+    confirmation_required: 'Explicit confirmation is required for this action.',
+    item_not_found: 'Item not found.',
+    org_key_missing: 'Organization key is unavailable.',
+    session_ended: 'Session ended. Please sign in again.',
+    network_error: 'Could not reach the server.',
+    server_error: 'Server error. Please try again.',
+    save_refused: 'The server refused this change.',
+    invalid_input: 'Invalid request.',
+    invalid_folder_id: 'Invalid folder ID.',
+    empty_name: 'Name is required.',
+    name_too_long: 'Name is too long.',
+    unsupported_key_version: 'Unsupported encryption key version.',
+    invalid_field_type: 'Invalid custom field type.',
+    invalid_boolean_value: 'Invalid boolean field value.',
+    invalid_linked_id: 'Invalid linked field ID.',
+    decrypt_failed: 'Could not decrypt item.',
+    org_invalid_input: 'Invalid organization item request.',
+    org_id_required: 'Organization ID is required.',
+    org_key_invalid: 'Organization key is invalid.',
+    org_collection_required: 'At least one collection is required.',
+    org_collection_read_only: 'Collection is read-only.',
+    org_not_login: 'Only login items are supported.',
+    org_deleted: 'Item is in the trash.',
+    org_cipher_read_only: 'This shared item is read-only.',
+    org_password_hidden: 'Password changes are not allowed for this shared item.',
+    org_no_name: 'Name is required.',
+    org_protection_invalid: 'Item protection flags are invalid.',
+    org_unknown_format: 'Unsupported item format.',
+    org_unreadable: 'Could not decrypt organization item.',
+  };
+
+  const vaultOpsFail = (code: VaultOpsErrorCode): BgVaultOpsResponse => ({
+    ok: false,
+    code,
+    error: VAULT_OPS_ERROR_MESSAGES[code] ?? 'Operation failed.',
+  });
+
+  async function openVaultOpsSession(): Promise<VaultOpsSession | null> {
+    if (coreIndex.isClearBlocked()) return null;
+    try {
+      const s = await readSessionRaw();
+      const loc = await readLocalOrLockExpired(s, { skipSyncCache: true });
+      if (!s.userKey || !s.accessToken || !loc.account || loc.signingOut) return null;
+      const resolved = resolveSessionStatus({
+        hasAccount: Boolean(loc.account),
+        hasSessionKey: Boolean(s.userKey),
+        lockAt: s.lockAt,
+        stayDuration: s.stayDuration ?? loc.prefs.stayDuration,
+        customLockMinutes: s.customLockMinutes ?? loc.prefs.customLockMinutes,
+        storedLockReason: loc.lockReason,
+        now: nowFn(),
+      });
+      if (resolved.state !== 'unlocked') return null;
+      return {
+        serverUrl: loc.account.serverUrl,
+        accessToken: s.accessToken,
+        userKey: s.userKey,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function openOrgKeyFromProfile(organizationId: string): Promise<UnwrappedUserKey | null> {
+    const startSessionGen = sessionGen;
+    const startLockWipeGen = coreIndex.getLockWipeGen();
+    const stillOpen = () =>
+      !coreIndex.isClearBlocked() &&
+      sessionGen === startSessionGen &&
+      coreIndex.getLockWipeGen() === startLockWipeGen;
+    if (!organizationId || !stillOpen()) return null;
+    try {
+      const s = await readSessionRaw();
+      const loc = await readLocalOrLockExpired(s);
+      if (!s.userKey || !loc.account || loc.signingOut || !stillOpen()) return null;
+      const profile = loc.syncCache?.profile;
+      if (!profile || !Array.isArray(profile.organizations)) return null;
+      const entry = profile.organizations.find(
+        (org) => org && org.id === organizationId && org.status === 2 && org.enabled === true,
+      );
+      if (!entry || typeof entry.key !== 'string' || typeof profile.privateKey !== 'string') {
+        return null;
+      }
+      if (!/^4\.[A-Za-z0-9+/]{342}==$/.test(entry.key)) return null;
+
+      let pkcs8: Uint8Array;
+      if (profile.privateKey.startsWith('2.')) {
+        pkcs8 = await decryptV1(profile.privateKey, s.userKey.rawKey);
+      } else if (profile.privateKey.startsWith('7.')) {
+        const raw = base64ToBytes(profile.privateKey.slice(2));
+        const message = cborDecode(raw);
+        const rawHeader = Array.isArray(message) ? message[0] : null;
+        const header = rawHeader instanceof Uint8Array ? cborDecode(rawHeader) : null;
+        if (!(header instanceof Map) || header.get(3) !== 284) return null;
+        pkcs8 = await decryptV2(raw, s.userKey.rawKey);
+      } else {
+        return null;
+      }
+      const pkcs8Buf = toArrayBuffer(pkcs8);
+      let privateKey: CryptoKey;
+      try {
+        privateKey = await crypto.subtle.importKey(
+          'pkcs8',
+          pkcs8Buf,
+          { name: 'RSA-OAEP', hash: 'SHA-1' },
+          false,
+          ['decrypt'],
+        );
+        if ((privateKey.algorithm as RsaHashedKeyAlgorithm).modulusLength !== 2048) {
+          return null;
+        }
+      } finally {
+        pkcs8.fill(0);
+        new Uint8Array(pkcs8Buf).fill(0);
+      }
+      if (!stillOpen()) return null;
+      const rawKey = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: 'RSA-OAEP' },
+          privateKey,
+          toArrayBuffer(base64ToBytes(entry.key.slice(2))),
+        ),
+      );
+      if (rawKey.length !== 64 || !stillOpen()) {
+        rawKey.fill(0);
+        return null;
+      }
+      return { version: 1, rawKey };
+    } catch {
+      return null;
+    }
+  }
+
+  async function listOrgCollectionsFromCache(
+    organizationId: string,
+  ): Promise<readonly OrgCollectionAccess[]> {
+    try {
+      const s = await readSessionRaw();
+      const loc = await readLocalOrLockExpired(s);
+      if (!s.userKey || !loc.account || loc.signingOut) return [];
+      const rawCols = (loc.syncCache as { collections?: unknown } | null)?.collections;
+      if (!Array.isArray(rawCols)) return [];
+      const out: OrgCollectionAccess[] = [];
+      for (const col of rawCols) {
+        if (!col || typeof col !== 'object' || Array.isArray(col)) continue;
+        const rec = col as Record<string, unknown>;
+        if (typeof rec.id !== 'string' || !rec.id.trim()) continue;
+        if (typeof rec.organizationId === 'string' && rec.organizationId !== organizationId) {
+          continue;
+        }
+        out.push({
+          id: rec.id,
+          organizationId: typeof rec.organizationId === 'string' ? rec.organizationId : null,
+          readOnly: rec.readOnly === true,
+          hidePasswords: rec.hidePasswords === true,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  const vaultOpsFetch: typeof fetch = async (input, init) => {
+    const live = await openVaultOpsSession();
+    if (!live) throw new SessionEndedError('locked');
+    return fetchImpl(input, init);
+  };
+
+  const vaultOpsController = createVaultOpsController({
+    getSession: openVaultOpsSession,
+    fetch: vaultOpsFetch,
+    getOrgKey: openOrgKeyFromProfile,
+    listOrgCollections: listOrgCollectionsFromCache,
+    registrableDomain: (host) => coreIndex.registrableDomain(host),
+    syncAfterWrite: async () => {
+      if (await openToolSession()) {
+        await handleSync();
+      }
+    },
+  });
+
+  async function handleVaultOpsMessage(req: BgVaultOpsRequest): Promise<BgVaultOpsResponse> {
+    const startSessionGen = sessionGen;
+    const startLockWipeGen = coreIndex.getLockWipeGen();
+    const liveSession = await openToolSession();
+    if (!liveSession) {
+      return vaultOpsFail('locked');
+    }
+    const lockedSinceStart = () =>
+      coreIndex.isClearBlocked() ||
+      sessionGen !== startSessionGen ||
+      coreIndex.getLockWipeGen() !== startLockWipeGen;
+    const mapOpsResult = <T extends object>(
+      res: { ok: true } & T | { ok: false; code: VaultOpsErrorCode },
+    ): BgVaultOpsResponse => {
+      if (!res.ok) {
+        return vaultOpsFail(lockedSinceStart() ? 'locked' : res.code);
+      }
+      if (lockedSinceStart()) {
+        return vaultOpsFail('locked');
+      }
+      return res;
+    };
+
+    switch (req.type) {
+      case 'vaultTrashCipher':
+        if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
+        return mapOpsResult(await vaultOpsController.trashCipher(req.itemId));
+      case 'vaultRestoreCipher':
+        if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
+        return mapOpsResult(await vaultOpsController.restoreCipher(req.itemId));
+      case 'vaultPermanentDeleteCipher':
+        if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
+        return mapOpsResult(
+          await vaultOpsController.permanentDeleteCipher(req.itemId, {
+            confirmed: req.confirmed === true,
+          }),
+        );
+      case 'vaultCreateFolder':
+        if (typeof req.name !== 'string') return vaultOpsFail('invalid_input');
+        return mapOpsResult(await vaultOpsController.createFolder(req.name));
+      case 'vaultRenameFolder':
+        if (typeof req.folderId !== 'string' || !req.folderId.trim() || typeof req.name !== 'string') {
+          return vaultOpsFail('invalid_input');
+        }
+        return mapOpsResult(await vaultOpsController.renameFolder(req.folderId, req.name));
+      case 'vaultDeleteFolder':
+        if (typeof req.folderId !== 'string' || !req.folderId.trim()) return vaultOpsFail('invalid_input');
+        return mapOpsResult(
+          await vaultOpsController.deleteFolder(req.folderId, {
+            confirmed: req.confirmed === true,
+          }),
+        );
+      case 'vaultSetCipherMeta':
+        if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
+        return mapOpsResult(await vaultOpsController.setCipherMeta(req.itemId, req.patch));
+      case 'vaultSaveCustomFields':
+        if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
+        return mapOpsResult(
+          await vaultOpsController.saveCustomFields(req.itemId, req.fields, req.options),
+        );
+      case 'vaultMatchItemUris': {
+        if (!Array.isArray(req.uris)) return vaultOpsFail('invalid_input');
+        const res = vaultOpsController.matchItemUris(req.uris, req.pageUrl, req.equivDomains);
+        if (lockedSinceStart()) return vaultOpsFail('locked');
+        return { ok: true, matched: res.matched, results: res.results };
+      }
+      case 'vaultCreateOrgLogin':
+        return mapOpsResult(await vaultOpsController.createOrgLogin(req.draft));
+      case 'vaultEditOrgLogin':
+        if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
+        return mapOpsResult(await vaultOpsController.editOrgLogin(req.itemId, req.changes));
+    }
+  }
+
   return {
     handleSaveMessage: saver.handleMessage,
     resumeSaves: saver.resume,
@@ -5909,6 +6175,7 @@ export function createBackgroundController(
     handleInlineMessage: inline.handleMessage,
     handleAutoSaveMessage: autoSave.handleMessage,
     handleToolMessage,
+    handleVaultOpsMessage,
     reconcileInlineRegistration: async () => {
       const [a, b] = await Promise.all([
         inline.reconcileScriptRegistration(),

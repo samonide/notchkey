@@ -9,6 +9,7 @@ import {
   type BgRequest,
   type BgSaveRequest,
   type BgToolRequest,
+  type BgVaultOpsRequest,
 } from '../types/messages.js';
 import { createBackgroundController } from './controller.js';
 import { BackgroundGenerator, createGeneratorAssetLoader } from './generator.js';
@@ -72,6 +73,20 @@ const TOOL_REQUEST_TYPES = new Set([
   'iconRemove',
   'iconQuota',
   'iconPruneOrphans',
+]);
+
+const VAULT_OPS_REQUEST_TYPES = new Set([
+  'vaultTrashCipher',
+  'vaultRestoreCipher',
+  'vaultPermanentDeleteCipher',
+  'vaultCreateFolder',
+  'vaultRenameFolder',
+  'vaultDeleteFolder',
+  'vaultSetCipherMeta',
+  'vaultSaveCustomFields',
+  'vaultMatchItemUris',
+  'vaultCreateOrgLogin',
+  'vaultEditOrgLogin',
 ]);
 
 const generator = new BackgroundGenerator(createGeneratorAssetLoader(ext));
@@ -140,7 +155,9 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 ? controller.handleAutoSaveMessage(req as unknown as BgAutoSaveRequest)
                 : TOOL_REQUEST_TYPES.has(req.type)
                   ? controller.handleToolMessage(req as unknown as BgToolRequest)
-                  : controller.handleMessage(req as BgRequest);
+                  : VAULT_OPS_REQUEST_TYPES.has(req.type)
+                    ? controller.handleVaultOpsMessage(req as unknown as BgVaultOpsRequest)
+                    : controller.handleMessage(req as BgRequest);
   if (req.type === 'unlock' || req.type === 'unlockWithPin') {
     void pending.then(() => controller.resumeSaves()).catch(() => {});
   }

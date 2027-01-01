@@ -44,6 +44,8 @@ import type {
   BgRequest,
   BgResponse,
   BgRevealSecretResponse,
+  BgSaveItemsRequest,
+  BgSaveItemsResponse,
   BgSaveRequest,
   BgSaveResponse,
   BgSaveStatusResponse,
@@ -182,6 +184,18 @@ import {
   type ToolsTab,
 } from './tools-view.js';
 import {
+  buildSaveItemDraft,
+  buildSaveItemView,
+  createSaveItemViewState,
+  isSaveItemKind,
+  itemTypeToSaveKind,
+  renderItemFillCardHtml,
+  renderSaveItemsSettingsEntry,
+  resetSaveItemViewState,
+  type ItemFillFeedback,
+  type SaveItemActions,
+} from './save-items-view.js';
+import {
   buildVaultOpsView,
   clearVaultOpsTransientSecrets,
   createDraftField,
@@ -211,6 +225,7 @@ type View =
   | 'settings'
   | 'tools'
   | 'vaultOps'
+  | 'saveItem'
   | 'generator'
   | 'unreadable';
 
@@ -724,6 +739,8 @@ function clearHomeMemory(): void {
   clearInlineUiMemory();
   resetToolsState(toolsState);
   resetVaultOpsState(vaultOpsState);
+  resetSaveItemViewState(saveItemState);
+  itemFillFeedback = null;
   ui.copiedKey = null;
   ui.copySeq++;
   tabTracker.invalidate();
@@ -3522,6 +3539,9 @@ function renderItemPage(): string {
         `<div class="f"><div class="b"><div class="k">Website</div><div class="val" dir="auto">${esc(item.host)}</div></div></div>`,
       );
     }
+    if (item.type === 3 || item.type === 4) {
+      fields.push(renderItemFillCardHtml(item, itemFillFeedback));
+    }
     fields.push(
       '<p class="item-note">The details can’t be shown here yet. For now, open this item in your server’s web vault.</p>',
     );
@@ -3538,7 +3558,9 @@ function renderItemPage(): string {
   const editBtnHtml =
     item.type === 1 && !item.error && !isClosed
       ? `<span class="sp"></span>${ib('editItem', 'pencil', SAVE_TXT.pencil.t)}`
-      : '';
+      : (item.type === 2 || item.type === 3 || item.type === 4) && !item.error && !isClosed && !item.shared
+        ? `<span class="sp"></span>${ib('editSaveItem', 'pencil', 'Edit item')}`
+        : '';
   const staleHtml =
     saveUi.staleSavedItemId === item.id
       ? `<div class="note tall door" role="status">${icon('check')}<p><b>${SAVE_TXT.onlyServer.t}</b>${SAVE_TXT.onlyServer.b}</p><button type="button" class="btn" data-act="sync">${SAVE_TXT.onlyServer.a[0]}</button></div>`
@@ -5027,6 +5049,153 @@ function mountVaultOpsScreen(st: PopupStateSnapshot, focusSelector?: string | nu
   focusScreen(focusSelector || '[data-act=vaultOpsBack]');
 }
 
+const saveItemState = createSaveItemViewState();
+let itemFillFeedback: ItemFillFeedback | null = null;
+let saveItemReturnTo: 'settings' | 'item' = 'settings';
+
+async function sendSaveItems(req: BgSaveItemsRequest): Promise<BgSaveItemsResponse> {
+  try {
+    const res = await ext.runtime.sendMessage<BgSaveItemsResponse | undefined>(req);
+    if (!res || typeof res !== 'object') {
+      return { ok: false, code: 'fill_failed', error: 'No response from extension background.' };
+    }
+    return res;
+  } catch {
+    return { ok: false, code: 'fill_failed', error: 'Could not reach extension background.' };
+  }
+}
+
+function closeSaveItem(): void {
+  resetSaveItemViewState(saveItemState);
+  ui.view = saveItemReturnTo;
+  render();
+}
+
+function rerenderSaveItemIfActive(focusSelector?: string | null): void {
+  if (ui.view !== 'saveItem' || !ui.state) return;
+  mountSaveItemScreen(ui.state, focusSelector);
+}
+
+function openSaveItemCreate(kind: 'note' | 'card' | 'identity'): void {
+  clearStatusBanner();
+  resetSaveItemViewState(saveItemState);
+  saveItemState.mode = 'create';
+  saveItemState.kind = kind;
+  saveItemReturnTo = 'settings';
+  ui.view = 'saveItem';
+  render('#si-name');
+}
+
+function openSaveItemEdit(itemId: string, kind: 'note' | 'card' | 'identity', name: string): void {
+  clearStatusBanner();
+  resetSaveItemViewState(saveItemState);
+  saveItemState.mode = 'edit';
+  saveItemState.kind = kind;
+  saveItemState.itemId = itemId;
+  saveItemState.name = name;
+  saveItemReturnTo = 'item';
+  ui.view = 'saveItem';
+  render('#si-name');
+}
+
+async function runClickOnlyItemFill(itemId: string, kind: 'card' | 'identity'): Promise<void> {
+  const started = visit;
+  itemFillFeedback = { itemId, busy: true, ok: null, message: '' };
+  if (ui.view === 'item') renderItemPreservingScroll('#si-detail-fill');
+  try {
+    const res = await sendSaveItems(
+      kind === 'card'
+        ? { type: 'fillCardItem', itemId }
+        : { type: 'fillIdentityItem', itemId },
+    );
+    if (started !== visit) return;
+    if (!res.ok) {
+      itemFillFeedback = { itemId, busy: false, ok: false, message: res.error || 'Could not fill item.' };
+    } else if ('origin' in res) {
+      itemFillFeedback = { itemId, busy: false, ok: true, message: `Filled on ${res.origin}.` };
+    } else {
+      itemFillFeedback = { itemId, busy: false, ok: true, message: 'Filled active page.' };
+    }
+  } finally {
+    if (started === visit && ui.view === 'item') {
+      renderItemPreservingScroll('#si-detail-fill');
+    }
+  }
+}
+
+const saveItemActions: SaveItemActions = {
+  onBack: () => closeSaveItem(),
+  onToggleReveal: (fieldKey) => {
+    saveItemState.revealed[fieldKey] = !saveItemState.revealed[fieldKey];
+    rerenderSaveItemIfActive(null);
+  },
+  onSubmit: () => {
+    if (saveItemState.busy || saveItemState.name.trim().length === 0) return;
+    const draft = buildSaveItemDraft(saveItemState);
+    const kind = saveItemState.kind;
+    const isEdit = saveItemState.mode === 'edit';
+    const itemId = saveItemState.itemId;
+    const started = visit;
+    saveItemState.busy = true;
+    saveItemState.error = '';
+    rerenderSaveItemIfActive(null);
+    void (async () => {
+      try {
+        const res = await sendSaveItems(
+          isEdit
+            ? { type: 'vaultEditItem', itemId, kind, draft }
+            : { type: 'vaultCreateItem', kind, draft },
+        );
+        if (started !== visit) return;
+        if (!res.ok) {
+          if (res.code === 'locked') {
+            resetSaveItemViewState(saveItemState);
+            saveItemState.locked = true;
+          } else {
+            saveItemState.error = res.error || 'Could not save item.';
+          }
+          saveItemState.busy = false;
+          rerenderSaveItemIfActive(null);
+          return;
+        }
+        const hadLuhnWarn = 'warnings' in res && Array.isArray(res.warnings) && res.warnings.includes('luhn_check_failed');
+        const nextStatus = hadLuhnWarn
+          ? 'Saved item (card number failed Luhn check).'
+          : isEdit
+            ? 'Item updated.'
+            : 'Item saved.';
+        resetSaveItemViewState(saveItemState);
+        ui.view = saveItemReturnTo;
+        flashStatus(nextStatus, undefined, 'saveItem');
+        render();
+      } catch {
+        if (started === visit) {
+          saveItemState.busy = false;
+          saveItemState.error = 'Could not save item.';
+          rerenderSaveItemIfActive(null);
+        }
+      }
+    })();
+  },
+};
+
+function mountSaveItemScreen(st: PopupStateSnapshot, focusSelector?: string | null): void {
+  clearAfterPointerUp();
+  ui.homeMounted = false;
+  const view = buildSaveItemView({
+    doc: document,
+    state: saveItemState,
+    actions: saveItemActions,
+  });
+  const tpl = document.createElement('template');
+  tpl.innerHTML = renderFooter(st).trim();
+  const foot = tpl.content.firstElementChild;
+  if (foot) view.appendChild(foot);
+  app.replaceChildren(view);
+  if (focusSelector === null) return;
+  focusScreen(focusSelector || '[data-act=saveItemBack]');
+}
+
 function renderSettings(st: PopupStateSnapshot): string {
   const theme = currentTheme();
   const until = formatUntilLabel(st.stayDuration, st.lockAt);
@@ -5092,6 +5261,7 @@ function renderSettings(st: PopupStateSnapshot): string {
       ${renderPowerToolsSettings(st)}
       ${renderToolsSettingsEntry()}
       ${renderVaultOpsSettingsEntry()}
+      ${renderSaveItemsSettingsEntry()}
       ${renderPinSettings(st)}
       <div class="opt${saveUi.askOut ? ' asks' : ''}" style="min-height:56px">
         ${
@@ -5288,6 +5458,10 @@ function render(focusSelector?: string | null): void {
     mountVaultOpsScreen(st!, focusSelector);
     return;
   }
+  else if (ui.view === 'saveItem') {
+    mountSaveItemScreen(st!, focusSelector);
+    return;
+  }
   else if (ui.view === 'generator') html = renderGenerator(st!);
 
   clearAfterPointerUp();
@@ -5312,6 +5486,7 @@ function render(focusSelector?: string | null): void {
     settings: saveUi.askOut ? '[data-act=nout]' : '[data-act=back]',
     tools: '[data-act=toolsBack]',
     vaultOps: '[data-act=vaultOpsBack]',
+    saveItem: '[data-act=saveItemBack]',
     generator: '[data-act=copyGen]',
     unreadable: '[data-act=retryInit]',
   };
@@ -7874,6 +8049,29 @@ app.addEventListener('click', (e) => {
     return;
   }
 
+  if (act === 'openSaveItem') {
+    const rawKind = btn.dataset.x;
+    openSaveItemCreate(isSaveItemKind(rawKind) ? rawKind : 'note');
+    return;
+  }
+
+  if (act === 'editSaveItem') {
+    const item = ui.selectedItemId ? ui.itemsById.get(ui.selectedItemId) : undefined;
+    if (item && !item.shared && !item.error && !isClosedSharedItem(item)) {
+      const kind = itemTypeToSaveKind(item.type);
+      if (kind) openSaveItemEdit(item.id, kind, item.name);
+    }
+    return;
+  }
+
+  if (act === 'fillSaveItem') {
+    const item = ui.selectedItemId ? ui.itemsById.get(ui.selectedItemId) : undefined;
+    if (item && (item.type === 3 || item.type === 4) && !item.shared && !item.error && !isClosedSharedItem(item)) {
+      void runClickOnlyItemFill(item.id, item.type === 3 ? 'card' : 'identity');
+    }
+    return;
+  }
+
   if (act === 'unpauseInlineSite') {
     const siteKey = btn.dataset.x;
     if (siteKey) {
@@ -8411,6 +8609,11 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     if (ui.view === 'vaultOps') {
       e.preventDefault();
       closeVaultOpsToSettings();
+      return;
+    }
+    if (ui.view === 'saveItem') {
+      e.preventDefault();
+      closeSaveItem();
       return;
     }
     if (ui.view === 'generator') {

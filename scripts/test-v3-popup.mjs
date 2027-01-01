@@ -54,10 +54,10 @@ async function click(popup, selector) {
 async function clickButtonByText(popup, text, role) {
   const roleCond = role ? ` && b.getAttribute('role') === ${JSON.stringify(role)}` : '';
   await waitFor(
-    () => popup.evalJs(`Array.from(document.querySelectorAll('button')).some((b) => b.textContent.trim() === ${JSON.stringify(text)}${roleCond})`),
-    `button "${text}"`,
+    () => popup.evalJs(`Array.from(document.querySelectorAll('button')).some((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled${roleCond})`),
+    `enabled button "${text}"`,
   );
-  await popup.evalJs(`Array.from(document.querySelectorAll('button')).find((b) => b.textContent.trim() === ${JSON.stringify(text)}${roleCond}).click()`);
+  await popup.evalJs(`Array.from(document.querySelectorAll('button')).find((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled${roleCond}).click()`);
 }
 
 async function setInput(popup, selector, value) {
@@ -177,7 +177,15 @@ async function runSuite(bname, server) {
     await waitFor(() => popup.evalJs('Boolean(document.querySelector("#tools-alias-base"))'), 'Aliases panel');
     await assertScrollBounds(popup, `${bname} tools/alias`);
     await clickButtonByText(popup, 'Generate local alias');
-    await waitFor(() => popup.evalJs('Boolean(document.querySelector("#tools-alias-output")?.textContent.includes("@"))'), 'local alias generated');
+    await waitFor(
+      () => popup.evalJs('Boolean(document.querySelector("#tools-alias-output")?.textContent.includes("@"))'),
+      'local alias generated',
+    ).catch(async (err) => {
+      const diag = await popup.evalJs(
+        '({ base: document.querySelector("#tools-alias-base")?.value, msg: document.querySelector(".tools-msg")?.textContent || "" })',
+      ).catch(() => ({}));
+      throw new Error(`${err.message} (${JSON.stringify(diag)})`);
+    });
     await setChecked(popup, '#tools-alias-optin', true);
     await waitFor(() => popup.evalJs('Boolean(document.querySelector("#tools-alias-save-key"))'), 'alias provider section');
     assert(await popup.evalJs('document.querySelector("#tools-alias-save-key").disabled === true'), 'Save key must start disabled');

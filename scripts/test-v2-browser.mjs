@@ -935,6 +935,8 @@ try {
           state: m.msg?.state,
           kind: m.msg?.kind,
           code: m.msg?.code,
+          outcome: m.msg?.outcome,
+          reason: m.msg?.reason,
           enabled: m.msg?.enabled,
           paused: m.msg?.paused,
           locked: m.msg?.locked,
@@ -1102,6 +1104,11 @@ try {
   const navMark = await fixture.eval('window.__noReload = "yes"; document.activeElement?.id');
   assert.equal(navMark, 'u', 'fixture #u should be autofocused');
 
+  // Reopen popup while the fixture tab exists so refreshCurrentTab() binds to it in both browsers
+  // (Firefox opens the fixture in a separate window, so the earlier popup load missed it).
+  popup = await h.openFreshPopup();
+  await popup.wait(`document.querySelector("#home-plate .site")?.getAttribute("title") === ${JSON.stringify(HOST)}`, 8000);
+
   await clearCaptured();
   await openSettings();
   await popup.click('#inline-enabled');
@@ -1227,19 +1234,21 @@ try {
     const syncRes = await ask({ type: 'sync' });
     const items = syncRes?.state?.items ?? [];
     const match = items.find((i) => i.id === created.id);
-    let openFormOk = false;
+    let revealOk = false;
+    let revealReason = null;
     let pwMatched = false;
     if (match) {
-      const f = await ask({ type: 'openForm', itemId: match.id });
-      openFormOk = Boolean(f?.ok);
-      pwMatched = openFormOk && f.values?.password === AS_CHANGED_PASS;
+      const r = await ask({ type: 'revealItemSecret', itemId: match.id, target: { kind: 'password' } });
+      revealOk = Boolean(r?.ok);
+      revealReason = r?.ok ? null : (r?.reason ?? null);
+      pwMatched = revealOk && r.value === AS_CHANGED_PASS;
       if (pwMatched) {
         updatedOk = true;
-        lastDiag = { syncOk: Boolean(syncRes?.ok), hasMatch: true, openFormOk, pwMatched, itemCount: items.length };
+        lastDiag = { syncOk: Boolean(syncRes?.ok), hasMatch: true, revealOk, revealReason, pwMatched, itemCount: items.length };
         break;
       }
     }
-    lastDiag = { syncOk: Boolean(syncRes?.ok), hasMatch: Boolean(match), openFormOk, pwMatched, itemCount: items.length };
+    lastDiag = { syncOk: Boolean(syncRes?.ok), hasMatch: Boolean(match), revealOk, revealReason, pwMatched, itemCount: items.length };
   }
   if (!updatedOk) {
     await dumpDiag('autosaveUpdateFailed', fixture, { lastDiag, btn: freshUpdateBtn });

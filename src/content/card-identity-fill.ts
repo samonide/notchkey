@@ -404,7 +404,7 @@ export function installCardIdentityFillListener(
     sender: MinimalMessageSender,
     sendResponse: (response?: unknown) => void,
   ): boolean | void => {
-    if (runtime?.id && sender?.id && sender.id !== runtime.id) return false;
+    if (runtime?.id && sender?.id !== runtime.id) return false;
     const res = handleCardIdentityFillMessage(raw, doc, opts);
     if (res === null) return false;
     sendResponse(res);

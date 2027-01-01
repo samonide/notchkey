@@ -150,7 +150,12 @@ import { createImportExportController, type ImportExportControllerDeps } from '.
 import { createHygieneController, type HygieneControllerDeps } from './hygiene.js';
 import { createCustomIconsController } from './icons.js';
 import { createVaultOpsController, type VaultOpsErrorCode, type VaultOpsSession } from './vault-ops.js';
-import { createSaveItemsController, saveItemsErrorMessage, type SaveItemsTabsPort } from './save-items.js';
+import {
+  createSaveItemsController,
+  saveItemsErrorMessage,
+  type SaveItemsScriptingPort,
+  type SaveItemsTabsPort,
+} from './save-items.js';
 import type { OrgCollectionAccess } from '../crypto/org-save.js';
 import { AliasError } from '../core/alias.js';
 import type { HealthLoginEntry } from '../core/health.js';
@@ -1725,6 +1730,7 @@ export function createBackgroundController(
       stayDuration,
       customLockMinutes,
       storedLockReason: lockReason,
+      now: nowFn(),
     });
 
     if (resolved.expiredNow && resolved.lockReason) {
@@ -2165,6 +2171,7 @@ export function createBackgroundController(
           lockAt: curSession.lockAt,
           stayDuration: curSession.stayDuration ?? cur.prefs.stayDuration,
           storedLockReason: cur.lockReason,
+          now: nowFn(),
         });
         if (resolved.expiredNow && resolved.lockReason) {
           await lockWithReasonInQueue(resolved.lockReason);
@@ -3691,6 +3698,7 @@ export function createBackgroundController(
         lockAt: session.lockAt,
         stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
         storedLockReason: loc.lockReason,
+        now: nowFn(),
       });
       if (resolved.expiredNow && resolved.lockReason) {
         const cleared = await lockWithReasonInQueue(resolved.lockReason);
@@ -6023,6 +6031,11 @@ export function createBackgroundController(
               includeDuplicates: req.includeDuplicates,
               concurrency: req.concurrency,
             });
+            if (result.createdCount > 0 || result.folderCreatedCount > 0) {
+              if (await openToolSession()) {
+                await handleSync().catch(() => {});
+              }
+            }
             return { ok: true, result };
           } catch (err) {
             if (err instanceof ImportError) {
@@ -6417,6 +6430,7 @@ export function createBackgroundController(
     },
     fetch: vaultOpsFetch,
     tabs: ext.tabs as SaveItemsTabsPort | undefined,
+    scripting: ext.scripting as unknown as SaveItemsScriptingPort | undefined,
     syncAfterWrite: async () => {
       if (await openToolSession()) {
         await handleSync();

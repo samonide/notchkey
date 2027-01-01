@@ -109,11 +109,21 @@ export interface SaveItemsTabsPort {
   sendMessage?(tabId: number, message: unknown, options?: { frameId?: number }): Promise<unknown>;
 }
 
+export interface SaveItemsScriptingPort {
+  executeScript(injection: {
+    target: { tabId: number; frameIds?: number[] };
+    files?: string[];
+    world?: 'ISOLATED' | 'MAIN';
+    injectImmediately?: boolean;
+  }): Promise<Array<{ result?: unknown } | undefined> | undefined>;
+}
+
 export interface SaveItemsControllerDeps {
   getWriteSession(): Promise<SaveItemsWriteSession | null>;
   getReadSession(): Promise<SaveItemsReadSession | null>;
   fetch?: typeof fetch;
   tabs?: SaveItemsTabsPort;
+  scripting?: SaveItemsScriptingPort;
   syncAfterWrite?: () => Promise<void>;
 }
 
@@ -571,7 +581,22 @@ export function createSaveItemsController(deps: SaveItemsControllerDeps) {
       const stillOpen = await deps.getReadSession().catch(() => null);
       if (!stillOpen) return fail('locked');
 
-      await deps.tabs.sendMessage(tab.id, message, { frameId: 0 });
+      try {
+        await deps.tabs.sendMessage(tab.id, message, { frameId: 0 });
+      } catch (firstErr) {
+        if (!deps.scripting || typeof deps.scripting.executeScript !== 'function') {
+          throw firstErr;
+        }
+        if (!(await deps.getReadSession().catch(() => null))) return fail('locked');
+        await deps.scripting.executeScript({
+          target: { tabId: tab.id, frameIds: [0] },
+          files: ['content-card-fill.js'],
+          world: 'ISOLATED',
+          injectImmediately: true,
+        });
+        if (!(await deps.getReadSession().catch(() => null))) return fail('locked');
+        await deps.tabs.sendMessage(tab.id, message, { frameId: 0 });
+      }
       return { ok: true, tabId: tab.id, origin: urlCheck.origin };
     } catch {
       return fail('fill_failed');

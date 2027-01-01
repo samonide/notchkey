@@ -5086,13 +5086,19 @@ function openSaveItemCreate(kind: 'note' | 'card' | 'identity'): void {
   render('#si-name');
 }
 
-function openSaveItemEdit(itemId: string, kind: 'note' | 'card' | 'identity', name: string): void {
+function openSaveItemEdit(
+  itemId: string,
+  kind: 'note' | 'card' | 'identity',
+  name: string,
+  favorite = false,
+): void {
   clearStatusBanner();
   resetSaveItemViewState(saveItemState);
   saveItemState.mode = 'edit';
   saveItemState.kind = kind;
   saveItemState.itemId = itemId;
   saveItemState.name = name;
+  saveItemState.favorite = favorite;
   saveItemReturnTo = 'item';
   ui.view = 'saveItem';
   render('#si-name');
@@ -8059,7 +8065,7 @@ app.addEventListener('click', (e) => {
     const item = ui.selectedItemId ? ui.itemsById.get(ui.selectedItemId) : undefined;
     if (item && !item.shared && !item.error && !isClosedSharedItem(item)) {
       const kind = itemTypeToSaveKind(item.type);
-      if (kind) openSaveItemEdit(item.id, kind, item.name);
+      if (kind) openSaveItemEdit(item.id, kind, item.name, Boolean(item.favorite));
     }
     return;
   }

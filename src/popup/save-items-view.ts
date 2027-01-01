@@ -532,7 +532,7 @@ export function buildSaveItemView(ctx: SaveItemRenderContext): HTMLElement {
     const luhnBox = el(
       doc,
       'p',
-      state.luhnWarning ? 'tools-msg' : 'tools-msg tools-hidden',
+      state.luhnWarning ? 'tools-msg warn' : 'tools-msg tools-hidden',
       'Card number did not pass the Luhn check. Double-check the digits before saving.',
     );
     luhnBox.id = 'si-luhn-warn';
@@ -547,7 +547,7 @@ export function buildSaveItemView(ctx: SaveItemRenderContext): HTMLElement {
         state.number = val;
         const bad = val.replace(/\D+/g, '').length >= 12 && !passesLuhnCheck(val);
         state.luhnWarning = bad;
-        luhnBox.className = bad ? 'tools-msg' : 'tools-msg tools-hidden';
+        luhnBox.className = bad ? 'tools-msg warn' : 'tools-msg tools-hidden';
       },
     });
     card.appendChild(luhnBox);

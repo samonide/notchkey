@@ -178,6 +178,7 @@ describe('Stage 2 Secure Note / Card / Identity popup UI & click-only fill', () 
     for (const fn of numInp.listeners.input ?? []) fn();
     assert.equal(state.luhnWarning, true);
     assert.equal(luhnBox.className.includes('tools-hidden'), false);
+    assert.equal(luhnBox.className, 'tools-msg warn');
     assert.doesNotMatch(luhnBox.textContent, /4000|4242/);
 
     // Non-blocking: Save stays enabled even with Luhn warning.
@@ -321,5 +322,13 @@ describe('Stage 2 Secure Note / Card / Identity popup UI & click-only fill', () 
     const clearBlock = indexSrc.match(/function clearHomeMemory\(\): void \{[\s\S]*?\n\}/);
     assert.ok(clearBlock && clearBlock[0].includes('resetSaveItemViewState(saveItemState);'));
     assert.ok(clearBlock && clearBlock[0].includes('itemFillFeedback = null;'));
+  });
+
+  it('preserves favorite flag when opening an existing item for edit', () => {
+    const indexSrc = fs.readFileSync(path.join(process.cwd(), 'src/popup/index.ts'), 'utf8');
+    const editBlock = indexSrc.match(/function openSaveItemEdit\([\s\S]*?\n\}/);
+    assert.ok(editBlock && editBlock[0].includes('favorite = false'));
+    assert.ok(editBlock && editBlock[0].includes('saveItemState.favorite = favorite;'));
+    assert.ok(indexSrc.includes('openSaveItemEdit(item.id, kind, item.name, Boolean(item.favorite));'));
   });
 });

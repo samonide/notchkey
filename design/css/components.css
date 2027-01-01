@@ -1,8 +1,8 @@
 /* Core components, shared by the popup and the on-page parts. */
 .v,.v *{box-sizing:border-box}
 .v{font:400 var(--t-md)/1.35 var(--sans);color:var(--ink);-webkit-font-smoothing:antialiased;text-align:left;letter-spacing:0}
-.v button,.v input,.v textarea,.v select{font:inherit;color:inherit;letter-spacing:inherit;margin:0}
-.v button{background:none;border:0;padding:0;cursor:pointer;text-align:left}
+:where(.v button),.v input,.v textarea,.v select{font:inherit;color:inherit;letter-spacing:inherit;margin:0}
+:where(.v button){background:none;border:0;padding:0;cursor:pointer;text-align:left}
 .v p,.v h1,.v h2{margin:0}
 .v ::selection{background:var(--ink);color:var(--bg)}
 .v input{caret-color:currentColor}

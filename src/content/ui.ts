@@ -313,7 +313,9 @@ export function buildShadowStyles(): string {
   return `
 :host {
   --nk-bg: #ffffff;
+  --nk-menu-bg: rgba(255, 255, 255, 0.84);
   --nk-plate: #f6f5f1;
+  --nk-plate-glass: rgba(246, 245, 241, 0.78);
   --nk-ink: #1e1d19;
   --nk-ink-2: #5b584f;
   --nk-edge: rgba(30, 29, 25, 0.16);
@@ -419,7 +421,9 @@ svg path, svg circle {
   overflow: hidden;
   border-radius: 12px;
   border: 1px solid var(--nk-edge);
-  background: var(--nk-bg);
+  background: var(--nk-menu-bg);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2);
+  backdrop-filter: blur(12px) saturate(1.2);
   color: var(--nk-ink);
   box-shadow: var(--nk-shadow);
   padding: 0;
@@ -428,7 +432,7 @@ svg path, svg circle {
 .nk-filter-wrap {
   display: block;
   padding: 7px 7px 6px;
-  background: var(--nk-plate);
+  background: var(--nk-plate-glass);
   border-bottom: 1px solid var(--nk-line);
 }
 .nk-filter {
@@ -761,7 +765,9 @@ svg path, svg circle {
 @media (prefers-color-scheme: dark) {
   :host {
     --nk-bg: #1f1e1b;
+    --nk-menu-bg: rgba(31, 30, 27, 0.84);
     --nk-plate: #272622;
+    --nk-plate-glass: rgba(39, 38, 34, 0.78);
     --nk-ink: #f4f2ec;
     --nk-ink-2: #b8b3a6;
     --nk-edge: rgba(244, 242, 236, 0.16);

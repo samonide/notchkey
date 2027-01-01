@@ -199,7 +199,7 @@ const OPS = String.raw`
       let seen = 0;
       const row = (n) => app.querySelector('[data-nav-i="' + n + '"]');
       for (const el of app.querySelectorAll('button,input,select,textarea,h1,h2,p,b')) {
-        if (!el.isConnected || el.closest('#list')) continue;
+        if (!el.isConnected || el.closest('#list') || el.classList.contains('nk-sel-native')) continue;
         const s = getComputedStyle(el);
         const size = el.getBoundingClientRect();
         if (size.width < 3 || size.height < 3 || s.visibility === 'hidden' || s.opacity === '0') continue;

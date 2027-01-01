@@ -8,6 +8,7 @@ import type { LoginAuthKind } from '../core/hygiene.js';
 import type { ImportFormat } from '../core/import-parsers.js';
 import type { LoginChanges } from '../crypto/save.js';
 import { ext } from '../platform/ext.js';
+import { enhanceCustomSelects } from '../shared/custom-select.js';
 import type {
   BgInlineResponse,
   BgInlineStateSnapshot,
@@ -1286,6 +1287,11 @@ function render(): void {
     ${renderDrawer()}
     ${ui.toast ? `<div class="td-toast" role="status">${ic('check', 15)}${esc(ui.toast)}</div>` : ''}
   </div>`;
+  enhanceCustomSelects(
+    rootEl,
+    '#td-sort, #td-imp-fmt, #td-set-theme, #td-set-lock, #td-set-inline-mode',
+    (sel) => (sel.id === 'td-imp-fmt' ? { block: true } : { align: 'end' }),
+  );
 }
 
 rootEl.addEventListener('click', (ev) => {

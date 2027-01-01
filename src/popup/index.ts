@@ -236,6 +236,7 @@ import {
   type VaultOpsActions,
   type VaultOpsTab,
 } from './vault-ops-view.js';
+import { enhanceCustomSelects } from '../shared/custom-select.js';
 
 const app = document.getElementById('app')!;
 
@@ -3002,6 +3003,7 @@ function updateHomeNotes(): void {
     );
   }
   notesSlot.innerHTML = parts.join('');
+  enhanceCustomSelects(notesSlot, '#pk-target-cipher', { compact: true, block: true });
 }
 
 function updateHomeTabs(): void {
@@ -5801,6 +5803,14 @@ function render(focusSelector?: string | null): void {
 
   clearAfterPointerUp();
   app.innerHTML = html;
+  enhanceCustomSelects(
+    app,
+    '#stay, #clipboard-clear, #theme, #sort-mode, [data-inline-site-mode]',
+    (sel) =>
+      sel.hasAttribute('data-inline-site-mode')
+        ? { compact: true, align: 'end' }
+        : { compact: true, quiet: true, align: 'end' },
+  );
   if (ui.view === 'form' && saveUi.form) {
     drawSaveUris();
     aroundSaveForm();

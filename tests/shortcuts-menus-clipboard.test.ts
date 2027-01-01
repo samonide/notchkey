@@ -12,6 +12,7 @@ import {
 import { COMMAND_IDS, createCommandsManager } from '../src/background/commands.js';
 import { createBackgroundController } from '../src/background/controller.js';
 import { createMenusManager, MENU_IDS } from '../src/background/menus.js';
+import { copyTextInDocument, type MinimalCopyEvent } from '../src/offscreen/clipboard.js';
 import { bytesToBase64, utf8ToBytes } from '../src/crypto/bytes.js';
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { LOCAL_ACCOUNT, LOCAL_PREFS, LOCAL_SYNC_CACHE } from '../src/platform/storage-keys.js';
@@ -515,28 +516,23 @@ describe('controller integration for Wave 2A', () => {
     assert.equal(mock.session.has(SESSION_CLIPBOARD_CLEAR_AT), false);
   });
 
-  it('offscreen empty-string copy installs one-shot copy listener setting text/plain to empty string', async () => {
-    const offscreenSrc = fs.readFileSync(path.join(ROOT, 'src', 'offscreen', 'clipboard.ts'), 'utf8');
-    let listener: ((message: unknown, sender: { id?: string; tab?: unknown }, sendResponse: (r: { ok: boolean }) => void) => boolean) | null = null;
-    const docListeners = new Map<string, Array<(e: unknown) => void>>();
-    const appended: Array<{ value: string; removed: boolean; setAttribute(): void; focus(): void; select(): void; setSelectionRange(): void; remove(): void; style: Record<string, string> }> = [];
+  it('offscreen empty-string copy installs one-shot copy listener setting text/plain to empty string', () => {
+    const docListeners = new Map<string, Array<(e: MinimalCopyEvent) => void>>();
+    const appended: Array<{
+      value: string;
+      removed: boolean;
+      style: { position: string; top: string; left: string };
+      setAttribute(): void;
+      focus(): void;
+      select(): void;
+      setSelectionRange(): void;
+      remove(): void;
+    }> = [];
     const setDataCalls: Array<[string, string]> = [];
     let prevented = false;
     let execSawNonEmptyValue = false;
 
-    const origChrome = (globalThis as Record<string, unknown>).chrome;
-    const origDocument = (globalThis as Record<string, unknown>).document;
-    (globalThis as Record<string, unknown>).chrome = {
-      runtime: {
-        id: 'test-id',
-        onMessage: {
-          addListener(cb: typeof listener) {
-            listener = cb;
-          },
-        },
-      },
-    };
-    (globalThis as Record<string, unknown>).document = {
+    const fakeDoc = {
       body: {
         appendChild(el: (typeof appended)[number]) {
           appended.push(el);
@@ -546,7 +542,7 @@ describe('controller integration for Wave 2A', () => {
         const el = {
           value: '',
           removed: false,
-          style: {},
+          style: { position: '', top: '', left: '' },
           setAttribute() {},
           focus() {},
           select() {},
@@ -557,12 +553,12 @@ describe('controller integration for Wave 2A', () => {
         };
         return el;
       },
-      addEventListener(name: string, cb: (e: unknown) => void) {
+      addEventListener(name: string, cb: (e: MinimalCopyEvent) => void) {
         const list = docListeners.get(name) ?? [];
         list.push(cb);
         docListeners.set(name, list);
       },
-      removeEventListener(name: string, cb: (e: unknown) => void) {
+      removeEventListener(name: string, cb: (e: MinimalCopyEvent) => void) {
         const list = docListeners.get(name) ?? [];
         docListeners.set(name, list.filter((fn) => fn !== cb));
       },
@@ -585,35 +581,15 @@ describe('controller integration for Wave 2A', () => {
         return true;
       },
     };
-    try {
-      // Load the compiled offscreen script logic dynamically via Function after stripping TS annotations.
-      const compiled = fs.readFileSync(path.join(ROOT, 'dist', 'chrome', 'offscreen.js'), 'utf8');
-      assert.ok(offscreenSrc.includes("setData('text/plain', '')"));
-      new Function(compiled)();
-      type MsgListener = (message: unknown, sender: { id?: string; tab?: unknown }, sendResponse: (r: { ok: boolean }) => void) => boolean;
-      const captured = listener as MsgListener | null;
-      assert.ok(captured !== null);
-      let okVal: boolean | undefined;
-      captured(
-        { target: 'offscreen', type: 'clipboardWrite', text: '' },
-        { id: 'test-id' },
-        (res: { ok: boolean }) => {
-          okVal = res.ok;
-        },
-      );
-      assert.equal(okVal, true);
-      assert.equal(execSawNonEmptyValue, true, 'must select placeholder so Chromium fires copy');
-      assert.deepEqual(setDataCalls, [['text/plain', '']]);
-      assert.equal(prevented, true);
-      assert.equal((docListeners.get('copy') ?? []).length, 0, 'copy listener must be removed');
-      assert.equal(appended.at(-1)?.value, '', 'textarea value must be zeroed');
-      assert.equal(appended.at(-1)?.removed, true, 'textarea must be removed');
-    } finally {
-      if (origChrome === undefined) delete (globalThis as Record<string, unknown>).chrome;
-      else (globalThis as Record<string, unknown>).chrome = origChrome;
-      if (origDocument === undefined) delete (globalThis as Record<string, unknown>).document;
-      else (globalThis as Record<string, unknown>).document = origDocument;
-    }
+
+    const ok = copyTextInDocument('', fakeDoc);
+    assert.equal(ok, true);
+    assert.equal(execSawNonEmptyValue, true, 'must select placeholder so Chromium fires copy');
+    assert.deepEqual(setDataCalls, [['text/plain', '']]);
+    assert.equal(prevented, true);
+    assert.equal((docListeners.get('copy') ?? []).length, 0, 'copy listener must be removed');
+    assert.equal(appended.at(-1)?.value, '', 'textarea value must be zeroed');
+    assert.equal(appended.at(-1)?.removed, true, 'textarea must be removed');
   });
 });
 

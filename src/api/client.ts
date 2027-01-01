@@ -529,3 +529,209 @@ export async function sendCipher(
     status: res.status,
   };
 }
+
+export interface FolderResponse {
+  id: string;
+  name: string;
+  revisionDate?: string | null;
+}
+
+const MAX_RESOURCE_ID_LEN = 128;
+const SAFE_SERVER_URL_RE = /^https?:\/\/[^/\s?#]+(?:\/[^?\s#]*)?$/i;
+const UNSAFE_ID_CHAR_RE = /[\u0000-\u001f\u007f/\\?#]/;
+
+function assertSafeServerUrl(serverUrl: string): void {
+  if (typeof serverUrl !== 'string' || !SAFE_SERVER_URL_RE.test(serverUrl)) {
+    throw new NetworkError('Invalid server address.');
+  }
+}
+
+function assertAccessToken(accessToken: string): void {
+  if (typeof accessToken !== 'string' || accessToken.length === 0 || /[\r\n]/.test(accessToken)) {
+    throw new SessionEndedError('Access token expired');
+  }
+}
+
+function assertSafeId(id: string): void {
+  if (
+    typeof id !== 'string' ||
+    id.length === 0 ||
+    id.length > MAX_RESOURCE_ID_LEN ||
+    id.trim() !== id ||
+    id === '.' ||
+    id === '..' ||
+    UNSAFE_ID_CHAR_RE.test(id)
+  ) {
+    throw new Error('Invalid resource ID.');
+  }
+}
+
+function assertEncryptedFolderName(encryptedName: string): void {
+  if (typeof encryptedName !== 'string' || encryptedName.trim().length === 0) {
+    throw new Error('Encrypted folder name required.');
+  }
+}
+
+function throwForMutationStatus(res: Response, notFoundMessage: string): void {
+  if (res.status === 401) throw new SessionEndedError('Access token expired');
+  throwForHttpStatus(res.status);
+  if (res.status === 404) throw new ServerError(notFoundMessage);
+  if (!res.ok) throw new ServerError('The server refused the request.');
+}
+
+async function parseOptionalJsonObject(res: Response): Promise<Record<string, unknown> | null> {
+  if (res.status === 204) return null;
+  const text = await res.text();
+  if (text.trim().length === 0) return null;
+  const ct = res.headers.get('content-type') || '';
+  if (ct && !/json/i.test(ct)) {
+    throw new NetworkError('Unexpected response from server. Check your network or VPN.');
+  }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Not a JSON object');
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    throw new NetworkError('Unexpected response from server. Check your network or VPN.');
+  }
+}
+
+function parseFolderResponse(data: Record<string, unknown>): FolderResponse {
+  if (typeof data.id !== 'string' || data.id.length === 0 || typeof data.name !== 'string') {
+    throw new ServerError('The server sent an incomplete folder response.');
+  }
+  const out: FolderResponse = { id: data.id, name: data.name };
+  if (typeof data.revisionDate === 'string' || data.revisionDate === null) {
+    out.revisionDate = data.revisionDate;
+  }
+  return out;
+}
+
+/** Moves an item to Trash (soft delete). */
+export async function softDeleteCipher(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  assertSafeServerUrl(serverUrl);
+  assertAccessToken(accessToken);
+  assertSafeId(id);
+  const res = await safeFetch(
+    fetchImpl,
+    `${serverUrl}/api/ciphers/${encodeURIComponent(id)}/delete`,
+    { method: 'PUT', headers: apiHeaders(accessToken) },
+    ITEM,
+  );
+  throwForMutationStatus(res, 'Item not found.');
+}
+
+/** Restores a trashed item; returns updated cipher JSON when the server includes a body. */
+export async function restoreCipher(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, unknown> | null> {
+  assertSafeServerUrl(serverUrl);
+  assertAccessToken(accessToken);
+  assertSafeId(id);
+  const res = await safeFetch(
+    fetchImpl,
+    `${serverUrl}/api/ciphers/${encodeURIComponent(id)}/restore`,
+    { method: 'PUT', headers: apiHeaders(accessToken) },
+    ITEM,
+  );
+  throwForMutationStatus(res, 'Item not found.');
+  return parseOptionalJsonObject(res);
+}
+
+/** Permanently deletes an item. */
+export async function permanentDeleteCipher(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  assertSafeServerUrl(serverUrl);
+  assertAccessToken(accessToken);
+  assertSafeId(id);
+  const res = await safeFetch(
+    fetchImpl,
+    `${serverUrl}/api/ciphers/${encodeURIComponent(id)}`,
+    { method: 'DELETE', headers: apiHeaders(accessToken) },
+    ITEM,
+  );
+  throwForMutationStatus(res, 'Item not found.');
+}
+
+/** Creates a folder with an already-encrypted name. */
+export async function createFolder(
+  serverUrl: string,
+  accessToken: string,
+  encryptedName: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<FolderResponse> {
+  assertSafeServerUrl(serverUrl);
+  assertAccessToken(accessToken);
+  assertEncryptedFolderName(encryptedName);
+  const res = await safeFetch(
+    fetchImpl,
+    `${serverUrl}/api/folders`,
+    {
+      method: 'POST',
+      headers: { ...apiHeaders(accessToken), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: encryptedName }),
+    },
+    QUICK,
+  );
+  throwForMutationStatus(res, 'Folder not found.');
+  return parseFolderResponse(await parseJsonOrNetworkError(res));
+}
+
+/** Renames an existing folder with an already-encrypted name. */
+export async function renameFolder(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  encryptedName: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<FolderResponse> {
+  assertSafeServerUrl(serverUrl);
+  assertAccessToken(accessToken);
+  assertSafeId(id);
+  assertEncryptedFolderName(encryptedName);
+  const res = await safeFetch(
+    fetchImpl,
+    `${serverUrl}/api/folders/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      headers: { ...apiHeaders(accessToken), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: encryptedName }),
+    },
+    QUICK,
+  );
+  throwForMutationStatus(res, 'Folder not found.');
+  return parseFolderResponse(await parseJsonOrNetworkError(res));
+}
+
+/** Deletes a folder by ID. */
+export async function deleteFolder(
+  serverUrl: string,
+  accessToken: string,
+  id: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  assertSafeServerUrl(serverUrl);
+  assertAccessToken(accessToken);
+  assertSafeId(id);
+  const res = await safeFetch(
+    fetchImpl,
+    `${serverUrl}/api/folders/${encodeURIComponent(id)}`,
+    { method: 'DELETE', headers: apiHeaders(accessToken) },
+    QUICK,
+  );
+  throwForMutationStatus(res, 'Folder not found.');
+}

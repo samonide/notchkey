@@ -676,6 +676,12 @@ style {
   box-shadow: var(--nk-shadow);
   pointer-events: none;
 }
+.nk-toast > span:not(.nk-saved-dot) {
+  color: var(--nk-ink);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
 .nk-saved-dot {
   display: inline-flex;
   align-items: center;

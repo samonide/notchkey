@@ -14,7 +14,8 @@ export const INLINE_MOVE_TOLERANCE_PX = 2;
 export const INLINE_MIN_OPACITY = 0.9;
 export const INLINE_ICON_SIZE = 22;
 export const INLINE_MENU_MIN_WIDTH = 220;
-export const INLINE_MENU_MAX_WIDTH = 280;
+export const INLINE_MENU_PREF_MIN_WIDTH = 260;
+export const INLINE_MENU_MAX_WIDTH = 360;
 export const INLINE_MENU_MIN_HEIGHT = 44;
 
 export interface RectLike {
@@ -40,7 +41,7 @@ export interface AncestorStyleLike {
 }
 
 export const INLINE_KEY_ICON_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 8.15-8.15"/><path d="m18 5 2 2"/><path d="m15 8 2 2"/></svg>';
+  '<svg class="nk-mark" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M8 2H25Q30 2 30 7V8.4L26.2 10.2V11.8L30 13.6V15.4L27.5 16.6V18.2L30 19.4V21.2L26.6 22.8V24.4L30 25.8V25Q30 30 25 30H8Q2 30 2 24V8Q2 2 8 2ZM12.5 11.5A4.5 4.5 0 1 0 12.5 20.5A4.5 4.5 0 1 0 12.5 11.5Z"/></svg>';
 
 const HOST_CRITICAL_STYLES: ReadonlyArray<readonly [string, string]> = [
   ['all', 'initial'],
@@ -197,6 +198,17 @@ export function computeIconPosition(
   return { left: Math.round(left), top: Math.round(top) };
 }
 
+export function computeMenuWidth(
+  fieldWidth: number,
+  vpWidth: number,
+  minWidth = INLINE_MENU_PREF_MIN_WIDTH,
+  maxWidth = INLINE_MENU_MAX_WIDTH,
+): number {
+  const avail = Math.max(INLINE_MENU_MIN_WIDTH, Math.floor(vpWidth - 8));
+  const desired = Math.max(minWidth, Math.min(Math.round(fieldWidth || minWidth), maxWidth));
+  return Math.min(desired, avail);
+}
+
 export function computeMenuPosition(
   fieldRect: RectLike,
   vp: ViewportLike,
@@ -283,16 +295,24 @@ export function suggestErrorMessageFor(code?: string): string {
 export function buildShadowStyles(): string {
   return `
 :host {
-  --nk-bg: #fbfaf7;
+  --nk-bg: #ffffff;
+  --nk-plate: #f6f5f1;
   --nk-ink: #1e1d19;
-  --nk-ink-2: rgba(30, 29, 25, 0.72);
-  --nk-edge: rgba(30, 29, 25, 0.2);
-  --nk-sunk: rgba(30, 29, 25, 0.08);
-  --nk-hover: rgba(30, 29, 25, 0.11);
+  --nk-ink-2: #5b584f;
+  --nk-edge: rgba(30, 29, 25, 0.16);
+  --nk-line: rgba(30, 29, 25, 0.09);
+  --nk-sunk: #f2f1ec;
+  --nk-hover: #eae8e1;
+  --nk-active: #e6e4dc;
   --nk-good: #1f6b47;
   --nk-chip-bg: #1e1d19;
   --nk-chip-ink: #fbfaf7;
-  --nk-btn-bg: #f6f4ef;
+  --nk-btn-bg: #f6f5f1;
+  --nk-btn-hover: #e8e6de;
+  --nk-btn-edge: rgba(30, 29, 25, 0.18);
+  --nk-tile-bg: #eceae2;
+  --nk-tile-ink: #1e1d19;
+  --nk-shadow: 0 2px 6px rgba(0, 0, 0, 0.08), 0 12px 32px -4px rgba(0, 0, 0, 0.18);
 }
 :host, *:not(style), *::before, *::after {
   all: initial;
@@ -303,22 +323,57 @@ export function buildShadowStyles(): string {
 style {
   display: none !important;
 }
+svg {
+  display: block;
+  flex: none;
+  color: var(--nk-ink);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+svg path, svg circle {
+  fill: inherit;
+  stroke: inherit;
+  stroke-width: inherit;
+  stroke-linecap: inherit;
+  stroke-linejoin: inherit;
+}
 .nk-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: ${INLINE_ICON_SIZE}px;
   height: ${INLINE_ICON_SIZE}px;
-  border-radius: 5px;
-  border: 1px solid var(--nk-edge);
+  border-radius: 6px;
+  border: 1px solid var(--nk-btn-edge);
   background: var(--nk-btn-bg);
   color: var(--nk-ink);
   cursor: pointer;
   padding: 0;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+  transition: background 110ms ease, border-color 110ms ease, transform 90ms ease;
+}
+.nk-btn svg,
+.nk-btn .nk-mark {
+  width: 14px;
+  height: 14px;
+  color: var(--nk-ink);
+  fill: var(--nk-ink);
+  stroke: none;
+}
+.nk-btn .nk-mark path {
+  fill: inherit;
+  stroke: none;
+  fill-rule: evenodd;
 }
 .nk-btn:hover {
-  background: #ebe7de;
+  background: var(--nk-btn-hover);
+  border-color: var(--nk-ink-2);
+}
+.nk-btn:active {
+  transform: scale(0.94);
 }
 .nk-btn:focus-visible {
   outline: 2px solid var(--nk-ink);
@@ -330,28 +385,41 @@ style {
   flex-direction: column;
   min-width: ${INLINE_MENU_MIN_WIDTH}px;
   max-width: ${INLINE_MENU_MAX_WIDTH}px;
-  max-height: 280px;
+  max-height: 296px;
   overflow: hidden;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--nk-edge);
   background: var(--nk-bg);
   color: var(--nk-ink);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
-  padding: 6px;
+  box-shadow: var(--nk-shadow);
+  padding: 0;
   margin: 0;
-  gap: 4px;
+}
+.nk-filter-wrap {
+  display: block;
+  padding: 7px 7px 6px;
+  background: var(--nk-plate);
+  border-bottom: 1px solid var(--nk-line);
 }
 .nk-filter {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   height: 32px;
-  padding: 0 8px;
-  border-radius: 6px;
+  padding: 0 8px 0 9px;
+  border-radius: 8px;
   background: var(--nk-sunk);
   color: var(--nk-ink);
+  box-shadow: inset 0 0 0 1px var(--nk-line);
+}
+.nk-filter svg {
+  width: 14px;
+  height: 14px;
+  color: var(--nk-ink-2);
+  stroke: var(--nk-ink-2);
 }
 .nk-filter:focus-within {
+  background: var(--nk-bg);
   box-shadow: inset 0 0 0 1.5px var(--nk-ink);
 }
 .nk-filter-inp {
@@ -361,29 +429,52 @@ style {
   border: 0;
   background: transparent;
   color: var(--nk-ink);
+  caret-color: var(--nk-ink);
   font-size: 13px;
   line-height: 18px;
   outline: none;
 }
 .nk-filter-inp::placeholder {
   color: var(--nk-ink-2);
+  opacity: 1;
 }
 .nk-badge {
+  display: inline-flex;
+  align-items: center;
   font-size: 12px;
   font-weight: 600;
   line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--nk-bg);
   color: var(--nk-ink-2);
+  box-shadow: inset 0 0 0 1px var(--nk-line);
   white-space: nowrap;
 }
 .nk-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 220px;
+  padding: 6px 6px 8px;
+  max-height: 238px;
   overflow-y: auto;
+  scroll-padding-block: 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--nk-edge) transparent;
+}
+.nk-list::-webkit-scrollbar {
+  width: 6px;
+}
+.nk-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.nk-list::-webkit-scrollbar-thumb {
+  background: var(--nk-edge);
+  border-radius: 3px;
 }
 .nk-empty {
-  padding: 10px 8px;
+  padding: 14px 10px;
   text-align: center;
   font-size: 12px;
   line-height: 16px;
@@ -391,23 +482,51 @@ style {
 }
 .nk-row {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  flex-direction: row;
+  align-items: center;
   width: 100%;
-  padding: 7px 10px;
-  border-radius: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
   background: transparent;
   color: var(--nk-ink);
   cursor: pointer;
   text-align: left;
-  gap: 1px;
+  gap: 10px;
+  flex: none;
+  transition: background 90ms ease;
 }
-.nk-row:hover, .nk-row.on {
-  background: var(--nk-sunk);
+.nk-row:hover {
+  background: var(--nk-hover);
+}
+.nk-row.on {
+  background: var(--nk-active);
+  box-shadow: inset 0 0 0 1px var(--nk-edge);
 }
 .nk-row:focus-visible {
   outline: 2px solid var(--nk-ink);
   outline-offset: -2px;
+}
+.nk-row-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--nk-tile-bg);
+  color: var(--nk-tile-ink);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  text-transform: uppercase;
+}
+.nk-row-tx {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  gap: 1px;
 }
 .nk-menu[data-dwell="1"] .nk-row,
 .nk-suggest[data-dwell="1"] button {
@@ -416,15 +535,18 @@ style {
   cursor: default;
 }
 .nk-name {
+  display: block;
   font-size: 13px;
   font-weight: 600;
-  line-height: 17px;
+  line-height: 18px;
+  color: var(--nk-ink);
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .nk-user {
+  display: block;
   font-size: 12px;
   line-height: 16px;
   color: var(--nk-ink-2);
@@ -437,26 +559,41 @@ style {
   position: fixed;
   display: flex;
   flex-direction: column;
-  width: 280px;
-  border-radius: 10px;
+  min-width: ${INLINE_MENU_MIN_WIDTH}px;
+  max-width: ${INLINE_MENU_MAX_WIDTH}px;
+  border-radius: 12px;
   border: 1px solid var(--nk-edge);
   background: var(--nk-bg);
   color: var(--nk-ink);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--nk-shadow);
   padding: 8px;
-  gap: 7px;
+  gap: 8px;
 }
 .nk-chip-row {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   width: 100%;
-  padding: 8px 10px;
-  border-radius: 7px;
+  padding: 9px 11px;
+  border-radius: 8px;
   background: var(--nk-chip-bg);
   color: var(--nk-chip-ink);
   cursor: pointer;
   text-align: left;
+  transition: opacity 100ms ease;
+}
+.nk-chip-row svg {
+  width: 16px;
+  height: 16px;
+  color: var(--nk-chip-ink);
+  stroke: var(--nk-chip-ink);
+}
+.nk-chip-row .nk-tx b {
+  color: var(--nk-chip-ink);
+}
+.nk-chip-row .nk-tx small {
+  color: var(--nk-chip-ink);
+  opacity: 0.84;
 }
 .nk-chip-row:hover {
   opacity: 0.92;
@@ -468,11 +605,17 @@ style {
 .nk-filled-bar {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 8px 10px;
-  border-radius: 7px;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
   background: var(--nk-sunk);
   color: var(--nk-ink);
+}
+.nk-filled-bar .nk-tx b {
+  color: var(--nk-ink);
+}
+.nk-filled-bar .nk-tx small {
+  color: var(--nk-ink-2);
 }
 .ok-dot {
   width: 22px;
@@ -485,26 +628,37 @@ style {
   justify-content: center;
   flex: none;
 }
+.ok-dot svg {
+  width: 13px;
+  height: 13px;
+  color: var(--nk-bg);
+  stroke: var(--nk-bg);
+  stroke-width: 2.3;
+}
 .nk-tx {
   display: flex;
   flex-direction: column;
   min-width: 0;
   flex: 1;
+  gap: 1px;
 }
 .nk-tx b {
+  display: block;
   font-size: 13px;
   font-weight: 700;
   line-height: 17px;
+  color: var(--nk-ink);
 }
 .nk-tx small {
+  display: block;
   font-size: 12px;
   line-height: 16px;
-  opacity: 0.82;
+  color: var(--nk-ink-2);
 }
 .nk-chip-acts {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 .nk-regen {
   display: inline-flex;
@@ -512,7 +666,7 @@ style {
   gap: 5px;
   height: 28px;
   padding: 0 10px;
-  border-radius: 6px;
+  border-radius: 7px;
   border: 1px solid var(--nk-edge);
   background: var(--nk-sunk);
   color: var(--nk-ink);
@@ -520,6 +674,18 @@ style {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+}
+.nk-regen svg {
+  width: 13px;
+  height: 13px;
+  color: var(--nk-ink);
+  stroke: var(--nk-ink);
+}
+.nk-regen span {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--nk-ink);
 }
 .nk-regen:hover {
   background: var(--nk-hover);
@@ -537,15 +703,15 @@ style {
 }
 .nk-toast {
   position: fixed;
-  padding: 6px 10px;
-  border-radius: 6px;
+  padding: 7px 11px;
+  border-radius: 8px;
   border: 1px solid var(--nk-edge);
   background: var(--nk-chip-bg);
   color: var(--nk-chip-ink);
   font-size: 12px;
   line-height: 16px;
   font-weight: 600;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+  box-shadow: var(--nk-shadow);
   pointer-events: none;
   max-width: calc(100vw - 16px);
   white-space: normal;
@@ -553,18 +719,23 @@ style {
 @media (prefers-color-scheme: dark) {
   :host {
     --nk-bg: #1f1e1b;
+    --nk-plate: #272622;
     --nk-ink: #f4f2ec;
-    --nk-ink-2: rgba(244, 242, 236, 0.72);
-    --nk-edge: rgba(244, 242, 236, 0.22);
-    --nk-sunk: rgba(244, 242, 236, 0.12);
-    --nk-hover: rgba(244, 242, 236, 0.18);
+    --nk-ink-2: #b8b3a6;
+    --nk-edge: rgba(244, 242, 236, 0.16);
+    --nk-line: rgba(244, 242, 236, 0.1);
+    --nk-sunk: #2a2925;
+    --nk-hover: #35332e;
+    --nk-active: #3a3832;
     --nk-good: #5ad197;
     --nk-chip-bg: #f4f2ec;
     --nk-chip-ink: #1e1d19;
-    --nk-btn-bg: #23221f;
-  }
-  .nk-btn:hover {
-    background: #2f2d29;
+    --nk-btn-bg: #262521;
+    --nk-btn-hover: #36342e;
+    --nk-btn-edge: rgba(244, 242, 236, 0.2);
+    --nk-tile-bg: #32302b;
+    --nk-tile-ink: #f4f2ec;
+    --nk-shadow: 0 2px 8px rgba(0, 0, 0, 0.36), 0 16px 38px -4px rgba(0, 0, 0, 0.6);
   }
 }
 `.trim();
@@ -641,25 +812,19 @@ function applyCriticalHostStyles(host: HTMLElement): void {
 function createKeyIconSvg(): SVGSVGElement {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'nk-mark');
   svg.setAttribute('width', '14');
   svg.setAttribute('height', '14');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('fill', 'none');
-  svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('viewBox', '0 0 32 32');
+  svg.setAttribute('fill', 'currentColor');
   svg.setAttribute('aria-hidden', 'true');
-  const circle = document.createElementNS(ns, 'circle');
-  circle.setAttribute('cx', '8');
-  circle.setAttribute('cy', '15');
-  circle.setAttribute('r', '4');
-  svg.appendChild(circle);
-  for (const d of ['m10.85 12.15 8.15-8.15', 'm18 5 2 2', 'm15 8 2 2']) {
-    const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', d);
-    svg.appendChild(path);
-  }
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('fill-rule', 'evenodd');
+  path.setAttribute(
+    'd',
+    'M8 2H25Q30 2 30 7V8.4L26.2 10.2V11.8L30 13.6V15.4L27.5 16.6V18.2L30 19.4V21.2L26.6 22.8V24.4L30 25.8V25Q30 30 25 30H8Q2 30 2 24V8Q2 2 8 2ZM12.5 11.5A4.5 4.5 0 1 0 12.5 20.5A4.5 4.5 0 1 0 12.5 11.5Z',
+  );
+  svg.appendChild(path);
   return svg;
 }
 
@@ -1099,11 +1264,11 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       const fieldRect = anchor.getBoundingClientRect();
       lastAnchorRect = fieldRect;
       const vp = currentViewport();
+      const menuW = computeMenuWidth(fieldRect.width, vp.width);
+      list.style.setProperty('width', `${menuW}px`, 'important');
       const measured = list.getBoundingClientRect();
-      const menuW = Math.max(INLINE_MENU_MIN_WIDTH, Math.min(measured.width || INLINE_MENU_MIN_WIDTH, INLINE_MENU_MAX_WIDTH));
       const menuH = Math.max(INLINE_MENU_MIN_HEIGHT, measured.height || INLINE_MENU_MIN_HEIGHT);
       const pos = computeMenuPosition(fieldRect, vp, menuW, menuH);
-      list.style.setProperty('width', `${menuW}px`, 'important');
       list.style.setProperty('left', `${pos.left}px`, 'important');
       list.style.setProperty('top', `${pos.top}px`, 'important');
       setHostBox(pos.left, pos.top, menuW, menuH);
@@ -1131,16 +1296,25 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
         row.className = idx === activeMenuIndex ? 'nk-row on' : 'nk-row';
         row.setAttribute('role', 'option');
         row.setAttribute('aria-selected', idx === activeMenuIndex ? 'true' : 'false');
+        const labelText = item.name || 'Login';
+        const tile = document.createElement('span');
+        tile.className = 'nk-row-tile';
+        tile.setAttribute('aria-hidden', 'true');
+        tile.textContent = (labelText.trim()[0] || 'N').toUpperCase();
+        row.appendChild(tile);
+        const tx = document.createElement('span');
+        tx.className = 'nk-row-tx';
         const nameEl = document.createElement('span');
         nameEl.className = 'nk-name';
-        nameEl.textContent = item.name || 'Login';
-        row.appendChild(nameEl);
+        nameEl.textContent = labelText;
+        tx.appendChild(nameEl);
         if (item.usernameMasked) {
           const userEl = document.createElement('span');
           userEl.className = 'nk-user';
           userEl.textContent = item.usernameMasked;
-          row.appendChild(userEl);
+          tx.appendChild(userEl);
         }
+        row.appendChild(tx);
         row.addEventListener('pointerdown', (ev) => {
           if (!ev.isTrusted || !dwell.isReady()) {
             ev.preventDefault();
@@ -1176,6 +1350,9 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
         rows.forEach((node, idx) => {
           node.classList.toggle('on', idx === activeMenuIndex);
           node.setAttribute('aria-selected', idx === activeMenuIndex ? 'true' : 'false');
+          if (idx === activeMenuIndex && typeof (node as Element & { scrollIntoView?: (arg?: ScrollIntoViewOptions) => void }).scrollIntoView === 'function') {
+            (node as Element).scrollIntoView({ block: 'nearest' });
+          }
         });
       } else if (ev.key === 'Enter' && activeMenuIndex >= 0 && activeMenuIndex < filteredItems.length) {
         if (!dwell.isReady()) {
@@ -1190,6 +1367,8 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
 
     let filterInp: HTMLInputElement | null = null;
     if (menuItems.length > 1) {
+      const filterWrap = document.createElement('div');
+      filterWrap.className = 'nk-filter-wrap';
       const filterBar = document.createElement('div');
       filterBar.className = 'nk-filter';
       filterBar.appendChild(createSearchSvg());
@@ -1209,7 +1388,8 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
       badgeEl.className = 'nk-badge';
       badgeEl.textContent = `${menuItems.length}/${menuItems.length}`;
       filterBar.appendChild(badgeEl);
-      list.appendChild(filterBar);
+      filterWrap.appendChild(filterBar);
+      list.appendChild(filterWrap);
     }
     list.addEventListener('keydown', handleMenuKey);
     list.appendChild(rowsWrap);
@@ -1250,11 +1430,11 @@ export function createInlineUi(callbacks: InlineUiCallbacks): InlineUiController
     const fieldRect = anchor.getBoundingClientRect();
     lastAnchorRect = fieldRect;
     const vp = currentViewport();
+    const cardW = computeMenuWidth(fieldRect.width, vp.width, 280, 340);
+    card.style.setProperty('width', `${cardW}px`, 'important');
     const measured = card.getBoundingClientRect();
-    const cardW = Math.max(INLINE_MENU_MIN_WIDTH, Math.min(measured.width || 280, 320));
     const cardH = Math.max(INLINE_MENU_MIN_HEIGHT, measured.height || 88);
     const pos = computeMenuPosition(fieldRect, vp, cardW, cardH);
-    card.style.setProperty('width', `${cardW}px`, 'important');
     card.style.setProperty('left', `${pos.left}px`, 'important');
     card.style.setProperty('top', `${pos.top}px`, 'important');
     setHostBox(pos.left, pos.top, cardW, cardH);

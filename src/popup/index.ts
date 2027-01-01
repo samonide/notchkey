@@ -4626,6 +4626,26 @@ async function runVaultOpsTask(fn: (started: number) => Promise<void>): Promise<
   }
 }
 
+let vaultOpsFoldersSeq = 0;
+
+function hydrateVaultOpsFolders(started: number): void {
+  const seq = ++vaultOpsFoldersSeq;
+  void sendVaultOps({ type: 'vaultListFolders' }).then((res) => {
+    if (started !== visit || seq !== vaultOpsFoldersSeq || ui.view !== 'vaultOps') return;
+    if (!res.ok) {
+      if (res.code === 'locked') {
+        handleVaultOpsFailure(res);
+        rerenderVaultOpsIfActive(null);
+      }
+      return;
+    }
+    if ('folders' in res) {
+      vaultOpsState.folders = res.folders.map((f) => ({ id: f.id, name: f.name }));
+      rerenderVaultOpsIfActive(null);
+    }
+  });
+}
+
 function openVaultOps(tab: VaultOpsTab): void {
   clearStatusBanner();
   vaultOpsState.tab = tab;
@@ -4645,6 +4665,7 @@ function openVaultOps(tab: VaultOpsTab): void {
   }
   ui.view = 'vaultOps';
   render();
+  hydrateVaultOpsFolders(visit);
 }
 
 const vaultOpsActions: VaultOpsActions = {
@@ -4727,6 +4748,7 @@ const vaultOpsActions: VaultOpsActions = {
       if (started !== visit) return;
       if (!res.ok) handleVaultOpsFailure(res);
       else if ('folder' in res) {
+        vaultOpsFoldersSeq++;
         vaultOpsState.folders.push(res.folder);
         vaultOpsState.newFolderName = '';
         setVaultOpsNotice('Folder created.');
@@ -4753,6 +4775,7 @@ const vaultOpsActions: VaultOpsActions = {
       if (started !== visit) return;
       if (!res.ok) handleVaultOpsFailure(res);
       else if ('folder' in res) {
+        vaultOpsFoldersSeq++;
         vaultOpsState.folders = vaultOpsState.folders.map((f) =>
           f.id === folderId ? res.folder : f,
         );
@@ -4782,6 +4805,7 @@ const vaultOpsActions: VaultOpsActions = {
       if (started !== visit) return;
       if (!res.ok) handleVaultOpsFailure(res);
       else {
+        vaultOpsFoldersSeq++;
         vaultOpsState.folders = vaultOpsState.folders.filter((f) => f.id !== folderId);
         if (vaultOpsState.metaFolderId === folderId) vaultOpsState.metaFolderId = '';
         vaultOpsState.deleteFolderConfirmId = '';

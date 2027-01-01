@@ -1,6 +1,8 @@
 import {
+  fetchCipher as apiFetchCipher,
   fetchPrelogin,
   fetchSync,
+  sendCipher as apiSendCipher,
   type SyncResponse,
   AccountDisabledError,
   AuthError,
@@ -14,9 +16,17 @@ import {
   TwoFactorRequiredError,
 } from '../api/client.js';
 import { isNonLocalHttp, normalizeServerUrl, serverDisplayHost } from '../api/url.js';
-import { base64ToBytes, bytesToBase64, constantTimeEqual, toArrayBuffer } from '../crypto/bytes.js';
-import { cborDecode, decryptV2 } from '../crypto/cose.js';
-import { decryptV1 } from '../crypto/enc-v1.js';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  constantTimeEqual,
+  randomBytes,
+  toArrayBuffer,
+  utf8ToBytes,
+} from '../crypto/bytes.js';
+import { cborDecode, decryptV2, wrapV1KeyWithV2 } from '../crypto/cose.js';
+import { decryptV1, encryptV1 } from '../crypto/enc-v1.js';
+import { decryptFolderName } from '../crypto/folders.js';
 import {
   assertKdfNotWeakened,
   deriveMasterKey,
@@ -66,6 +76,7 @@ import {
   decryptLoginTotpKey,
   decryptVaultForCore,
   decryptVaultItems,
+  unwrapCipherKey,
   unwrapUserKey,
   type RawCipher,
   type UnwrappedUserKey,
@@ -312,6 +323,31 @@ function sanitizeSyncCollections(raw: unknown): StoredSyncCollection[] | undefin
     }
   }
   return byKey.size > 0 ? [...byKey.values()] : undefined;
+}
+
+type StoredSyncFolder = {
+  id: string;
+  name: string;
+};
+
+/**
+ * Sanitizes `/api/sync` folder summaries to `{ id, name }` (ciphertext only).
+ * Drops malformed entries and deduplicates by `id`.
+ */
+function sanitizeSyncFolders(raw: unknown): StoredSyncFolder[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: StoredSyncFolder[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const name = typeof entry.name === 'string' ? entry.name : '';
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function extractHostFromUri(uri: string | null | undefined): string {
@@ -2154,6 +2190,9 @@ export function createBackgroundController(
         const collections = sanitizeSyncCollections(
           (syncData as { collections?: unknown }).collections,
         );
+        const folders = sanitizeSyncFolders(
+          (syncData as { folders?: unknown }).folders,
+        );
         let ciphersArr = syncData.ciphers as RawCipher[];
         for (const r of recentSaves.values()) {
           if (r.deviceId !== cur.account.deviceId || r.seq <= syncStartSaveSeq) continue;
@@ -2165,6 +2204,7 @@ export function createBackgroundController(
           ciphers: ciphersArr,
           ...(profile ? { profile } : {}),
           ...(collections ? { collections } : {}),
+          ...(folders ? { folders } : {}),
         } as StoredSyncCache;
         const nextSeq = syncStampSeq + 1;
         const stamp = `${syncedAt}:${nextSeq}`;
@@ -5608,10 +5648,168 @@ export function createBackgroundController(
     },
   });
 
+  const defaultCreateImportFolder: NonNullable<ImportExportControllerDeps['createFolder']> = async (
+    name,
+  ) => {
+    const res = await vaultOpsController.createFolder(name);
+    if (!res.ok) throw new Error(res.code);
+    return { id: res.folder.id };
+  };
+
+  const defaultCreateImportItem: NonNullable<ImportExportControllerDeps['createItem']> = async (
+    item,
+    folderId,
+  ) => {
+    const startSessionGen = sessionGen;
+    const startLockWipeGen = coreIndex.getLockWipeGen();
+    const stillOpen = () =>
+      !coreIndex.isClearBlocked() &&
+      sessionGen === startSessionGen &&
+      coreIndex.getLockWipeGen() === startLockWipeGen;
+    const live = await openVaultOpsSession();
+    if (!live || !stillOpen()) throw new Error('locked');
+    const itemKey = randomBytes(64);
+    try {
+      const wrappedKey =
+        live.userKey.version === 2
+          ? `7.${bytesToBase64(await wrapV1KeyWithV2(itemKey, live.userKey.rawKey))}`
+          : await encryptV1(itemKey, live.userKey.rawKey);
+      const encOpt = async (val: string | null | undefined) =>
+        val ? encryptV1(utf8ToBytes(val), itemKey) : null;
+      const uris: Array<{ uri: string; match: null }> = [];
+      for (const rawUri of item.uris ?? []) {
+        if (typeof rawUri === 'string' && rawUri.trim().length > 0) {
+          uris.push({ uri: await encryptV1(utf8ToBytes(rawUri.trim()), itemKey), match: null });
+        }
+      }
+      const body = {
+        type: 1,
+        folderId: folderId ?? null,
+        favorite: Boolean(item.favorite),
+        reprompt: 0,
+        key: wrappedKey,
+        name: await encryptV1(utf8ToBytes(item.name || 'Imported login'), itemKey),
+        notes: await encOpt(item.notes),
+        login: {
+          username: await encOpt(item.username),
+          password: await encOpt(item.password),
+          totp: await encOpt(item.totp),
+          uris,
+        },
+      };
+      if (!stillOpen()) throw new Error('locked');
+      const res = await apiSendCipher(
+        live.serverUrl,
+        live.accessToken,
+        null,
+        JSON.stringify(body),
+        vaultOpsFetch,
+      );
+      if (!stillOpen()) throw new Error('locked');
+      if (res.status < 200 || res.status >= 300 || res.refusal !== null || !res.id) {
+        throw new Error('create_failed');
+      }
+      return { id: res.id };
+    } finally {
+      itemKey.fill(0);
+    }
+  };
+
+  const defaultSaveMergedCipher: HygieneControllerDeps['saveMergedCipher'] = async (
+    keepId,
+    merged,
+  ) => {
+    const startSessionGen = sessionGen;
+    const startLockWipeGen = coreIndex.getLockWipeGen();
+    const stillOpen = () =>
+      !coreIndex.isClearBlocked() &&
+      sessionGen === startSessionGen &&
+      coreIndex.getLockWipeGen() === startLockWipeGen;
+    const live = await openVaultOpsSession();
+    if (!live || !stillOpen()) return { ok: false as const, error: 'Vault is locked.' };
+    try {
+      const raw = await apiFetchCipher(live.serverUrl, live.accessToken, keepId, vaultOpsFetch);
+      if (!raw || !stillOpen()) return { ok: false as const, error: 'Could not save merged item.' };
+      if (isSharedCipher(raw as unknown as RawCipher) || typeof raw.data === 'string' || raw.type !== 1) {
+        return { ok: false as const, error: 'Unsupported item format.' };
+      }
+      let itemKey: Uint8Array;
+      let ownsItemKey = false;
+      if (typeof raw.key === 'string' && raw.key.length > 0) {
+        itemKey = await unwrapCipherKey(raw.key, live.userKey);
+        ownsItemKey = true;
+      } else if (live.userKey.version === 1) {
+        itemKey = live.userKey.rawKey;
+      } else {
+        return { ok: false as const, error: 'Unsupported item format.' };
+      }
+      try {
+        const encOpt = async (val: string | null | undefined) =>
+          val ? encryptV1(utf8ToBytes(val), itemKey) : null;
+        const patched = structuredClone(raw) as Record<string, unknown>;
+        const rawLogin =
+          patched.login && typeof patched.login === 'object' && !Array.isArray(patched.login)
+            ? (patched.login as Record<string, unknown>)
+            : {};
+        if (merged.name !== undefined) {
+          patched.name = await encryptV1(utf8ToBytes(merged.name), itemKey);
+        }
+        if (merged.notes !== undefined) {
+          patched.notes = await encOpt(merged.notes);
+        }
+        if (merged.username !== undefined) rawLogin.username = await encOpt(merged.username);
+        if (merged.password !== undefined) rawLogin.password = await encOpt(merged.password);
+        if (merged.totp !== undefined) rawLogin.totp = await encOpt(merged.totp);
+        if (Array.isArray(merged.uris)) {
+          const nextUris: Array<{ uri: string; match: number | null }> = [];
+          for (const entry of merged.uris) {
+            if (!entry || typeof entry.uri !== 'string' || entry.uri.trim().length === 0) continue;
+            nextUris.push({
+              uri: await encryptV1(utf8ToBytes(entry.uri), itemKey),
+              match: typeof entry.match === 'number' && Number.isInteger(entry.match) ? entry.match : null,
+            });
+          }
+          rawLogin.uris = nextUris;
+        }
+        if (Array.isArray(merged.fido2Credentials)) {
+          rawLogin.fido2Credentials = structuredClone(merged.fido2Credentials);
+        }
+        patched.login = rawLogin;
+        if (!stillOpen()) return { ok: false as const, error: 'Vault is locked.' };
+        const res = await apiSendCipher(
+          live.serverUrl,
+          live.accessToken,
+          keepId,
+          JSON.stringify(patched),
+          vaultOpsFetch,
+        );
+        if (!stillOpen()) return { ok: false as const, error: 'Vault is locked.' };
+        if (res.status < 200 || res.status >= 300 || res.refusal !== null) {
+          return { ok: false as const, error: 'Could not save merged item.' };
+        }
+        if (await openToolSession()) {
+          await handleSync().catch(() => {});
+        }
+        return { ok: true as const };
+      } finally {
+        if (ownsItemKey) itemKey.fill(0);
+      }
+    } catch {
+      return { ok: false as const, error: 'Could not save merged item.' };
+    }
+  };
+
+  const defaultTrashCipher: HygieneControllerDeps['trashCipher'] = async (itemId) => {
+    const res = await vaultOpsController.trashCipher(itemId);
+    return res.ok
+      ? { ok: true as const }
+      : { ok: false as const, error: VAULT_OPS_ERROR_MESSAGES[res.code] ?? 'Could not trash item.' };
+  };
+
   const importExportController = createImportExportController({
     now: nowFn,
-    createFolder: opts?.createImportFolder,
-    createItem: opts?.createImportItem,
+    createFolder: opts?.createImportFolder ?? defaultCreateImportFolder,
+    createItem: opts?.createImportItem ?? defaultCreateImportItem,
   });
 
   const hygieneController = createHygieneController({
@@ -5628,12 +5826,8 @@ export function createBackgroundController(
         return openForDevice(purpose, box, liveSession.userKey, liveSession.binding);
       },
     },
-    saveMergedCipher:
-      opts?.saveMergedCipher ??
-      (async () => ({ ok: false as const, error: 'Merge save handler is not configured.' })),
-    trashCipher:
-      opts?.trashCipher ??
-      (async () => ({ ok: false as const, error: 'Trash handler is not configured.' })),
+    saveMergedCipher: opts?.saveMergedCipher ?? defaultSaveMergedCipher,
+    trashCipher: opts?.trashCipher ?? defaultTrashCipher,
   });
 
   const iconsController = createCustomIconsController({
@@ -5804,9 +5998,6 @@ export function createBackgroundController(
           }
         }
         case 'importCommit': {
-          if (!opts?.createImportItem) {
-            return { ok: false, reason: 'unavailable', error: 'Import commit is not configured.' };
-          }
           try {
             const decrypted = await decryptPersonalLoginsForTools(session);
             const existingItems: ImportedLoginDraft[] = decrypted.map((r) => ({
@@ -5862,9 +6053,6 @@ export function createBackgroundController(
           return { ok: true, mergePreview };
         }
         case 'hygieneExecuteMerge': {
-          if (!opts?.saveMergedCipher || !opts?.trashCipher) {
-            return { ok: false, reason: 'unavailable', error: 'Merge execution is not configured.' };
-          }
           const decrypted = await decryptPersonalLoginsForTools(session);
           const mergeResult = await hygieneController.executeMerge({
             confirmed: req.confirmed,
@@ -6151,6 +6339,32 @@ export function createBackgroundController(
             confirmed: req.confirmed === true,
           }),
         );
+      case 'vaultListFolders': {
+        try {
+          const s = await readSessionRaw();
+          const loc = await readLocalOrLockExpired(s);
+          if (!s.userKey || !loc.account || loc.signingOut || lockedSinceStart()) {
+            return vaultOpsFail('locked');
+          }
+          const rawFolders = sanitizeSyncFolders(
+            (loc.syncCache as { folders?: unknown } | null)?.folders,
+          );
+          if (!rawFolders) return { ok: true, folders: [] };
+          const folders: Array<{ id: string; name: string }> = [];
+          for (const folder of rawFolders) {
+            try {
+              const name = await decryptFolderName(folder.name, s.userKey);
+              folders.push({ id: folder.id, name });
+            } catch {
+              // Skip unreadable individual folder without echoing ciphertext.
+            }
+          }
+          if (lockedSinceStart()) return vaultOpsFail('locked');
+          return { ok: true, folders };
+        } catch {
+          return vaultOpsFail(lockedSinceStart() ? 'locked' : 'decrypt_failed');
+        }
+      }
       case 'vaultCreateFolder':
         if (typeof req.name !== 'string') return vaultOpsFail('invalid_input');
         return mapOpsResult(await vaultOpsController.createFolder(req.name));

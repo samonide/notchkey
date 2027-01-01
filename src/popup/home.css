@@ -382,3 +382,32 @@ html[data-mode="tab"] .foot,html[data-mode="tab"] .bar{padding-left:18px;padding
 .inline-plate-btn:hover{background:color-mix(in oklch,var(--plate-ink) 16%,transparent)}
 .inline-plate-btn.on{background:var(--plate-ink);color:var(--on-plate-ink)}
 .inline-plate-btn:disabled{opacity:.55;cursor:default}
+
+/* v3.1 Opt-in Passkeys Settings & Consent Prompt */
+.pk-toggle-row{min-height:56px}
+.pk-row{min-height:44px;gap:8px}
+.pk-list-lbl{margin:10px 0 4px}
+.pk-err{margin:6px 0 8px;color:var(--bad)}
+.pk-prompt{display:grid;gap:8px;margin:22px 10px -10px;padding:12px;border-radius:var(--r-md);background:var(--sunk);box-shadow:inset 0 0 0 1px var(--line-strong);color:var(--ink)}
+.pk-prompt-hd{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.pk-prompt-hd b{font-size:var(--t-md);font-weight:700;color:var(--ink)}
+.pk-rp{font:600 var(--t-xs)/1.2 var(--mono);color:var(--ink-2)}
+.pk-meta{display:grid;gap:3px;font-size:var(--t-xs);color:var(--ink-2)}
+.pk-meta-line{display:flex;align-items:baseline;gap:8px;min-width:0}
+.pk-origin{min-width:0;overflow-wrap:anywhere}
+.pk-k{flex:none;width:52px;font-weight:600;color:var(--ink-2)}
+.pk-field{display:grid;gap:4px}
+.pk-field-lbl{font-size:var(--t-xs);font-weight:600;color:var(--ink-2)}
+.pk-sel{width:100%;height:34px;padding:0 10px;border-radius:var(--r-sm);border:1px solid var(--line-strong);background:var(--bg);color:var(--ink);font:500 var(--t-xs) var(--sans);box-sizing:border-box}
+.pk-cand-list{display:grid;gap:4px;max-height:140px;overflow-y:auto}
+.pk-cand{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:var(--r-sm);background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);cursor:pointer;color:var(--ink)}
+.pk-cand.on{box-shadow:inset 0 0 0 2px var(--ink)}
+.pk-cand input{accent-color:var(--ink);margin:0;flex:none}
+.pk-cand-tx{display:grid;min-width:0;flex:1}
+.pk-cand-tx b{font-size:var(--t-sm);font-weight:600;color:var(--ink)}
+.pk-cand-tx small{font-size:var(--t-xs);color:var(--ink-2)}
+.pk-acts{display:flex;flex-wrap:wrap;gap:6px}
+.pk-btn{height:34px;padding:0 11px!important;font-size:var(--t-xs);font-weight:600;flex:1 1 auto;justify-content:center}
+.pk-prompt .btn.quiet{background:var(--bg);box-shadow:inset 0 0 0 1px var(--line-strong);color:var(--ink)}
+.pk-prompt .btn.quiet:hover{background:var(--hover)}
+html[data-mode="tab"] .pk-prompt{max-width:640px;margin:22px 22px -10px}

@@ -69,6 +69,9 @@ import type {
   BgToolRequest,
   BgToolResponse,
   BgTotpResponse,
+  BgPasskeyPopupRequest,
+  BgPasskeyPopupResponse,
+  BgPendingPasskeyPrompt,
   BgVaultOpsRequest,
   BgVaultOpsResponse,
   BgVerifyRepromptResponse,
@@ -78,6 +81,13 @@ import type {
   SaveForm,
   SaveResult,
 } from '../types/messages.js';
+import {
+  extractHostFromPageUrl,
+  normalizeExcludedSites,
+  renderPasskeyPromptBannerHtml,
+  renderPasskeySettingsHtml,
+  updateExcludedSiteList,
+} from './passkeys-ui.js';
 import {
   computeTotpRemaining,
   formatRevisionDate,
@@ -754,6 +764,7 @@ function clearHomeMemory(): void {
   clearDetailMemory({ notifyBackground: false });
   clearHomeReprompt();
   clearInlineUiMemory();
+  clearPasskeyUiMemory();
   resetToolsState(toolsState);
   resetVaultOpsState(vaultOpsState);
   resetSaveItemViewState(saveItemState);
@@ -2933,6 +2944,24 @@ function updateHomeNotes(): void {
   if (!notesSlot || !st) return;
 
   const parts: string[] = [];
+  if (passkeyUi.prompt) {
+    const targetLogins =
+      passkeyUi.prompt.op === 'create'
+        ? getVisibleSiteMatches()
+            .filter(({ item }) => item.type === 1 && !item.shared && !item.error)
+            .map(({ item }) => ({ id: item.id, name: item.name, username: item.username }))
+        : [];
+    parts.push(
+      renderPasskeyPromptBannerHtml({
+        prompt: passkeyUi.prompt,
+        selectedCredentialId: passkeyUi.selectedCredentialId,
+        selectedTargetCipherId: passkeyUi.selectedTargetCipherId,
+        targetLogins,
+        busy: passkeyUi.busy,
+        error: passkeyUi.error,
+      }),
+    );
+  }
   if (saveUi.draftInfo) {
     const d = saveUi.draftInfo;
     const label = d.protected ? 'This login' : d.name || SAVE_TXT.newT.t;
@@ -3912,6 +3941,175 @@ async function setInlineSiteModeChoice(
   } else if (ui.view === 'unlocked' && ui.homeMounted) {
     refreshHomeInlineSiteSlot();
   }
+}
+
+async function sendPasskeyRequest(req: BgPasskeyPopupRequest): Promise<BgPasskeyPopupResponse | null> {
+  try {
+    return (await ext.runtime.sendMessage<BgPasskeyPopupResponse | undefined>(req)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const passkeyUi = {
+  enabled: false,
+  excludedSites: [] as string[],
+  busy: false,
+  error: '',
+  seq: 0,
+  prompt: null as BgPendingPasskeyPrompt | null,
+  selectedCredentialId: null as string | null,
+  selectedTargetCipherId: '',
+};
+
+function clearPasskeyUiMemory(): void {
+  passkeyUi.seq++;
+  passkeyUi.enabled = false;
+  passkeyUi.excludedSites = [];
+  passkeyUi.busy = false;
+  passkeyUi.error = '';
+  passkeyUi.prompt = null;
+  passkeyUi.selectedCredentialId = null;
+  passkeyUi.selectedTargetCipherId = '';
+}
+
+function passkeyErrorText(error: string): string {
+  switch (error) {
+    case 'script_failed':
+      return 'Couldn’t update passkey browser integration right now.';
+    case 'no_pending_prompt':
+    case 'invalid_prompt':
+      return 'This passkey request is no longer active.';
+    default:
+      return 'Couldn’t save passkey settings right now.';
+  }
+}
+
+async function loadPasskeyState(): Promise<void> {
+  const seq = ++passkeyUi.seq;
+  const [settingsRes, promptRes] = await Promise.all([
+    sendPasskeyRequest({ type: 'getPasskeySettings' }),
+    sendPasskeyRequest({ type: 'getPendingPasskeyPrompt' }),
+  ]);
+  if (seq !== passkeyUi.seq) return;
+  let changed = false;
+  if (settingsRes?.ok && 'enabled' in settingsRes) {
+    passkeyUi.enabled = settingsRes.enabled;
+    passkeyUi.excludedSites = normalizeExcludedSites(settingsRes.excludedSites);
+    changed = true;
+  }
+  if (promptRes?.ok && 'prompt' in promptRes) {
+    const nextPrompt = promptRes.prompt;
+    const prevId = passkeyUi.prompt?.promptId ?? null;
+    passkeyUi.prompt = nextPrompt;
+    if (!nextPrompt) {
+      passkeyUi.selectedCredentialId = null;
+      passkeyUi.selectedTargetCipherId = '';
+    } else if (nextPrompt.promptId !== prevId) {
+      passkeyUi.selectedCredentialId = nextPrompt.candidates?.[0]?.summary.credentialId ?? null;
+      passkeyUi.selectedTargetCipherId = '';
+      passkeyUi.error = '';
+    }
+    changed = true;
+  }
+  if (!changed) return;
+  if (ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render())) render();
+  } else if (ui.view === 'unlocked' && ui.homeMounted) {
+    updateHomeNotes();
+  }
+}
+
+async function togglePasskeysEnabled(nextEnabled: boolean): Promise<void> {
+  if (passkeyUi.busy) return;
+  passkeyUi.busy = true;
+  passkeyUi.error = '';
+  const started = visit;
+  const res = await sendPasskeyRequest({ type: 'setPasskeySettings', enabled: nextEnabled });
+  passkeyUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    passkeyUi.error = 'Couldn’t update passkey settings right now.';
+  } else if (!res.ok) {
+    passkeyUi.error = passkeyErrorText(res.error);
+  } else if ('enabled' in res) {
+    passkeyUi.enabled = res.enabled;
+    passkeyUi.excludedSites = normalizeExcludedSites(res.excludedSites);
+  }
+  if (ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render('#passkeys-enabled'))) render('#passkeys-enabled');
+  }
+}
+
+async function updatePasskeyExcludedSites(nextList: string[], focus: string): Promise<void> {
+  if (passkeyUi.busy) return;
+  passkeyUi.busy = true;
+  passkeyUi.error = '';
+  const started = visit;
+  const res = await sendPasskeyRequest({ type: 'setPasskeySettings', excludedSites: nextList });
+  passkeyUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    passkeyUi.error = 'Couldn’t update excluded sites right now.';
+  } else if (!res.ok) {
+    passkeyUi.error = passkeyErrorText(res.error);
+  } else if ('excludedSites' in res) {
+    passkeyUi.enabled = res.enabled;
+    passkeyUi.excludedSites = normalizeExcludedSites(res.excludedSites);
+  }
+  if (ui.view === 'settings') {
+    if (!whenPointerUp('settings-render', () => render(focus))) render(focus);
+  }
+}
+
+async function resolveActivePasskeyPrompt(action: 'approve' | 'native' | 'cancel'): Promise<void> {
+  const prompt = passkeyUi.prompt;
+  if (!prompt || passkeyUi.busy) return;
+  passkeyUi.busy = true;
+  passkeyUi.error = '';
+  const started = visit;
+  if (ui.view === 'unlocked' && ui.homeMounted) updateHomeNotes();
+  const res = await sendPasskeyRequest({
+    type: 'resolvePasskeyPrompt',
+    promptId: prompt.promptId,
+    action,
+    ...(action === 'approve' && prompt.op === 'get' && passkeyUi.selectedCredentialId
+      ? { credentialId: passkeyUi.selectedCredentialId }
+      : {}),
+    ...(action === 'approve' && prompt.op === 'create' && passkeyUi.selectedTargetCipherId
+      ? { targetCipherId: passkeyUi.selectedTargetCipherId }
+      : {}),
+  });
+  passkeyUi.busy = false;
+  if (started !== visit) return;
+  if (!res) {
+    passkeyUi.error = 'Couldn’t respond to the passkey request.';
+  } else if (!res.ok) {
+    passkeyUi.error = passkeyErrorText(res.error);
+    if (res.error === 'no_pending_prompt' || res.error === 'invalid_prompt') {
+      passkeyUi.prompt = null;
+      passkeyUi.selectedCredentialId = null;
+      passkeyUi.selectedTargetCipherId = '';
+    }
+  } else {
+    passkeyUi.prompt = null;
+    passkeyUi.selectedCredentialId = null;
+    passkeyUi.selectedTargetCipherId = '';
+    passkeyUi.error = '';
+  }
+  if (ui.view === 'unlocked' && ui.homeMounted) {
+    updateHomeNotes();
+  }
+}
+
+function renderPasskeySettings(): string {
+  return renderPasskeySettingsHtml({
+    enabled: passkeyUi.enabled,
+    excludedSites: passkeyUi.excludedSites,
+    currentHost: extractHostFromPageUrl(ui.currentPageUrl),
+    busy: passkeyUi.busy,
+    error: passkeyUi.error,
+  });
 }
 
 function renderInlineSettings(): string {
@@ -5389,6 +5587,7 @@ function renderSettings(st: PopupStateSnapshot): string {
         </span>
       </div>
       ${renderInlineSettings()}
+      ${renderPasskeySettings()}
       ${renderPowerToolsSettings(st)}
       ${renderToolsSettingsEntry()}
       ${renderVaultOpsSettingsEntry()}
@@ -5907,6 +6106,7 @@ async function refreshCurrentTab(): Promise<void> {
   ui.activeWindowId = result.windowId;
   ui.currentPageUrl = result.url;
   void loadInlineState();
+  void loadPasskeyState();
   if (result.url !== prevUrl) {
     resetSelectionForSiteChange();
     ui.siteMatches = [];
@@ -8173,7 +8373,9 @@ app.addEventListener('click', (e) => {
     }
     ui.view = 'settings';
     inlineUi.error = '';
+    passkeyUi.error = '';
     void loadInlineState();
+    void loadPasskeyState();
     render();
     return;
   }
@@ -8217,6 +8419,32 @@ app.addEventListener('click', (e) => {
     const siteKey = btn.dataset.x;
     if (siteKey) {
       void setInlineSitePausedState({ siteKey }, false, '#inline-enabled');
+    }
+    return;
+  }
+
+  if (act === 'excludePasskeySite') {
+    const host = btn.dataset.x;
+    if (host) {
+      const next = updateExcludedSiteList(passkeyUi.excludedSites, host, true);
+      void updatePasskeyExcludedSites(next, '#passkeys-enabled');
+    }
+    return;
+  }
+
+  if (act === 'removePasskeyExcluded') {
+    const host = btn.dataset.x;
+    if (host) {
+      const next = updateExcludedSiteList(passkeyUi.excludedSites, host, false);
+      void updatePasskeyExcludedSites(next, '#passkeys-enabled');
+    }
+    return;
+  }
+
+  if (act === 'resolvePasskey') {
+    const raw = btn.dataset.x;
+    if (raw === 'approve' || raw === 'native' || raw === 'cancel') {
+      void resolveActivePasskeyPrompt(raw);
     }
     return;
   }
@@ -8668,6 +8896,13 @@ app.addEventListener('change', (e) => {
     void saveSetting({ type: 'setSortMode', sortMode: nextSort }, '#sort-mode');
   } else if (el.id === 'inline-enabled') {
     void toggleInlineEnabled((el as unknown as HTMLInputElement).checked);
+  } else if (el.id === 'passkeys-enabled') {
+    void togglePasskeysEnabled((el as unknown as HTMLInputElement).checked);
+  } else if (el.id === 'pk-target-cipher') {
+    passkeyUi.selectedTargetCipherId = el.value;
+  } else if (el.getAttribute('name') === 'pk-cand') {
+    passkeyUi.selectedCredentialId = el.value;
+    if (ui.view === 'unlocked' && ui.homeMounted) updateHomeNotes();
   } else if (el.id === 'pin-restart') {
     clearPinInputs();
     pinUi.error = '';

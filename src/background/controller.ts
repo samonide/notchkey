@@ -279,6 +279,41 @@ function sanitizeSyncProfile(profile: SyncResponse['profile']): StoredSyncProfil
   return { privateKey, organizations };
 }
 
+type StoredSyncCollection = {
+  id: string;
+  organizationId: string;
+  readOnly: boolean;
+  hidePasswords: boolean;
+};
+
+/**
+ * Sanitizes `/api/sync` collection metadata to the minimal fields required for
+ * access checks. Drops malformed entries, fails closed on any non-boolean
+ * permission flag, and keeps the strictest flag if an entry repeats.
+ */
+function sanitizeSyncCollections(raw: unknown): StoredSyncCollection[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const byKey = new Map<string, StoredSyncCollection>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const entry = item as Record<string, unknown>;
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const organizationId = typeof entry.organizationId === 'string' ? entry.organizationId.trim() : '';
+    if (!id || !organizationId) continue;
+    const readOnly = entry.readOnly !== false;
+    const hidePasswords = entry.hidePasswords !== false;
+    const key = `${organizationId}\0${id}`;
+    const prev = byKey.get(key);
+    if (prev) {
+      prev.readOnly = prev.readOnly || readOnly;
+      prev.hidePasswords = prev.hidePasswords || hidePasswords;
+    } else {
+      byKey.set(key, { id, organizationId, readOnly, hidePasswords });
+    }
+  }
+  return byKey.size > 0 ? [...byKey.values()] : undefined;
+}
+
 function extractHostFromUri(uri: string | null | undefined): string {
   if (!uri) return '';
   const trimmed = uri.trim();
@@ -2116,6 +2151,9 @@ export function createBackgroundController(
 
         const syncedAt = syncStartedAt;
         const profile = sanitizeSyncProfile(syncData.profile);
+        const collections = sanitizeSyncCollections(
+          (syncData as { collections?: unknown }).collections,
+        );
         let ciphersArr = syncData.ciphers as RawCipher[];
         for (const r of recentSaves.values()) {
           if (r.deviceId !== cur.account.deviceId || r.seq <= syncStartSaveSeq) continue;
@@ -2126,7 +2164,8 @@ export function createBackgroundController(
           syncedAt,
           ciphers: ciphersArr,
           ...(profile ? { profile } : {}),
-        };
+          ...(collections ? { collections } : {}),
+        } as StoredSyncCache;
         const nextSeq = syncStampSeq + 1;
         const stamp = `${syncedAt}:${nextSeq}`;
         await saveLocal({
@@ -6046,24 +6085,11 @@ export function createBackgroundController(
       const s = await readSessionRaw();
       const loc = await readLocalOrLockExpired(s);
       if (!s.userKey || !loc.account || loc.signingOut) return [];
-      const rawCols = (loc.syncCache as { collections?: unknown } | null)?.collections;
-      if (!Array.isArray(rawCols)) return [];
-      const out: OrgCollectionAccess[] = [];
-      for (const col of rawCols) {
-        if (!col || typeof col !== 'object' || Array.isArray(col)) continue;
-        const rec = col as Record<string, unknown>;
-        if (typeof rec.id !== 'string' || !rec.id.trim()) continue;
-        if (typeof rec.organizationId === 'string' && rec.organizationId !== organizationId) {
-          continue;
-        }
-        out.push({
-          id: rec.id,
-          organizationId: typeof rec.organizationId === 'string' ? rec.organizationId : null,
-          readOnly: rec.readOnly === true,
-          hidePasswords: rec.hidePasswords === true,
-        });
-      }
-      return out;
+      const sanitized = sanitizeSyncCollections(
+        (loc.syncCache as { collections?: unknown } | null)?.collections,
+      );
+      if (!sanitized) return [];
+      return sanitized.filter((col) => col.organizationId === organizationId);
     } catch {
       return [];
     }

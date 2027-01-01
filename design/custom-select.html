@@ -1,0 +1,1033 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <title>notchkey — Custom Themed Select</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/custom-select.css">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--sunk);
+      color: var(--ink);
+      font: 400 var(--t-md)/1.45 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+    h1, h2, h3, p { margin: 0; }
+    button { font: inherit; color: inherit; }
+    ::selection { background: var(--ink); color: var(--bg); }
+
+    .demo-page {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+      display: grid;
+      gap: 24px;
+    }
+
+    .demo-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .demo-head h1 {
+      font-size: var(--t-xl);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+    }
+
+    .demo-head p {
+      margin-top: 6px;
+      max-width: 62ch;
+      font-size: var(--t-sm);
+      color: var(--ink-2);
+    }
+
+    .demo-head code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+    }
+
+    .demo-keys {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: var(--t-xs);
+      color: var(--ink-2);
+    }
+
+    .demo-kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      height: 24px;
+      padding: 0 6px;
+      border: 1px solid var(--line);
+      border-radius: var(--r-sm);
+      background: var(--bg);
+      color: var(--ink);
+      font: 600 var(--t-xs)/1 var(--mono);
+      text-align: center;
+    }
+
+    .demo-kbd svg {
+      display: block;
+      width: 13px;
+      height: 13px;
+    }
+
+    .demo-themes {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+      align-items: start;
+    }
+
+    .theme-pane {
+      background: var(--sunk);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      padding: 20px;
+      display: grid;
+      gap: 18px;
+    }
+
+    .pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .pane-head h2 {
+      font-size: var(--t-lg);
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .pane-tag {
+      display: inline-flex;
+      align-items: center;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      font: 600 var(--t-xs)/1 var(--mono);
+      color: var(--ink-2);
+    }
+
+    .specimen-card {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      padding: 16px;
+      display: grid;
+      gap: 12px;
+    }
+
+    .specimen-title {
+      font-size: var(--t-sm);
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .specimen-note {
+      font-size: var(--t-xs);
+      color: var(--ink-2);
+    }
+
+    .topbar-sim {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--r-md);
+      background: var(--sunk);
+      border: 1px solid var(--line);
+      flex-wrap: wrap;
+    }
+
+    .topbar-stage {
+      min-height: 226px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+    }
+
+    .topbar-fake-search {
+      flex: 1 1 140px;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: var(--r-md);
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--ink-2);
+      display: flex;
+      align-items: center;
+      font-size: var(--t-sm);
+    }
+
+    .fld-stack {
+      display: grid;
+      gap: 6px;
+    }
+
+    .fld-lbl {
+      font-size: var(--t-xs);
+      font-weight: 600;
+      color: var(--ink-2);
+    }
+
+    .opt-list {
+      display: grid;
+      border-top: 1px solid var(--line);
+    }
+
+    .opt-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 50px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .opt-row:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+
+    .opt-tx {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .opt-tx b {
+      display: block;
+      font-size: var(--t-sm);
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .opt-tx small {
+      display: block;
+      font-size: var(--t-xs);
+      color: var(--ink-2);
+    }
+
+    .opt-site {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: var(--t-sm);
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    /* Simulated 400x600 popup bottom edge to prove flip-up clearance */
+    .popup-edge-frame {
+      position: relative;
+      height: 256px;
+      border-radius: var(--r-md);
+      border: 1px solid var(--line);
+      background: var(--sunk);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+
+    .popup-edge-hint {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      font-size: var(--t-xs);
+      color: var(--ink-2);
+    }
+
+    .popup-edge-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: var(--r-md);
+    }
+
+    .popup-edge-bar > span {
+      font-size: var(--t-xs);
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .sel-output {
+      font: 500 var(--t-xs)/1.3 var(--mono);
+      color: var(--ink-2);
+      padding: 8px 10px;
+      border-radius: var(--r-sm);
+      background: var(--sunk);
+      border: 1px solid var(--line);
+    }
+
+    .row-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .demo-foot-note {
+      font-size: var(--t-xs);
+      color: var(--ink-2);
+    }
+
+    .demo-badge-btn {
+      height: 34px;
+      padding: 0 12px;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r-md);
+      background: var(--bg);
+      color: var(--ink);
+      font-size: var(--t-xs);
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .demo-badge-btn:hover {
+      background: var(--hover);
+    }
+
+    .demo-badge-btn:focus-visible {
+      outline: 2px solid var(--ink);
+      outline-offset: 2px;
+    }
+
+    .w-sort { min-width: 184px; }
+    .w-compact { min-width: 112px; }
+    .w-stay { min-width: 170px; }
+
+    @media (max-width: 920px) {
+      .demo-themes {
+        grid-template-columns: 1fr;
+      }
+      .demo-page {
+        padding: 18px 14px 48px;
+      }
+      .topbar-stage {
+        min-height: 274px;
+      }
+      .popup-edge-frame {
+        height: 296px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="demo-page">
+    <header class="demo-head">
+      <div>
+        <h1>Custom themed select</h1>
+        <p>Token-only dropdown anchor replacing native OS <code>&lt;select&gt;</code> popups across the 400&times;600 popup and full-tab desktop dashboard. Click any control or navigate with the keyboard.</p>
+      </div>
+      <div class="row-controls">
+        <div class="demo-keys" aria-label="Keyboard shortcuts">
+          <kbd class="demo-kbd" aria-label="Arrow Up"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg></kbd>
+          <kbd class="demo-kbd" aria-label="Arrow Down"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="M18 13l-6 6-6-6"/></svg></kbd>
+          <kbd class="demo-kbd">Home</kbd>
+          <kbd class="demo-kbd">End</kbd>
+          <kbd class="demo-kbd">Enter</kbd>
+          <kbd class="demo-kbd">Esc</kbd>
+        </div>
+        <button type="button" class="demo-badge-btn" id="page-theme-toggle">Toggle page shell</button>
+      </div>
+    </header>
+
+    <section class="demo-themes" id="themes-root" aria-label="Light and dark theme specimens"></section>
+
+    <p class="demo-foot-note">All site names and accounts shown above are illustrative mock values.</p>
+  </main>
+
+  <script>
+    const CHEVRON_SVG = '<svg class="nk-sel-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6l6 -6"/></svg>';
+    const CHECK_SVG = '<svg class="nk-sel-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5l10 -10"/></svg>';
+
+    let openSelect = null;
+    let uid = 0;
+
+    function nextId(prefix) {
+      uid += 1;
+      return `${prefix}-${uid}`;
+    }
+
+    function createCustomSelect(cfg) {
+      const wrap = document.createElement('div');
+      wrap.className = 'nk-sel';
+      if (cfg.compact) wrap.classList.add('nk-sel-compact');
+      if (cfg.block) wrap.classList.add('nk-sel-block');
+      if (cfg.quiet) wrap.classList.add('nk-sel-quiet');
+      if (cfg.align === 'end') wrap.classList.add('nk-sel-end');
+      if (cfg.forceUp) wrap.classList.add('nk-sel-up');
+      if (cfg.extraClass) wrap.classList.add(cfg.extraClass);
+
+      const listId = nextId('nk-list');
+      const btnId = cfg.id || nextId('nk-btn');
+      const valId = nextId('nk-val');
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = btnId;
+      btn.className = 'nk-sel-btn';
+      btn.setAttribute('aria-haspopup', 'listbox');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.setAttribute('aria-controls', listId);
+      if (cfg.labelId) {
+        btn.setAttribute('aria-labelledby', `${cfg.labelId} ${valId}`);
+      } else if (cfg.prefix) {
+        const preId = nextId('nk-pre');
+        const pre = document.createElement('span');
+        pre.id = preId;
+        pre.className = 'nk-sel-prefix';
+        pre.textContent = cfg.prefix;
+        btn.appendChild(pre);
+        btn.setAttribute('aria-labelledby', `${preId} ${valId}`);
+      } else if (cfg.ariaLabel) {
+        btn.setAttribute('aria-label', cfg.ariaLabel);
+      }
+      if (cfg.disabled) btn.disabled = true;
+
+      const valSpan = document.createElement('span');
+      valSpan.id = valId;
+      valSpan.className = 'nk-sel-val';
+      btn.appendChild(valSpan);
+      btn.insertAdjacentHTML('beforeend', CHEVRON_SVG);
+
+      const menu = document.createElement('div');
+      menu.id = listId;
+      menu.className = 'nk-sel-menu';
+      menu.setAttribute('role', 'listbox');
+      menu.tabIndex = -1;
+      menu.hidden = true;
+      if (cfg.ariaLabel) menu.setAttribute('aria-label', cfg.ariaLabel);
+
+      const hiddenInput = document.createElement('input');
+      hiddenInput.type = 'hidden';
+      hiddenInput.className = 'nk-sel-native';
+      if (cfg.name) hiddenInput.name = cfg.name;
+
+      let currentValue = cfg.value ?? (cfg.options[0] ? cfg.options[0].value : '');
+      let activeIndex = -1;
+      let typeBuffer = '';
+      let typeTimer = 0;
+
+      const optionEls = [];
+
+      function enabledIndices() {
+        const list = [];
+        optionEls.forEach((el, idx) => {
+          if (el.getAttribute('aria-disabled') !== 'true') list.push(idx);
+        });
+        return list;
+      }
+
+      function renderOptions() {
+        if (cfg.options.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'nk-sel-empty';
+          empty.textContent = cfg.emptyText || 'No options available';
+          menu.appendChild(empty);
+          return;
+        }
+
+        cfg.options.forEach((opt) => {
+          if (opt.sep) {
+            const sep = document.createElement('div');
+            sep.className = 'nk-sel-sep';
+            sep.setAttribute('role', 'separator');
+            menu.appendChild(sep);
+            return;
+          }
+          if (opt.group) {
+            const grp = document.createElement('div');
+            grp.className = 'nk-sel-group';
+            grp.setAttribute('role', 'presentation');
+            grp.textContent = opt.group;
+            menu.appendChild(grp);
+            return;
+          }
+
+          const optId = nextId('nk-opt');
+          const el = document.createElement('div');
+          el.id = optId;
+          el.className = 'nk-sel-opt';
+          el.setAttribute('role', 'option');
+          el.dataset.value = opt.value;
+          el.setAttribute('aria-selected', opt.value === currentValue ? 'true' : 'false');
+          if (opt.disabled) el.setAttribute('aria-disabled', 'true');
+
+          const tx = document.createElement('span');
+          tx.className = 'nk-sel-opt-tx';
+
+          const lbl = document.createElement('span');
+          lbl.className = 'nk-sel-opt-lbl';
+          lbl.textContent = opt.label;
+          tx.appendChild(lbl);
+
+          if (opt.meta) {
+            const meta = document.createElement('span');
+            meta.className = 'nk-sel-opt-meta';
+            meta.textContent = opt.meta;
+            tx.appendChild(meta);
+          }
+
+          el.appendChild(tx);
+          el.insertAdjacentHTML('beforeend', CHECK_SVG);
+
+          el.addEventListener('pointermove', () => {
+            if (opt.disabled) return;
+            const idx = optionEls.indexOf(el);
+            if (idx !== activeIndex) setActive(idx, false);
+          });
+
+          el.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (opt.disabled) return;
+            selectValue(opt.value, true);
+          });
+
+          optionEls.push(el);
+          menu.appendChild(el);
+        });
+      }
+
+      function syncButtonText() {
+        const match = cfg.options.find((o) => !o.group && !o.sep && o.value === currentValue);
+        valSpan.textContent = match ? match.label : (cfg.placeholder || 'Select');
+        btn.classList.toggle('nk-sel-placeholder', !match);
+        hiddenInput.value = currentValue;
+      }
+
+      function setActive(idx, shouldScroll = true) {
+        optionEls.forEach((el) => {
+          el.removeAttribute('data-active');
+        });
+        activeIndex = idx;
+        if (idx >= 0 && optionEls[idx]) {
+          const el = optionEls[idx];
+          el.setAttribute('data-active', 'true');
+          menu.setAttribute('aria-activedescendant', el.id);
+          if (shouldScroll) {
+            el.scrollIntoView({ block: 'nearest' });
+          }
+        } else {
+          menu.removeAttribute('aria-activedescendant');
+        }
+      }
+
+      function updatePlacement() {
+        if (cfg.forceUp) {
+          wrap.classList.add('nk-sel-up');
+          return;
+        }
+        const rect = btn.getBoundingClientRect();
+        const spaceBelow = window.innerHeight - rect.bottom;
+        const spaceAbove = rect.top;
+        const estimated = Math.min(260, optionEls.length * 36 + 18);
+        const shouldFlipUp = spaceBelow < estimated && spaceAbove > spaceBelow;
+        wrap.classList.toggle('nk-sel-up', shouldFlipUp);
+      }
+
+      function openMenu(initialMode, skipFocus = false) {
+        if (btn.disabled || optionEls.length === 0) return;
+        if (!cfg.pinned && openSelect && openSelect !== controller) {
+          openSelect.close(false);
+        }
+        updatePlacement();
+        menu.hidden = false;
+        wrap.classList.add('nk-sel-open');
+        btn.setAttribute('aria-expanded', 'true');
+        if (!cfg.pinned) openSelect = controller;
+
+        const enabled = enabledIndices();
+        let target = optionEls.findIndex(
+          (el) => el.dataset.value === currentValue && el.getAttribute('aria-disabled') !== 'true'
+        );
+        if (typeof cfg.initialActiveIndex === 'number' && skipFocus) target = cfg.initialActiveIndex;
+        if (initialMode === 'first' && enabled.length) target = enabled[0];
+        if (initialMode === 'last' && enabled.length) target = enabled[enabled.length - 1];
+        if (target < 0 && enabled.length) target = enabled[0];
+
+        setActive(target, !skipFocus);
+        if (!skipFocus) menu.focus({ preventScroll: true });
+      }
+
+      function closeMenu(returnFocus) {
+        if (cfg.pinned) return;
+        if (menu.hidden) return;
+        menu.hidden = true;
+        wrap.classList.remove('nk-sel-open');
+        btn.setAttribute('aria-expanded', 'false');
+        setActive(-1, false);
+        if (openSelect === controller) openSelect = null;
+        if (returnFocus) btn.focus({ preventScroll: true });
+      }
+
+      function selectValue(val, returnFocus) {
+        const changed = val !== currentValue;
+        currentValue = val;
+        optionEls.forEach((el) => {
+          el.setAttribute('aria-selected', el.dataset.value === currentValue ? 'true' : 'false');
+        });
+        syncButtonText();
+        closeMenu(returnFocus);
+        if (changed && typeof cfg.onChange === 'function') {
+          cfg.onChange(currentValue);
+        }
+      }
+
+      function moveActive(step) {
+        const enabled = enabledIndices();
+        if (!enabled.length) return;
+        const pos = enabled.indexOf(activeIndex);
+        let nextPos = 0;
+        if (pos === -1) {
+          nextPos = step > 0 ? 0 : enabled.length - 1;
+        } else {
+          nextPos = (pos + step + enabled.length) % enabled.length;
+        }
+        setActive(enabled[nextPos], true);
+      }
+
+      function jumpTypeAhead(key) {
+        if (key.length !== 1 || /\s/.test(key)) return false;
+        typeBuffer += key.toLowerCase();
+        window.clearTimeout(typeTimer);
+        typeTimer = window.setTimeout(() => { typeBuffer = ''; }, 500);
+        const start = activeIndex >= 0 ? activeIndex + 1 : 0;
+        for (let i = 0; i < optionEls.length; i += 1) {
+          const idx = (start + i) % optionEls.length;
+          const el = optionEls[idx];
+          if (el.getAttribute('aria-disabled') === 'true') continue;
+          const label = el.querySelector('.nk-sel-opt-lbl');
+          if (label && label.textContent.toLowerCase().startsWith(typeBuffer)) {
+            setActive(idx, true);
+            return true;
+          }
+        }
+        return false;
+      }
+
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (menu.hidden) openMenu('selected');
+        else closeMenu(true);
+      });
+
+      btn.addEventListener('keydown', (ev) => {
+        if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          openMenu(ev.altKey ? 'selected' : 'first');
+        } else if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          openMenu('last');
+        } else if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          openMenu('selected');
+        } else if (ev.key === 'Home') {
+          ev.preventDefault();
+          openMenu('first');
+        } else if (ev.key === 'End') {
+          ev.preventDefault();
+          openMenu('last');
+        }
+      });
+
+      menu.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeMenu(true);
+        } else if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          moveActive(1);
+        } else if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          moveActive(-1);
+        } else if (ev.key === 'Home') {
+          ev.preventDefault();
+          const enabled = enabledIndices();
+          if (enabled.length) setActive(enabled[0], true);
+        } else if (ev.key === 'End') {
+          ev.preventDefault();
+          const enabled = enabledIndices();
+          if (enabled.length) setActive(enabled[enabled.length - 1], true);
+        } else if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          if (activeIndex >= 0 && optionEls[activeIndex]) {
+            selectValue(optionEls[activeIndex].dataset.value, true);
+          }
+        } else if (ev.key === 'Tab') {
+          closeMenu(false);
+        } else {
+          jumpTypeAhead(ev.key);
+        }
+      });
+
+      renderOptions();
+      syncButtonText();
+      wrap.appendChild(btn);
+      wrap.appendChild(menu);
+      wrap.appendChild(hiddenInput);
+
+      const controller = {
+        el: wrap,
+        open: openMenu,
+        close: closeMenu,
+        getValue: () => currentValue,
+      };
+      if (cfg.pinned) {
+        openMenu('selected', true);
+      }
+      return controller;
+    }
+
+    document.addEventListener('click', (ev) => {
+      if (openSelect && !openSelect.el.contains(ev.target)) {
+        openSelect.close(false);
+      }
+    });
+
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && openSelect) {
+        ev.preventDefault();
+        openSelect.close(true);
+      }
+    });
+
+    const SORT_OPTIONS = [
+      { value: 'used', label: 'Most used' },
+      { value: 'name', label: 'Name A-Z' },
+      { value: 'site', label: 'Site' },
+      { value: 'recent', label: 'Recent' },
+    ];
+
+    const LOOK_OPTIONS = [
+      { value: 'light', label: 'Light' },
+      { value: 'dark', label: 'Dark' },
+    ];
+
+    const STAY_OPTIONS = [
+      { value: 'browser', label: 'Until the browser closes' },
+      { value: '15m', label: '15 minutes' },
+      { value: '1h', label: '1 hour' },
+      { value: '4h', label: '4 hours' },
+      { value: '12h', label: '12 hours' },
+      { value: '24h', label: '24 hours' },
+      { value: '7d', label: '7 days' },
+      { value: 'custom', label: 'Custom\u2026' },
+    ];
+
+    const INLINE_OPTIONS = [
+      { value: 'auto', label: 'Auto' },
+      { value: 'icon', label: 'Icon' },
+      { value: 'off', label: 'Off' },
+    ];
+
+    const IMPORT_OPTIONS = [
+      { value: 'bitwarden-json', label: 'Bitwarden JSON', meta: 'Recommended full backup' },
+      { value: 'bitwarden-csv', label: 'Bitwarden CSV' },
+      { value: 'chrome-csv', label: 'Chrome CSV' },
+      { value: 'lastpass-csv', label: 'LastPass CSV' },
+      { value: '1password-csv', label: '1Password CSV' },
+    ];
+
+    const LONG_PASSKEY_OPTIONS = [
+      { value: '', label: 'Create new login', meta: 'Save as a dedicated vault item' },
+      { sep: true },
+      { group: 'Existing logins on example.org' },
+      { value: 'c1', label: 'Cloud Workspace', meta: 'alice.chen@example.org' },
+      { value: 'c2', label: 'Developer Portal', meta: 'alice+dev@example.org' },
+      { value: 'c3', label: 'Billing Console', meta: 'finance-ops@example.org' },
+      { value: 'c4', label: 'Staging Admin (Read-only)', meta: 'staging.example.org', disabled: true },
+      { value: 'c5', label: 'Docs Wiki', meta: 'alice.chen@example.org' },
+      { value: 'c6', label: 'Issue Tracker', meta: 'alice.chen@example.org' },
+      { value: 'c7', label: 'CI Runner Dashboard', meta: 'ci-bot@example.org' },
+      { value: 'c8', label: 'Analytics Home', meta: 'metrics@example.org' },
+      { value: 'c9', label: 'Support Queue', meta: 'support@example.org' },
+      { value: 'c10', label: 'Very Long Enterprise Single Sign-On Portal Name', meta: 'sso-admin.internal.example.org' },
+    ];
+
+    function buildThemePane(theme) {
+      const pane = document.createElement('div');
+      pane.className = 'theme-pane';
+      pane.dataset.theme = theme;
+
+      const head = document.createElement('div');
+      head.className = 'pane-head';
+      const title = document.createElement('h2');
+      title.textContent = theme === 'light' ? 'Light theme' : 'Dark theme';
+      const tag = document.createElement('span');
+      tag.className = 'pane-tag';
+      tag.textContent = `data-theme="${theme}"`;
+      head.append(title, tag);
+      pane.appendChild(head);
+
+      const readout = document.createElement('div');
+      readout.className = 'sel-output';
+      readout.setAttribute('aria-live', 'polite');
+      readout.textContent = 'Last selection: Sort items = recent';
+
+      const report = (label, value) => {
+        readout.textContent = `Last selection: ${label} = ${value}`;
+      };
+
+      // 1. Standard dashboard topbar control (sort selector)
+      const cardStd = document.createElement('section');
+      cardStd.className = 'specimen-card';
+      const hStd = document.createElement('h3');
+      hStd.className = 'specimen-title';
+      hStd.textContent = 'Dashboard topbar (standard)';
+      const nStd = document.createElement('p');
+      nStd.className = 'specimen-note';
+      nStd.textContent = 'Replaces #td-sort native OS select with rounded floating listbox and right-aligned edge.';
+      const topbarStage = document.createElement('div');
+      topbarStage.className = 'topbar-stage';
+      const topbar = document.createElement('div');
+      topbar.className = 'topbar-sim';
+      const fakeSearch = document.createElement('div');
+      fakeSearch.className = 'topbar-fake-search';
+      fakeSearch.textContent = 'Search vault...';
+      const sortSel = createCustomSelect({
+        prefix: 'Sort items:',
+        ariaLabel: 'Sort items',
+        options: SORT_OPTIONS,
+        value: 'recent',
+        align: 'end',
+        pinned: true,
+        initialActiveIndex: 0,
+        extraClass: 'w-sort',
+        onChange: (v) => report('Sort items', v),
+      });
+      topbar.append(fakeSearch, sortSel.el);
+      topbarStage.appendChild(topbar);
+      cardStd.append(hStd, nStd, topbarStage);
+
+      // 2. Popup compact rows (Look, Stay unlocked, Inline mode)
+      const cardPop = document.createElement('section');
+      cardPop.className = 'specimen-card';
+      const hPop = document.createElement('h3');
+      hPop.className = 'specimen-title';
+      hPop.textContent = 'Popup rows (compact)';
+      const nPop = document.createElement('p');
+      nPop.className = 'specimen-note';
+      nPop.textContent = 'Replaces #theme, #stay, #sort-mode, #clipboard-clear, and per-site inline mode selectors.';
+
+      const optList = document.createElement('div');
+      optList.className = 'opt-list';
+
+      const makeOptRow = (titleTxt, subTxt, ctrlEl, isSite = false, lblId = '') => {
+        const row = document.createElement('div');
+        row.className = 'opt-row';
+        const tx = document.createElement('div');
+        tx.className = 'opt-tx';
+        if (isSite) {
+          const s = document.createElement('span');
+          if (lblId) s.id = lblId;
+          s.className = 'opt-site';
+          s.textContent = titleTxt;
+          tx.appendChild(s);
+        } else {
+          const b = document.createElement('b');
+          if (lblId) b.id = lblId;
+          b.textContent = titleTxt;
+          tx.appendChild(b);
+          if (subTxt) {
+            const sm = document.createElement('small');
+            sm.textContent = subTxt;
+            tx.appendChild(sm);
+          }
+        }
+        row.append(tx, ctrlEl);
+        return row;
+      };
+
+      const lookLblId = nextId('look-lbl');
+      const stayLblId = nextId('stay-lbl');
+      const inlineLblId = nextId('inline-lbl');
+      const disLblId = nextId('dis-lbl');
+
+      const lookSel = createCustomSelect({
+        labelId: lookLblId,
+        ariaLabel: 'Look',
+        options: LOOK_OPTIONS,
+        value: theme,
+        compact: true,
+        quiet: true,
+        align: 'end',
+        extraClass: 'w-compact',
+        onChange: (v) => report('Look', v),
+      });
+      const staySel = createCustomSelect({
+        labelId: stayLblId,
+        ariaLabel: 'Stay unlocked for',
+        options: STAY_OPTIONS,
+        value: '1h',
+        compact: true,
+        align: 'end',
+        extraClass: 'w-stay',
+        onChange: (v) => report('Stay unlocked', v),
+      });
+      const inlineSel = createCustomSelect({
+        labelId: inlineLblId,
+        ariaLabel: 'Inline mode for auth.long-subdomain.example.org',
+        options: INLINE_OPTIONS,
+        value: 'auto',
+        compact: true,
+        align: 'end',
+        extraClass: 'w-compact',
+        onChange: (v) => report('Inline mode', v),
+      });
+      const disabledSel = createCustomSelect({
+        labelId: disLblId,
+        ariaLabel: 'Disabled select example',
+        options: INLINE_OPTIONS,
+        value: 'off',
+        compact: true,
+        disabled: true,
+        align: 'end',
+        extraClass: 'w-compact',
+      });
+
+      optList.append(
+        makeOptRow('Look', 'Applies to popup and dashboard', lookSel.el, false, lookLblId),
+        makeOptRow('Stay unlocked', 'Lock vault after inactivity window', staySel.el, false, stayLblId),
+        makeOptRow('auth.long-subdomain.example.org', '', inlineSel.el, true, inlineLblId),
+        makeOptRow('Disabled state', 'Locked while sync is running', disabledSel.el, false, disLblId),
+      );
+      cardPop.append(hPop, nPop, optList);
+
+      // 3. Long list scrolling + metadata + disabled option + full-width block
+      const cardScroll = document.createElement('section');
+      cardScroll.className = 'specimen-card';
+      const hScroll = document.createElement('h3');
+      hScroll.className = 'specimen-title';
+      hScroll.textContent = 'Full-width & long scrollable list';
+      const nScroll = document.createElement('p');
+      nScroll.className = 'specimen-note';
+      nScroll.textContent = 'Covers grouped items, separators, long wrapping/truncated names, disabled rows, and custom scrollbar.';
+
+      const fld1 = document.createElement('div');
+      fld1.className = 'fld-stack';
+      const lbl1 = document.createElement('label');
+      lbl1.className = 'fld-lbl';
+      const lbl1Id = nextId('imp-lbl');
+      lbl1.id = lbl1Id;
+      const impId = nextId('imp-fmt');
+      lbl1.htmlFor = impId;
+      lbl1.textContent = 'Import format';
+      const impSel = createCustomSelect({
+        id: impId,
+        labelId: lbl1Id,
+        ariaLabel: 'Import format',
+        options: IMPORT_OPTIONS,
+        value: 'bitwarden-json',
+        block: true,
+        onChange: (v) => report('Import format', v),
+      });
+      fld1.append(lbl1, impSel.el);
+
+      const fld2 = document.createElement('div');
+      fld2.className = 'fld-stack';
+      const lbl2 = document.createElement('label');
+      lbl2.className = 'fld-lbl';
+      const lbl2Id = nextId('pk-lbl');
+      lbl2.id = lbl2Id;
+      const pkId = nextId('pk-target');
+      lbl2.htmlFor = pkId;
+      lbl2.textContent = 'Passkey target item (10+ rows)';
+      const pkSel = createCustomSelect({
+        id: pkId,
+        labelId: lbl2Id,
+        ariaLabel: 'Passkey target item',
+        options: LONG_PASSKEY_OPTIONS,
+        value: 'c1',
+        block: true,
+        onChange: (v) => report('Passkey target', v),
+      });
+      fld2.append(lbl2, pkSel.el);
+
+      cardScroll.append(hScroll, nScroll, fld1, fld2);
+
+      // 4. Bottom-edge flip-up simulation
+      const cardUp = document.createElement('section');
+      cardUp.className = 'specimen-card';
+      const hUp = document.createElement('h3');
+      hUp.className = 'specimen-title';
+      hUp.textContent = 'Bottom-edge flip-up (.nk-sel-up)';
+      const edgeFrame = document.createElement('div');
+      edgeFrame.className = 'popup-edge-frame';
+      const edgeHint = document.createElement('p');
+      edgeHint.className = 'popup-edge-hint';
+      edgeHint.textContent = 'Near the bottom of the 400\u00d7600 popup, the menu opens upward so options never clip out of view.';
+      const edgeBar = document.createElement('div');
+      edgeBar.className = 'popup-edge-bar';
+      const edgeLbl = document.createElement('span');
+      const edgeLblId = nextId('clip-lbl');
+      edgeLbl.id = edgeLblId;
+      edgeLbl.textContent = 'Clear clipboard after';
+      const flipSel = createCustomSelect({
+        labelId: edgeLblId,
+        ariaLabel: 'Clear clipboard after',
+        options: [
+          { value: 'off', label: 'Off' },
+          { value: '30s', label: '30 seconds' },
+          { value: '60s', label: '60 seconds' },
+          { value: '120s', label: '2 minutes' },
+        ],
+        value: '60s',
+        compact: true,
+        align: 'end',
+        forceUp: true,
+        pinned: true,
+        initialActiveIndex: 1,
+        extraClass: 'w-compact',
+        onChange: (v) => report('Clear clipboard', v),
+      });
+      edgeBar.append(edgeLbl, flipSel.el);
+      edgeFrame.append(edgeHint, edgeBar);
+      cardUp.append(hUp, edgeFrame);
+
+      pane.append(cardStd, cardPop, cardScroll, cardUp, readout);
+      return pane;
+    }
+
+    const root = document.getElementById('themes-root');
+    root.append(buildThemePane('light'), buildThemePane('dark'));
+
+    const pageToggle = document.getElementById('page-theme-toggle');
+    pageToggle.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = next;
+    });
+  </script>
+</body>
+</html>

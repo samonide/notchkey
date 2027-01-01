@@ -234,6 +234,7 @@ export interface ToolsActions {
   onGenerateLocalAlias(): void;
   onCopyAlias(): void;
   onToggleAliasApiOptIn(checked: boolean): void;
+  onSelectAliasProvider(provider: AliasProvider): void;
   onSaveAliasApiKey(): void;
   onRemoveAliasApiKey(): void;
   onCreateProviderAlias(): void;
@@ -684,8 +685,9 @@ function renderAliasPanel(ctx: ToolsRenderContext): HTMLElement {
       ps.appendChild(opt);
     }
     ps.addEventListener('change', () => {
-      state.aliasProvider = ps.value as AliasProvider;
-      actions.onChange();
+      const next = ps.value as AliasProvider;
+      state.aliasProvider = next;
+      actions.onSelectAliasProvider(next);
     });
     pf.appendChild(pl);
     pf.appendChild(ps);
@@ -710,23 +712,24 @@ function renderAliasPanel(ctx: ToolsRenderContext): HTMLElement {
     ki.autocomplete = 'off';
     ki.placeholder = 'Paste API key';
     ki.value = state.aliasApiKeyInput;
+    const saveKeyBtn = btn(
+      doc,
+      'Save key',
+      'btn tint',
+      () => actions.onSaveAliasApiKey(),
+      state.busy || state.aliasApiKeyInput.trim().length === 0,
+    );
+    saveKeyBtn.id = 'tools-alias-save-key';
     ki.addEventListener('input', () => {
       state.aliasApiKeyInput = ki.value;
+      saveKeyBtn.disabled = state.busy || ki.value.trim().length === 0;
     });
     kf.appendChild(kl);
     kf.appendChild(ki);
     provCard.appendChild(kf);
 
     const actRow = el(doc, 'div', 'tools-row-actions');
-    actRow.appendChild(
-      btn(
-        doc,
-        'Save key',
-        'btn tint',
-        () => actions.onSaveAliasApiKey(),
-        state.busy || state.aliasApiKeyInput.trim().length === 0,
-      ),
-    );
+    actRow.appendChild(saveKeyBtn);
     if (configured) {
       actRow.appendChild(
         btn(doc, 'Remove key', 'btn quiet', () => actions.onRemoveAliasApiKey(), state.busy),
@@ -1253,7 +1256,7 @@ function renderIconsPanel(ctx: ToolsRenderContext): HTMLElement {
 /** Build the complete Tools view DOM tree without `innerHTML` or inline styles. */
 export function buildToolsView(ctx: ToolsRenderContext): HTMLElement {
   const { doc, state, actions } = ctx;
-  const root = el(doc, 'div', 'v');
+  const root = el(doc, 'div', 'v tools-root');
 
   // Top plate header matching anchor `.plate.hue.own`
   const plate = el(doc, 'section', 'plate hue own tools-plate');
@@ -1274,7 +1277,7 @@ export function buildToolsView(ctx: ToolsRenderContext): HTMLElement {
     valSpan.id = 'tools-alias-output';
     out.appendChild(valSpan);
     out.appendChild(
-      btn(doc, 'New', 'btn quiet tools-btn-inline', () => actions.onGenerateLocalAlias(), state.busy),
+      btn(doc, 'New', 'btn tint tools-btn-inline', () => actions.onGenerateLocalAlias(), state.busy),
     );
     out.appendChild(
       btn(doc, 'Copy', 'btn solid tools-btn-inline', () => actions.onCopyAlias(), state.busy),

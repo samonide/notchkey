@@ -210,15 +210,21 @@ html[data-tab="1"] #app{width:400px;max-width:100%;height:600px;min-height:0;mar
 .kbd-combo kbd{font:600 11px/18px var(--mono);padding:1px 6px;border-radius:5px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);color:var(--ink)}
 
 /* v3 Tools screens — strictly matching design/css/v3-anchor.css tokens (zero new palettes, zero inline styles). */
+.tools-root{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
 .v3-pad{padding:22px 14px 18px;display:grid;gap:12px}
+.v3-pad .v3-card{margin-top:0;margin-bottom:0}
 .v3-card.warn{background:var(--warn-bg)}
 .v3-card.bad{background:var(--bad-bg)}
 .v3-card p{margin:0;font-size:var(--t-sm);color:var(--ink-2);line-height:1.4}
 .v3-card.warn p,.v3-card.bad p{color:var(--ink)}
+.v3-card .btn.tint{background:var(--bg);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line-strong)}
+.v3-card .btn.tint:hover{background:var(--hover)}
+.plate .btn.bare{color:var(--plate-ink)}
+.plate .btn.bare:hover{background:color-mix(in oklch,var(--plate-ink) 13%,transparent);color:var(--plate-ink)}
 .tools-plate{padding-bottom:10px}
 .tools-title{font-size:16px;font-weight:700;padding-left:8px;letter-spacing:-.015em;flex:1;min-width:0}
 .tools-badge{display:inline-flex;align-items:center;gap:4px;font-size:var(--t-xs);font-weight:600;padding:1px 6px;border-radius:var(--r-sm);background:color-mix(in oklch,var(--plate-ink) 16%,transparent);color:var(--plate-ink);white-space:nowrap}
-.tools-subtabs{display:flex;gap:4px;overflow-x:auto;padding:16px 12px 6px;flex:none;scrollbar-width:none}
+.tools-subtabs{display:flex;gap:4px;overflow-x:auto;padding:10px 12px 6px;flex:none;scrollbar-width:none}
 .tools-subtabs::-webkit-scrollbar{display:none}
 .tools-subtabs button{flex:none;height:30px;padding:0 10px;border-radius:999px;font-size:var(--t-xs);font-weight:600;color:var(--ink-2);background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);transition:background var(--fast),color var(--fast);white-space:nowrap}
 .tools-subtabs button:hover{background:var(--hover);color:var(--ink)}
@@ -233,7 +239,7 @@ html[data-tab="1"] #app{width:400px;max-width:100%;height:600px;min-height:0;mar
 .tools-scroll .v3-pad{padding-top:12px}
 .tools-stack{display:grid;gap:8px}
 .tools-row-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.tools-row-actions .btn{height:34px;font-size:var(--t-sm);padding:0 11px}
+.tools-row-actions .btn{height:34px;font-size:var(--t-sm);padding:0 11px!important}
 .tools-row-actions .btn.solid,.tools-row-actions .btn.danger{flex:1}
 .tools-opt{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:32px}
 .tools-opt label,.tools-opt span{font-size:var(--t-sm);font-weight:600;color:var(--ink)}
@@ -250,7 +256,7 @@ html[data-tab="1"] #app{width:400px;max-width:100%;height:600px;min-height:0;mar
 .health-tab:hover{background:var(--hover)}
 .health-tab[aria-selected="true"]{background:var(--solid);color:var(--on-solid)}
 .health-tab b{display:block;font:700 16px/1.15 var(--mono);font-variant-numeric:tabular-nums}
-.health-tab small{display:block;font-size:11px;opacity:.85;margin-top:2px;white-space:nowrap}
+.health-tab small{display:block;font-size:var(--t-xs);opacity:.85;margin-top:2px;white-space:nowrap}
 .tools-list{display:grid;gap:4px}
 .tools-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:var(--r-md);background:var(--sunk)}
 .tools-item-tx{flex:1;min-width:0}
@@ -280,7 +286,7 @@ html[data-tab="1"] #app{width:400px;max-width:100%;height:600px;min-height:0;mar
 .tools-msg.good{background:color-mix(in oklch,var(--good) 12%,var(--bg));color:var(--good);font-weight:600}
 .tools-fine{margin:0;font-size:var(--t-xs);color:var(--ink-2);line-height:1.4}
 .tools-rule{height:1px;background:var(--line);border:0;margin:2px 0}
-.tools-btn-sm{height:30px;padding:0 10px;font-size:var(--t-xs)}
+.tools-btn-sm{height:30px;padding:0 10px!important;font-size:var(--t-xs)}
 .tools-btn-wide{width:100%;justify-content:center}
-.tools-btn-inline{padding:0 8px;height:28px;font-size:var(--t-xs)}
+.tools-btn-inline{padding:0 8px!important;height:28px;font-size:var(--t-xs)}
 .tools-hidden{display:none}

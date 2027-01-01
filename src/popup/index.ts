@@ -3999,12 +3999,17 @@ function getToolItems(): VaultItemSummary[] {
 function clearToolsTransientSecrets(): void {
   toolsState.exportPassphrase = '';
   toolsState.aliasApiKeyInput = '';
+  toolsState.importFileName = '';
+  toolsState.importRaw = '';
+  toolsState.importPreview = null;
+  toolsState.importIncludeDuplicates = false;
+  toolsState.mergeKeepId = '';
+  toolsState.mergeRemoveIds = [];
+  toolsState.mergePreview = null;
 }
 
 function closeToolsToSettings(): void {
-  clearToolsTransientSecrets();
-  toolsState.error = '';
-  toolsState.notice = '';
+  resetToolsState(toolsState);
   ui.view = 'settings';
   render();
 }
@@ -4208,6 +4213,11 @@ const toolsActions: ToolsActions = {
     toolsState.aliasApiOptIn = checked;
     if (!checked) toolsState.aliasApiKeyInput = '';
     rerenderToolsIfActive('#tools-alias-optin');
+  },
+  onSelectAliasProvider: (provider) => {
+    toolsState.aliasProvider = provider;
+    toolsState.aliasApiKeyInput = '';
+    rerenderToolsIfActive('#tools-alias-provider');
   },
   onSaveAliasApiKey: () => {
     const key = toolsState.aliasApiKeyInput.trim();

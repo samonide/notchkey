@@ -112,6 +112,7 @@ function noopActions(): ToolsActions & { called: string[] } {
     onGenerateLocalAlias: rec('aliasGen'),
     onCopyAlias: rec('aliasCopy'),
     onToggleAliasApiOptIn: (c) => called.push(`aliasOptIn:${c}`),
+    onSelectAliasProvider: (p) => called.push(`aliasProvider:${p}`),
     onSaveAliasApiKey: rec('aliasSaveKey'),
     onRemoveAliasApiKey: rec('aliasRemoveKey'),
     onCreateProviderAlias: rec('aliasCreateProvider'),
@@ -339,5 +340,104 @@ describe('v3 popup Tools UI (Health, Aliases, Import/Export, Hygiene, Icons)', (
     assert.equal(s.hibpOptIn, false);
     assert.equal(s.importRaw, '');
     assert.deepEqual(s.archivedIds, []);
+  });
+
+  it('applies layout/contrast rules and uses tools-root and tint Alias New button', () => {
+    const css = fs.readFileSync(path.join(process.cwd(), 'src/popup/home.css'), 'utf8');
+    assert.ok(css.includes('.tools-root{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}'));
+    assert.ok(css.includes('.plate .btn.bare{color:var(--plate-ink)}'));
+    assert.ok(css.includes('.v3-card .btn.tint{background:var(--bg);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line-strong)}'));
+    assert.ok(css.includes('.v3-pad .v3-card{margin-top:0;margin-bottom:0}'));
+    assert.ok(css.includes('.tools-subtabs{display:flex;gap:4px;overflow-x:auto;padding:10px 12px 6px;'));
+    assert.ok(css.includes('.health-tab small{display:block;font-size:var(--t-xs);'));
+    assert.ok(css.includes('.tools-btn-inline{padding:0 8px!important;height:28px;font-size:var(--t-xs)}'));
+
+    const state = createToolsState('ada@example.test');
+    state.tab = 'alias';
+    state.aliasValue = 'ada+test@example.test';
+    const root = buildToolsView({
+      doc: createFakeDoc(),
+      state,
+      items: SAMPLE_ITEMS,
+      actions: noopActions(),
+    }) as unknown as FakeNode;
+    assert.equal(root.className, 'v tools-root');
+    const newBtn = walk(root).find((n) => n.tagName === 'BUTTON' && n.textContent === 'New');
+    assert.ok(newBtn);
+    assert.equal(newBtn.className, 'btn tint tools-btn-inline');
+  });
+
+  it('enables Save key live on input and triggers provider-switch rerender', () => {
+    const state = createToolsState('ada@example.test');
+    state.tab = 'alias';
+    state.aliasApiOptIn = true;
+    state.aliasProvider = 'simplelogin';
+    state.aliasProvidersConfigured = { simplelogin: true, addyio: false, relay: false };
+    const actions = noopActions();
+
+    const root1 = buildToolsView({
+      doc: createFakeDoc(),
+      state,
+      items: SAMPLE_ITEMS,
+      actions,
+    }) as unknown as FakeNode;
+    const keyInput = findById(root1, 'tools-alias-apikey')!;
+    const saveBtn = findById(root1, 'tools-alias-save-key')!;
+    assert.equal(saveBtn.disabled, true);
+    assert.ok(allText(root1).includes('API key saved (sealed)'));
+    assert.ok(walk(root1).some((n) => n.tagName === 'BUTTON' && n.textContent === 'Remove key'));
+    const createBtn1 = walk(root1).find((n) => n.tagName === 'BUTTON' && n.textContent === 'Create remote alias')!;
+    assert.equal(createBtn1.disabled, false);
+
+    // Typing updates saveBtn.disabled live without re-render.
+    keyInput.value = '   ';
+    for (const fn of keyInput.listeners.input ?? []) fn();
+    assert.equal(saveBtn.disabled, true);
+    keyInput.value = 'sl_demo_token';
+    for (const fn of keyInput.listeners.input ?? []) fn();
+    assert.equal(saveBtn.disabled, false);
+    assert.equal(state.aliasApiKeyInput, 'sl_demo_token');
+
+    // Clearing disables it again.
+    keyInput.value = '';
+    for (const fn of keyInput.listeners.input ?? []) fn();
+    assert.equal(saveBtn.disabled, true);
+
+    // Provider switch invokes callback and rerender reflects unconfigured provider.
+    const provSel = findById(root1, 'tools-alias-provider')!;
+    provSel.value = 'addyio';
+    for (const fn of provSel.listeners.change ?? []) fn();
+    assert.ok(actions.called.includes('aliasProvider:addyio'));
+    assert.equal(state.aliasProvider, 'addyio');
+
+    const root2 = buildToolsView({
+      doc: createFakeDoc(),
+      state,
+      items: SAMPLE_ITEMS,
+      actions,
+    }) as unknown as FakeNode;
+    assert.ok(allText(root2).includes('No API key saved'));
+    assert.equal(walk(root2).some((n) => n.tagName === 'BUTTON' && n.textContent === 'Remove key'), false);
+    const createBtn2 = walk(root2).find((n) => n.tagName === 'BUTTON' && n.textContent === 'Create remote alias')!;
+    assert.equal(createBtn2.disabled, true);
+  });
+
+  it('wipes import/merge/secret state on close and tab switch', () => {
+    const indexSrc = fs.readFileSync(path.join(process.cwd(), 'src/popup/index.ts'), 'utf8');
+    const clearBlock = indexSrc.match(/function clearToolsTransientSecrets\(\): void \{[\s\S]*?\n\}/);
+    assert.ok(clearBlock, 'expected clearToolsTransientSecrets in src/popup/index.ts');
+    assert.ok(clearBlock[0].includes('toolsState.exportPassphrase = \'\';'));
+    assert.ok(clearBlock[0].includes('toolsState.aliasApiKeyInput = \'\';'));
+    assert.ok(clearBlock[0].includes('toolsState.importRaw = \'\';'));
+    assert.ok(clearBlock[0].includes('toolsState.importPreview = null;'));
+    assert.ok(clearBlock[0].includes('toolsState.mergePreview = null;'));
+
+    const closeBlock = indexSrc.match(/function closeToolsToSettings\(\): void \{[\s\S]*?\n\}/);
+    assert.ok(closeBlock, 'expected closeToolsToSettings in src/popup/index.ts');
+    assert.ok(closeBlock[0].includes('resetToolsState(toolsState);'));
+
+    const providerBlock = indexSrc.match(/onSelectAliasProvider: \(provider\) => \{[\s\S]*?\n  \},/);
+    assert.ok(providerBlock, 'expected onSelectAliasProvider in src/popup/index.ts');
+    assert.ok(providerBlock[0].includes("rerenderToolsIfActive('#tools-alias-provider')"));
   });
 });

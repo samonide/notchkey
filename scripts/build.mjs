@@ -108,7 +108,7 @@ function buildManifest(target) {
   const base = {
     manifest_version: 3,
     name: 'notchkey',
-    version: '3.0.0',
+    version: '0.5.0',
     description: 'Fast, calm password manager for self-hosted Vaultwarden.',
     icons: {
       '16': 'icons/icon-16.png',

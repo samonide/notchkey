@@ -1,6 +1,6 @@
 {
   "name": "notchkey",
-  "version": "3.0.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Browser extension for self-hosted Vaultwarden",
   "license": "MIT",

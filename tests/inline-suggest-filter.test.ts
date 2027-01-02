@@ -110,8 +110,14 @@ function makeMockExt(initialLocal: Record<string, unknown> = {}) {
   return { ext, local };
 }
 
-function flush(): Promise<void> {
-  return new Promise((r) => setTimeout(r, 20));
+async function waitFor(cond: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
 }
 
 describe('T1 #1 suggest field classification', () => {
@@ -216,7 +222,7 @@ describe('T1 #1 suggest length adaptation & protocol invariants', () => {
     });
     handler.handleInlinePort(p.port);
     p.emit({ t: 'hello', docId: 'd1', origin: 'https://app.example.test' });
-    await flush();
+    await waitFor(() => p.sent.some((m) => m.t === 'state'), 'hello state');
 
     // Signup password field (isSuggest: true) -> 'suggest'
     p.emit({
@@ -229,7 +235,7 @@ describe('T1 #1 suggest length adaptation & protocol invariants', () => {
       isPasswordChange: false,
       isSuggest: true,
     });
-    await flush();
+    await waitFor(() => p.sent.some((m) => m.t === 'field' && m.state === 'suggest'), 'suggest field state');
     assert.deepEqual(p.sent.at(-1), { t: 'field', state: 'suggest' });
 
     // Current-password field on password-change (isSuggest: false) -> 'nologin'
@@ -243,14 +249,14 @@ describe('T1 #1 suggest length adaptation & protocol invariants', () => {
       isPasswordChange: true,
       isSuggest: false,
     });
-    await flush();
+    await waitFor(() => p.sent.some((m) => m.t === 'field' && m.state === 'nologin'), 'nologin field state');
     assert.deepEqual(p.sent.at(-1), { t: 'field', state: 'nologin' });
 
     // Suggest + Regenerate -> non-secret confirmation only
     p.emit({ t: 'suggest', docId: 'd1', formNonce: 'n1', origin: 'https://app.example.test', requestId: 's1' });
-    await flush();
+    await waitFor(() => p.sent.some((m) => m.t === 'suggested' && m.requestId === 's1'), 's1 suggested');
     p.emit({ t: 'suggest', docId: 'd1', formNonce: 'n1', origin: 'https://app.example.test', requestId: 's2' });
-    await flush();
+    await waitFor(() => p.sent.some((m) => m.t === 'suggested' && m.requestId === 's2'), 's2 suggested');
     assert.equal(calls, 2);
     assert.deepEqual(p.sent.at(-1), {
       t: 'suggested',
@@ -265,14 +271,14 @@ describe('T1 #1 suggest length adaptation & protocol invariants', () => {
     // Locked blocks suggest
     unlocked = false;
     p.emit({ t: 'suggest', docId: 'd1', formNonce: 'n1', origin: 'https://app.example.test', requestId: 's3' });
-    await flush();
+    await waitFor(() => p.sent.some((m) => m.t === 'suggested' && m.requestId === 's3'), 's3 suggested');
     assert.deepEqual(p.sent.at(-1), { t: 'suggested', requestId: 's3', ok: false, code: 'locked' });
 
     // Paused blocks suggest
     unlocked = true;
     mock.local.set(LOCAL_INLINE_PAUSED, ['example.test']);
     p.emit({ t: 'suggest', docId: 'd1', formNonce: 'n1', origin: 'https://app.example.test', requestId: 's4' });
-    await flush();
+    await waitFor(() => p.sent.some((m) => m.t === 'suggested' && m.requestId === 's4'), 's4 suggested');
     assert.deepEqual(p.sent.at(-1), { t: 'suggested', requestId: 's4', ok: false, code: 'paused' });
     assert.equal(calls, 2);
   });

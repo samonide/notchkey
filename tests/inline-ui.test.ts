@@ -69,8 +69,14 @@ function makeFakePort(name: string, sender: ExtSender) {
   };
 }
 
-function flush(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 10));
+async function waitFor(cond: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
 }
 
 function makeInlineTestExt(initialTabUrls: Record<number, string>, initialLocal: Record<string, unknown> = {}) {
@@ -378,11 +384,14 @@ describe('v2 inline background protocol (openMenu, select, pause)', () => {
     });
     handler.handleInlinePort(fp.port);
     fp.emit({ t: 'hello', docId: 'doc-1', origin: 'https://app.example.test' });
-    await flush();
+    await waitFor(() => fp.sent.some((m) => (m as BgToInlineMessage).t === 'state'), 'doc-1 hello state');
 
     // openMenu returns ONLY { itemId, name, usernameMasked }.
     fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-1' });
-    await flush();
+    await waitFor(
+      () => fp.sent.some((m) => (m as BgToInlineMessage).t === 'menu' && (m as Extract<BgToInlineMessage, { t: 'menu' }>).requestId === 'req-1'),
+      'req-1 menu',
+    );
     const menuMsg = fp.sent.find((m) => (m as BgToInlineMessage).t === 'menu') as Extract<BgToInlineMessage, { t: 'menu' }>;
     assert.ok(menuMsg);
     assert.deepEqual(menuMsg.items, [
@@ -391,47 +400,58 @@ describe('v2 inline background protocol (openMenu, select, pause)', () => {
     assert.equal(JSON.stringify(menuMsg).includes('SUPER-SECRET-VALUE'), false);
     assert.equal(JSON.stringify(menuMsg).includes('alice@example.test'), false);
 
+    const countResults = () => fp.sent.filter((m) => (m as BgToInlineMessage).t === 'result').length;
+
     // Wrong itemId rejected.
     fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-1', itemId: 'other-item' });
-    await flush();
+    await waitFor(() => countResults() === 1, 'req-1 wrong item result');
     assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-1', kind: 'stop', code: 'changed' });
     assert.equal(fillCalls.length, 0);
 
     // Reusing consumed requestId fails (single-use).
     fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-1', itemId: 'item-1' });
-    await flush();
+    await waitFor(() => countResults() === 2, 'req-1 replay result');
     assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-1', kind: 'stop', code: 'expired' });
     assert.equal(fillCalls.length, 0);
 
     // Expired requestId (> 30s) fails.
     fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-2' });
-    await flush();
+    await waitFor(
+      () => fp.sent.some((m) => (m as BgToInlineMessage).t === 'menu' && (m as Extract<BgToInlineMessage, { t: 'menu' }>).requestId === 'req-2'),
+      'req-2 menu',
+    );
     nowMs += INLINE_REQUEST_TTL_MS + 1;
     fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-2', itemId: 'item-1' });
-    await flush();
+    await waitFor(() => countResults() === 3, 'req-2 expired result');
     assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-2', kind: 'stop', code: 'expired' });
     assert.equal(fillCalls.length, 0);
 
     // lockGen change between openMenu and select blocks fill.
     fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-3' });
-    await flush();
+    await waitFor(
+      () => fp.sent.some((m) => (m as BgToInlineMessage).t === 'menu' && (m as Extract<BgToInlineMessage, { t: 'menu' }>).requestId === 'req-3'),
+      'req-3 menu',
+    );
     lockGen++;
     fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-3', itemId: 'item-1' });
-    await flush();
+    await waitFor(() => countResults() === 4, 'req-3 locked result');
     assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-3', kind: 'stop', code: 'locked' });
     assert.equal(fillCalls.length, 0);
 
     // Valid select executes fill once; second attempt fails single-use.
     fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-4' });
-    await flush();
+    await waitFor(
+      () => fp.sent.some((m) => (m as BgToInlineMessage).t === 'menu' && (m as Extract<BgToInlineMessage, { t: 'menu' }>).requestId === 'req-4'),
+      'req-4 menu',
+    );
     fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-4', itemId: 'item-1' });
-    await flush();
+    await waitFor(() => countResults() === 5, 'req-4 filled result');
     assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-4', kind: 'filled' });
     assert.equal(fillCalls.length, 1);
     assert.deepEqual(fillCalls[0], { tabId: 1, url: 'https://app.example.test/login', itemId: 'item-1' });
 
     fp.emit({ t: 'select', docId: 'doc-1', requestId: 'req-4', itemId: 'item-1' });
-    await flush();
+    await waitFor(() => countResults() === 6, 'req-4 replay result');
     assert.deepEqual(fp.sent.at(-1), { t: 'result', requestId: 'req-4', kind: 'stop', code: 'expired' });
     assert.equal(fillCalls.length, 1);
 
@@ -453,7 +473,10 @@ describe('v2 inline background protocol (openMenu, select, pause)', () => {
     assert.equal(lastState.paused, true);
 
     fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-5' });
-    await flush();
+    await waitFor(
+      () => fp.sent.some((m) => (m as BgToInlineMessage).t === 'menu' && (m as Extract<BgToInlineMessage, { t: 'menu' }>).requestId === 'req-5'),
+      'req-5 menu',
+    );
     assert.deepEqual(fp.sent.at(-1), { t: 'menu', requestId: 'req-5', items: [] });
 
     // Unpause removes entry from paused list.
@@ -470,7 +493,10 @@ describe('v2 inline background protocol (openMenu, select, pause)', () => {
     await handler.notifyStateChanged();
     const lockedMenuReq = 'req-6';
     fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: lockedMenuReq });
-    await flush();
+    await waitFor(
+      () => fp.sent.some((m) => (m as BgToInlineMessage).t === 'menu' && (m as Extract<BgToInlineMessage, { t: 'menu' }>).requestId === lockedMenuReq),
+      'req-6 locked menu',
+    );
     assert.deepEqual(fp.sent.at(-1), { t: 'menu', requestId: lockedMenuReq, items: [] });
     assert.deepEqual(
       (await ext.storage.local.get(LOCAL_INLINE_PAUSED))[LOCAL_INLINE_PAUSED],
@@ -516,20 +542,23 @@ describe('v2 inline background protocol (openMenu, select, pause)', () => {
     });
     handler.handleInlinePort(fp.port);
     fp.emit({ t: 'hello', docId: 'doc-1', origin: 'https://app.example.test' });
-    await flush();
+    await waitFor(() => fp.sent.some((m) => (m as BgToInlineMessage).t === 'state'), 'rev hello state');
     fp.emit({ t: 'openMenu', docId: 'doc-1', formNonce: 'f-1', origin: 'https://app.example.test', requestId: 'req-rev' });
-    await flush();
+    await waitFor(
+      () => fp.sent.some((m) => (m as BgToInlineMessage).t === 'menu' && (m as Extract<BgToInlineMessage, { t: 'menu' }>).requestId === 'req-rev'),
+      'req-rev menu',
+    );
 
     // Unrelated origin revocation must leave inline autofill enabled.
     for (const cb of mock.permRemovedListeners) cb({ origins: ['https://unrelated.example.test/*'] });
-    await flush();
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(mock.registeredIds.has('nk-inline'), true);
     assert.equal((mock.local.get(LOCAL_INLINE_SETTINGS) as { enabled: boolean }).enabled, true);
     assert.equal(fp.isDisconnected(), false);
 
     // Revoking https://*/* force-disables, preserves honorBwIgnore, unregisters nk-inline, and closes open ports.
     for (const cb of mock.permRemovedListeners) cb({ origins: ['https://*/*'] });
-    await flush();
+    await waitFor(() => fp.isDisconnected(), 'https://*/* revocation disconnect');
     assert.equal(mock.registeredIds.has('nk-inline'), false);
     assert.deepEqual(mock.local.get(LOCAL_INLINE_SETTINGS), { enabled: false, honorBwIgnore: true });
     assert.equal(fp.isDisconnected(), true);
@@ -562,7 +591,7 @@ describe('v2 inline background protocol (openMenu, select, pause)', () => {
     assert.equal(mock.registeredIds.has('nk-inline'), true);
 
     for (const cb of mock.permRemovedListeners) cb({ origins: ['http://*/*'] });
-    await flush();
+    await waitFor(() => mock.getUnregisterCalls() >= 1, 'http://*/* revocation unregister');
     assert.equal(mock.registeredIds.has('nk-inline'), false);
     assert.equal((mock.local.get(LOCAL_INLINE_SETTINGS) as { enabled: boolean }).enabled, false);
     assert.ok(mock.getUnregisterCalls() >= 1);

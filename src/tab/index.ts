@@ -401,7 +401,6 @@ async function refreshState(loadAux = true, opts?: { fromStateChanged?: boolean 
   let openItemCheck: BgItemDetailResponse | null = null;
   let openItemMissing = false;
   if (
-    opts?.fromStateChanged &&
     prevScreen === 'unlocked' &&
     next.screen === 'unlocked' &&
     prevSelectedId &&
@@ -437,7 +436,13 @@ async function refreshState(loadAux = true, opts?: { fromStateChanged?: boolean 
   );
 
   if (guard.wipe || openItemMissing) {
-    if (guard.itemGainedReprompt && !guard.accountChanged && next.screen === 'unlocked' && openItemCheck?.ok) {
+    if (
+      guard.itemGainedReprompt &&
+      !guard.accountChanged &&
+      next.screen === 'unlocked' &&
+      openItemCheck?.ok &&
+      ui.selectedId === prevSelectedId
+    ) {
       clearTimers();
       ui.pendingRefresh = false;
       ui.editPwVisible = false;
@@ -1056,6 +1061,7 @@ async function deleteFolderConfirmed(folderId: string): Promise<void> {
     }
     await refreshState(true);
     showToast('Folder deleted');
+    (document.getElementById('td-new-folder') as HTMLInputElement | null)?.focus();
   }
 }
 
@@ -1253,7 +1259,7 @@ function renderItemCard(it: VaultItemSummary): string {
   const favHtml = canFav
     ? `<button type="button" class="td-ib sm td-fav-btn" data-act="cardToggleFav" data-x="${esc(it.id)}" aria-pressed="${isFav}" aria-label="${isFav ? `Remove ${esc(it.name)} from favorites` : `Add ${esc(it.name)} to favorites`}">${ic('star', 14)}</button>`
     : isFav
-      ? `<span class="td-fav-ind" aria-label="Favorite">${ic('star', 13)}</span>`
+      ? `<span class="td-fav-ind" role="img" aria-label="Favorite">${ic('star', 13)}</span>`
       : '';
   const tags = [
     it.hasTotp ? '<span class="td-pill good">2FA</span>' : '',
@@ -1289,7 +1295,7 @@ function renderItemRow(it: VaultItemSummary): string {
   const favHtml = canFav
     ? `<button type="button" class="td-ib sm td-fav-btn" data-act="cardToggleFav" data-x="${esc(it.id)}" aria-pressed="${isFav}" aria-label="${isFav ? `Remove ${esc(it.name)} from favorites` : `Add ${esc(it.name)} to favorites`}">${ic('star', 14)}</button>`
     : isFav
-      ? `<span class="td-fav-ind" aria-label="Favorite">${ic('star', 13)}</span>`
+      ? `<span class="td-fav-ind" role="img" aria-label="Favorite">${ic('star', 13)}</span>`
       : '';
   return `<div class="td-list-row${selected ? ' selected' : ''}" data-open="${esc(it.id)}">
     <div class="td-list-main">
@@ -1323,12 +1329,19 @@ function getFilteredWorkspaceItems(st: PopupStateSnapshot): VaultItemSummary[] {
   });
 }
 
-function computeCurrentWindow(items: readonly VaultItemSummary[], bodyEl?: HTMLElement | null): WindowSlice {
+function computeCurrentWindow(
+  items: readonly VaultItemSummary[],
+  bodyEl?: HTMLElement | null,
+  scrollTopOverride?: number,
+): WindowSlice {
   const virtualEl = bodyEl?.querySelector<HTMLElement>('[data-virtual]') ?? null;
   const bodyRect = bodyEl?.getBoundingClientRect();
+  const rawScrollTop = scrollTopOverride ?? (bodyEl?.scrollTop ?? 0);
   const virtualOffset =
-    bodyEl && virtualEl && bodyRect ? Math.max(0, virtualEl.getBoundingClientRect().top - bodyRect.top + bodyEl.scrollTop) : 0;
-  const scrollTop = bodyEl ? Math.max(0, bodyEl.scrollTop - virtualOffset) : 0;
+    rawScrollTop > 0 && bodyEl && virtualEl && bodyRect
+      ? Math.max(0, virtualEl.getBoundingClientRect().top - bodyRect.top + rawScrollTop)
+      : 0;
+  const scrollTop = Math.max(0, rawScrollTop - virtualOffset);
   const viewportHeight = bodyEl?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 800);
   const gridEl = bodyEl?.querySelector<HTMLElement>('.td-grid') ?? null;
   const bodyWidth = bodyEl ? Math.min(1180, Math.max(0, bodyEl.clientWidth - 56)) : 0;
@@ -1428,10 +1441,10 @@ function bindBodyScroll(): void {
   );
 }
 
-function renderItemWorkspace(st: PopupStateSnapshot): string {
+function renderItemWorkspace(st: PopupStateSnapshot, scrollTop?: number): string {
   const items = getFilteredWorkspaceItems(st);
   const bodyEl = rootEl.querySelector<HTMLElement>('.td-body');
-  const slice = computeCurrentWindow(items, bodyEl);
+  const slice = computeCurrentWindow(items, bodyEl, scrollTop);
 
   const heading =
     ui.section === 'start'
@@ -1801,6 +1814,7 @@ function renderSettingsView(st: PopupStateSnapshot): string {
                     ${
                       ui.confirmDeleteFolderId === f.id
                         ? `<span class="td-gen-acts" role="alert">
+                            <span class="sr-only">Delete folder ${esc(f.name)}?</span>
                             <button type="button" class="td-btn danger-solid sm" data-act="confirmDeleteFolder" data-x="${esc(f.id)}" aria-label="Confirm delete folder ${esc(f.name)}"${ui.busy ? ' disabled' : ''}>Confirm delete</button>
                             <button type="button" class="td-btn quiet sm" data-act="cancelDeleteFolder" aria-label="Cancel deleting folder ${esc(f.name)}"${ui.busy ? ' disabled' : ''}>Cancel</button>
                           </span>`
@@ -1834,6 +1848,12 @@ function renderDrawer(): string {
   if (!ui.selectedId) return '';
   if (secrets.editOpen) {
     const isNew = ui.selectedId === '__new__';
+    const editItemName = !isNew
+      ? secrets.detail?.name || ui.state?.items.find((x) => x.id === ui.selectedId)?.name || ''
+      : '';
+    const editPwLabel = editItemName
+      ? `${ui.editPwVisible ? 'Hide' : 'Show'} password for ${editItemName}`
+      : `${ui.editPwVisible ? 'Hide' : 'Show'} password`;
     return `<div class="td-drawer-scrim" data-act="closeDrawer"></div>
       <aside class="td-drawer" role="dialog" aria-label="${isNew ? 'New item' : 'Edit item'}">
         <div class="td-drawer-plate hue own">
@@ -1865,7 +1885,7 @@ function renderDrawer(): string {
                      <label for="td-ed-pw">Password${isNew ? '' : ' (leave blank to keep)'}</label>
                      <div class="td-inp-row">
                        <input class="td-inp td-mono" id="td-ed-pw" type="${ui.editPwVisible ? 'text' : 'password'}" value="${esc(secrets.editPassword)}" autocomplete="new-password">
-                       <button type="button" class="td-ib sm" data-act="toggleEditPw" aria-pressed="${ui.editPwVisible}" aria-label="${ui.editPwVisible ? 'Hide password' : 'Show password'}">${ic(ui.editPwVisible ? 'eye-off' : 'eye', 15)}</button>
+                       <button type="button" class="td-ib sm" data-act="toggleEditPw" aria-pressed="${ui.editPwVisible}" aria-label="${esc(editPwLabel)}">${ic(ui.editPwVisible ? 'eye-off' : 'eye', 15)}</button>
                        <button type="button" class="td-btn quiet sm" data-act="genEditPw" aria-label="Generate password">${ic('dice', 14)}Generate</button>
                      </div>
                    </div>
@@ -1978,7 +1998,7 @@ function renderDrawer(): string {
                       </div>
                       ${
                         d.viewPassword !== false
-                          ? `<button type="button" class="td-ib sm" data-act="revealPw" aria-label="Toggle password visibility">${ic(secrets.revealedPassword !== null ? 'eye-off' : 'eye', 15)}</button>
+                          ? `<button type="button" class="td-ib sm" data-act="revealPw" aria-pressed="${secrets.revealedPassword !== null}" aria-label="${secrets.revealedPassword !== null ? `Hide password for ${esc(d.name)}` : `Show password for ${esc(d.name)}`}">${ic(secrets.revealedPassword !== null ? 'eye-off' : 'eye', 15)}</button>
                              <button type="button" class="td-ib sm" data-act="copyPass" data-x="${esc(d.id)}" aria-label="Copy password">${ic('copy', 15)}</button>`
                           : ''
                       }
@@ -2091,6 +2111,39 @@ function renderAuthScreen(st: PopupStateSnapshot): string {
   </main>`;
 }
 
+function closeDrawer(): void {
+  ui.selectedId = null;
+  secrets.detail = null;
+  secrets.revealedPassword = null;
+  secrets.revealedFields = {};
+  secrets.totpCode = null;
+  secrets.editOpen = false;
+  secrets.editPassword = '';
+  secrets.editTotp = '';
+  secrets.editCardNumber = '';
+  secrets.editCardCode = '';
+  secrets.editMasterPassword = '';
+  ui.editPwVisible = false;
+  ui.editRepromptNeeded = false;
+  secrets.editFolderId = null;
+  secrets.editFavorite = false;
+  secrets.confirmDeleteId = null;
+  secrets.repromptOpen = false;
+  secrets.repromptGranted = false;
+  secrets.repromptError = '';
+  ui.error = '';
+  if (ui.totpTimer) {
+    clearInterval(ui.totpTimer);
+    ui.totpTimer = null;
+  }
+  if (ui.revealPwTimer) {
+    clearTimeout(ui.revealPwTimer);
+    ui.revealPwTimer = null;
+  }
+  render();
+  if (ui.pendingRefresh) flushPendingRefresh();
+}
+
 function render(): void {
   const st = ui.state;
   if (!st) {
@@ -2124,7 +2177,7 @@ function render(): void {
               ? renderSettingsView(st)
               : ui.section === 'trash'
                 ? renderTrashView()
-                : renderItemWorkspace(st);
+                : renderItemWorkspace(st, prevBodyScroll);
 
   rootEl.innerHTML = `<div class="td-shell">
     ${renderSidebar(st)}
@@ -2222,9 +2275,9 @@ rootEl.addEventListener('click', (ev) => {
     document.getElementById('td-q-clear')?.classList.add('td-hidden');
     document.getElementById('td-q-kbd')?.classList.remove('td-hidden');
     const body = rootEl.querySelector<HTMLElement>('.td-body');
-    if (body && ui.state?.screen === 'unlocked') {
+    if (body && ui.state?.screen === 'unlocked' && !shouldSearchAutoSwitch(ui.section)) {
       body.scrollTop = 0;
-      body.innerHTML = ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state);
+      body.innerHTML = ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state, 0);
       syncWindowSpacers();
     }
   } else if (act === 'cardToggleFav' && x) {
@@ -2260,7 +2313,16 @@ rootEl.addEventListener('click', (ev) => {
     if (inp) {
       inp.type = ui.editPwVisible ? 'text' : 'password';
       btn.setAttribute('aria-pressed', String(ui.editPwVisible));
-      btn.setAttribute('aria-label', ui.editPwVisible ? 'Hide password' : 'Show password');
+      const editItemName =
+        ui.selectedId && ui.selectedId !== '__new__'
+          ? secrets.detail?.name || ui.state?.items.find((it) => it.id === ui.selectedId)?.name || ''
+          : '';
+      btn.setAttribute(
+        'aria-label',
+        editItemName
+          ? `${ui.editPwVisible ? 'Hide' : 'Show'} password for ${editItemName}`
+          : `${ui.editPwVisible ? 'Hide' : 'Show'} password`,
+      );
       btn.innerHTML = ic(ui.editPwVisible ? 'eye-off' : 'eye', 15);
     } else {
       render();
@@ -2281,26 +2343,7 @@ rootEl.addEventListener('click', (ev) => {
       }
     });
   } else if (act === 'closeDrawer') {
-    ui.selectedId = null;
-    secrets.detail = null;
-    secrets.revealedPassword = null;
-    secrets.revealedFields = {};
-    secrets.totpCode = null;
-    secrets.editOpen = false;
-    secrets.editMasterPassword = '';
-    ui.editPwVisible = false;
-    ui.editRepromptNeeded = false;
-    secrets.editFolderId = null;
-    secrets.editFavorite = false;
-    secrets.confirmDeleteId = null;
-    secrets.repromptOpen = false;
-    secrets.repromptGranted = false;
-    secrets.repromptError = '';
-    ui.error = '';
-    if (ui.totpTimer) clearInterval(ui.totpTimer);
-    if (ui.revealPwTimer) clearTimeout(ui.revealPwTimer);
-    render();
-    if (ui.pendingRefresh) flushPendingRefresh();
+    closeDrawer();
   } else if (act === 'copyUser' && x) {
     void copyItemTarget(x, { kind: 'username' }, 'Username');
   } else if (act === 'copyPass' && x) {
@@ -2447,8 +2490,10 @@ rootEl.addEventListener('click', (ev) => {
       if (ok) {
         ui.sidebarFolderOpen = false;
         ui.sidebarFolderName = '';
-        void refreshState(true);
         showToast('Folder created');
+        void refreshState(true).then(() => {
+          rootEl.querySelector<HTMLButtonElement>('[data-act="sidebarFolderOpen"]')?.focus();
+        });
       }
     });
   } else if (act === 'createFolder') {
@@ -2859,9 +2904,9 @@ window.addEventListener('keydown', (ev) => {
     document.getElementById('td-q-clear')?.classList.add('td-hidden');
     document.getElementById('td-q-kbd')?.classList.remove('td-hidden');
     const body = rootEl.querySelector<HTMLElement>('.td-body');
-    if (body && ui.state?.screen === 'unlocked') {
+    if (body && ui.state?.screen === 'unlocked' && !shouldSearchAutoSwitch(ui.section)) {
       body.scrollTop = 0;
-      body.innerHTML = ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state);
+      body.innerHTML = ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state, 0);
       syncWindowSpacers();
     }
   } else if (ev.key === 'Enter' && (ev.target as HTMLElement | null)?.id === 'td-sidebar-folder-inp') {
@@ -2870,8 +2915,10 @@ window.addEventListener('keydown', (ev) => {
       if (ok) {
         ui.sidebarFolderOpen = false;
         ui.sidebarFolderName = '';
-        void refreshState(true);
         showToast('Folder created');
+        void refreshState(true).then(() => {
+          rootEl.querySelector<HTMLButtonElement>('[data-act="sidebarFolderOpen"]')?.focus();
+        });
       }
     });
   } else if (ev.key === 'Escape' && ui.sidebarFolderOpen) {
@@ -2880,17 +2927,7 @@ window.addEventListener('keydown', (ev) => {
     render();
     rootEl.querySelector<HTMLButtonElement>('[data-act="sidebarFolderOpen"]')?.focus();
   } else if (ev.key === 'Escape' && ui.selectedId) {
-    ui.selectedId = null;
-    secrets.detail = null;
-    secrets.revealedPassword = null;
-    secrets.editOpen = false;
-    secrets.editMasterPassword = '';
-    ui.editPwVisible = false;
-    ui.editRepromptNeeded = false;
-    secrets.editFolderId = null;
-    secrets.editFavorite = false;
-    render();
-    if (ui.pendingRefresh) flushPendingRefresh();
+    closeDrawer();
   } else if (ev.key === 'Enter' && (ev.target as HTMLElement | null)?.id === 'td-rename-folder') {
     ev.preventDefault();
     void saveFolderRename();

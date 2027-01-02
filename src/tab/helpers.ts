@@ -466,8 +466,8 @@ export function computeWindowSlice(opts: {
   const totalRows = Math.ceil(total / columns);
   const safeScrollTop = Math.max(0, opts.scrollTop);
   const safeViewport = Math.max(rowHeight, opts.viewportHeight);
-  const firstVisibleRow = Math.floor(safeScrollTop / rowHeight);
   const visibleRows = Math.ceil(safeViewport / rowHeight);
+  const firstVisibleRow = Math.min(Math.max(0, totalRows - visibleRows), Math.floor(safeScrollTop / rowHeight));
   const startRow = Math.max(0, firstVisibleRow - overscan);
   const endRow = Math.min(totalRows, firstVisibleRow + visibleRows + overscan);
   const startIndex = startRow * columns;

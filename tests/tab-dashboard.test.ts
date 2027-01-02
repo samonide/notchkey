@@ -23,9 +23,11 @@ import {
   filterTrashedItems,
   finalizeLoginSaveMeta,
   formatDeletedDate,
+  GRID_CARD_HEIGHT,
   hueClass,
   isEditableElement,
   keyTile,
+  LIST_ROW_HEIGHT,
   resolveDashboardSection,
   safeLaunchUrl,
   shouldSearchAutoSwitch,
@@ -643,12 +645,18 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.ok(routeIdx !== -1, 'copyItemTarget must route reprompt_required to loadDetail(itemId) when ui.selectedId !== itemId');
     assert.ok(mutateIdx !== -1 && routeIdx < mutateIdx, 'copyItemTarget must route before mutating reprompt state');
 
-    const closeMatch = index.match(/else if \(act === 'closeDrawer'\) \{[\s\S]*?\n  \}/);
-    assert.ok(closeMatch, 'closeDrawer handler not found');
-    const closeBlock = closeMatch[0];
+    const closeFnMatch = index.match(/function closeDrawer\(\): void \{[\s\S]*?\n\}/);
+    assert.ok(closeFnMatch, 'closeDrawer helper not found');
+    const closeBlock = closeFnMatch[0];
     assert.ok(closeBlock.includes('secrets.repromptOpen = false;'), 'closeDrawer must reset repromptOpen');
     assert.ok(closeBlock.includes('secrets.repromptGranted = false;'), 'closeDrawer must reset repromptGranted');
     assert.ok(closeBlock.includes("secrets.repromptError = '';"), 'closeDrawer must reset repromptError');
+    assert.ok(closeBlock.includes("secrets.editPassword = '';"), 'closeDrawer must wipe editPassword');
+    assert.ok(closeBlock.includes("secrets.editTotp = '';"), 'closeDrawer must wipe editTotp');
+    assert.ok(closeBlock.includes("secrets.editCardNumber = '';"), 'closeDrawer must wipe editCardNumber');
+    assert.ok(closeBlock.includes("secrets.editCardCode = '';"), 'closeDrawer must wipe editCardCode');
+    assert.ok(index.includes("else if (act === 'closeDrawer') {\n    closeDrawer();"), 'click closeDrawer must use shared helper');
+    assert.ok(index.includes("else if (ev.key === 'Escape' && ui.selectedId) {\n    closeDrawer();"), 'Escape closeDrawer must use shared helper');
 
     const secrets = createEmptyTransientSecrets();
     secrets.repromptOpen = true;
@@ -787,12 +795,30 @@ describe('full-tab dashboard focus preservation, windowing, and UX polish', () =
     assert.equal(small.topHeight, 0);
     assert.equal(small.bottomHeight, 0);
 
+    const assertSliceInvariants = (
+      slice: ReturnType<typeof computeWindowSlice>,
+      total: number,
+      rowHeight: number,
+      label: string,
+    ) => {
+      assert.ok(slice.startIndex >= 0, `${label}: startIndex >= 0`);
+      assert.ok(slice.startIndex < slice.endIndex, `${label}: startIndex < endIndex`);
+      assert.ok(slice.endIndex <= total, `${label}: endIndex <= total`);
+      assert.ok(slice.topHeight >= 0, `${label}: topHeight >= 0`);
+      assert.ok(slice.bottomHeight >= 0, `${label}: bottomHeight >= 0`);
+      assert.ok(
+        slice.topHeight + slice.bottomHeight <= Math.ceil(total / slice.columns) * rowHeight,
+        `${label}: topHeight + bottomHeight <= total vault height`,
+      );
+    };
+
     const listTop = computeWindowSlice({ total: 1200, viewMode: 'list', scrollTop: 0, viewportHeight: 600 });
     assert.equal(listTop.windowed, true);
     assert.equal(listTop.startIndex, 0);
     assert.ok(listTop.endIndex < 40, 'renders only visible slice + overscan');
     assert.equal(listTop.topHeight, 0);
     assert.ok(listTop.bottomHeight > 0);
+    assertSliceInvariants(listTop, 1200, LIST_ROW_HEIGHT, 'listTop');
 
     const listMid = computeWindowSlice({ total: 1200, viewMode: 'list', scrollTop: 26500, viewportHeight: 600 });
     assert.equal(listMid.windowed, true);
@@ -800,9 +826,25 @@ describe('full-tab dashboard focus preservation, windowing, and UX polish', () =
     assert.ok(listMid.endIndex < 550);
     assert.ok(listMid.topHeight > 0);
     assert.ok(listMid.bottomHeight > 0);
+    assertSliceInvariants(listMid, 1200, LIST_ROW_HEIGHT, 'listMid');
+
+    const listEnd = computeWindowSlice({ total: 1200, viewMode: 'list', scrollTop: 999999, viewportHeight: 600 });
+    assert.equal(listEnd.windowed, true);
+    assert.equal(listEnd.endIndex, 1200);
+    assert.equal(listEnd.bottomHeight, 0);
+    assertSliceInvariants(listEnd, 1200, LIST_ROW_HEIGHT, 'listEnd');
 
     const cols = computeGridColumns(1050);
     assert.ok(cols >= 3);
+    const gridTop = computeWindowSlice({
+      total: 1000,
+      viewMode: 'grid',
+      scrollTop: 0,
+      viewportHeight: 800,
+      containerWidth: 1050,
+    });
+    assertSliceInvariants(gridTop, 1000, GRID_CARD_HEIGHT, 'gridTop');
+
     const grid = computeWindowSlice({
       total: 1000,
       viewMode: 'grid',
@@ -816,6 +858,7 @@ describe('full-tab dashboard focus preservation, windowing, and UX polish', () =
     assert.ok(grid.endIndex - grid.startIndex < 80);
     assert.ok(grid.topHeight > 0);
     assert.ok(grid.bottomHeight > 0);
+    assertSliceInvariants(grid, 1000, GRID_CARD_HEIGHT, 'gridMid');
 
     const gridEnd = computeWindowSlice({
       total: 1000,
@@ -826,6 +869,7 @@ describe('full-tab dashboard focus preservation, windowing, and UX polish', () =
     });
     assert.equal(gridEnd.endIndex, 1000);
     assert.equal(gridEnd.bottomHeight, 0);
+    assertSliceInvariants(gridEnd, 1000, GRID_CARD_HEIGHT, 'gridEnd');
 
     const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
     assert.ok(index.includes('data-virtual="list"'));

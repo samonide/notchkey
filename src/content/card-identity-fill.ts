@@ -99,7 +99,7 @@ function hasAttr(el: Element, name: string): boolean {
 function hasAncestor(el: Element, predicate: (node: Element) => boolean): boolean {
   let cur: Element | null = el;
   let depth = 0;
-  while (cur && depth < 16) {
+  while (cur && depth < 32) {
     if (predicate(cur)) return true;
     cur = parentElementCrossingOpenShadow(cur);
     depth += 1;

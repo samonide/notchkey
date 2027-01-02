@@ -23,7 +23,7 @@ import {
   type BgToAutoSaveMessage,
 } from '../types/autosave.js';
 import { classifyField, snapshotInputElement, type FieldSnapshot } from './field-policy.js';
-import { queryAllOpenShadow } from './shadow-dom.js';
+import { parentElementCrossingOpenShadow, queryAllOpenShadow } from './shadow-dom.js';
 import {
   createDwellGuard,
   INLINE_DWELL_MS,
@@ -356,6 +356,37 @@ export function collectScopedInputs(
   return out;
 }
 
+function resolveEventTargetElement(
+  ev: Event,
+  skipElements?: ReadonlySet<Element>,
+): Element | null {
+  const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+  if (skipElements?.size) {
+    for (const node of path) {
+      if (node instanceof Element && skipElements.has(node)) return null;
+    }
+  }
+  let target: Element | null = null;
+  for (const node of path) {
+    if (node instanceof Element) {
+      target = node;
+      break;
+    }
+  }
+  if (!target && ev.target instanceof Element) {
+    target = ev.target;
+  }
+  if (!target) return null;
+  if (skipElements?.size) {
+    let cur: Element | null = target;
+    for (let i = 0; i < 32 && cur; i++) {
+      if (skipElements.has(cur)) return null;
+      cur = parentElementCrossingOpenShadow(cur);
+    }
+  }
+  return target;
+}
+
 function findContainer(
   el: Element | null,
   skipElements?: ReadonlySet<Element>,
@@ -365,17 +396,30 @@ function findContainer(
   if (el instanceof HTMLInputElement && el.form) return el.form;
   const closestForm = Element.prototype.closest.call(el, 'form,[role="form"]');
   if (closestForm) return closestForm;
-  let cur: Element | null = el.parentElement;
-  for (let i = 0; i < 3 && cur; i++) {
+  let cur: Element | null = parentElementCrossingOpenShadow(el);
+  let fallback: Element | null = null;
+  let fallbackChecked = 0;
+  for (let i = 0; i < 32 && cur; i++) {
     if (cur.tagName === 'BODY' || cur.tagName === 'HTML') break;
+    if (skipElements?.has(cur)) return null;
     if (
-      queryAllOpenShadow(cur, 'input[type="password"]', { maxResults: 1, skipElements }).length > 0
+      cur instanceof HTMLFormElement ||
+      cur.tagName === 'FORM' ||
+      getAttr(cur, 'role').toLowerCase() === 'form'
     ) {
       return cur;
     }
-    cur = cur.parentElement;
+    if (
+      !fallback &&
+      fallbackChecked < 6 &&
+      queryAllOpenShadow(cur, 'input[type="password"]', { maxResults: 1, skipElements }).length > 0
+    ) {
+      fallback = cur;
+    }
+    fallbackChecked += 1;
+    cur = parentElementCrossingOpenShadow(cur);
   }
-  return null;
+  return fallback;
 }
 
 function isInputVisible(el: HTMLInputElement): boolean {
@@ -1133,7 +1177,12 @@ function start(): void {
   const docId = randomId();
   const hadRuntimeId = Boolean(runtime.id);
   const deduper = createSubmitDeduper(SUBMIT_DEDUPE_MS);
-  const formKeys = new WeakMap<Element, string>();
+  let formKeys = new WeakMap<Element, string>();
+  let lastRoute = window.location.href;
+  let attachedNavigation: {
+    addEventListener?(type: string, cb: () => void): void;
+    removeEventListener?(type: string, cb: () => void): void;
+  } | null = null;
 
   let port: MinimalPort | null = null;
   let destroyed = false;
@@ -1224,8 +1273,6 @@ function start(): void {
     }
     observeObserver?.disconnect();
     observeObserver = null;
-    window.removeEventListener('popstate', onObserveEvent);
-    window.removeEventListener('hashchange', onObserveEvent);
     pendingAttemptId = null;
     pendingStartUrl = '';
     pendingStartAt = 0;
@@ -1238,6 +1285,7 @@ function start(): void {
       stopObserving();
       return;
     }
+    lastRoute = window.location.href;
     const now = Date.now();
     if (now >= pendingDeadlineAt) {
       send({
@@ -1292,16 +1340,49 @@ function start(): void {
     stopObserving();
     pendingAttemptId = attemptId;
     pendingStartUrl = window.location.href;
+    lastRoute = pendingStartUrl;
     pendingStartAt = Date.now();
     pendingDeadlineAt = pendingStartAt + CONFIRM_SPA_MS;
     pendingPwInputs = pwInputs;
-    window.addEventListener('popstate', onObserveEvent);
-    window.addEventListener('hashchange', onObserveEvent);
     if (document.body) {
       observeObserver = new MutationObserver(() => onObserveEvent());
       observeObserver.observe(document.body, { childList: true, subtree: true });
     }
     observeTimer = window.setInterval(() => emitObserve(), OBSERVE_POLL_MS);
+  };
+
+  const handleRouteTransition = (nextRoute: string): void => {
+    lastRoute = nextRoute;
+    if (pendingAttemptId) {
+      onObserveEvent();
+      return;
+    }
+    deduper.clear();
+    formKeys = new WeakMap<Element, string>();
+  };
+
+  const checkRouteChange = (): void => {
+    const href = window.location.href;
+    if (href === lastRoute) return;
+    handleRouteTransition(href);
+  };
+
+  const onRouteChange = (): void => {
+    handleRouteTransition(window.location.href);
+  };
+
+  const getNavigation = () => {
+    try {
+      const nav = (window as unknown as {
+        navigation?: {
+          addEventListener?(type: string, cb: () => void): void;
+          removeEventListener?(type: string, cb: () => void): void;
+        };
+      }).navigation;
+      return nav && typeof nav.addEventListener === 'function' ? nav : null;
+    } catch {
+      return null;
+    }
   };
 
   const handleCandidateContainer = (container: Element, isSpa: boolean): void => {
@@ -1364,23 +1445,27 @@ function start(): void {
   };
 
   const onSubmit = (ev: SubmitEvent): void => {
+    checkRouteChange();
     if (!ev.isTrusted || (port && (!enabled || neverSave || locked))) return;
-    const target = ev.target instanceof Element ? ev.target : null;
-    const container = findContainer(target, ownHosts());
+    const hosts = ownHosts();
+    const target = resolveEventTargetElement(ev, hosts);
+    const container = findContainer(target, hosts);
     if (!container) return;
     handleCandidateContainer(container, false);
   };
 
   const onClick = (ev: MouseEvent): void => {
+    checkRouteChange();
     if (!ev.isTrusted || (port && (!enabled || neverSave || locked))) return;
-    const target = ev.target instanceof Element ? ev.target : null;
+    const hosts = ownHosts();
+    const target = resolveEventTargetElement(ev, hosts);
     if (!target) return;
     const btn = Element.prototype.closest.call(
       target,
       'button, input[type="submit"], input[type="image"], [role="button"]',
     );
     if (!btn) return;
-    const container = findContainer(btn, ownHosts());
+    const container = findContainer(btn, hosts);
     if (!container) return;
     const label =
       (btn instanceof HTMLInputElement ? btn.value : btn.textContent ?? '') +
@@ -1394,11 +1479,14 @@ function start(): void {
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
+    checkRouteChange();
     if (!ev.isTrusted || ev.key !== 'Enter' || ev.repeat) return;
     if (port && (!enabled || neverSave || locked)) return;
-    const target = ev.target instanceof HTMLInputElement ? ev.target : null;
+    const hosts = ownHosts();
+    const rawTarget = resolveEventTargetElement(ev, hosts);
+    const target = rawTarget instanceof HTMLInputElement ? rawTarget : null;
     if (!target || target.type.toLowerCase() !== 'password') return;
-    const container = findContainer(target, ownHosts());
+    const container = findContainer(target, hosts);
     if (!container) return;
     handleCandidateContainer(container, true);
   };
@@ -1408,6 +1496,17 @@ function start(): void {
     document.addEventListener('submit', onSubmit, { capture: true, passive: true });
     document.addEventListener('click', onClick, { capture: true, passive: true });
     document.addEventListener('keydown', onKeyDown, { capture: true, passive: true });
+    document.addEventListener('focusin', checkRouteChange, { capture: true, passive: true });
+    document.addEventListener('input', checkRouteChange, { capture: true, passive: true });
+    window.addEventListener('popstate', onRouteChange);
+    window.addEventListener('hashchange', onRouteChange);
+    window.addEventListener('pageshow', onRouteChange);
+    const nav = getNavigation();
+    if (nav) {
+      nav.addEventListener?.('navigatesuccess', onRouteChange);
+      nav.addEventListener?.('currententrychange', onRouteChange);
+      attachedNavigation = nav;
+    }
     listenersInstalled = true;
   };
 
@@ -1416,6 +1515,16 @@ function start(): void {
     document.removeEventListener('submit', onSubmit, { capture: true });
     document.removeEventListener('click', onClick, { capture: true });
     document.removeEventListener('keydown', onKeyDown, { capture: true });
+    document.removeEventListener('focusin', checkRouteChange, { capture: true });
+    document.removeEventListener('input', checkRouteChange, { capture: true });
+    window.removeEventListener('popstate', onRouteChange);
+    window.removeEventListener('hashchange', onRouteChange);
+    window.removeEventListener('pageshow', onRouteChange);
+    if (attachedNavigation) {
+      attachedNavigation.removeEventListener?.('navigatesuccess', onRouteChange);
+      attachedNavigation.removeEventListener?.('currententrychange', onRouteChange);
+      attachedNavigation = null;
+    }
     listenersInstalled = false;
   };
 

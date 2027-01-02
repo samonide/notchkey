@@ -178,6 +178,11 @@ function start(): void {
   let activeInput: HTMLInputElement | null = null;
   let formNonce = '';
   let lastForm: HTMLFormElement | null = null;
+  let lastRoute = window.location.href;
+  let attachedNavigation: {
+    addEventListener?(type: string, cb: () => void): void;
+    removeEventListener?(type: string, cb: () => void): void;
+  } | null = null;
   let pendingRequestId: string | null = null;
   let pendingSuggestRequestId: string | null = null;
   let awaitingFieldNonce: string | null = null;
@@ -224,7 +229,7 @@ function start(): void {
 
   const ui = createInlineUi({
     onOpenMenu() {
-      if (!enabled || paused || locked || siteMode === 'off' || !port || !activeInput || !activeInput.isConnected || !formNonce) {
+      if (checkRouteChange(false) || !enabled || paused || locked || siteMode === 'off' || !port || !activeInput || !activeInput.isConnected || !formNonce) {
         ui.hide();
         return;
       }
@@ -240,7 +245,7 @@ function start(): void {
       });
     },
     onSelect(itemId) {
-      if (!pendingRequestId || !port) {
+      if (checkRouteChange(false) || !pendingRequestId || !port) {
         ui.hide();
         return;
       }
@@ -257,7 +262,7 @@ function start(): void {
       });
     },
     onSelectTotp(itemId) {
-      if (!pendingRequestId || !port) {
+      if (checkRouteChange(false) || !pendingRequestId || !port) {
         ui.hide();
         return;
       }
@@ -273,7 +278,7 @@ function start(): void {
       });
     },
     onSuggest() {
-      if (!enabled || paused || locked || siteMode === 'off' || !port || !activeInput || !activeInput.isConnected || !formNonce) {
+      if (checkRouteChange(false) || !enabled || paused || locked || siteMode === 'off' || !port || !activeInput || !activeInput.isConnected || !formNonce) {
         ui.hide();
         return;
       }
@@ -353,11 +358,13 @@ function start(): void {
   };
 
   const scheduleEval = (): void => {
+    if (checkRouteChange(true)) return;
     if (pendingIdle) return;
     pendingIdle = true;
     const run = () => {
       pendingIdle = false;
       if (!enabled || paused || locked || siteMode === 'off' || !port || document.hidden) return;
+      if (checkRouteChange(true)) return;
       const target = lastTarget;
       lastTarget = null;
       if (!target || !target.isConnected) {
@@ -434,6 +441,7 @@ function start(): void {
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
+    checkRouteChange(false);
     if (!port) {
       if (!document.hidden && ev.isTrusted === true && ev.key === 'Tab') {
         autoOpen.recordTabKey(ev);
@@ -486,6 +494,7 @@ function start(): void {
   };
 
   const onFocusIn = (ev: FocusEvent): void => {
+    checkRouteChange(false);
     if (!port) {
       if (document.hidden) return;
       const target = resolveFocusedInput(ev);
@@ -519,24 +528,76 @@ function start(): void {
       lastTarget = null;
       reconnectAutoOpen = false;
     } else if (enabled && !paused && !locked && document.activeElement instanceof HTMLInputElement) {
+      checkRouteChange(false);
       autoOpenPending = false;
       lastTarget = document.activeElement;
       scheduleEval();
     }
   };
 
-  const onRouteChange = (): void => {
+  function resetRouteState(nextRoute: string, reEval: boolean): void {
+    lastRoute = nextRoute;
     formNonce = '';
     lastForm = null;
     lastTarget = null;
     reconnectAutoOpen = false;
     autoOpen.clear();
     clearActiveUi();
+    if (
+      reEval &&
+      enabled &&
+      !paused &&
+      !locked &&
+      siteMode !== 'off' &&
+      port &&
+      !document.hidden &&
+      document.activeElement instanceof HTMLInputElement &&
+      document.activeElement.isConnected
+    ) {
+      lastTarget = document.activeElement;
+      scheduleEval();
+    }
+  }
+
+  function checkRouteChange(reEval: boolean): boolean {
+    const href = window.location.href;
+    if (href === lastRoute) return false;
+    resetRouteState(href, reEval);
+    return true;
+  }
+
+  const onRouteChange = (): void => {
+    resetRouteState(window.location.href, true);
+  };
+
+  const onRouteProbeReEval = (): void => {
+    checkRouteChange(true);
+  };
+
+  const onSubmitRouteProbe = (): void => {
+    checkRouteChange(false);
+  };
+
+  const getNavigation = () => {
+    try {
+      const nav = (window as unknown as {
+        navigation?: {
+          addEventListener?(type: string, cb: () => void): void;
+          removeEventListener?(type: string, cb: () => void): void;
+        };
+      }).navigation;
+      return nav && typeof nav.addEventListener === 'function' ? nav : null;
+    } catch {
+      return null;
+    }
   };
 
   const installListeners = (): void => {
     if (listenersInstalled) return;
     document.addEventListener('keydown', onKeyDown, { capture: true, passive: true });
+    document.addEventListener('input', onRouteProbeReEval, { capture: true, passive: true });
+    document.addEventListener('click', onRouteProbeReEval, { capture: true, passive: true });
+    document.addEventListener('submit', onSubmitRouteProbe, { capture: true, passive: true });
     document.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
     document.addEventListener('mousedown', onPointerDown, { capture: true, passive: true });
     document.addEventListener('focusin', onFocusIn, { capture: true, passive: true });
@@ -545,12 +606,21 @@ function start(): void {
     window.addEventListener('popstate', onRouteChange);
     window.addEventListener('hashchange', onRouteChange);
     window.addEventListener('pageshow', onRouteChange);
+    const nav = getNavigation();
+    if (nav) {
+      nav.addEventListener?.('navigatesuccess', onRouteChange);
+      nav.addEventListener?.('currententrychange', onRouteChange);
+      attachedNavigation = nav;
+    }
     listenersInstalled = true;
   };
 
   const removeListeners = (): void => {
     if (!listenersInstalled) return;
     document.removeEventListener('keydown', onKeyDown, { capture: true });
+    document.removeEventListener('input', onRouteProbeReEval, { capture: true });
+    document.removeEventListener('click', onRouteProbeReEval, { capture: true });
+    document.removeEventListener('submit', onSubmitRouteProbe, { capture: true });
     document.removeEventListener('pointerdown', onPointerDown, { capture: true });
     document.removeEventListener('mousedown', onPointerDown, { capture: true });
     document.removeEventListener('focusin', onFocusIn, { capture: true });
@@ -559,6 +629,11 @@ function start(): void {
     window.removeEventListener('popstate', onRouteChange);
     window.removeEventListener('hashchange', onRouteChange);
     window.removeEventListener('pageshow', onRouteChange);
+    if (attachedNavigation) {
+      attachedNavigation.removeEventListener?.('navigatesuccess', onRouteChange);
+      attachedNavigation.removeEventListener?.('currententrychange', onRouteChange);
+      attachedNavigation = null;
+    }
     listenersInstalled = false;
     lastTarget = null;
     pendingIdle = false;

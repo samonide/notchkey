@@ -202,8 +202,8 @@ class FakeForm extends FakeEl {
   }
 
   get elements(): FakeEl[] {
-    // Mirrors native HTMLFormElement.elements: light-DOM controls only.
-    return this.querySelectorAll('input, select, textarea, button');
+    // Mirrors native HTMLFormElement.elements: light-DOM controls only (unaffected by JS querySelectorAll clobbering).
+    return FakeEl.prototype.querySelectorAll.call(this, 'input, select, textarea, button');
   }
 }
 
@@ -600,5 +600,68 @@ describe('Autosave scoping and signal detection across open Shadow DOM', () => {
         false,
       );
     });
+  });
+
+  it('uses prototype querySelectorAll even when own querySelectorAll properties are clobbered', () => {
+    const doc = new FakeDoc();
+    const form = new FakeForm();
+    const widget = new FakeEl('auth-widget');
+    const sr = widget.attachShadow({ mode: 'open' });
+    const realPw = new FakeEl('input', { id: 'real-shadow-pw', type: 'password' });
+    const spoofed = new FakeEl('input', { id: 'spoofed-pw', type: 'password' });
+    sr.appendChild(realPw);
+    form.appendChild(widget);
+    doc.body.appendChild(form);
+
+    Object.defineProperty(doc, 'querySelectorAll', {
+      configurable: true,
+      value: () => {
+        throw new Error('clobbered document.querySelectorAll');
+      },
+    });
+    Object.defineProperty(form, 'querySelectorAll', {
+      configurable: true,
+      value: () => [spoofed],
+    });
+    Object.defineProperty(sr, 'querySelectorAll', {
+      configurable: true,
+      value: () => [spoofed],
+    });
+
+    const g = globalThis as Record<string, unknown>;
+    const prevDocCtor = g.Document;
+    const prevShadowCtor = g.ShadowRoot;
+    const prevElCtor = g.Element;
+    g.Document = FakeDoc;
+    g.ShadowRoot = FakeShadow;
+    g.Element = FakeEl;
+    try {
+      withFakeGlobals(doc, () => {
+        const fromDoc = queryAllOpenShadow(doc as unknown as Document, 'input[type="password"]');
+        assert.deepEqual(
+          fromDoc.map((el) => el.id),
+          ['real-shadow-pw'],
+        );
+
+        const fromForm = queryAllOpenShadow(form as unknown as Element, 'input[type="password"]');
+        assert.deepEqual(
+          fromForm.map((el) => el.id),
+          ['real-shadow-pw'],
+        );
+
+        const scoped = collectScopedInputs(form as unknown as Element);
+        assert.deepEqual(
+          scoped.map((el) => el.id),
+          ['real-shadow-pw'],
+        );
+      });
+    } finally {
+      if (prevDocCtor === undefined) delete g.Document;
+      else g.Document = prevDocCtor;
+      if (prevShadowCtor === undefined) delete g.ShadowRoot;
+      else g.ShadowRoot = prevShadowCtor;
+      if (prevElCtor === undefined) delete g.Element;
+      else g.Element = prevElCtor;
+    }
   });
 });

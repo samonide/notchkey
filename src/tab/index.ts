@@ -2138,6 +2138,34 @@ window.addEventListener('pagehide', (ev) => {
   if (!ev.persisted) void clearWorkspaceTabId();
 });
 
+const AUTO_SYNC_STALE_MS = 5 * 60 * 1000;
+
+function maybeSyncIfStale(): void {
+  if (!ui.state || ui.state.screen !== 'unlocked' || ui.state.syncing) return;
+  const prevSyncedAt = ui.state.syncedAt;
+  const prevOffline = ui.state.offline;
+  const prevNoteKind = ui.state.serverNote?.kind;
+  void rpc<{ ok: boolean; state?: PopupStateSnapshot }>({
+    type: 'sync',
+    syncOriginId: TAB_ORIGIN_ID,
+    ifStaleMs: AUTO_SYNC_STALE_MS,
+  }).then((res) => {
+    if (!res?.state) return;
+    if (
+      res.state.screen !== 'unlocked' ||
+      res.state.syncedAt !== prevSyncedAt ||
+      res.state.offline !== prevOffline ||
+      res.state.serverNote?.kind !== prevNoteKind
+    ) {
+      void refreshState(res.state.screen === 'unlocked');
+    }
+  });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) maybeSyncIfStale();
+});
+
 ext.runtime.onMessage?.addListener((msg: unknown, sender: { id?: string; tab?: unknown }) => {
   if (sender.id !== ext.runtime.id || sender.tab) return;
   const ev = msg as { type?: string; source?: string; originId?: string } | null;
@@ -2147,4 +2175,4 @@ ext.runtime.onMessage?.addListener((msg: unknown, sender: { id?: string; tab?: u
 });
 
 void registerWorkspaceTabId();
-void refreshState(true);
+void refreshState(true).then(() => maybeSyncIfStale());

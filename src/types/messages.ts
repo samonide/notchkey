@@ -144,7 +144,7 @@ export type BgRequest =
   /** The user left the screen while a sign-in was still running. */
   | { type: 'cancelSignIn'; mode: 'connect' | 'unlock'; signInId: string }
   | { type: 'lock' }
-  | { type: 'sync'; syncOriginId?: string }
+  | { type: 'sync'; syncOriginId?: string; ifStaleMs?: number }
   | { type: 'setStayDuration'; stayDuration: StayDuration; customLockMinutes?: number }
   | { type: 'setIdleLock'; enabled: boolean; minutes?: number }
   | { type: 'setContextMenus'; enabled: boolean }

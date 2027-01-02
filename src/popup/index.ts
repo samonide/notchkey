@@ -9236,6 +9236,31 @@ async function loadInitialState(): Promise<void> {
       if (res.state.screen === 'syncing') {
         void triggerInitialSync();
       } else if (res.state.screen === 'unlocked') {
+        if (!res.state.syncing) {
+          const started = visit;
+          const prevSyncedAt = res.state.syncedAt;
+          const prevOffline = res.state.offline;
+          const prevNoteKind = res.state.serverNote?.kind;
+          void send({ type: 'sync', syncOriginId: POPUP_ORIGIN_ID, ifStaleMs: 5 * 60 * 1000 })
+            .then((syncRes) => {
+              if (!syncRes.state) return;
+              if (syncRes.state.screen !== 'unlocked') {
+                applySnapshot(syncRes.state);
+                render();
+                return;
+              }
+              if (
+                started === visit &&
+                ui.state?.screen === 'unlocked' &&
+                (syncRes.state.syncedAt !== prevSyncedAt ||
+                  syncRes.state.offline !== prevOffline ||
+                  syncRes.state.serverNote?.kind !== prevNoteKind)
+              ) {
+                applyVaultUpdate(syncRes.state);
+              }
+            })
+            .catch(() => {});
+        }
         void refreshCurrentTab()
           .then(() => syncSaveStatusOnOpen({ fromUnlock: false }))
           .then(() => maybeConsumeAutoSaveEdit());

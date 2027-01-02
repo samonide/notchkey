@@ -109,8 +109,23 @@ function makeFakePort(name: string, sender: ExtSender) {
   };
 }
 
-function flush(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 15));
+async function waitFor(cond: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+function hasPendingEntry(session: Map<string, unknown>, attemptId: string): boolean {
+  const map = session.get(SESSION_AUTOSAVE_PENDING) as Record<string, AutoSavePendingEntry> | undefined;
+  return Boolean(map && attemptId in map);
+}
+
+function hasStateMessage(sent: unknown[]): boolean {
+  return sent.some((m) => (m as BgToAutoSaveMessage).t === 'state');
 }
 
 function makeMockExt(initialTabUrls: Record<number, string> = {}, initialLocal: Record<string, unknown> = {}) {
@@ -123,6 +138,7 @@ function makeMockExt(initialTabUrls: Record<number, string> = {}, initialLocal: 
   const removedListeners: Array<(tabId: number) => void> = [];
   const permRemovedListeners: Array<(perms: { origins?: string[] }) => void> = [];
   let localWrites = 0;
+  let sessionSetAttempts = 0;
   let failSessionSet = false;
 
   const ext: WebExtApi = {
@@ -163,6 +179,7 @@ function makeMockExt(initialTabUrls: Record<number, string> = {}, initialLocal: 
           return out;
         },
         async set(items) {
+          sessionSetAttempts++;
           if (failSessionSet) throw new Error('quota');
           for (const [k, v] of Object.entries(items)) session.set(k, structuredClone(v));
         },
@@ -229,6 +246,7 @@ function makeMockExt(initialTabUrls: Record<number, string> = {}, initialLocal: 
     removedListeners,
     permRemovedListeners,
     getLocalWrites: () => localWrites,
+    getSessionSetAttempts: () => sessionSetAttempts,
     setFailSessionSet: (v: boolean) => { failSessionSet = v; },
   };
 }
@@ -508,7 +526,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       tab: { id: 1, url: 'https://app.example.test/login', active: true },
     });
     handler.handleAutoSavePort(iframePort.port);
-    await flush();
+    await waitFor(() => iframePort.isDisconnected(), 'iframe port disconnect');
     assert.equal(iframePort.isDisconnected(), true);
 
     // Valid top-frame port on tab 1.
@@ -528,7 +546,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => hasStateMessage(p1.sent), 'p1 hello state');
 
     const secretPw = 'SuperSecret-AutoSave-99!';
     const secretUser = 'mira.secret@example.test';
@@ -543,7 +561,10 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       username: secretUser,
       password: secretPw,
     });
-    await flush();
+    await waitFor(
+      () => hasPendingEntry(mock.session, 'att-1') && mock.alarms.has(ALARM_AUTOSAVE_SWEEP),
+      'att-1 pending entry',
+    );
 
     // Stored ONLY in storage.session, encrypted, zero plaintext, zero storage.local writes.
     assert.equal(mock.getLocalWrites(), 0);
@@ -565,6 +586,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
 
     // Storage write failure fails closed without crashing.
     sessionCtx = { ...sessionCtx, stamp: '2:2' };
+    const sessionSetAttemptsBeforeFail = mock.getSessionSetAttempts();
     mock.setFailSessionSet(true);
     nowMs += AUTOSAVE_DOC_COOLDOWN_MS + 100;
     p1.emit({
@@ -577,7 +599,11 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       username: secretUser,
       password: secretPw,
     });
-    await flush();
+    await waitFor(
+      () => mock.getSessionSetAttempts() > sessionSetAttemptsBeforeFail,
+      'att-fail storage.session.set attempt',
+    );
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
     mock.setFailSessionSet(false);
 
@@ -593,7 +619,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       username: secretUser,
       password: secretPw,
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-ttl'), 'att-ttl pending entry');
     assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
     nowMs += TEMP_TTL_MS;
     assert.equal(await handler.sweepExpired(), 1);
@@ -615,10 +641,10 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       username: secretUser,
       password: secretPw,
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-tab'), 'att-tab pending entry');
     assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
     for (const cb of mock.removedListeners) cb(1);
-    await flush();
+    await waitFor(() => !mock.session.has(SESSION_AUTOSAVE_PENDING), 'tab-close wipe');
     assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
 
     // Lock wipes pending drafts and broadcasts locked state.
@@ -638,7 +664,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => hasStateMessage(p2.sent), 'p2 hello state');
     p2.emit({
       t: 'attempt',
       attemptId: 'att-lock',
@@ -649,7 +675,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       username: secretUser,
       password: secretPw,
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-lock'), 'att-lock pending entry');
     assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
 
     sessionCtx = null;
@@ -665,7 +691,10 @@ describe('autosave background encrypted drafts & lifecycle', () => {
     await handler.syncScriptRegistration(true);
     assert.equal(mock.registered.has(AUTOSAVE_SCRIPT_ID), true);
     for (const cb of mock.permRemovedListeners) cb({ origins: ['https://*/*'] });
-    await flush();
+    await waitFor(
+      () => !mock.registered.has(AUTOSAVE_SCRIPT_ID) && p2.isDisconnected(),
+      'permission revocation cleanup',
+    );
     assert.equal(mock.registered.has(AUTOSAVE_SCRIPT_ID), false);
     assert.equal(p2.isDisconnected(), true);
   });
@@ -704,7 +733,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => hasStateMessage(p.sent), 'doc-3 hello state');
 
     p.emit({
       t: 'attempt',
@@ -717,7 +746,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       username: 'mira@example.test',
       password: 'VeryPrivatePassword!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-otp'), 'att-otp pending entry');
 
     p.emit({
       t: 'observe',
@@ -730,7 +759,10 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(
+      () => p.sent.some((m) => (m as BgToAutoSaveMessage).t === 'decision'),
+      'att-otp defer decision',
+    );
     assert.deepEqual(p.sent.at(-1), {
       t: 'decision',
       attemptId: 'att-otp',
@@ -750,7 +782,10 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(
+      () => decisions.length === 1 && !mock.session.has(SESSION_AUTOSAVE_PENDING),
+      'att-otp confirm decision',
+    );
     assert.deepEqual(p.sent.at(-1), {
       t: 'decision',
       attemptId: 'att-otp',
@@ -794,7 +829,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => hasStateMessage(p.sent), 'doc-10 hello state');
     p.emit({
       t: 'attempt',
       attemptId: 'att-dis',
@@ -805,12 +840,12 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       username: 'mira@example.test',
       password: 'ClassicPassword!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-dis'), 'att-dis pending entry');
     assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
 
     // Simulate classic-nav disconnect (zero open ports) followed by disabling the feature.
     p.port.disconnect();
-    await flush();
+    await new Promise((resolve) => setImmediate(resolve));
     assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
 
     await mock.ext.storage.local.set({ [LOCAL_INLINE_SETTINGS]: { enabled: false, honorBwIgnore: false } });
@@ -851,7 +886,7 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => hasStateMessage(p.sent), 'doc-11 hello state');
     p.emit({
       t: 'attempt',
       attemptId: 'att-lck',
@@ -862,12 +897,12 @@ describe('autosave background encrypted drafts & lifecycle', () => {
       username: 'mira@example.test',
       password: 'ClassicPassword!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-lck'), 'att-lck pending entry');
     assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
 
     // Simulate classic-nav disconnect (zero open ports) followed by vault lock.
     p.port.disconnect();
-    await flush();
+    await new Promise((resolve) => setImmediate(resolve));
     assert.ok(mock.session.has(SESSION_AUTOSAVE_PENDING));
 
     unlocked = false;

@@ -744,7 +744,9 @@ describe('Wave 3 vault-ops background controller wiring', () => {
     );
     assert.equal(initial.items[0]!.name, 'Shared item');
     assert.equal(initial.items[0]!.shared, true);
+    assert.equal(initial.items[0]!.locked, true);
     assert.equal(initial.items[1]!.name, 'Shared Trashed Login');
+    assert.equal(initial.items[1]!.locked, undefined);
     assert.equal(initial.items[1]!.username, 'team@acme.test');
     assert.equal(initial.items[1]!.host, 'team.acme.test');
     assert.equal(initial.items[1]!.organisation, 'Acme');
@@ -812,5 +814,70 @@ describe('Wave 3 vault-ops background controller wiring', () => {
     const lockedTrash = await ctrl.handleVaultOpsMessage({ type: 'vaultListTrash' });
     assert.equal(lockedTrash.ok, false);
     if (!lockedTrash.ok) assert.equal(lockedTrash.code, 'locked');
+  });
+
+  it('vaultListTrash fails closed when vault locks mid-flight', async () => {
+    const mock = createMockExt();
+    const now = 1_700_000_000_000;
+    const { userKey } = await seedUnlockedVault(mock, now);
+    const encU = (s: string) => encryptV1(utf8ToBytes(s), userKey);
+
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: now,
+        folders: [],
+        ciphers: [
+          {
+            id: 'trash-1',
+            type: 1,
+            name: await encU('Midflight Secret'),
+            deletedDate: '2026-12-20T08:00:00.000Z',
+            login: { username: await encU('u@example.test'), password: await encU('p') },
+          },
+        ],
+      },
+    });
+
+    const origGet = mock.ext.storage.local.get.bind(mock.ext.storage.local);
+    let pauseNextSyncRead = false;
+    let releaseRead: (() => void) | null = null;
+    let pausedHitResolve: (() => void) | null = null;
+    const pausedHit = new Promise<void>((resolve) => {
+      pausedHitResolve = resolve;
+    });
+
+    mock.ext.storage.local.get = async (keys) => {
+      const wantsCache =
+        keys == null ||
+        (Array.isArray(keys) ? keys.includes(LOCAL_SYNC_CACHE) : keys === LOCAL_SYNC_CACHE);
+      if (pauseNextSyncRead && wantsCache) {
+        pauseNextSyncRead = false;
+        pausedHitResolve?.();
+        await new Promise<void>((resolve) => {
+          releaseRead = resolve;
+        });
+      }
+      return origGet(keys);
+    };
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      (async () => jsonRes({})) as typeof fetch,
+      { now: () => now },
+    );
+
+    pauseNextSyncRead = true;
+    const listPromise = ctrl.handleVaultOpsMessage({ type: 'vaultListTrash' });
+    await pausedHit;
+
+    // Trigger lock while vaultListTrash is mid-flight, then resume the stalled read.
+    const lockPromise = ctrl.handleMessage({ type: 'lock' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseRead!();
+    await lockPromise;
+
+    const res = await listPromise;
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.code, 'locked');
   });
 });

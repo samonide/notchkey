@@ -70,6 +70,8 @@ export interface TrashedItemSummary {
   deletedDate: string;
   shared?: boolean;
   organisation?: string;
+  /** True when a shared org item cannot be decrypted because its org key is unavailable/locked. */
+  locked?: boolean;
 }
 
 export interface StoredAccount {

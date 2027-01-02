@@ -675,40 +675,64 @@ async function trashItem(itemId: string): Promise<void> {
 }
 
 async function restoreTrashItem(itemId: string): Promise<void> {
+  if (ui.busy) return;
   ui.busy = true;
   ui.error = '';
   render();
-  const res = await rpc<BgVaultOpsResponse>({ type: 'vaultRestoreCipher', itemId });
-  ui.busy = false;
-  if (!res?.ok) {
-    ui.error = res?.error || 'Could not restore item.';
-    render();
-    return;
+  try {
+    const res = await rpc<BgVaultOpsResponse>({ type: 'vaultRestoreCipher', itemId });
+    if (!res?.ok) {
+      ui.error = res?.error || 'Could not restore item.';
+      render();
+      return;
+    }
+    if (ui.confirmPurgeId === itemId) ui.confirmPurgeId = null;
+    await refreshState(true);
+    showToast('Item restored');
+  } finally {
+    ui.busy = false;
   }
-  if (ui.confirmPurgeId === itemId) ui.confirmPurgeId = null;
-  await refreshState(true);
-  showToast('Item restored');
 }
 
 async function purgeTrashItem(itemId: string): Promise<void> {
+  if (ui.busy) return;
   if (ui.confirmPurgeId !== itemId) return;
-  ui.busy = true;
-  ui.error = '';
-  render();
-  const res = await rpc<BgVaultOpsResponse>({
-    type: 'vaultPermanentDeleteCipher',
-    itemId,
-    confirmed: true,
-  });
-  ui.busy = false;
-  if (!res?.ok) {
-    ui.error = res?.error || 'Could not permanently delete item.';
+  const target = ui.trashedItems.find((it) => it.id === itemId);
+  if (!target || target.locked) {
+    ui.confirmPurgeId = null;
     render();
     return;
   }
-  ui.confirmPurgeId = null;
-  await refreshState(true);
-  showToast('Permanently deleted');
+  ui.busy = true;
+  ui.error = '';
+  render();
+  try {
+    const res = await rpc<BgVaultOpsResponse>({
+      type: 'vaultPermanentDeleteCipher',
+      itemId,
+      confirmed: true,
+    });
+    if (!res?.ok) {
+      ui.error = res?.error || 'Could not permanently delete item.';
+      render();
+      return;
+    }
+    await refreshState(true);
+    showToast('Permanently deleted');
+  } finally {
+    ui.confirmPurgeId = null;
+    ui.busy = false;
+  }
+}
+
+function focusPurgeTrigger(itemId: string): void {
+  const buttons = rootEl.querySelectorAll<HTMLButtonElement>('[data-act="askPurge"]');
+  for (const b of buttons) {
+    if (b.dataset.x === itemId) {
+      b.focus();
+      return;
+    }
+  }
 }
 
 async function generateValue(): Promise<void> {
@@ -801,11 +825,13 @@ function renderTopbar(st: PopupStateSnapshot): string {
     ui.section !== 'security' &&
     ui.section !== 'import' &&
     ui.section !== 'settings';
+  const searchPlaceholder = ui.section === 'trash' ? 'Search trash...' : 'Search vault...';
+  const searchLabel = ui.section === 'trash' ? 'Search trash...' : 'Search vault';
   return `<header class="td-topbar">
     <button type="button" class="td-menu-btn" data-act="toggleNav" aria-label="Toggle navigation">${ic('menu', 18)}</button>
     <label class="td-search">
       ${ic('search', 16)}
-      <input id="td-q" type="text" value="${esc(ui.query)}" placeholder="Search vault..." aria-label="Search vault" autocomplete="off" spellcheck="false">
+      <input id="td-q" type="text" value="${esc(ui.query)}" placeholder="${searchPlaceholder}" aria-label="${searchLabel}" autocomplete="off" spellcheck="false">
       <span class="td-kbd">/</span>
     </label>
     <div class="td-topbar-right">
@@ -958,6 +984,10 @@ function renderItemWorkspace(st: PopupStateSnapshot): string {
 
 function renderTrashView(): string {
   const items = filterTrashedItems(ui.trashedItems, ui.query);
+  const hasQuery = ui.query.trim().length > 0;
+  const countLabel = hasQuery
+    ? `${items.length} of ${ui.trashedItems.length} deleted item${ui.trashedItems.length === 1 ? '' : 's'}`
+    : `${ui.trashedItems.length} deleted item${ui.trashedItems.length === 1 ? '' : 's'}`;
   const body =
     ui.trashedItems.length === 0
       ? `<div class="td-empty">${ic('trash', 24)}<h2>Trash is empty</h2><p>Deleted items stay here for 30 days before Vaultwarden removes them.</p></div>`
@@ -970,6 +1000,7 @@ function renderTrashView(): string {
               if (it.shared && it.organisation) parts.push(it.organisation);
               parts.push(`Deleted ${formatDeletedDate(it.deletedDate)}`);
               const meta = parts.join(' · ');
+              const canPurge = !it.locked;
               return `<div class="td-opt">
                 <div class="td-list-main">
                   ${itemTile(it, 30)}
@@ -980,11 +1011,15 @@ function renderTrashView(): string {
                 </div>
                 <div class="td-list-acts">
                   ${
-                    ui.confirmPurgeId === it.id
-                      ? `<button type="button" class="td-btn danger-solid sm" data-act="confirmPurge" data-x="${esc(it.id)}"${ui.busy ? ' disabled' : ''}>Confirm delete</button>
-                         <button type="button" class="td-btn quiet sm" data-act="cancelPurge"${ui.busy ? ' disabled' : ''}>Cancel</button>`
-                      : `<button type="button" class="td-btn quiet sm" data-act="restoreTrash" data-x="${esc(it.id)}"${ui.busy ? ' disabled' : ''}>Restore</button>
-                         <button type="button" class="td-btn danger sm" data-act="askPurge" data-x="${esc(it.id)}"${ui.busy ? ' disabled' : ''}>Delete permanently</button>`
+                    canPurge && ui.confirmPurgeId === it.id
+                      ? `<button type="button" class="td-btn danger-solid sm" data-act="confirmPurge" data-x="${esc(it.id)}" aria-label="Confirm permanent delete of ${esc(it.name)}"${ui.busy ? ' disabled' : ''}>Confirm delete</button>
+                         <button type="button" class="td-btn quiet sm" data-act="cancelPurge" aria-label="Cancel deleting ${esc(it.name)}"${ui.busy ? ' disabled' : ''}>Cancel</button>`
+                      : `<button type="button" class="td-btn quiet sm" data-act="restoreTrash" data-x="${esc(it.id)}" aria-label="Restore ${esc(it.name)}"${ui.busy ? ' disabled' : ''}>Restore</button>
+                         ${
+                           canPurge
+                             ? `<button type="button" class="td-btn danger sm" data-act="askPurge" data-x="${esc(it.id)}" aria-label="Delete ${esc(it.name)} permanently"${ui.busy ? ' disabled' : ''}>Delete permanently</button>`
+                             : ''
+                         }`
                   }
                 </div>
               </div>`;
@@ -993,13 +1028,13 @@ function renderTrashView(): string {
 
   return `<div class="td-container">
     <div class="td-page-hd">
-      <div><h1>Trash</h1><p>${ui.trashedItems.length} deleted item${ui.trashedItems.length === 1 ? '' : 's'}</p></div>
+      <div><h1>Trash</h1><p>${esc(countLabel)}</p></div>
     </div>
     <div class="td-notice">
       ${ic('alert-triangle', 16)}
       <div><b>Trash retention</b>Items in Trash are removed by Vaultwarden after 30 days. Permanent deletion cannot be undone.</div>
     </div>
-    ${ui.error ? `<div class="td-notice bad"><div>${esc(ui.error)}</div></div>` : ''}
+    ${ui.error ? `<div class="td-notice bad" role="alert">${ic('alert-triangle', 16)}<div>${esc(ui.error)}</div></div>` : ''}
     ${body}
   </div>`;
 }
@@ -1709,12 +1744,17 @@ rootEl.addEventListener('click', (ev) => {
   } else if (act === 'restoreTrash' && x) {
     void restoreTrashItem(x);
   } else if (act === 'askPurge' && x) {
+    const target = ui.trashedItems.find((it) => it.id === x);
+    if (!target || target.locked) return;
     ui.confirmPurgeId = x;
     ui.error = '';
     render();
+    rootEl.querySelector<HTMLButtonElement>('[data-act="cancelPurge"]')?.focus();
   } else if (act === 'cancelPurge') {
+    const restoreId = ui.confirmPurgeId;
     ui.confirmPurgeId = null;
     render();
+    if (restoreId) focusPurgeTrigger(restoreId);
   } else if (act === 'confirmPurge' && x && ui.confirmPurgeId === x) {
     void purgeTrashItem(x);
   } else if (act === 'genMode') {
@@ -2067,8 +2107,10 @@ window.addEventListener('keydown', (ev) => {
     ev.preventDefault();
     void saveFolderRename();
   } else if (ev.key === 'Escape' && ui.confirmPurgeId) {
+    const restoreId = ui.confirmPurgeId;
     ui.confirmPurgeId = null;
     render();
+    focusPurgeTrigger(restoreId);
   } else if (ev.key === 'Escape' && ui.renamingFolderId) {
     ui.renamingFolderId = null;
     ui.renamingFolderName = '';

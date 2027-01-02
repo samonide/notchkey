@@ -510,8 +510,34 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.ok(wipeBlock.includes("ui.section === 'trash'"));
 
     // Notice + search + Restore + 2-step Permanent Delete strictly requiring confirmed: true
+    const css = fs.readFileSync(path.join(process.cwd(), 'design/css/tab-dashboard.css'), 'utf8');
+    assert.ok(css.includes('@media (max-width:639.98px)'));
+    assert.ok(css.includes('.td-opt:has(.td-list-acts)'));
+    assert.ok(css.includes('.td-btn.danger-solid:hover{background:color-mix(in oklch,var(--bad) 86%,var(--bg))}'));
+
     assert.ok(index.includes('Items in Trash are removed by Vaultwarden after 30 days. Permanent deletion cannot be undone.'));
+    assert.ok(index.includes("ui.section === 'trash' ? 'Search trash...' : 'Search vault...'"));
+    assert.ok(index.includes("ui.section === 'trash' ? 'Search trash...' : 'Search vault'"));
+    assert.ok(index.includes('`${items.length} of ${ui.trashedItems.length} deleted item'));
     assert.ok(index.includes("ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state)"));
+    assert.ok(index.includes('<div class="td-notice bad" role="alert">${ic(\'alert-triangle\', 16)}<div>${esc(ui.error)}</div></div>'));
+
+    // Per-item accessible labels + focus restore on askPurge / cancelPurge / Escape
+    assert.ok(index.includes('aria-label="Restore ${esc(it.name)}"'));
+    assert.ok(index.includes('aria-label="Delete ${esc(it.name)} permanently"'));
+    assert.ok(index.includes('aria-label="Confirm permanent delete of ${esc(it.name)}"'));
+    assert.ok(index.includes('aria-label="Cancel deleting ${esc(it.name)}"'));
+    assert.ok(index.includes("rootEl.querySelector<HTMLButtonElement>('[data-act=\"cancelPurge\"]')?.focus();"));
+    assert.ok(index.includes('focusPurgeTrigger(restoreId)'));
+
+    // Safety guards: busy check, confirmPurgeId reset in finally, hide purge on locked shared placeholders
+    const restoreBlock = index.slice(index.indexOf('async function restoreTrashItem('), index.indexOf('async function purgeTrashItem('));
+    const purgeBlock = index.slice(index.indexOf('async function purgeTrashItem('), index.indexOf('function focusPurgeTrigger('));
+    assert.ok(restoreBlock.includes('if (ui.busy) return;'));
+    assert.ok(purgeBlock.includes('if (ui.busy) return;'));
+    assert.ok(purgeBlock.includes('if (!target || target.locked)'));
+    assert.ok(purgeBlock.includes('} finally {\n    ui.confirmPurgeId = null;\n    ui.busy = false;\n  }'));
+    assert.ok(index.includes('const canPurge = !it.locked;'));
     assert.ok(index.includes("type: 'vaultRestoreCipher', itemId"));
     assert.ok(index.includes("act === 'askPurge' && x"));
     assert.ok(index.includes("act === 'cancelPurge'"));

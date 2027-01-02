@@ -6643,6 +6643,7 @@ export function createBackgroundController(
                 host: '',
                 deletedDate,
                 shared: true,
+                locked: true,
                 ...(orgName ? { organisation: orgName } : {}),
               });
             };
@@ -6675,6 +6676,7 @@ export function createBackgroundController(
                       host: '',
                       deletedDate,
                       shared: true,
+                      ...(closedProblem || !orgInfo ? { locked: true } : {}),
                       ...(orgName ? { organisation: orgName } : {}),
                     });
                   } else {

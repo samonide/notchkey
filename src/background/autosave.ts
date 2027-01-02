@@ -7,7 +7,7 @@
 // - All saves go through save.ts's serialized autoSaveCreate / autoSaveUpdate path.
 
 import { parsePageUrl } from '../core/url-parts.js';
-import { injectScriptIntoActiveTab } from './inline.js';
+import { injectScriptIntoOpenTabs } from './inline.js';
 import { toArrayBuffer, utf8ToBytes } from '../crypto/bytes.js';
 import type { LoginChanges } from '../crypto/save.js';
 import { openForDevice, sealForDevice, type TokenBinding } from '../crypto/token.js';
@@ -1391,7 +1391,14 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
               persistAcrossSessions: true,
             },
           ]);
-          await injectScriptIntoActiveTab(ext, AUTOSAVE_SCRIPT_FILE);
+          const neverList = deps.isNeverSave ? null : await readNeverList();
+          await injectScriptIntoOpenTabs(ext, AUTOSAVE_SCRIPT_FILE, (url) => {
+            if (deps.isNeverSave) return deps.isNeverSave(url).catch(() => true);
+            const parsed = parsePageUrl(url);
+            if (!parsed) return true;
+            const siteKey = inlineSiteKeyFromUrl(url, regDomain);
+            return isSitePaused(siteKey, parsed.host, neverList ?? []);
+          });
         }
       } else {
         const existing = await scripting

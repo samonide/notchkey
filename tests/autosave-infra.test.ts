@@ -23,7 +23,8 @@ import { randomBytes } from '../src/crypto/bytes.js';
 import type { UnwrappedUserKey } from '../src/crypto/vault.js';
 import type { FieldSnapshot } from '../src/content/field-policy.js';
 import type { ExtPort, ExtSender, TabChangeInfo, TabInfo, WebExtApi } from '../src/platform/ext.js';
-import { LOCAL_INLINE_SETTINGS } from '../src/platform/storage-keys.js';
+import { LOCAL_INLINE_SETTINGS, LOCAL_SAVE_NEVER } from '../src/platform/storage-keys.js';
+import { INJECT_OPEN_TABS_MAX } from '../src/background/inline.js';
 import {
   ALARM_AUTOSAVE_SWEEP,
   AUTOSAVE_DOC_COOLDOWN_MS,
@@ -32,6 +33,7 @@ import {
   AUTOSAVE_MAX_USERNAME_LEN,
   AUTOSAVE_PORT,
   AUTOSAVE_RATE_WINDOW_MS,
+  AUTOSAVE_SCRIPT_FILE,
   AUTOSAVE_SCRIPT_ID,
   AUTOSAVE_TAB_RATE_LIMIT,
   CONFIRM_CLASSIC_MS,
@@ -1521,5 +1523,113 @@ describe('autosave pending-map concurrency & serialization', () => {
     } finally {
       mock.ext.storage.session.set = origSet;
     }
+  });
+});
+
+describe('multi-tab injection on enabling autosave', () => {
+  it('injects active tab first, skips ineligible and never-save sites, survives rejections, and respects cap', async () => {
+    const mock = makeMockExt();
+    mock.local.set(LOCAL_SAVE_NEVER, ['never.example.test']);
+    const queriedTabs = [
+      { id: 1, url: 'https://bg1.example.test/login', active: false },
+      { id: 2, url: 'chrome://settings/', active: false },
+      { id: 3, url: 'about:blank', active: false },
+      { id: 4, url: 'moz-extension://xyz/index.html', active: false },
+      { id: 5, url: 'file:///tmp/local.html', active: false },
+      { id: 6, url: 'https://discarded.example.test/', active: false, discarded: true },
+      { id: 7, url: 'https://never.example.test/login', active: false },
+      { id: 8, url: 'https://rejects.example.test/login', active: false },
+      { id: 9, url: 'http://active.example.test/login', active: true },
+      { id: 10, url: 'https://bg2.example.test/login', active: false },
+    ];
+
+    const calls: Array<{ tabId: number; allFrames?: boolean; files?: string[]; world?: string }> = [];
+    mock.ext.tabs!.query = async (info) => {
+      assert.deepEqual(info, {});
+      return queriedTabs;
+    };
+    (mock.ext.scripting as unknown as { executeScript: (arg: { target: { tabId: number; allFrames?: boolean }; files?: string[]; world?: string }) => Promise<unknown> }).executeScript = async (arg) => {
+      calls.push({
+        tabId: arg.target.tabId,
+        allFrames: arg.target.allFrames,
+        files: arg.files,
+        world: arg.world,
+      });
+      if (arg.target.tabId === 8) throw new Error('cannot inject');
+      return [];
+    };
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      getSession: async () => null,
+      isUnlocked: async () => true,
+      registrableDomain: () => null,
+    });
+
+    assert.equal(await handler.syncScriptRegistration(true), true);
+    assert.deepEqual(
+      calls.map((c) => c.tabId),
+      [9, 1, 8, 10],
+    );
+    for (const c of calls) {
+      assert.equal(c.allFrames, false);
+      assert.deepEqual(c.files, [AUTOSAVE_SCRIPT_FILE]);
+      assert.equal(c.world, 'ISOLATED');
+    }
+
+    // Verify custom isNeverSave callback and max-tab cap.
+    const capMock = makeMockExt();
+    const injectedIds: number[] = [];
+    capMock.ext.tabs!.query = async () => [
+      { id: 500, url: 'https://blocked-cb.example.test/', active: false },
+      ...Array.from({ length: INJECT_OPEN_TABS_MAX + 3 }, (_, i) => ({
+        id: 200 + i,
+        url: `https://as${i}.example.test/`,
+        active: i === INJECT_OPEN_TABS_MAX + 2,
+      })),
+    ];
+    (capMock.ext.scripting as unknown as { executeScript: (arg: { target: { tabId: number } }) => Promise<unknown> }).executeScript = async (arg) => {
+      injectedIds.push(arg.target.tabId);
+      return [];
+    };
+    const capHandler = createAutoSaveHandler({
+      ext: capMock.ext,
+      getSession: async () => null,
+      isUnlocked: async () => true,
+      isNeverSave: async (url) => url.includes('blocked-cb.example.test'),
+      registrableDomain: () => null,
+    });
+    assert.equal(await capHandler.syncScriptRegistration(true), true);
+    assert.equal(injectedIds.length, INJECT_OPEN_TABS_MAX);
+    assert.equal(injectedIds[0], 200 + INJECT_OPEN_TABS_MAX + 2);
+    assert.equal(injectedIds.includes(500), false);
+  });
+
+  it('fails closed when isNeverSave rejects on one tab while injecting other eligible tabs', async () => {
+    const mock = makeMockExt();
+    const injectedIds: number[] = [];
+    mock.ext.tabs!.query = async () => [
+      { id: 1, url: 'https://ok-before.example.test/login', active: false },
+      { id: 2, url: 'https://reject-policy.example.test/login', active: false },
+      { id: 3, url: 'https://ok-after.example.test/login', active: false },
+    ];
+    (mock.ext.scripting as unknown as { executeScript: (arg: { target: { tabId: number } }) => Promise<unknown> }).executeScript = async (arg) => {
+      injectedIds.push(arg.target.tabId);
+      return [];
+    };
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      getSession: async () => null,
+      isUnlocked: async () => true,
+      isNeverSave: async (url) => {
+        if (url.includes('reject-policy.example.test')) throw new Error('policy check failed');
+        return false;
+      },
+      registrableDomain: () => null,
+    });
+
+    assert.equal(await handler.syncScriptRegistration(true), true);
+    assert.deepEqual(injectedIds, [1, 3]);
   });
 });

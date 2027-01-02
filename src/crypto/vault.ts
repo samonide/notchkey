@@ -34,6 +34,7 @@ export interface VaultCoreItem {
   name: string;
   username: string;
   uris: DecryptedUriEntry[];
+  folderId?: string | null;
   favorite: boolean;
   hasTotp?: boolean;
   /** Only that there is none. The password itself is never decrypted here. */
@@ -53,6 +54,7 @@ export interface RawCipher {
   id: string;
   type: number;
   organizationId?: string | null;
+  folderId?: string | null;
   favorite?: boolean | null;
   reprompt?: number | null;
   viewPassword?: boolean | null;
@@ -240,6 +242,10 @@ export async function verifyV1UriChecksum(
   }
 }
 
+export function normalizeFolderId(raw: unknown): string | null {
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw : null;
+}
+
 async function decryptSingleCipherForCore(
   cipher: RawCipher,
   userKey: UnwrappedUserKey,
@@ -282,12 +288,14 @@ async function decryptSingleCipherForCore(
           }
         }
       }
+      const folderId = normalizeFolderId(cipher.folderId);
       return {
         id: cipher.id,
         type: cipher.type,
         name,
         username,
         uris,
+        ...(folderId ? { folderId } : {}),
         favorite: Boolean(cipher.favorite),
         hasTotp,
         ...(noPassword && { noPassword }),
@@ -320,12 +328,14 @@ async function decryptSingleCipherForCore(
       }
     }
   }
+  const folderId = normalizeFolderId(cipher.folderId);
   return {
     id: cipher.id,
     type: cipher.type,
     name,
     username,
     uris,
+    ...(folderId ? { folderId } : {}),
     favorite: Boolean(cipher.favorite),
     hasTotp,
     ...(noPassword && { noPassword }),
@@ -347,6 +357,7 @@ export async function decryptVaultForCore(
   for (const cipher of ciphers) {
     if (!cipher || typeof cipher !== 'object' || !cipher.id) continue;
     if (cipher.deletedDate) continue;
+    const folderId = normalizeFolderId(cipher.folderId);
     if (isSharedCipher(cipher)) {
       results.push({
         id: cipher.id,
@@ -354,6 +365,7 @@ export async function decryptVaultForCore(
         name: 'Shared item',
         username: '',
         uris: [],
+        ...(folderId ? { folderId } : {}),
         favorite: Boolean(cipher.favorite),
         shared: true,
         failed: true,
@@ -369,6 +381,7 @@ export async function decryptVaultForCore(
         name: 'Can’t read this item',
         username: 'It may be damaged. Nothing was changed.',
         uris: [],
+        ...(folderId ? { folderId } : {}),
         favorite: Boolean(cipher.favorite),
         failed: true,
       });
@@ -397,6 +410,7 @@ export async function decryptVaultItems(
     }
   }
   const results: VaultItemSummary[] = coreItems.map((it) => {
+    const folderProp = it.folderId ? { folderId: it.folderId } : {};
     if (it.shared) {
       return {
         id: it.id,
@@ -404,6 +418,7 @@ export async function decryptVaultItems(
         name: 'Shared item',
         username: '',
         host: '',
+        ...folderProp,
         favorite: it.favorite,
         shared: true,
       };
@@ -415,6 +430,7 @@ export async function decryptVaultItems(
         name: it.name,
         username: it.username,
         host: '',
+        ...folderProp,
         favorite: it.favorite,
         error: 'Can’t read this item',
       };
@@ -433,6 +449,7 @@ export async function decryptVaultItems(
       name: it.name,
       username: it.username,
       host,
+      ...folderProp,
       favorite: it.favorite,
       ...(it.hasTotp && { hasTotp: true }),
       ...(it.noPassword && { noPassword: true }),

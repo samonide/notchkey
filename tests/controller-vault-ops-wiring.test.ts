@@ -524,4 +524,117 @@ describe('Wave 3 vault-ops background controller wiring', () => {
     // Second queued write must never reach fetch after lock.
     assert.equal(fetchCalls, 1);
   });
+
+  it('keeps VaultItemSummary.folderId synced across move-to-folder, shared items, delete-folder, and lock', async () => {
+    const now = Date.now();
+    const mock = createMockExt();
+    const { userKey } = await seedUnlockedVault(mock, now);
+    const { orgKey, wrappedPrivateKey, wrappedOrgKey } = await createWrappedOrgFixture(userKey);
+    const encPersonal = (s: string) => encryptV1(utf8ToBytes(s), userKey);
+    const encOrg = (s: string) => encryptV1(utf8ToBytes(s), orgKey);
+
+    let folders = [
+      { id: 'fld-1', name: await encPersonal('Work') },
+      { id: 'fld-2', name: await encPersonal('Archive') },
+    ];
+    let ciphers: Array<Record<string, unknown>> = [
+      {
+        id: 'p-1',
+        type: 1,
+        folderId: 'fld-1',
+        name: await encPersonal('Portal'),
+        login: { username: await encPersonal('ada'), uris: [] },
+      },
+      {
+        id: 's-1',
+        type: 1,
+        organizationId: 'org-1',
+        folderId: 'fld-1',
+        viewPassword: true,
+        name: await encOrg('Team App'),
+        login: { username: await encOrg('team'), uris: [] },
+      },
+    ];
+    const profile = {
+      privateKey: wrappedPrivateKey,
+      organizations: [{ id: 'org-1', name: 'Acme', status: 2, enabled: true, key: wrappedOrgKey }],
+    };
+
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: { syncedAt: now, profile, folders, ciphers },
+    });
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      (async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.endsWith('/api/ciphers/p-1')) {
+          return jsonRes(ciphers.find((c) => c.id === 'p-1'));
+        }
+        if (method === 'PUT' && url.endsWith('/api/ciphers/p-1')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          ciphers = ciphers.map((c) => (c.id === 'p-1' ? body : c));
+          return jsonRes(body);
+        }
+        if (method === 'DELETE' && url.endsWith('/api/folders/fld-2')) {
+          folders = folders.filter((f) => f.id !== 'fld-2');
+          ciphers = ciphers.map((c) => (c.folderId === 'fld-2' ? { ...c, folderId: null } : c));
+          return jsonRes({});
+        }
+        if (method === 'GET' && url.includes('/api/sync')) {
+          return jsonRes({ profile, folders, ciphers });
+        }
+        return jsonRes({});
+      }) as typeof fetch,
+      { now: () => now },
+    );
+
+    const readItems = async () => {
+      const res = (await ctrl.handleMessage({ type: 'getState' })) as {
+        ok: boolean;
+        state: { items: Array<{ id: string; folderId?: string | null }> };
+      };
+      assert.equal(res.ok, true);
+      return new Map(res.state.items.map((i) => [i.id, i]));
+    };
+
+    let byId = await readItems();
+    assert.equal(byId.get('p-1')?.folderId, 'fld-1');
+    assert.equal(byId.get('s-1')?.folderId, 'fld-1');
+
+    // Move personal item to fld-2; syncAfterWrite updates cache & summary immediately.
+    const moved = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSetCipherMeta',
+      itemId: 'p-1',
+      patch: { folderId: 'fld-2' },
+    });
+    assert.equal(moved.ok, true);
+    byId = await readItems();
+    assert.equal(byId.get('p-1')?.folderId, 'fld-2');
+
+    // Delete fld-2; server clears folderId and removes folder; summary reflects change without reload.
+    const deleted = await ctrl.handleVaultOpsMessage({
+      type: 'vaultDeleteFolder',
+      folderId: 'fld-2',
+      confirmed: true,
+    });
+    assert.equal(deleted.ok, true);
+    byId = await readItems();
+    assert.equal('folderId' in byId.get('p-1')!, false);
+    const listRes = await ctrl.handleVaultOpsMessage({ type: 'vaultListFolders' });
+    assert.equal(listRes.ok, true);
+    if (listRes.ok && 'folders' in listRes) {
+      assert.deepEqual(listRes.folders.map((f) => f.id), ['fld-1']);
+    }
+
+    // Lock wipes items and refuses folder listing.
+    await ctrl.handleMessage({ type: 'lock' });
+    const lockedState = (await ctrl.handleMessage({ type: 'getState' })) as {
+      state: { items: unknown[] };
+    };
+    assert.deepEqual(lockedState.state.items, []);
+    const lockedFolders = await ctrl.handleVaultOpsMessage({ type: 'vaultListFolders' });
+    assert.equal(lockedFolders.ok, false);
+  });
 });

@@ -76,6 +76,7 @@ import {
   decryptLoginTotpKey,
   decryptVaultForCore,
   decryptVaultItems,
+  normalizeFolderId,
   unwrapCipherKey,
   unwrapUserKey,
   type RawCipher,
@@ -1826,12 +1827,14 @@ export function createBackgroundController(
             for (const c of sharedCiphers) {
               if (!c?.id || c.deletedDate) continue;
               const orgName = c.organizationId ? (orgNameById.get(c.organizationId) ?? '') : '';
+              const folderId = normalizeFolderId(c.folderId);
               items.push({
                 id: c.id,
                 type: c.type ?? 1,
                 name: 'Shared item',
                 username: '',
                 host: '',
+                ...(folderId ? { folderId } : {}),
                 favorite: Boolean(c.favorite),
                 shared: true,
                 ...(orgName ? { organisation: orgName } : {}),
@@ -1858,6 +1861,7 @@ export function createBackgroundController(
                 name: closedProblem || !orgInfo ? 'Shared item' : row.name,
                 username: '',
                 host: '',
+                ...(row.folderId ? { folderId: row.folderId } : {}),
                 favorite: row.favorite,
                 shared: true,
                 ...(orgName ? { organisation: orgName } : {}),
@@ -1883,6 +1887,7 @@ export function createBackgroundController(
                 name: row.name,
                 username: row.username,
                 host,
+                ...(row.folderId ? { folderId: row.folderId } : {}),
                 favorite: row.favorite,
                 ...(row.hasTotp ? { hasTotp: true } : {}),
                 ...(row.noPassword ? { noPassword: true } : {}),
@@ -1934,12 +1939,14 @@ export function createBackgroundController(
             if (!c.organizationId || !seenOrgIds.has(c.organizationId)) {
               hasOrphanClosed = true;
             }
+            const folderId = normalizeFolderId(c.folderId);
             items.push({
               id: c.id,
               type: c.type ?? 1,
               name: 'Shared item',
               username: '',
               host: '',
+              ...(folderId ? { folderId } : {}),
               favorite: Boolean(c.favorite),
               shared: true,
               sharedState: 'closed',

@@ -9,6 +9,7 @@ import {
   decryptLoginTotpKey,
   decryptVaultForCore,
   isSharedCipher,
+  normalizeFolderId,
   type AccountVersion,
   type CopyValueTarget,
   type LoginItemDetail,
@@ -209,12 +210,14 @@ export class SharedLogins {
         );
         rows.push(...opened.map((row) => ({ ...row, shared: true })));
       } else {
+        const folderId = normalizeFolderId(cipher.folderId);
         rows.push({
           id: cipher.id,
           type: cipher.type ?? 1,
           name: 'Shared item',
           username: '',
           uris: [],
+          ...(folderId ? { folderId } : {}),
           favorite: Boolean(cipher.favorite),
           shared: true,
           failed: true,

@@ -149,7 +149,7 @@ import {
   createClipboardManager,
   parseClipboardClearSetting,
 } from './clipboard.js';
-import { createCommandsManager } from './commands.js';
+import { type ActionOutcome, createCommandsManager } from './commands.js';
 import { createMenusManager, type MenuCopyKind } from './menus.js';
 import { createHealthController, HealthControllerError } from './health-controller.js';
 import { createAliasController, AliasControllerError } from './alias-controller.js';
@@ -472,6 +472,9 @@ export function createBackgroundController(
     trashCipher?: HygieneControllerDeps['trashCipher'];
     createImportFolder?: ImportExportControllerDeps['createFolder'];
     createImportItem?: ImportExportControllerDeps['createItem'];
+    actionFeedbackMs?: number;
+    setActionFeedbackTimer?: (fn: () => void, ms: number) => unknown;
+    clearActionFeedbackTimer?: (handle: unknown) => void;
   },
 ) {
   const fastCheckMs = opts?.fastCheckMs ?? 3000;
@@ -492,6 +495,7 @@ export function createBackgroundController(
   let autoSaveReset: (() => Promise<void>) | null = null;
   let autoSaveSyncEnabled: ((enabled: boolean) => Promise<void>) | null = null;
   let syncMenusNow: ((unlockedOverride?: boolean) => void) | null = null;
+  let clearActionFeedbackNow: (() => void) | null = null;
   let clearClipboardIfArmedNow: (() => void) | null = null;
   let clearClipboardIfArmedAsync: (() => Promise<void>) | null = null;
   let resetToolsMemoryNow: (() => void) | null = null;
@@ -1387,6 +1391,7 @@ export function createBackgroundController(
     });
     unlockedFlag = false;
     syncMenusNow?.(false);
+    clearActionFeedbackNow?.();
     clearClipboardIfArmedNow?.();
     resetToolsMemoryNow?.();
     if (!cleared) await reloadIfSessionStuckInQueue();
@@ -1594,6 +1599,7 @@ export function createBackgroundController(
     }
     unlockedFlag = false;
     syncMenusNow?.(false);
+    clearActionFeedbackNow?.();
     clearClipboardIfArmedNow?.();
     resetToolsMemoryNow?.();
     wipeToolsStorageNow?.();
@@ -1712,6 +1718,7 @@ export function createBackgroundController(
       if (!(await finishEraseClearInQueue(cleared, prevReloaded))) {
         return { ok: false, error: SESSION_CLEAR_ERROR };
       }
+      clearActionFeedbackNow?.();
       void inlineReset?.().catch(() => {});
       void autoSaveReset?.().catch(() => {});
       void passkeyReset?.().catch(() => {});
@@ -1739,6 +1746,7 @@ export function createBackgroundController(
     }
     unlockedFlag = false;
     syncMenusNow?.(false);
+    clearActionFeedbackNow?.();
     clearClipboardIfArmedNow?.();
     resetToolsMemoryNow?.();
     wipeToolsStorageNow?.();
@@ -5659,44 +5667,141 @@ export function createBackgroundController(
     return active?.id !== undefined && active.url ? { id: active.id, url: active.url } : null;
   }
 
-  async function fillActiveTabAction(tab?: { id?: number; url?: string }): Promise<boolean> {
-    if (!(await isUnlockedForAction())) return false;
+  const ACTION_BADGE_DEFAULT_TITLE = 'notchkey';
+  const ACTION_BADGE_CLEAR_MS = opts?.actionFeedbackMs ?? 3000;
+  const ACTION_FEEDBACK: Record<
+    Exclude<ActionOutcome, 'ok'>,
+    { text: string; color: string; title: string }
+  > = {
+    locked: { text: 'LOCK', color: '#b42318', title: 'notchkey: Unlock vault first' },
+    no_match: { text: '?', color: '#475467', title: 'notchkey: No login matches this page' },
+    ambiguous: { text: '?', color: '#b54708', title: 'notchkey: Multiple logins match — open popup' },
+    reprompt_required: { text: 'LOCK', color: '#b54708', title: 'notchkey: Master password required' },
+    unsafe_page: { text: '!', color: '#b42318', title: 'notchkey: Unsafe HTTP page — open popup' },
+    failed: { text: '!', color: '#b42318', title: 'notchkey: Action failed — open popup' },
+  };
+  const setFeedbackTimer =
+    opts?.setActionFeedbackTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearFeedbackTimer =
+    opts?.clearActionFeedbackTimer ??
+    ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  let actionFeedbackTimer: unknown = null;
+  let actionFeedbackActive = false;
+
+  function callActionApi(run: () => Promise<void> | void): void {
+    try {
+      const res = run();
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+    } catch {
+      // Ignore missing or failing toolbar action APIs.
+    }
+  }
+
+  function applyActionBadge(text: string, title: string, color?: string): void {
+    const action = ext.action;
+    if (!action) return;
+    if (typeof action.setBadgeText === 'function') {
+      callActionApi(() => action.setBadgeText!({ text }));
+    }
+    if (color && typeof action.setBadgeBackgroundColor === 'function') {
+      callActionApi(() => action.setBadgeBackgroundColor!({ color }));
+    }
+    if (typeof action.setTitle === 'function') {
+      callActionApi(() => action.setTitle!({ title }));
+    }
+  }
+
+  function clearActionFeedback(): void {
+    if (actionFeedbackTimer !== null) {
+      clearFeedbackTimer(actionFeedbackTimer);
+      actionFeedbackTimer = null;
+    }
+    if (!actionFeedbackActive) return;
+    actionFeedbackActive = false;
+    applyActionBadge('', ACTION_BADGE_DEFAULT_TITLE);
+  }
+
+  function showActionFeedback(outcome: ActionOutcome): void {
+    clearActionFeedback();
+    if (outcome === 'ok') return;
+    const spec = ACTION_FEEDBACK[outcome];
+    actionFeedbackActive = true;
+    applyActionBadge(spec.text, spec.title, spec.color);
+    actionFeedbackTimer = setFeedbackTimer(() => {
+      actionFeedbackTimer = null;
+      actionFeedbackActive = false;
+      applyActionBadge('', ACTION_BADGE_DEFAULT_TITLE);
+    }, ACTION_BADGE_CLEAR_MS);
+  }
+
+  function finishAction(outcome: ActionOutcome): ActionOutcome {
+    if (outcome === 'ok') clearActionFeedback();
+    else showActionFeedback(outcome);
+    return outcome;
+  }
+
+  clearActionFeedbackNow = clearActionFeedback;
+
+  async function fillActiveTabAction(tab?: { id?: number; url?: string }): Promise<ActionOutcome> {
+    clearActionFeedback();
+    if (!(await isUnlockedForAction())) return finishAction('locked');
     const target = await resolveActiveTab(tab);
-    if (!target || !parsePageUrl(target.url)) return false;
+    const parsed = target ? parsePageUrl(target.url) : null;
+    if (!target || !parsed) return finishAction('failed');
     const matched = await handleCoreQuery({ type: 'queryCore', pageUrl: target.url, pageOnly: true });
-    if (!matched.coreAvailable || matched.matches.length === 0) return false;
+    if (!matched.coreAvailable) {
+      return finishAction(matched.reason === 'locked' ? 'locked' : 'failed');
+    }
+    if (matched.matches.length === 0) return finishAction('no_match');
     const first = matched.matches[0]!;
     const second = matched.matches[1];
-    if (second && first.siteStrength <= second.siteStrength) return false;
+    if (second && first.siteStrength <= second.siteStrength) return finishAction('ambiguous');
     const res = await fillFromInline(target.id, target.url, first.id);
-    return res.kind === 'filled' || res.kind === 'userStep' || res.kind === 'passStep';
+    if (res.kind === 'filled' || res.kind === 'userStep' || res.kind === 'passStep') return 'ok';
+    if (res.code === 'locked') return finishAction('locked');
+    if (res.code === 'reprompt') return finishAction('reprompt_required');
+    if (res.code === 'tohttp' || (res.code === 'confirm_in_popup' && parsed.scheme === 1)) {
+      return finishAction('unsafe_page');
+    }
+    return finishAction('failed');
   }
 
   async function copyFromActiveTabAction(
     tab: { id?: number; url?: string } | undefined,
     kind: MenuCopyKind,
-  ): Promise<boolean> {
-    if (!(await isUnlockedForAction())) return false;
+  ): Promise<ActionOutcome> {
+    clearActionFeedback();
+    if (!(await isUnlockedForAction())) return finishAction('locked');
     const target = await resolveActiveTab(tab);
-    if (!target || !parsePageUrl(target.url)) return false;
+    if (!target || !parsePageUrl(target.url)) return finishAction('failed');
     const matched = await handleCoreQuery({ type: 'queryCore', pageUrl: target.url, pageOnly: true });
-    if (!matched.coreAvailable || matched.matches.length === 0) return false;
+    if (!matched.coreAvailable) {
+      return finishAction(matched.reason === 'locked' ? 'locked' : 'failed');
+    }
+    if (matched.matches.length === 0) return finishAction('no_match');
     const first = matched.matches[0]!;
     const second = matched.matches[1];
-    if (second && first.siteStrength <= second.siteStrength) return false;
+    if (second && first.siteStrength <= second.siteStrength) return finishAction('ambiguous');
     const res = (await handleItemMessage({
       type: 'copyItemValue',
       itemId: first.id,
       target: { kind },
     })) as BgCopyValueResponse | undefined;
-    if (!res || !res.ok) return false;
-    return writeSecretAndMaybeClear(res.value, kind !== 'username');
+    if (!res || !res.ok) {
+      if (res?.reason === 'locked') return finishAction('locked');
+      if (res?.reason === 'reprompt_required') return finishAction('reprompt_required');
+      return finishAction('failed');
+    }
+    return (await writeSecretAndMaybeClear(res.value, kind !== 'username'))
+      ? 'ok'
+      : finishAction('failed');
   }
 
-  async function generateAndCopyAction(): Promise<boolean> {
-    if (!(await isUnlockedForAction())) return false;
+  async function generateAndCopyAction(): Promise<ActionOutcome> {
+    clearActionFeedback();
+    if (!(await isUnlockedForAction())) return finishAction('locked');
     const gen = opts?.generate;
-    if (!gen) return false;
+    if (!gen) return finishAction('failed');
     const generated = await gen({
       kind: 'random',
       length: 20,
@@ -5705,8 +5810,10 @@ export function createBackgroundController(
       num: true,
       sym: true,
     });
-    if (!generated.ok) return false;
-    return writeSecretAndMaybeClear(generated.value, true);
+    if (!generated.ok) return finishAction('failed');
+    return (await writeSecretAndMaybeClear(generated.value, true))
+      ? 'ok'
+      : finishAction('failed');
   }
 
   const menus = createMenusManager(ext, {
@@ -5723,6 +5830,7 @@ export function createBackgroundController(
         }
       });
     },
+    onLocked: () => showActionFeedback('locked'),
     fillActiveTab: (tab) => fillActiveTabAction(tab),
     copyFromActiveTab: (tab, kind) => copyFromActiveTabAction(tab, kind),
     generateAndCopy: () => generateAndCopyAction(),
@@ -5730,6 +5838,7 @@ export function createBackgroundController(
 
   const commands = createCommandsManager(ext, {
     isUnlocked: () => isUnlockedForAction(),
+    onFailure: (reason) => showActionFeedback(reason),
     lockVault: () => handleMessage({ type: 'lock' }),
     autofillActiveTab: () => fillActiveTabAction(),
     copyActiveTabTotp: () => copyFromActiveTabAction(undefined, 'totp'),

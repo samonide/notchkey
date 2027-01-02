@@ -13,9 +13,20 @@ export interface ShortcutInfo {
   shortcut: string;
 }
 
+export type ActionOutcome =
+  | 'ok'
+  | 'locked'
+  | 'no_match'
+  | 'ambiguous'
+  | 'reprompt_required'
+  | 'unsafe_page'
+  | 'failed';
+
+export type CommandFailureReason = Exclude<ActionOutcome, 'ok'> | 'unknown';
+
 export type CommandResult =
   | { ok: true; command: string }
-  | { ok: false; reason: 'locked' | 'unknown' | 'failed' };
+  | { ok: false; reason: CommandFailureReason };
 
 export interface CommandsManagerDeps {
   isUnlocked(): boolean | Promise<boolean>;
@@ -23,6 +34,7 @@ export interface CommandsManagerDeps {
   autofillActiveTab(): Promise<unknown>;
   copyActiveTabTotp(): Promise<unknown>;
   generateAndCopy(): Promise<unknown>;
+  onFailure?(reason: 'locked' | 'failed'): void;
 }
 
 export interface CommandsManager {
@@ -32,6 +44,14 @@ export interface CommandsManager {
 }
 
 const KNOWN_COMMANDS = new Set<string>(Object.values(COMMAND_IDS));
+const ACTION_FAILURE_OUTCOMES = new Set<string>([
+  'locked',
+  'no_match',
+  'ambiguous',
+  'reprompt_required',
+  'unsafe_page',
+  'failed',
+]);
 
 /**
  * MV3 keyboard command dispatcher.
@@ -53,22 +73,29 @@ export function createCommandsManager(ext: WebExtApi, deps: CommandsManagerDeps)
         return { ok: true, command };
       }
       if (!(await deps.isUnlocked())) {
+        deps.onFailure?.('locked');
         return { ok: false, reason: 'locked' };
       }
+      let outcome: unknown;
       switch (command) {
         case COMMAND_IDS.autofillLogin:
-          await deps.autofillActiveTab();
-          return { ok: true, command };
+          outcome = await deps.autofillActiveTab();
+          break;
         case COMMAND_IDS.copyTotp:
-          await deps.copyActiveTabTotp();
-          return { ok: true, command };
+          outcome = await deps.copyActiveTabTotp();
+          break;
         case COMMAND_IDS.generatePassword:
-          await deps.generateAndCopy();
-          return { ok: true, command };
+          outcome = await deps.generateAndCopy();
+          break;
         default:
           return { ok: false, reason: 'unknown' };
       }
+      if (typeof outcome === 'string' && ACTION_FAILURE_OUTCOMES.has(outcome)) {
+        return { ok: false, reason: outcome as Exclude<ActionOutcome, 'ok'> };
+      }
+      return { ok: true, command };
     } catch {
+      deps.onFailure?.('failed');
       return { ok: false, reason: 'failed' };
     }
   }

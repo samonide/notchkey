@@ -218,21 +218,11 @@ async function runSuite(bname, server) {
 
     // 2. Vault Ops: Trash, Folders, Custom Fields, URI Match Modes, Shared Org Login.
     await click(popup, '[data-act=openVaultOps][data-x=trash]');
-    await waitFor(() => popup.evalJs('Boolean(document.querySelector("#vo-trash-id"))'), 'Trash panel');
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector("#vo-trash-list"))'), 'Trash list panel');
+    assert(await popup.evalJs('!document.querySelector("#vo-trash-id")'), 'Manual Trash item ID input must be removed');
+    await waitFor(() => popup.evalJs('Boolean(document.querySelector("#vo-trash-empty"))'), 'Trash empty state');
     await assertScrollBounds(popup, `${bname} vaultOps/trash`);
-    assert(await popup.evalJs('document.querySelector("#vo-trash-delete-ask").disabled === true'), 'Trash delete must start disabled');
-    await setInput(popup, '#vo-trash-id', 'smoke-item-id');
-    assert(await popup.evalJs('document.querySelector("#vo-trash-restore").disabled === false'), 'Trash restore must live-enable');
-    assert(await popup.evalJs('document.querySelector("#vo-trash-delete-ask").disabled === false'), 'Trash delete must live-enable');
-    await click(popup, '#vo-trash-delete-ask');
-    await waitFor(
-      () => popup.evalJs('Boolean(document.querySelector("#vo-trash-confirm") && document.querySelector("#vo-trash-confirm-yes"))'),
-      'two-step Trash confirm',
-    );
-    await assertScrollBounds(popup, `${bname} vaultOps/trash-confirm`);
-    await maybeShot(popup, bname, 'vaultops-trash-confirm');
-    await click(popup, '#vo-trash-confirm-no');
-    await waitFor(() => popup.evalJs('!document.querySelector("#vo-trash-confirm")'), 'Trash confirm cancelled');
+    await maybeShot(popup, bname, 'vaultops-trash');
 
     await click(popup, '[data-vo-tab="folders"]');
     await waitFor(() => popup.evalJs('Boolean(document.querySelector("#vo-folder-new") && document.querySelector("#vo-folder-filter"))'), 'Folders panel');

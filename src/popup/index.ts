@@ -768,6 +768,7 @@ function clearHomeMemory(): void {
   clearInlineUiMemory();
   clearPasskeyUiMemory();
   resetToolsState(toolsState);
+  vaultOpsTrashSeq++;
   resetVaultOpsState(vaultOpsState);
   resetSaveItemViewState(saveItemState);
   itemFillFeedback = null;
@@ -4958,6 +4959,7 @@ async function sendVaultOps(req: BgVaultOpsRequest): Promise<BgVaultOpsResponse>
 
 function handleVaultOpsFailure(res: Extract<BgVaultOpsResponse, { ok: false }>): void {
   if (res.code === 'locked') {
+    vaultOpsTrashSeq++;
     resetVaultOpsState(vaultOpsState);
     vaultOpsState.locked = true;
     vaultOpsState.error = '';
@@ -4974,6 +4976,7 @@ function setVaultOpsNotice(text: string, kind: 'info' | 'good' | 'bad' = 'good')
 }
 
 function closeVaultOpsToSettings(): void {
+  vaultOpsTrashSeq++;
   resetVaultOpsState(vaultOpsState);
   ui.view = 'settings';
   render();
@@ -5001,6 +5004,7 @@ async function runVaultOpsTask(fn: (started: number) => Promise<void>): Promise<
 }
 
 let vaultOpsFoldersSeq = 0;
+let vaultOpsTrashSeq = 0;
 
 function hydrateVaultOpsFolders(started: number): void {
   const seq = ++vaultOpsFoldersSeq;
@@ -5020,12 +5024,47 @@ function hydrateVaultOpsFolders(started: number): void {
   });
 }
 
+async function refreshVaultOpsTrash(started: number): Promise<void> {
+  const seq = ++vaultOpsTrashSeq;
+  const res = await sendVaultOps({ type: 'vaultListTrash' });
+  if (
+    started !== visit ||
+    seq !== vaultOpsTrashSeq ||
+    ui.view !== 'vaultOps' ||
+    vaultOpsState.tab !== 'trash'
+  ) {
+    return;
+  }
+  vaultOpsState.trashLoading = false;
+  if (!res.ok) {
+    handleVaultOpsFailure(res);
+    rerenderVaultOpsIfActive(null);
+    return;
+  }
+  if ('items' in res) {
+    vaultOpsState.trashedItems = res.items;
+    vaultOpsState.trashLoaded = true;
+    if (vaultOpsState.trashConfirmId) {
+      const target = res.items.find((it) => it.id === vaultOpsState.trashConfirmId);
+      if (!target || target.locked === true) vaultOpsState.trashConfirmId = '';
+    }
+    rerenderVaultOpsIfActive(null);
+  }
+}
+
+function hydrateVaultOpsTrash(started: number): void {
+  void refreshVaultOpsTrash(started);
+}
+
 function openVaultOps(tab: VaultOpsTab): void {
   clearStatusBanner();
   vaultOpsState.tab = tab;
   vaultOpsState.locked = false;
   vaultOpsState.error = '';
   vaultOpsState.notice = '';
+  if (tab === 'trash') {
+    vaultOpsState.trashLoading = !vaultOpsState.trashLoaded;
+  }
   const items = ui.state?.items ?? [];
   if (!vaultOpsState.editorItemId && items.length > 0) {
     vaultOpsState.editorItemId = items[0]!.id;
@@ -5040,17 +5079,23 @@ function openVaultOps(tab: VaultOpsTab): void {
   ui.view = 'vaultOps';
   render();
   hydrateVaultOpsFolders(visit);
+  if (tab === 'trash') hydrateVaultOpsTrash(visit);
 }
 
 const vaultOpsActions: VaultOpsActions = {
   onBack: () => closeVaultOpsToSettings(),
   onSelectTab: (tab) => {
     if (vaultOpsState.tab === tab) return;
+    vaultOpsTrashSeq++;
     clearVaultOpsTransientSecrets(vaultOpsState);
     vaultOpsState.tab = tab;
     vaultOpsState.error = '';
     vaultOpsState.notice = '';
+    if (tab === 'trash') {
+      vaultOpsState.trashLoading = true;
+    }
     rerenderVaultOpsIfActive(`[data-vo-tab="${tab}"]`);
+    if (tab === 'trash') hydrateVaultOpsTrash(visit);
   },
   onRenderOnly: () => {
     rerenderVaultOpsIfActive(null);
@@ -5064,10 +5109,8 @@ const vaultOpsActions: VaultOpsActions = {
       if (started !== visit) return;
       if (!res.ok) handleVaultOpsFailure(res);
       else {
-        if (!vaultOpsState.trashTrackedIds.includes(itemId)) {
-          vaultOpsState.trashTrackedIds.push(itemId);
-        }
         setVaultOpsNotice('Moved item to Trash.');
+        await refreshVaultOpsTrash(started);
       }
     });
   },
@@ -5078,15 +5121,16 @@ const vaultOpsActions: VaultOpsActions = {
       if (started !== visit) return;
       if (!res.ok) handleVaultOpsFailure(res);
       else {
-        vaultOpsState.trashTrackedIds = vaultOpsState.trashTrackedIds.filter((id) => id !== itemId);
-        if (vaultOpsState.trashTargetId.trim() === itemId) vaultOpsState.trashTargetId = '';
+        vaultOpsState.trashedItems = vaultOpsState.trashedItems.filter((it) => it.id !== itemId);
         if (vaultOpsState.trashConfirmId === itemId) vaultOpsState.trashConfirmId = '';
         setVaultOpsNotice('Item restored from Trash.');
+        await refreshVaultOpsTrash(started);
       }
     });
   },
   onRequestPermanentDelete: (itemId) => {
-    if (!itemId) return;
+    const target = vaultOpsState.trashedItems.find((it) => it.id === itemId);
+    if (!itemId || target?.locked === true) return;
     vaultOpsState.trashConfirmId = itemId;
     vaultOpsState.error = '';
     rerenderVaultOpsIfActive('#vo-trash-confirm-no');
@@ -5096,7 +5140,8 @@ const vaultOpsActions: VaultOpsActions = {
     rerenderVaultOpsIfActive(null);
   },
   onConfirmPermanentDelete: (itemId) => {
-    if (!itemId) return;
+    const target = vaultOpsState.trashedItems.find((it) => it.id === itemId);
+    if (!itemId || vaultOpsState.trashConfirmId !== itemId || target?.locked === true) return;
     void runVaultOpsTask(async (started) => {
       const res = await sendVaultOps({
         type: 'vaultPermanentDeleteCipher',
@@ -5106,10 +5151,10 @@ const vaultOpsActions: VaultOpsActions = {
       if (started !== visit) return;
       if (!res.ok) handleVaultOpsFailure(res);
       else {
-        vaultOpsState.trashTrackedIds = vaultOpsState.trashTrackedIds.filter((id) => id !== itemId);
-        if (vaultOpsState.trashTargetId.trim() === itemId) vaultOpsState.trashTargetId = '';
+        vaultOpsState.trashedItems = vaultOpsState.trashedItems.filter((it) => it.id !== itemId);
         vaultOpsState.trashConfirmId = '';
         setVaultOpsNotice('Item permanently deleted.', 'info');
+        await refreshVaultOpsTrash(started);
       }
     });
   },

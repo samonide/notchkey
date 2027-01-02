@@ -20,7 +20,7 @@ import {
   type VaultOpsActions,
   type VaultOpsTab,
 } from '../src/popup/vault-ops-view.js';
-import type { SharedOrganisationSummary, VaultItemSummary } from '../src/types/vault.js';
+import type { SharedOrganisationSummary, TrashedItemSummary, VaultItemSummary } from '../src/types/vault.js';
 
 interface FakeNode {
   tagName: string;
@@ -161,6 +161,38 @@ const SAMPLE_ORGS: SharedOrganisationSummary[] = [
   { id: 'org-2', name: 'Locked Team', state: 'closed' },
 ];
 
+const SAMPLE_TRASHED: TrashedItemSummary[] = [
+  {
+    id: 'trash-1',
+    type: 1,
+    name: '<img src=x onerror=alert(1)> Old Mail',
+    username: 'old@example.test',
+    host: 'mail.example.test',
+    deletedDate: '2026-12-01T10:00:00.000Z',
+  },
+  {
+    id: 'trash-locked',
+    type: 1,
+    name: 'Shared item',
+    username: '',
+    host: '',
+    deletedDate: '2026-12-05T10:00:00.000Z',
+    shared: true,
+    organisation: 'Locked Team',
+    locked: true,
+  },
+  {
+    id: 'trash-shared-open',
+    type: 2,
+    name: 'Team Recovery Note',
+    username: '',
+    host: '',
+    deletedDate: 'bad-date',
+    shared: true,
+    organisation: 'Acme Engineering',
+  },
+];
+
 describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () => {
   it('contains zero innerHTML assignments or inline style attributes in vault-ops-view.ts', () => {
     const src = fs.readFileSync(
@@ -213,45 +245,95 @@ describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () =>
         actions: noopActions(),
       }) as unknown as FakeNode;
       assert.ok(allText(root).includes('Vault is locked'));
-      assert.equal(findById(root, 'vo-trash-id'), undefined);
+      assert.equal(findById(root, 'vo-trash-list'), undefined);
       assert.equal(findById(root, 'vo-folder-new'), undefined);
       assert.equal(findById(root, 'vo-cf-save'), undefined);
     }
   });
 
-  it('requires explicit confirmation before permanent Trash deletion and supports restore', () => {
+  it('renders Trash empty and loading states without manual item ID input', () => {
     const state = createVaultOpsState();
     state.tab = 'trash';
-    const actions = noopActions();
-    const root1 = buildVaultOpsView({
+    const emptyRoot = buildVaultOpsView({
       doc: createFakeDoc(),
       state,
       items: SAMPLE_ITEMS,
       organizations: SAMPLE_ORGS,
+      actions: noopActions(),
+    }) as unknown as FakeNode;
+    assert.equal(findById(emptyRoot, 'vo-trash-id'), undefined);
+    assert.ok(findById(emptyRoot, 'vo-trash-list'));
+    assert.ok(findById(emptyRoot, 'vo-trash-empty'));
+    assert.ok(allText(emptyRoot).includes('Trash is empty'));
+
+    state.trashLoading = true;
+    const loadingRoot = buildVaultOpsView({
+      doc: createFakeDoc(),
+      state,
+      items: SAMPLE_ITEMS,
+      organizations: SAMPLE_ORGS,
+      actions: noopActions(),
+    }) as unknown as FakeNode;
+    assert.ok(findById(loadingRoot, 'vo-trash-loading'));
+    assert.equal(findById(loadingRoot, 'vo-trash-empty'), undefined);
+  });
+
+  it('renders trashed items safely, supports restore, gates permanent delete with item-named confirm, and hides delete on locked shared items', () => {
+    const state = createVaultOpsState();
+    state.tab = 'trash';
+    state.trashedItems = SAMPLE_TRASHED;
+    state.trashLoaded = true;
+    const actions = noopActions();
+
+    const root1 = buildVaultOpsView({
+      doc: createFakeDoc(),
+      state,
+      items: [
+        ...SAMPLE_ITEMS,
+        { id: 'trash-1', type: 1, name: 'Old Mail', username: 'old@example.test', host: 'mail.example.test' },
+      ],
+      organizations: SAMPLE_ORGS,
       actions,
     }) as unknown as FakeNode;
 
-    const idInp = findById(root1, 'vo-trash-id')!;
-    const restoreBtn = findById(root1, 'vo-trash-restore')!;
-    const delAskBtn = findById(root1, 'vo-trash-delete-ask')!;
-    assert.equal(restoreBtn.disabled, true);
-    assert.equal(delAskBtn.disabled, true);
+    assert.equal(findById(root1, 'vo-trash-id'), undefined);
+    const listText = allText(findById(root1, 'vo-trash-list')!);
+    assert.ok(listText.includes('Trash (3)'));
+    assert.ok(listText.includes('<img src=x onerror=alert(1)> Old Mail'));
+    assert.ok(listText.includes('old@example.test · Login · Deleted 1 Dec 2026'));
+    assert.ok(listText.includes('Shared item'));
+    assert.ok(listText.includes('Locked Team'));
+    assert.ok(listText.includes('Locked'));
+    assert.ok(listText.includes('Deleted Unknown date'));
+    assert.ok(listText.includes('Secure note'));
+    assert.equal(walk(root1).some((n) => n.tagName === 'IMG'), false);
 
-    // Live enablement on input without re-render.
-    idInp.value = 'item-1';
-    for (const fn of idInp.listeners.input ?? []) fn();
-    assert.equal(restoreBtn.disabled, false);
-    assert.equal(delAskBtn.disabled, false);
+    // Already-trashed items are excluded from the Active items list.
+    const activeTrashBtns = walk(root1).filter((n) => n.textContent === 'Move to Trash');
+    assert.equal(activeTrashBtns.length, SAMPLE_ITEMS.length);
 
-    restoreBtn.click();
-    assert.deepEqual(actions.called, ['restore:item-1']);
+    // Restore works on both normal and locked trashed items.
+    const restoreTrash1 = walk(root1).find((n) => n.getAttribute('data-vo-trash-restore') === 'trash-1')!;
+    const restoreLocked = walk(root1).find((n) => n.getAttribute('data-vo-trash-restore') === 'trash-locked')!;
+    assert.ok(restoreTrash1);
+    assert.ok(restoreLocked);
+    restoreTrash1.click();
+    restoreLocked.click();
+    assert.deepEqual(actions.called, ['restore:trash-1', 'restore:trash-locked']);
+
+    // Permanent delete button is present on unlocked items and strictly hidden on locked shared placeholders.
+    const delTrash1 = walk(root1).find((n) => n.getAttribute('data-vo-trash-delete') === 'trash-1')!;
+    const delLocked = walk(root1).find((n) => n.getAttribute('data-vo-trash-delete') === 'trash-locked');
+    assert.ok(delTrash1);
+    assert.equal(delLocked, undefined);
 
     // Clicking Delete permanently asks for confirmation first, never confirms immediately.
-    delAskBtn.click();
-    assert.deepEqual(actions.called, ['restore:item-1', 'permAsk:item-1']);
+    delTrash1.click();
+    assert.deepEqual(actions.called, ['restore:trash-1', 'restore:trash-locked', 'permAsk:trash-1']);
     assert.equal(findById(root1, 'vo-trash-confirm'), undefined);
 
-    state.trashConfirmId = 'item-1';
+    // Confirmation step names the item and offers Confirm delete / Cancel.
+    state.trashConfirmId = 'trash-1';
     const root2 = buildVaultOpsView({
       doc: createFakeDoc(),
       state,
@@ -259,11 +341,30 @@ describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () =>
       organizations: SAMPLE_ORGS,
       actions,
     }) as unknown as FakeNode;
-    assert.ok(findById(root2, 'vo-trash-confirm'));
-    findById(root2, 'vo-trash-confirm-yes')!.click();
-    assert.ok(actions.called.includes('permYes:item-1'));
-    findById(root2, 'vo-trash-confirm-no')!.click();
+    const confirmBox = findById(root2, 'vo-trash-confirm')!;
+    assert.ok(confirmBox);
+    assert.equal(confirmBox.getAttribute('role'), 'alert');
+    assert.ok(allText(confirmBox).includes('<img src=x onerror=alert(1)> Old Mail'));
+    const confirmYes = findById(root2, 'vo-trash-confirm-yes')!;
+    const confirmNo = findById(root2, 'vo-trash-confirm-no')!;
+    assert.equal(confirmYes.textContent, 'Confirm delete');
+    assert.equal(confirmNo.textContent, 'Cancel');
+    confirmYes.click();
+    assert.ok(actions.called.includes('permYes:trash-1'));
+    confirmNo.click();
     assert.ok(actions.called.includes('permCancel'));
+
+    // Even if trashConfirmId somehow points to a locked shared item, confirm UI must not render.
+    state.trashConfirmId = 'trash-locked';
+    const rootLockedConfirm = buildVaultOpsView({
+      doc: createFakeDoc(),
+      state,
+      items: SAMPLE_ITEMS,
+      organizations: SAMPLE_ORGS,
+      actions,
+    }) as unknown as FakeNode;
+    assert.equal(findById(rootLockedConfirm, 'vo-trash-confirm'), undefined);
+    assert.equal(findById(rootLockedConfirm, 'vo-trash-confirm-yes'), undefined);
   });
 
   it('live-enables folder create/rename buttons and gates delete behind confirmation', () => {
@@ -403,7 +504,10 @@ describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () =>
 
   it('wipes all transient drafts, secrets, and confirmations on close/tab switch/lock', () => {
     const state = createVaultOpsState('org-1');
-    state.trashConfirmId = 'item-1';
+    state.trashedItems = SAMPLE_TRASHED;
+    state.trashLoaded = true;
+    state.trashLoading = true;
+    state.trashConfirmId = 'trash-1';
     state.deleteFolderConfirmId = 'f-1';
     state.newFolderName = 'Temp';
     state.fields = [createDraftField(1)];
@@ -414,6 +518,9 @@ describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () =>
     state.orgPasswordRevealed = true;
 
     clearVaultOpsTransientSecrets(state);
+    assert.deepEqual(state.trashedItems, []);
+    assert.equal(state.trashLoaded, false);
+    assert.equal(state.trashLoading, false);
     assert.equal(state.trashConfirmId, '');
     assert.equal(state.deleteFolderConfirmId, '');
     assert.equal(state.newFolderName, '');
@@ -425,17 +532,25 @@ describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () =>
     assert.equal(state.orgPasswordRevealed, false);
 
     state.folders = [{ id: 'f-1', name: 'Work' }];
-    state.trashTrackedIds = ['item-1'];
+    state.trashedItems = SAMPLE_TRASHED;
+    state.trashLoaded = true;
+    state.trashConfirmId = 'trash-1';
     resetVaultOpsState(state);
     assert.deepEqual(state.folders, []);
-    assert.deepEqual(state.trashTrackedIds, []);
+    assert.deepEqual(state.trashedItems, []);
+    assert.equal(state.trashLoaded, false);
+    assert.equal(state.trashConfirmId, '');
 
     const indexSrc = fs.readFileSync(path.join(process.cwd(), 'src/popup/index.ts'), 'utf8');
     const closeBlock = indexSrc.match(/function closeVaultOpsToSettings\(\): void \{[\s\S]*?\n\}/);
     assert.ok(closeBlock);
     assert.ok(closeBlock[0].includes('resetVaultOpsState(vaultOpsState);'));
+    assert.ok(closeBlock[0].includes('vaultOpsTrashSeq++;'));
     const clearHomeBlock = indexSrc.match(/function clearHomeMemory\(\): void \{[\s\S]*?\n\}/);
     assert.ok(clearHomeBlock);
     assert.ok(clearHomeBlock[0].includes('resetVaultOpsState(vaultOpsState);'));
+    assert.ok(clearHomeBlock[0].includes('vaultOpsTrashSeq++;'));
+    assert.ok(indexSrc.includes("sendVaultOps({ type: 'vaultListTrash' })"));
+    assert.ok(indexSrc.includes('vaultOpsState.trashConfirmId !== itemId || target?.locked === true'));
   });
 });

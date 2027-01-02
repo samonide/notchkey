@@ -16,7 +16,8 @@
 import type { UriMatchEntry } from '../background/vault-ops.js';
 import type { UriMatchResult } from '../core/uri-match.js';
 import type { CustomFieldType, PlainCustomField } from '../crypto/custom-fields.js';
-import type { SharedOrganisationSummary, VaultItemSummary } from '../types/vault.js';
+import type { SharedOrganisationSummary, TrashedItemSummary, VaultItemSummary } from '../types/vault.js';
+import { itemTypeLabel } from './home-helpers.js';
 
 export type VaultOpsTab = 'trash' | 'folders' | 'editor';
 export type EditorMode = 'fields' | 'org';
@@ -51,8 +52,9 @@ export interface VaultOpsState {
   noticeKind: 'info' | 'good' | 'bad';
 
   // 1. Trash
-  trashTargetId: string;
-  trashTrackedIds: string[];
+  trashedItems: TrashedItemSummary[];
+  trashLoading: boolean;
+  trashLoaded: boolean;
   trashConfirmId: string;
 
   // 2. Folders
@@ -143,8 +145,9 @@ export function createVaultOpsState(defaultOrgId = ''): VaultOpsState {
     notice: '',
     noticeKind: 'info',
 
-    trashTargetId: '',
-    trashTrackedIds: [],
+    trashedItems: [],
+    trashLoading: false,
+    trashLoaded: false,
     trashConfirmId: '',
 
     folders: [],
@@ -181,6 +184,9 @@ export function createVaultOpsState(defaultOrgId = ''): VaultOpsState {
 
 /** Wipe transient secrets, drafts, and pending confirmations on tab switch. */
 export function clearVaultOpsTransientSecrets(state: VaultOpsState): void {
+  state.trashedItems = [];
+  state.trashLoading = false;
+  state.trashLoaded = false;
   state.trashConfirmId = '';
   state.deleteFolderConfirmId = '';
   state.renameFolderId = '';
@@ -211,8 +217,6 @@ export function resetVaultOpsState(state: VaultOpsState): void {
   state.notice = '';
   state.noticeKind = 'info';
 
-  state.trashTargetId = '';
-  state.trashTrackedIds = [];
   state.folders = [];
   state.folderFilter = '';
   state.metaItemId = '';
@@ -337,12 +341,6 @@ function btn(
   return b;
 }
 
-function itemNameMap(items: readonly VaultItemSummary[]): Map<string, VaultItemSummary> {
-  const m = new Map<string, VaultItemSummary>();
-  for (const it of items) m.set(it.id, it);
-  return m;
-}
-
 function renderStatusBox(doc: Document, state: VaultOpsState): HTMLElement | null {
   if (state.error) {
     const box = el(doc, 'div', 'tools-msg bad', state.error);
@@ -392,9 +390,19 @@ function buildUriMatchSelect(
   return sel;
 }
 
+export function formatDeletedDate(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'Unknown date';
+  return new Date(ts).toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
 function renderTrashPanel(ctx: VaultOpsRenderContext): HTMLElement {
   const { doc, state, items, actions } = ctx;
-  const byId = itemNameMap(items);
   const pad = el(doc, 'div', 'v3-pad');
   const status = renderStatusBox(doc, state);
   if (status) pad.appendChild(status);
@@ -406,127 +414,130 @@ function renderTrashPanel(ctx: VaultOpsRenderContext): HTMLElement {
   );
   pad.appendChild(warnCard);
 
-  // Target trashed item ID (allows restoring or purging any trashed cipher ID).
-  const targetCard = el(doc, 'div', 'v3-card');
-  targetCard.appendChild(el(doc, 'h3', undefined, 'Restore or delete trashed item'));
-  const idFld = el(doc, 'div', 'tools-fld');
-  const idLbl = el(doc, 'label', undefined, 'Trashed item ID');
-  idLbl.setAttribute('for', 'vo-trash-id');
-  const idInp = el(doc, 'input', 'tools-inp');
-  idInp.id = 'vo-trash-id';
-  idInp.type = 'text';
-  idInp.placeholder = 'Paste item ID from Trash';
-  idInp.value = state.trashTargetId;
-
-  const restoreBtn = btn(
-    doc,
-    'Restore',
-    'btn tint',
-    () => actions.onRestoreCipher(state.trashTargetId.trim()),
-    state.busy || state.trashTargetId.trim().length === 0,
+  // Real trashed items list backed by vaultListTrash.
+  const trashCard = el(doc, 'div', 'v3-card');
+  trashCard.id = 'vo-trash-list';
+  const trashedCount = state.trashedItems.length;
+  trashCard.appendChild(
+    el(doc, 'h3', undefined, trashedCount > 0 ? `Trash (${trashedCount})` : 'Trash'),
   );
-  restoreBtn.id = 'vo-trash-restore';
 
-  const delAskBtn = btn(
-    doc,
-    'Delete permanently',
-    'btn danger',
-    () => actions.onRequestPermanentDelete(state.trashTargetId.trim()),
-    state.busy || state.trashTargetId.trim().length === 0,
-  );
-  delAskBtn.id = 'vo-trash-delete-ask';
-
-  idInp.addEventListener('input', () => {
-    state.trashTargetId = idInp.value;
-    const empty = state.busy || idInp.value.trim().length === 0;
-    restoreBtn.disabled = empty;
-    delAskBtn.disabled = empty;
-  });
-
-  idFld.appendChild(idLbl);
-  idFld.appendChild(idInp);
-  targetCard.appendChild(idFld);
-  const targetActs = el(doc, 'div', 'tools-row-actions');
-  targetActs.appendChild(restoreBtn);
-  targetActs.appendChild(delAskBtn);
-  targetCard.appendChild(targetActs);
-  pad.appendChild(targetCard);
-
-  // Tracked trashed items from this session
-  if (state.trashTrackedIds.length > 0) {
-    const trCard = el(doc, 'div', 'v3-card');
-    trCard.appendChild(el(doc, 'h3', undefined, 'Moved to Trash this session'));
+  if (state.trashLoading && trashedCount === 0) {
+    const loading = el(doc, 'p', 'tools-fine', 'Loading Trash…');
+    loading.id = 'vo-trash-loading';
+    trashCard.appendChild(loading);
+  } else if (trashedCount === 0) {
+    const empty = el(
+      doc,
+      'p',
+      'tools-fine',
+      'Trash is empty. Deleted items stay here for 30 days before Vaultwarden removes them.',
+    );
+    empty.id = 'vo-trash-empty';
+    trashCard.appendChild(empty);
+  } else {
     const list = el(doc, 'div', 'tools-list');
-    for (const id of state.trashTrackedIds) {
-      const it = byId.get(id);
-      const row = el(doc, 'div', 'tools-item');
+    for (const it of state.trashedItems) {
+      const itemName = it.name || it.host || it.id;
+      const isLocked = it.locked === true;
+      const row = el(doc, 'div', 'vo-cf-row');
+      row.setAttribute('data-vo-trash-item', it.id);
+
       const tx = el(doc, 'div', 'tools-item-tx');
-      tx.appendChild(el(doc, 'span', 'tools-item-nm', it?.name || id));
-      tx.appendChild(el(doc, 'span', 'tools-item-sub', it?.username || id));
+      tx.appendChild(el(doc, 'span', 'tools-item-nm', itemName));
+      const metaParts: string[] = [];
+      if (it.username) metaParts.push(it.username);
+      metaParts.push(itemTypeLabel(it.type));
+      if (it.shared && it.organisation) metaParts.push(it.organisation);
+      metaParts.push(`Deleted ${formatDeletedDate(it.deletedDate)}`);
+      tx.appendChild(el(doc, 'span', 'tools-item-sub', metaParts.join(' · ')));
       row.appendChild(tx);
-      row.appendChild(
-        btn(doc, 'Restore', 'btn quiet tools-btn-inline', () => actions.onRestoreCipher(id), state.busy),
-      );
-      const purgeBtn = btn(
-        doc,
-        'Delete',
-        'btn quiet tools-btn-inline vo-btn-danger-txt',
-        () => actions.onRequestPermanentDelete(id),
-        state.busy,
-      );
-      purgeBtn.setAttribute('aria-label', `Delete ${it?.name || id} permanently`);
-      row.appendChild(purgeBtn);
+
+      if (isLocked || it.shared) {
+        const meta = el(doc, 'div', 'vo-field-meta');
+        if (isLocked) {
+          meta.appendChild(el(doc, 'span', 'pill-badge warn', 'Locked'));
+        } else if (it.shared) {
+          meta.appendChild(el(doc, 'span', 'pill-badge warn', it.organisation || 'Shared'));
+        }
+        row.appendChild(meta);
+      }
+
+      if (!isLocked && state.trashConfirmId === it.id) {
+        const ask = el(doc, 'div', 'v3-card bad');
+        ask.id = 'vo-trash-confirm';
+        ask.setAttribute('role', 'alert');
+        ask.appendChild(
+          el(
+            doc,
+            'p',
+            undefined,
+            `Permanently delete "${itemName}"? This removes it from your vault and server immediately. There is no undo.`,
+          ),
+        );
+        const btns = el(doc, 'div', 'vo-confirm-btns');
+        const confirmBtn = btn(
+          doc,
+          'Confirm delete',
+          'btn danger',
+          () => actions.onConfirmPermanentDelete(it.id),
+          state.busy,
+        );
+        confirmBtn.id = 'vo-trash-confirm-yes';
+        confirmBtn.setAttribute('aria-label', `Confirm permanent delete of ${itemName}`);
+        const cancelBtn = btn(
+          doc,
+          'Cancel',
+          'btn quiet',
+          () => actions.onCancelPermanentDelete(),
+          state.busy,
+        );
+        cancelBtn.id = 'vo-trash-confirm-no';
+        cancelBtn.setAttribute('aria-label', `Cancel deleting ${itemName}`);
+        btns.appendChild(confirmBtn);
+        btns.appendChild(cancelBtn);
+        ask.appendChild(btns);
+        row.appendChild(ask);
+      } else {
+        const acts = el(doc, 'div', 'tools-row-actions');
+        const restoreBtn = btn(
+          doc,
+          'Restore',
+          'btn quiet tools-btn-inline',
+          () => actions.onRestoreCipher(it.id),
+          state.busy,
+        );
+        restoreBtn.setAttribute('aria-label', `Restore ${itemName}`);
+        restoreBtn.setAttribute('data-vo-trash-restore', it.id);
+        acts.appendChild(restoreBtn);
+        if (!isLocked) {
+          const purgeBtn = btn(
+            doc,
+            'Delete permanently',
+            'btn quiet tools-btn-inline vo-btn-danger-txt',
+            () => actions.onRequestPermanentDelete(it.id),
+            state.busy,
+          );
+          purgeBtn.setAttribute('aria-label', `Delete ${itemName} permanently`);
+          purgeBtn.setAttribute('data-vo-trash-delete', it.id);
+          acts.appendChild(purgeBtn);
+        }
+        row.appendChild(acts);
+      }
       list.appendChild(row);
     }
-    trCard.appendChild(list);
-    pad.appendChild(trCard);
+    trashCard.appendChild(list);
   }
-
-  // Explicit permanent-delete confirmation step
-  if (state.trashConfirmId) {
-    const ask = el(doc, 'div', 'v3-card bad');
-    ask.id = 'vo-trash-confirm';
-    ask.setAttribute('role', 'alert');
-    ask.appendChild(el(doc, 'h3', undefined, 'Delete permanently?'));
-    const itemLabel = byId.get(state.trashConfirmId)?.name || state.trashConfirmId;
-    ask.appendChild(
-      el(
-        doc,
-        'p',
-        undefined,
-        `This removes "${itemLabel}" from your vault and server immediately. There is no undo.`,
-      ),
-    );
-    const btns = el(doc, 'div', 'vo-confirm-btns');
-    const confirmBtn = btn(
-      doc,
-      'Delete forever',
-      'btn danger',
-      () => actions.onConfirmPermanentDelete(state.trashConfirmId),
-      state.busy,
-    );
-    confirmBtn.id = 'vo-trash-confirm-yes';
-    const cancelBtn = btn(
-      doc,
-      'Keep in Trash',
-      'btn quiet',
-      () => actions.onCancelPermanentDelete(),
-      state.busy,
-    );
-    cancelBtn.id = 'vo-trash-confirm-no';
-    btns.appendChild(confirmBtn);
-    btns.appendChild(cancelBtn);
-    ask.appendChild(btns);
-    pad.appendChild(ask);
-  }
+  pad.appendChild(trashCard);
 
   // Move an active item to Trash
   const activeCard = el(doc, 'div', 'v3-card');
   activeCard.appendChild(el(doc, 'h3', undefined, 'Active items'));
-  const list = el(doc, 'div', 'tools-list');
-  const activeItems = items.filter((it) => !state.trashTrackedIds.includes(it.id));
+  const activeList = el(doc, 'div', 'tools-list');
+  const trashedIds = new Set(state.trashedItems.map((it) => it.id));
+  const activeItems = items.filter((it) => !trashedIds.has(it.id));
   if (activeItems.length === 0) {
-    list.appendChild(el(doc, 'p', 'tools-fine', 'No active items available.'));
+    activeList.appendChild(el(doc, 'p', 'tools-fine', 'No active items available.'));
   } else {
     for (const it of activeItems.slice(0, 30)) {
       const row = el(doc, 'div', 'tools-item');
@@ -546,10 +557,10 @@ function renderTrashPanel(ctx: VaultOpsRenderContext): HTMLElement {
           state.busy,
         ),
       );
-      list.appendChild(row);
+      activeList.appendChild(row);
     }
   }
-  activeCard.appendChild(list);
+  activeCard.appendChild(activeList);
   pad.appendChild(activeCard);
 
   return pad;

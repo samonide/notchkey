@@ -18,6 +18,7 @@ import {
 
 const GUARD_KEY = Symbol.for('notchkey.passkeys.main');
 const RELAY_ACK_TIMEOUT_MS = 1_000;
+const RELAY_REPLY_TIMEOUT_MS = 65_000;
 
 function randomToken(): string {
   const bytes = new Uint8Array(16);
@@ -192,7 +193,7 @@ function install(): void {
   const pageNonce = randomToken();
 
   interface PendingEntry {
-    ackTimer: number | null;
+    timer: number | null;
     signal?: AbortSignal | null;
     onAbort?: () => void;
     resolve: (reply: PasskeyBridgeReply) => void;
@@ -203,9 +204,9 @@ function install(): void {
     const entry = pending.get(requestId);
     if (!entry) return undefined;
     pending.delete(requestId);
-    if (entry.ackTimer !== null) {
-      window.clearTimeout(entry.ackTimer);
-      entry.ackTimer = null;
+    if (entry.timer !== null) {
+      window.clearTimeout(entry.timer);
+      entry.timer = null;
     }
     if (entry.signal && entry.onAbort) {
       entry.signal.removeEventListener('abort', entry.onAbort);
@@ -227,10 +228,19 @@ function install(): void {
     const entry = pending.get(data.requestId);
     if (!entry) return;
     if (data.op === 'ack') {
-      if (entry.ackTimer !== null) {
-        window.clearTimeout(entry.ackTimer);
-        entry.ackTimer = null;
+      if (entry.timer !== null) {
+        window.clearTimeout(entry.timer);
       }
+      const reqId = data.requestId;
+      entry.timer = window.setTimeout(() => {
+        postToBridge({
+          source: PASSKEY_BRIDGE_SOURCE_MAIN,
+          nonce: pageNonce,
+          requestId: reqId,
+          op: 'cancel',
+        });
+        cleanup(reqId)?.resolve({ kind: 'fallback', reason: 'disabled' });
+      }, RELAY_REPLY_TIMEOUT_MS);
       return;
     }
     if (data.op === 'reply' && data.reply) {
@@ -253,7 +263,7 @@ function install(): void {
     const requestId = randomToken();
     return new Promise<PasskeyBridgeReply>((resolve) => {
       const entry: PendingEntry = {
-        ackTimer: window.setTimeout(() => {
+        timer: window.setTimeout(() => {
           cleanup(requestId)?.resolve({ kind: 'fallback', reason: 'disabled' });
         }, RELAY_ACK_TIMEOUT_MS),
         signal,

@@ -114,6 +114,7 @@ import {
   LOCAL_SYNC_CACHE,
   LOCAL_SYNC_STAMP,
   SESSION_AUTOSAVE_HANDOFF,
+  SESSION_PASSKEY_PROMPT,
   SESSION_PIN_WRAP,
 } from '../platform/storage-keys.js';
 import {
@@ -1089,6 +1090,7 @@ export function createBackgroundController(
     SAVE_SEEN_KEY,
     SESSION_AUTOSAVE_PENDING,
     SESSION_AUTOSAVE_HANDOFF,
+    SESSION_PASSKEY_PROMPT,
   ];
   const SESSION_KEYS = [
     ...NON_SAVE_SESSION_KEYS,
@@ -7132,18 +7134,109 @@ export function createBackgroundController(
     }
   }
 
+  const PASSKEY_PROMPT_TIMEOUT_MS = 60_000;
+
   let pendingPasskeyPrompt: {
     prompt: BgPendingPasskeyPrompt;
+    requestId?: string;
+    tabId?: number;
+    lockGen: string;
+    expiresAt: number;
+    badgeSet: boolean;
+    badgeTabId?: number;
+    timer: ReturnType<typeof setTimeout> | null;
     resolve: (decision: PasskeyUserDecision) => void;
   } | null = null;
 
-  const cancelPendingPasskeyPrompt = () => {
+  const clearPasskeyPromptSession = (): void => {
+    void ext.storage.session.remove(SESSION_PASSKEY_PROMPT).catch(() => {});
+  };
+
+  const clearPasskeyBadge = (badgeTabId?: number): void => {
+    try {
+      const details = badgeTabId !== undefined ? { text: '', tabId: badgeTabId } : { text: '' };
+      void Promise.resolve(ext.action?.setBadgeText?.(details)).catch(() => {});
+    } catch {
+      // Best effort.
+    }
+  };
+
+  const settlePendingPasskeyPrompt = (
+    decision: PasskeyUserDecision,
+    opts?: { notify?: boolean },
+  ): boolean => {
     const current = pendingPasskeyPrompt;
-    if (!current) return;
+    if (!current) return false;
     pendingPasskeyPrompt = null;
-    current.resolve({ action: 'native' });
+    if (current.timer !== null) {
+      clearTimeout(current.timer);
+      current.timer = null;
+    }
+    if (current.badgeSet) {
+      clearPasskeyBadge(current.badgeTabId);
+    }
+    clearPasskeyPromptSession();
+    current.resolve(decision);
+    if (opts?.notify !== false) notifyStateChanged();
+    return true;
+  };
+
+  const cancelPendingPasskeyPrompt = (): void => {
+    settlePendingPasskeyPrompt({ action: 'native' }, { notify: false });
   };
   passkeyCancelPendingNow = cancelPendingPasskeyPrompt;
+
+  const setFallbackPasskeyBadge = (expectedPromptId: string, tabId?: number): void => {
+    const current = pendingPasskeyPrompt;
+    if (!current || current.prompt.promptId !== expectedPromptId) return;
+    if (typeof ext.action?.setBadgeText !== 'function') return;
+    current.badgeSet = true;
+    current.badgeTabId = tabId;
+    try {
+      const details = tabId !== undefined ? { text: 'PK', tabId } : { text: 'PK' };
+      void Promise.resolve(ext.action.setBadgeText(details)).catch(() => {});
+    } catch {
+      // Best effort.
+    }
+  };
+
+  const showPasskeyPromptUi = (expectedPromptId: string, tabId?: number): void => {
+    if (typeof ext.action?.openPopup === 'function') {
+      try {
+        void Promise.resolve(ext.action.openPopup()).then(undefined, () => {
+          setFallbackPasskeyBadge(expectedPromptId, tabId);
+        });
+        return;
+      } catch {
+        // Fall through to action badge when openPopup throws synchronously.
+      }
+    }
+    setFallbackPasskeyBadge(expectedPromptId, tabId);
+  };
+
+  ext.tabs?.onRemoved?.addListener((tabId) => {
+    if (pendingPasskeyPrompt?.tabId === tabId) {
+      settlePendingPasskeyPrompt({ action: 'native' }, { notify: true });
+    }
+  });
+
+  ext.tabs?.onUpdated?.addListener((tabId, info) => {
+    const current = pendingPasskeyPrompt;
+    if (!current || current.tabId !== tabId) return;
+    if (info.status === 'loading' && !info.url) {
+      settlePendingPasskeyPrompt({ action: 'native' }, { notify: true });
+      return;
+    }
+    if (typeof info.url === 'string') {
+      try {
+        if (new URL(info.url).origin !== current.prompt.origin) {
+          settlePendingPasskeyPrompt({ action: 'native' }, { notify: true });
+        }
+      } catch {
+        settlePendingPasskeyPrompt({ action: 'native' }, { notify: true });
+      }
+    }
+  });
 
   async function encryptFido2Entry(
     record: Fido2CredentialRecord,
@@ -7242,12 +7335,24 @@ export function createBackgroundController(
     },
     getLockGen: () => `${sessionGen}:${coreIndex.getLockWipeGen()}`,
     registrableDomain: (host) => coreIndex.registrableDomain(host) ?? null,
+    onRequestCancelled({ requestId, tabId }) {
+      const current = pendingPasskeyPrompt;
+      if (!current) return;
+      if (requestId && current.requestId === requestId) {
+        settlePendingPasskeyPrompt({ action: 'native' }, { notify: true });
+      } else if (!requestId && tabId !== undefined && current.tabId === tabId) {
+        settlePendingPasskeyPrompt({ action: 'native' }, { notify: true });
+      }
+    },
     promptUser(req) {
       cancelPendingPasskeyPrompt();
       const promptId =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : bytesToBase64(randomBytes(12));
+      const createdAt = nowFn();
+      const expiresAt = createdAt + PASSKEY_PROMPT_TIMEOUT_MS;
+      const lockGen = `${sessionGen}:${coreIndex.getLockWipeGen()}`;
       const prompt: BgPendingPasskeyPrompt =
         req.op === 'create'
           ? {
@@ -7257,7 +7362,7 @@ export function createBackgroundController(
               rpId: req.rpId,
               rpName: req.rpName,
               userName: req.userName,
-              createdAt: nowFn(),
+              createdAt,
             }
           : {
               promptId,
@@ -7265,10 +7370,39 @@ export function createBackgroundController(
               origin: req.origin,
               rpId: req.rpId,
               candidates: req.candidates,
-              createdAt: nowFn(),
+              createdAt,
             };
       return new Promise<PasskeyUserDecision>((resolve) => {
-        pendingPasskeyPrompt = { prompt, resolve };
+        const timer = setTimeout(() => {
+          if (pendingPasskeyPrompt?.prompt.promptId === promptId) {
+            settlePendingPasskeyPrompt({ action: 'native' }, { notify: true });
+          }
+        }, PASSKEY_PROMPT_TIMEOUT_MS);
+        pendingPasskeyPrompt = {
+          prompt,
+          requestId: req.requestId,
+          tabId: req.tabId,
+          lockGen,
+          expiresAt,
+          badgeSet: false,
+          timer,
+          resolve,
+        };
+        void ext.storage.session
+          .set({
+            [SESSION_PASSKEY_PROMPT]: {
+              promptId,
+              op: req.op,
+              rpId: req.rpId,
+              origin: req.origin,
+              ...(req.requestId ? { requestId: req.requestId } : {}),
+              ...(req.tabId !== undefined ? { tabId: req.tabId } : {}),
+              lockGen,
+              expiresAt,
+            },
+          })
+          .catch(() => {});
+        showPasskeyPromptUi(promptId, req.tabId);
         notifyStateChanged();
       });
     },
@@ -7534,8 +7668,19 @@ export function createBackgroundController(
           ...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
           ...(req.excludedSites !== undefined ? { excludedSites: req.excludedSites } : {}),
         });
-      case 'getPendingPasskeyPrompt':
-        return { ok: true, prompt: pendingPasskeyPrompt?.prompt ?? null };
+      case 'getPendingPasskeyPrompt': {
+        const current = pendingPasskeyPrompt;
+        if (!current) {
+          clearPasskeyPromptSession();
+          return { ok: true, prompt: null };
+        }
+        const curLockGen = `${sessionGen}:${coreIndex.getLockWipeGen()}`;
+        if (current.lockGen !== curLockGen || nowFn() >= current.expiresAt) {
+          settlePendingPasskeyPrompt({ action: 'native' }, { notify: true });
+          return { ok: true, prompt: null };
+        }
+        return { ok: true, prompt: current.prompt };
+      }
       case 'resolvePasskeyPrompt': {
         const current = pendingPasskeyPrompt;
         if (!current || current.prompt.promptId !== req.promptId) {
@@ -7544,20 +7689,19 @@ export function createBackgroundController(
         if (req.action !== 'approve' && req.action !== 'native' && req.action !== 'cancel') {
           return { ok: false, error: 'invalid_prompt' };
         }
-        pendingPasskeyPrompt = null;
-        if (req.action === 'approve') {
-          current.resolve({
-            action: 'approve',
-            ...(typeof req.credentialId === 'string' && req.credentialId.length > 0
-              ? { credentialId: req.credentialId }
-              : {}),
-            ...(typeof req.targetCipherId === 'string' && req.targetCipherId.length > 0
-              ? { targetCipherId: req.targetCipherId }
-              : {}),
-          });
-        } else {
-          current.resolve({ action: req.action });
-        }
+        const decision: PasskeyUserDecision =
+          req.action === 'approve'
+            ? {
+                action: 'approve',
+                ...(typeof req.credentialId === 'string' && req.credentialId.length > 0
+                  ? { credentialId: req.credentialId }
+                  : {}),
+                ...(typeof req.targetCipherId === 'string' && req.targetCipherId.length > 0
+                  ? { targetCipherId: req.targetCipherId }
+                  : {}),
+              }
+            : { action: req.action };
+        settlePendingPasskeyPrompt(decision, { notify: true });
         return { ok: true, resolved: true };
       }
     }

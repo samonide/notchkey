@@ -17,3 +17,4 @@ export const LOCAL_ALIAS_KEYS = 'aliasApiKeys';
 export const LOCAL_PASSKEY_SETTINGS = 'nk_passkey_settings';
 export const SESSION_PIN_WRAP = 'pinWrap';
 export const SESSION_AUTOSAVE_HANDOFF = 'autoSaveHandoff';
+export const SESSION_PASSKEY_PROMPT = 'nk_passkey_prompt';

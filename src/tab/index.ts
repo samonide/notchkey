@@ -275,9 +275,18 @@ async function loadAuxiliaryData(): Promise<void> {
     ui.passkeyExcluded = pkSettingsRes.excludedSites;
   }
   if (pkPromptRes?.ok && 'prompt' in pkPromptRes) {
-    secrets.passkeyPrompt = pkPromptRes.prompt;
-    if (pkPromptRes.prompt?.op === 'get') {
-      ui.passkeySelectedCredId = pkPromptRes.prompt.candidates?.[0]?.summary.credentialId ?? null;
+    const nextPrompt = pkPromptRes.prompt;
+    const prevPromptId = secrets.passkeyPrompt?.promptId ?? null;
+    secrets.passkeyPrompt = nextPrompt;
+    if (!nextPrompt) {
+      ui.passkeySelectedCredId = null;
+      ui.passkeyTargetCipherId = '';
+    } else if (nextPrompt.promptId !== prevPromptId) {
+      ui.passkeySelectedCredId =
+        nextPrompt.op === 'get'
+          ? (nextPrompt.candidates?.[0]?.summary.credentialId ?? null)
+          : null;
+      ui.passkeyTargetCipherId = '';
     }
   }
   render();
@@ -1124,12 +1133,10 @@ function renderTrashView(): string {
   </div>`;
 }
 
-function renderPasskeysView(st: PopupStateSnapshot): string {
+function renderPasskeyPromptBanner(): string {
   const prompt = secrets.passkeyPrompt;
-  const passkeyItems = st.items.filter((it) => ui.authKinds[it.id] === 'passkey');
-
-  const promptHtml = prompt
-    ? `<div class="td-panel wide">
+  if (!prompt) return '';
+  return `<div class="td-panel wide">
         <h2>${ic('fingerprint', 18)}${prompt.op === 'create' ? 'Pending request: Save passkey' : 'Pending request: Sign in with passkey'}</h2>
         <p class="td-sub">RP ID: <span class="td-mono">${esc(prompt.rpId)}</span> &middot; Origin: <span class="td-mono">${esc(prompt.origin)}</span></p>
         ${prompt.userName ? `<p class="td-sub">Account: ${esc(prompt.userName)}</p>` : ''}
@@ -1150,8 +1157,12 @@ function renderPasskeysView(st: PopupStateSnapshot): string {
           <button type="button" class="td-btn quiet" data-act="resolvePk" data-x="native">Use device passkey</button>
           <button type="button" class="td-btn bare" data-act="resolvePk" data-x="cancel">Cancel</button>
         </div>
-      </div>`
-    : '';
+      </div>`;
+}
+
+function renderPasskeysView(st: PopupStateSnapshot): string {
+  const passkeyItems = st.items.filter((it) => ui.authKinds[it.id] === 'passkey');
+  const promptHtml = renderPasskeyPromptBanner();
 
   return `<div class="td-container">
     <div class="td-page-hd"><div><h1>Passkeys</h1><p>Opt-in WebAuthn ES256 passkeys with instant device fallback.</p></div></div>
@@ -1689,7 +1700,7 @@ function render(): void {
     ${renderSidebar(st)}
     <div class="td-main">
       ${renderTopbar(st)}
-      <div class="td-body">${content}</div>
+      <div class="td-body">${ui.section !== 'passkeys' && secrets.passkeyPrompt ? `<div class="td-container">${renderPasskeyPromptBanner()}</div>` : ''}${content}</div>
     </div>
     ${renderDrawer()}
     ${ui.toast ? `<div class="td-toast" role="status">${ic('check', 15)}${esc(ui.toast)}</div>` : ''}

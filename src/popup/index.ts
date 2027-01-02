@@ -9527,8 +9527,10 @@ async function handleStateChanged(): Promise<void> {
       ui.readFailedCount = 0;
       applySnapshot(res.state);
       render();
+      if (res.state.screen === 'unlocked') void loadPasskeyState();
     } else if (shouldKeepViewOnSync(ui.view, res.state.screen)) {
       applyVaultUpdate(res.state);
+      if (res.state.screen === 'unlocked') void loadPasskeyState();
     }
   } finally {
     stateRefreshInFlight = false;

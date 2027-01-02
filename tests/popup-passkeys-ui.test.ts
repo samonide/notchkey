@@ -196,4 +196,35 @@ describe('v3.1 popup passkey approval prompt banner', () => {
     const block = cssSrc.slice(idx);
     assert.equal(/#[0-9a-f]{3,8}\b/i.test(block), false, 'passkeys CSS must use anchor tokens only');
   });
+
+  it('refreshes pending passkey prompt on stateChanged in both popup and full-tab dashboard', () => {
+    const popupSrc = fs.readFileSync(path.join(process.cwd(), 'src/popup/index.ts'), 'utf8');
+    const handleFnStart = popupSrc.indexOf('async function handleStateChanged()');
+    const handleFnEnd = popupSrc.indexOf('async function init()', handleFnStart);
+    assert.ok(handleFnStart >= 0 && handleFnEnd > handleFnStart);
+    const handleFnBody = popupSrc.slice(handleFnStart, handleFnEnd);
+    assert.ok(
+      handleFnBody.includes('loadPasskeyState()'),
+      'popup handleStateChanged must refresh pending passkey prompt',
+    );
+    assert.ok(
+      handleFnBody.includes("applyVaultUpdate(res.state)") &&
+        handleFnBody.indexOf('loadPasskeyState()', handleFnBody.indexOf('applyVaultUpdate(res.state)')) > 0,
+      'popup must call loadPasskeyState() inside the unlocked shouldKeepViewOnSync branch',
+    );
+
+    const tabSrc = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    const renderStart = tabSrc.indexOf('function render(): void');
+    const renderEnd = tabSrc.indexOf("rootEl.addEventListener('click'", renderStart);
+    assert.ok(renderStart >= 0 && renderEnd > renderStart);
+    const renderBody = tabSrc.slice(renderStart, renderEnd);
+    assert.ok(
+      renderBody.includes('renderPasskeyPromptBanner') && renderBody.includes('td-body'),
+      'full-tab dashboard must display pending passkey prompt banner outside the Passkeys section',
+    );
+    assert.ok(
+      tabSrc.includes('prevPromptId') || tabSrc.includes('promptId !== prevId'),
+      'full-tab dashboard must preserve candidate selection when the same prompt refreshes',
+    );
+  });
 });

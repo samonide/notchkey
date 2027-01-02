@@ -63,12 +63,16 @@ export type PasskeyUserPrompt =
       rpId: string;
       rpName: string | null;
       userName: string | null;
+      requestId?: string;
+      tabId?: number;
     }
   | {
       op: 'get';
       origin: string;
       rpId: string;
       candidates: Array<{ cipherId: string; name: string; summary: PublicFido2Summary }>;
+      requestId?: string;
+      tabId?: number;
     };
 
 export type PasskeyUserDecision =
@@ -96,6 +100,8 @@ export interface PasskeyServiceDeps {
   }): Promise<void>;
   /** Explicit user consent hook. When omitted, defaults safely to native fallback. */
   promptUser?(req: PasskeyUserPrompt): Promise<PasskeyUserDecision>;
+  /** Fired when an in-flight request is cancelled by the page or its port disconnects. */
+  onRequestCancelled?(input: { requestId?: string; tabId?: number }): void;
   now?: () => number;
 }
 
@@ -258,6 +264,7 @@ export function createPasskeyService(deps: PasskeyServiceDeps) {
     origin: string;
     frameId: number;
     requestId?: string;
+    tabId?: number;
     options: SerializedCreateOptions;
     signal?: AbortSignal;
   }): Promise<PasskeyBridgeReply> {
@@ -321,6 +328,8 @@ export function createPasskeyService(deps: PasskeyServiceDeps) {
           rpId: rpCheck.rpId,
           rpName: typeof req.options.rp?.name === 'string' ? req.options.rp.name : null,
           userName: typeof req.options.user?.name === 'string' ? req.options.user.name : null,
+          ...(req.requestId ? { requestId: req.requestId } : {}),
+          ...(req.tabId !== undefined ? { tabId: req.tabId } : {}),
         })
       : { action: 'native' };
 
@@ -403,6 +412,7 @@ export function createPasskeyService(deps: PasskeyServiceDeps) {
     origin: string;
     frameId: number;
     requestId?: string;
+    tabId?: number;
     options: SerializedGetOptions;
     signal?: AbortSignal;
   }): Promise<PasskeyBridgeReply> {
@@ -459,6 +469,8 @@ export function createPasskeyService(deps: PasskeyServiceDeps) {
             name: m.name,
             summary: toPublicFido2Summary(m.record),
           })),
+          ...(req.requestId ? { requestId: req.requestId } : {}),
+          ...(req.tabId !== undefined ? { tabId: req.tabId } : {}),
         })
       : { action: 'native' };
 
@@ -532,6 +544,8 @@ export function createPasskeyService(deps: PasskeyServiceDeps) {
       return;
     }
 
+    const activeRequestIds = new Set<string>();
+
     const postReply = (requestId: string, reply: PasskeyBridgeReply): void => {
       try {
         const msg: PasskeyBgToIsolatedMsg = { t: 'reply', requestId, reply };
@@ -541,32 +555,52 @@ export function createPasskeyService(deps: PasskeyServiceDeps) {
       }
     };
 
+    port.onDisconnect.addListener(() => {
+      const g = globalThis as {
+        chrome?: { runtime?: { lastError?: unknown } };
+        browser?: { runtime?: { lastError?: unknown } };
+      };
+      void g.chrome?.runtime?.lastError;
+      void g.browser?.runtime?.lastError;
+      for (const reqId of [...activeRequestIds]) {
+        activeRequestIds.delete(reqId);
+        cancelledIds.add(reqId);
+        deps.onRequestCancelled?.({ requestId: reqId, tabId });
+      }
+    });
+
     port.onMessage.addListener((raw) => {
       const msg = parsePasskeyPortMessage(raw);
       if (!msg) return;
       if (msg.t === 'cancel') {
+        activeRequestIds.delete(msg.requestId);
         cancelledIds.add(msg.requestId);
         if (cancelledIds.size > 200) {
           const first = cancelledIds.values().next().value;
           if (first) cancelledIds.delete(first);
         }
+        deps.onRequestCancelled?.({ requestId: msg.requestId, tabId });
         return;
       }
 
+      activeRequestIds.add(msg.requestId);
       void (async () => {
         let tabUrl: string | undefined;
         try {
           tabUrl = (await ext.tabs?.get?.(tabId))?.url;
         } catch {
+          activeRequestIds.delete(msg.requestId);
           postReply(msg.requestId, { kind: 'fallback', reason: 'disabled' });
           return;
         }
         if (!isAllowedContentSender(port.sender, ext.runtime.id, tabUrl)) {
+          activeRequestIds.delete(msg.requestId);
           postReply(msg.requestId, { kind: 'fallback', reason: 'disallowed_frame' });
           return;
         }
         const tabOrigin = parseOrigin(tabUrl);
         if (!tabOrigin || tabOrigin !== msg.origin) {
+          activeRequestIds.delete(msg.requestId);
           postReply(msg.requestId, { kind: 'fallback', reason: 'invalid_rp_id' });
           return;
         }
@@ -577,18 +611,21 @@ export function createPasskeyService(deps: PasskeyServiceDeps) {
                   origin: tabOrigin,
                   frameId,
                   requestId: msg.requestId,
+                  tabId,
                   options: msg.options,
                 })
               : await handleGetRequest({
                   origin: tabOrigin,
                   frameId,
                   requestId: msg.requestId,
+                  tabId,
                   options: msg.options,
                 });
           postReply(msg.requestId, reply);
         } catch {
           postReply(msg.requestId, { kind: 'fallback', reason: 'fallback_requested' });
         } finally {
+          activeRequestIds.delete(msg.requestId);
           cancelledIds.delete(msg.requestId);
         }
       })();

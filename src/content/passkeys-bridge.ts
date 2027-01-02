@@ -113,6 +113,7 @@ function start(): void {
       return true;
     } catch {
       port = null;
+      failAllPending();
       return false;
     }
   };
@@ -166,8 +167,7 @@ function start(): void {
             origin: window.location.origin,
             options: data.options,
           });
-    if (!sent) {
-      pendingNonces.delete(data.requestId);
+    if (!sent && pendingNonces.delete(data.requestId)) {
       replyFallback(data.requestId, data.nonce, 'disabled');
     }
   });

@@ -16,6 +16,7 @@ import {
   LOCAL_ACCOUNT,
   LOCAL_PASSKEY_SETTINGS,
   LOCAL_SYNC_CACHE,
+  SESSION_PASSKEY_PROMPT,
 } from '../src/platform/storage-keys.js';
 import type { BgPendingPasskeyPrompt } from '../src/types/messages.js';
 import type { StoredAccount } from '../src/types/vault.js';
@@ -58,10 +59,22 @@ async function waitForPrompt(
   throw new Error(`Timed out waiting for passkey prompt after ${timeoutMs}ms`);
 }
 
-function makeMockExt(opts?: { tabUrl?: string }) {
+function makeMockExt(opts?: {
+  tabUrl?: string;
+  openPopup?: () => Promise<void>;
+}) {
   const local = new Map<string, unknown>();
   const session = new Map<string, unknown>();
   const registered = new Map<string, Record<string, unknown>>();
+  const tabRemovedListeners: Array<(tabId: number) => void> = [];
+  const tabUpdatedListeners: Array<
+    (tabId: number, info: { url?: string; status?: string }, tab: { id?: number; url?: string }) => void
+  > = [];
+  const stateChangedListeners: Array<() => void> = [];
+  const badgeListeners: Array<() => void> = [];
+  const badgeCalls: Array<{ text: string; tabId?: number }> = [];
+  let openPopupCalls = 0;
+  let stateChangedCount = 0;
   const tabUrl = opts?.tabUrl ?? PAGE_URL;
 
   const makeStore = (map: Map<string, unknown>) => ({
@@ -95,6 +108,16 @@ function makeMockExt(opts?: { tabUrl?: string }) {
       async request() { return true; },
       onRemoved: { addListener() {} },
     },
+    action: {
+      openPopup() {
+        openPopupCalls++;
+        return opts?.openPopup ? opts.openPopup() : Promise.resolve();
+      },
+      setBadgeText(details: { text: string; tabId?: number }) {
+        badgeCalls.push(details);
+        for (const cb of badgeListeners.splice(0)) cb();
+      },
+    } as NonNullable<WebExtApi['action']>,
     tabs: {
       async query() {
         return [{ id: 1, url: tabUrl, active: true, windowId: 1 }];
@@ -102,7 +125,18 @@ function makeMockExt(opts?: { tabUrl?: string }) {
       async get(tabId: number) {
         return { id: tabId, url: tabUrl, active: true, windowId: 1 };
       },
-      onRemoved: { addListener() {} },
+      onRemoved: {
+        addListener(cb: (tabId: number) => void) {
+          tabRemovedListeners.push(cb);
+        },
+      },
+      onUpdated: {
+        addListener(
+          cb: (tabId: number, info: { url?: string; status?: string }, tab: { id?: number; url?: string }) => void,
+        ) {
+          tabUpdatedListeners.push(cb);
+        },
+      },
     },
     scripting: {
       async executeScript() {
@@ -123,16 +157,55 @@ function makeMockExt(opts?: { tabUrl?: string }) {
     runtime: {
       id: 'ext-passkey-id',
       getURL: (p) => `chrome-extension://ext-passkey-id/${p}`,
-      async sendMessage<T = unknown>() { return undefined as T; },
+      async sendMessage<T = unknown>(msg: unknown) {
+        if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'stateChanged') {
+          stateChangedCount++;
+          for (const cb of stateChangedListeners.splice(0)) cb();
+        }
+        return undefined as T;
+      },
       onMessage: { addListener() {} },
     },
   };
 
-  return { ext, local, session, registered };
+  return {
+    ext,
+    local,
+    session,
+    registered,
+    badgeCalls,
+    get openPopupCalls() {
+      return openPopupCalls;
+    },
+    get stateChangedCount() {
+      return stateChangedCount;
+    },
+    emitTabRemoved(tabId: number) {
+      for (const cb of tabRemovedListeners) cb(tabId);
+    },
+    emitTabUpdated(tabId: number, info: { url?: string; status?: string }) {
+      for (const cb of tabUpdatedListeners) cb(tabId, info, { id: tabId, url: info.url });
+    },
+    waitForStateChanged() {
+      return new Promise<void>((resolve) => {
+        stateChangedListeners.push(resolve);
+      });
+    },
+    async waitForBadge(expected: { text: string; tabId?: number }) {
+      while (
+        !badgeCalls.some((c) => c.text === expected.text && c.tabId === expected.tabId)
+      ) {
+        await new Promise<void>((resolve) => {
+          badgeListeners.push(resolve);
+        });
+      }
+    },
+  };
 }
 
 function makePasskeyPort(senderOverrides?: Partial<ExtSender>) {
   const sent: Array<Record<string, unknown>> = [];
+  const replyWaiters = new Map<string, Array<(msg: Record<string, unknown>) => void>>();
   const msgListeners: Array<(msg: unknown) => void> = [];
   const disconnectListeners: Array<() => void> = [];
   const sender: ExtSender = {
@@ -147,7 +220,15 @@ function makePasskeyPort(senderOverrides?: Partial<ExtSender>) {
     name: PASSKEY_PORT,
     sender,
     postMessage(msg: unknown) {
-      sent.push(msg as Record<string, unknown>);
+      const rec = msg as Record<string, unknown>;
+      sent.push(rec);
+      if (typeof rec.requestId === 'string') {
+        const waiters = replyWaiters.get(rec.requestId);
+        if (waiters) {
+          replyWaiters.delete(rec.requestId);
+          for (const cb of waiters) cb(rec);
+        }
+      }
     },
     disconnect() {
       for (const cb of disconnectListeners) cb();
@@ -168,6 +249,15 @@ function makePasskeyPort(senderOverrides?: Partial<ExtSender>) {
     sent,
     emit(msg: unknown) {
       for (const cb of msgListeners) cb(msg);
+    },
+    waitForReply(requestId: string) {
+      const existing = sent.find((m) => m.requestId === requestId);
+      if (existing) return Promise.resolve(existing);
+      return new Promise<Record<string, unknown>>((resolve) => {
+        const list = replyWaiters.get(requestId) ?? [];
+        list.push(resolve);
+        replyWaiters.set(requestId, list);
+      });
     },
   };
 }
@@ -490,6 +580,7 @@ describe('Wave 2B passkeys controller wiring and bridge guards', () => {
     const prevGuard = g[guardSym];
 
     let lastErrorReads = 0;
+    let throwOnPost = false;
     const msgToBg: Array<Record<string, unknown>> = [];
     const msgToMain: Array<Record<string, unknown>> = [];
     const winListeners = new Map<string, Array<(ev: unknown) => void>>();
@@ -512,6 +603,7 @@ describe('Wave 2B passkeys controller wiring and bridge guards', () => {
 
     const fakePort = {
       postMessage(msg: unknown) {
+        if (throwOnPost) throw new Error('port disconnected');
         msgToBg.push(msg as Record<string, unknown>);
       },
       disconnect() {
@@ -597,6 +689,29 @@ describe('Wave 2B passkeys controller wiring and bridge guards', () => {
       const r2Reply = msgToMain.find((m) => m.requestId === 'r2' && m.op === 'reply');
       assert.ok(r2Reply);
       assert.equal((r2Reply.reply as { kind: string }).kind, 'fallback');
+
+      // Start r3, then make postMessage throw on r4: BOTH r3 and r4 must fall back cleanly.
+      dispatch({
+        source: 'nk-passkeys-main',
+        nonce: 'n3',
+        requestId: 'r3',
+        op: 'get',
+        options: { challenge: bytesToBase64Url(new Uint8Array(16)) },
+      });
+      throwOnPost = true;
+      dispatch({
+        source: 'nk-passkeys-main',
+        nonce: 'n4',
+        requestId: 'r4',
+        op: 'get',
+        options: { challenge: bytesToBase64Url(new Uint8Array(16)) },
+      });
+      const r3Reply = msgToMain.find((m) => m.requestId === 'r3' && m.op === 'reply');
+      const r4Reply = msgToMain.find((m) => m.requestId === 'r4' && m.op === 'reply');
+      assert.ok(r3Reply, 'Expected in-flight r3 to fall back when port.postMessage throws');
+      assert.equal((r3Reply.reply as { kind: string }).kind, 'fallback');
+      assert.ok(r4Reply, 'Expected r4 to fall back when port.postMessage throws');
+      assert.equal((r4Reply.reply as { kind: string }).kind, 'fallback');
     } finally {
       g.window = prevWin;
       g.chrome = prevChrome;
@@ -604,5 +719,463 @@ describe('Wave 2B passkeys controller wiring and bridge guards', () => {
       if (prevGuard === undefined) delete g[guardSym];
       else g[guardSym] = prevGuard;
     }
+  });
+
+  it('auto-opens popup, falls back to PK badge on openPopup failure, and clears badge on resolve', async () => {
+    // Case A: openPopup succeeds -> called once, no PK badge set.
+    const mockOk = makeMockExt();
+    await seedUnlocked(mockOk, []);
+    await mockOk.ext.storage.local.set({
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+    const ctrlOk = createBackgroundController(mockOk.ext, undefined, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const pOk = makePasskeyPort();
+    ctrlOk.handlePasskeyPort(pOk.port);
+    const promptShownOk = mockOk.waitForStateChanged();
+    pOk.emit({
+      t: 'create',
+      requestId: 'req-open-ok',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rp: { id: 'example.test', name: 'Example' },
+        user: { id: bytesToBase64Url(new Uint8Array([1, 2])), name: 'a@example.test' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    });
+    await promptShownOk;
+    await Promise.resolve();
+    assert.equal(mockOk.openPopupCalls, 1, 'Expected openPopup to be invoked on passkey prompt');
+    assert.equal(
+      mockOk.badgeCalls.some((c) => c.text === 'PK'),
+      false,
+      'Did not expect fallback badge when openPopup succeeds',
+    );
+    const pendingOk = await ctrlOk.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(pendingOk.ok && 'prompt' in pendingOk && pendingOk.prompt);
+    const settledOk = mockOk.waitForStateChanged();
+    await ctrlOk.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: pendingOk.prompt.promptId,
+      action: 'native',
+    });
+    await pOk.waitForReply('req-open-ok');
+    await settledOk;
+
+    // Case B: openPopup rejects -> falls back to PK badge and clears it on settlement.
+    const mockFail = makeMockExt({
+      openPopup: async () => {
+        throw new Error('Could not find an active browser window.');
+      },
+    });
+    await seedUnlocked(mockFail, []);
+    await mockFail.ext.storage.local.set({
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+    const ctrlFail = createBackgroundController(mockFail.ext, undefined, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const pFail = makePasskeyPort({ tab: { id: 7, url: PAGE_URL, active: true } });
+    mockFail.ext.tabs!.get = async (tabId: number) => ({ id: tabId, url: PAGE_URL, active: true, windowId: 1 });
+    ctrlFail.handlePasskeyPort(pFail.port);
+    const promptShownFail = mockFail.waitForStateChanged();
+    pFail.emit({
+      t: 'create',
+      requestId: 'req-open-fail',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rp: { id: 'example.test', name: 'Example' },
+        user: { id: bytesToBase64Url(new Uint8Array([3, 4])), name: 'b@example.test' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    });
+    await promptShownFail;
+    await mockFail.waitForBadge({ text: 'PK', tabId: 7 });
+    assert.equal(mockFail.openPopupCalls, 1);
+    assert.deepEqual(mockFail.badgeCalls, [{ text: 'PK', tabId: 7 }]);
+
+    const pendingFail = await ctrlFail.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(pendingFail.ok && 'prompt' in pendingFail && pendingFail.prompt);
+    await ctrlFail.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: pendingFail.prompt.promptId,
+      action: 'cancel',
+    });
+    await pFail.waitForReply('req-open-fail');
+    assert.deepEqual(mockFail.badgeCalls.at(-1), { text: '', tabId: 7 });
+  });
+
+  it('times out unanswered passkey prompt after 60s to native fallback without approving (fake timers)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const mock = makeMockExt({
+      openPopup: async () => {
+        throw new Error('unsupported');
+      },
+    });
+    await seedUnlocked(mock, []);
+    await mock.ext.storage.local.set({
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+    const ctrl = createBackgroundController(mock.ext, undefined, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const p = makePasskeyPort();
+    ctrl.handlePasskeyPort(p.port);
+    const promptShown = mock.waitForStateChanged();
+    p.emit({
+      t: 'create',
+      requestId: 'req-timeout',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rp: { id: 'example.test', name: 'Example' },
+        user: { id: bytesToBase64Url(new Uint8Array([5, 6])), name: 't@example.test' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    });
+    await promptShown;
+    await mock.waitForBadge({ text: 'PK', tabId: 1 });
+
+    // Still pending at 59.999s.
+    t.mock.timers.tick(59_999);
+    const before = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(before.ok && 'prompt' in before && before.prompt !== null);
+    assert.equal(p.sent.length, 0);
+
+    // At 60.000s it MUST fall back to native (never approve), clear badge, and notifyStateChanged.
+    const countBeforeTimeout = mock.stateChangedCount;
+    t.mock.timers.tick(1);
+    const reply = await p.waitForReply('req-timeout');
+    assert.deepEqual(reply, {
+      t: 'reply',
+      requestId: 'req-timeout',
+      reply: { kind: 'fallback', reason: 'user_chose_native' },
+    });
+    const after = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.deepEqual(after, { ok: true, prompt: null });
+    assert.deepEqual(mock.badgeCalls.at(-1), { text: '', tabId: 1 });
+    assert.ok(mock.stateChangedCount > countBeforeTimeout, 'Expected stateChanged on timeout');
+  });
+
+  it('settles pending passkey prompt on requesting tab removal and cancels timer cleanly (fake timers)', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const mock = makeMockExt({
+      openPopup: async () => {
+        throw new Error('unsupported');
+      },
+    });
+    await seedUnlocked(mock, []);
+    await mock.ext.storage.local.set({
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+    const ctrl = createBackgroundController(mock.ext, undefined, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const p = makePasskeyPort({ tab: { id: 42, url: PAGE_URL, active: true } });
+    mock.ext.tabs!.get = async (tabId: number) => ({ id: tabId, url: PAGE_URL, active: true, windowId: 1 });
+    ctrl.handlePasskeyPort(p.port);
+    const promptShown = mock.waitForStateChanged();
+    p.emit({
+      t: 'create',
+      requestId: 'req-tab-close',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rp: { id: 'example.test', name: 'Example' },
+        user: { id: bytesToBase64Url(new Uint8Array([7, 8])), name: 'tab@example.test' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    });
+    await promptShown;
+    await mock.waitForBadge({ text: 'PK', tabId: 42 });
+
+    // Closing an unrelated tab must leave the prompt intact.
+    mock.emitTabRemoved(99);
+    const stillPending = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(stillPending.ok && 'prompt' in stillPending && stillPending.prompt !== null);
+
+    // Closing tab 42 must immediately settle to native fallback, clear badge, and cancel timer.
+    const countBeforeClose = mock.stateChangedCount;
+    mock.emitTabRemoved(42);
+    const reply = await p.waitForReply('req-tab-close');
+    assert.deepEqual(reply, {
+      t: 'reply',
+      requestId: 'req-tab-close',
+      reply: { kind: 'fallback', reason: 'user_chose_native' },
+    });
+    assert.deepEqual(await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' }), {
+      ok: true,
+      prompt: null,
+    });
+    assert.deepEqual(mock.badgeCalls.at(-1), { text: '', tabId: 42 });
+    const countAfterClose = mock.stateChangedCount;
+    assert.ok(countAfterClose > countBeforeClose, 'Expected stateChanged on tab removal');
+
+    // Advancing past 60s must not fire a second stateChanged or badge clear.
+    const badgeCountAfterClose = mock.badgeCalls.length;
+    t.mock.timers.tick(60_000);
+    assert.equal(mock.stateChangedCount, countAfterClose);
+    assert.equal(mock.badgeCalls.length, badgeCountAfterClose);
+  });
+
+  it('clears fallback badge and cancels timeout timer when vault locks', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const mock = makeMockExt({
+      openPopup: async () => {
+        throw new Error('unsupported');
+      },
+    });
+    await seedUnlocked(mock, []);
+    await mock.ext.storage.local.set({
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+    const ctrl = createBackgroundController(mock.ext, undefined, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const p = makePasskeyPort({ tab: { id: 5, url: PAGE_URL, active: true } });
+    mock.ext.tabs!.get = async (tabId: number) => ({ id: tabId, url: PAGE_URL, active: true, windowId: 1 });
+    ctrl.handlePasskeyPort(p.port);
+    const promptShown = mock.waitForStateChanged();
+    p.emit({
+      t: 'create',
+      requestId: 'req-lock-badge',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rp: { id: 'example.test', name: 'Example' },
+        user: { id: bytesToBase64Url(new Uint8Array([1, 3])), name: 'lock@example.test' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    });
+    await promptShown;
+    await mock.waitForBadge({ text: 'PK', tabId: 5 });
+    assert.deepEqual(mock.badgeCalls, [{ text: 'PK', tabId: 5 }]);
+
+    await ctrl.handleMessage({ type: 'lock' });
+    await p.waitForReply('req-lock-badge');
+    assert.deepEqual(mock.badgeCalls.at(-1), { text: '', tabId: 5 });
+
+    const countAfterLock = mock.stateChangedCount;
+    const badgeCountAfterLock = mock.badgeCalls.length;
+    t.mock.timers.tick(60_000);
+    assert.equal(mock.stateChangedCount, countAfterLock);
+    assert.equal(mock.badgeCalls.length, badgeCountAfterLock);
+  });
+
+  it('passkeys-main falls back to native if isolated bridge acks then never replies (fake timers)', async () => {
+    const g = globalThis as Record<PropertyKey, unknown>;
+    const prevWin = g.window;
+    const prevNav = g.navigator;
+    const guardSym = Symbol.for('notchkey.passkeys.main');
+    const prevGuard = g[guardSym];
+
+    let nextTimerId = 1;
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const posted: Array<Record<string, unknown>> = [];
+    let nativeGetCalls = 0;
+
+    const fakeWindow = {
+      location: { origin: PAGE_ORIGIN },
+      top: null as unknown,
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        const list = winListeners.get(type) ?? [];
+        list.push(cb);
+        winListeners.set(type, list);
+      },
+      setTimeout(fn: () => void, ms: number) {
+        const id = nextTimerId++;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout(id: number) {
+        timers.delete(id);
+      },
+      postMessage(msg: unknown) {
+        const rec = msg as Record<string, unknown>;
+        posted.push(rec);
+        // Simulate bridge sending ack immediately and then vanishing (no reply ever sent).
+        if (rec.op === 'get') {
+          for (const cb of winListeners.get('message') ?? []) {
+            cb({
+              source: fakeWindow,
+              origin: PAGE_ORIGIN,
+              data: {
+                source: 'nk-passkeys-bridge',
+                nonce: rec.nonce,
+                requestId: rec.requestId,
+                op: 'ack',
+              },
+            });
+          }
+        }
+      },
+    };
+    fakeWindow.top = fakeWindow;
+
+    const fakeCredentials = {
+      create: async (_opts?: CredentialCreationOptions): Promise<Credential | null> => null,
+      get: async (_opts?: CredentialRequestOptions): Promise<Credential | null> => {
+        nativeGetCalls++;
+        return { id: 'native-cred' } as unknown as Credential;
+      },
+    };
+
+    delete g[guardSym];
+    g.window = fakeWindow;
+    Object.defineProperty(g, 'navigator', {
+      value: { credentials: fakeCredentials },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      await import('../src/content/passkeys-main.js');
+      const getPromise = fakeCredentials.get({
+        publicKey: { challenge: new Uint8Array([1, 2, 3, 4]) },
+      } as CredentialRequestOptions);
+
+      // Ack cleared the 1s ack timer; an overall reply timer must still be armed (> 60s).
+      assert.equal(timers.size, 1, 'Expected an overall reply timeout timer after ack');
+      const [timerId, entry] = [...timers.entries()][0]!;
+      assert.ok(entry.ms > 60_000, `Expected reply timeout > 60s, got ${entry.ms}`);
+      timers.delete(timerId);
+      entry.fn();
+
+      const res = await getPromise;
+      assert.deepEqual(res, { id: 'native-cred' });
+      assert.equal(nativeGetCalls, 1);
+      assert.ok(
+        posted.some((m) => m.op === 'cancel'),
+        'Expected best-effort cancel message on reply timeout',
+      );
+    } finally {
+      g.window = prevWin;
+      if (prevNav === undefined) delete g.navigator;
+      else {
+        Object.defineProperty(g, 'navigator', {
+          value: prevNav,
+          configurable: true,
+          writable: true,
+        });
+      }
+      if (prevGuard === undefined) delete g[guardSym];
+      else g[guardSym] = prevGuard;
+    }
+  });
+
+  it('settles pending passkey prompt on navigation away, bridge disconnect, and tracks non-secret session metadata', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const mock = makeMockExt({
+      openPopup: async () => {
+        throw new Error('unsupported');
+      },
+    });
+    await seedUnlocked(mock, []);
+    await mock.ext.storage.local.set({
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+    const ctrl = createBackgroundController(mock.ext, undefined, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+
+    // Case 1: cross-origin navigation settles to native and clears session metadata + badge.
+    const pNav = makePasskeyPort({ tab: { id: 11, url: PAGE_URL, active: true } });
+    mock.ext.tabs!.get = async (tabId: number) => ({ id: tabId, url: PAGE_URL, active: true, windowId: 1 });
+    ctrl.handlePasskeyPort(pNav.port);
+    const navShown = mock.waitForStateChanged();
+    pNav.emit({
+      t: 'create',
+      requestId: 'req-nav',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rp: { id: 'example.test', name: 'Example' },
+        user: { id: bytesToBase64Url(new Uint8Array([9, 10])), name: 'nav@example.test' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    });
+    await navShown;
+    await mock.waitForBadge({ text: 'PK', tabId: 11 });
+
+    const sessMeta = mock.session.get(SESSION_PASSKEY_PROMPT) as Record<string, unknown> | undefined;
+    assert.ok(sessMeta, 'Expected non-secret pending prompt metadata in storage.session');
+    assert.equal(sessMeta.rpId, 'example.test');
+    assert.equal(sessMeta.origin, PAGE_ORIGIN);
+    assert.equal(sessMeta.requestId, 'req-nav');
+    assert.equal(sessMeta.tabId, 11);
+    assert.equal('keyValue' in sessMeta, false);
+    assert.equal('userName' in sessMeta, false);
+
+    // Same-origin SPA navigation must leave the prompt intact.
+    mock.emitTabUpdated(11, { url: `${PAGE_ORIGIN}/step-2` });
+    const stillThere = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(stillThere.ok && 'prompt' in stillThere && stillThere.prompt !== null);
+
+    // Cross-origin navigation settles cleanly to native and clears metadata + badge.
+    mock.emitTabUpdated(11, { url: 'https://other.test/login' });
+    const navReply = await pNav.waitForReply('req-nav');
+    assert.deepEqual(navReply, {
+      t: 'reply',
+      requestId: 'req-nav',
+      reply: { kind: 'fallback', reason: 'user_chose_native' },
+    });
+    assert.equal(mock.session.has(SESSION_PASSKEY_PROMPT), false);
+    assert.deepEqual(mock.badgeCalls.at(-1), { text: '', tabId: 11 });
+
+    // Case 2: bridge port disconnect settles pending prompt, clears badge + session metadata + timer.
+    const pDisc = makePasskeyPort({ tab: { id: 12, url: PAGE_URL, active: true } });
+    ctrl.handlePasskeyPort(pDisc.port);
+    const discShown = mock.waitForStateChanged();
+    pDisc.emit({
+      t: 'create',
+      requestId: 'req-disc',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rp: { id: 'example.test', name: 'Example' },
+        user: { id: bytesToBase64Url(new Uint8Array([11, 12])), name: 'disc@example.test' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    });
+    await discShown;
+    await mock.waitForBadge({ text: 'PK', tabId: 12 });
+    assert.ok(mock.session.has(SESSION_PASSKEY_PROMPT));
+    pDisc.port.disconnect();
+    assert.deepEqual(await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' }), {
+      ok: true,
+      prompt: null,
+    });
+    assert.equal(mock.session.has(SESSION_PASSKEY_PROMPT), false);
+    assert.deepEqual(mock.badgeCalls.at(-1), { text: '', tabId: 12 });
+
+    // Stale orphan session metadata left from a dead SW must be cleared on read.
+    mock.session.set(SESSION_PASSKEY_PROMPT, {
+      promptId: 'stale-id',
+      rpId: 'example.test',
+      origin: PAGE_ORIGIN,
+      expiresAt: FIXED_NOW + 10_000,
+    });
+    assert.deepEqual(await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' }), {
+      ok: true,
+      prompt: null,
+    });
+    assert.equal(mock.session.has(SESSION_PASSKEY_PROMPT), false);
+
+    // Advancing past 60s must not trigger extra stateChanged or badge writes.
+    const countBeforeTick = mock.stateChangedCount;
+    const badgesBeforeTick = mock.badgeCalls.length;
+    t.mock.timers.tick(60_000);
+    assert.equal(mock.stateChangedCount, countBeforeTick);
+    assert.equal(mock.badgeCalls.length, badgesBeforeTick);
   });
 });

@@ -648,4 +648,16 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.equal(secrets.repromptGranted, false);
     assert.equal(secrets.repromptError, '');
   });
+
+  it('prevents passkey banner overflow and keeps vertical spacing on narrow viewports', () => {
+    const css = fs.readFileSync('design/css/tab-dashboard.css', 'utf8');
+    assert.match(css, /\.td-panel\{[^}]*min-width:0/);
+    assert.match(css, /\.td-panel p\.td-sub\{[^}]*overflow-wrap:anywhere/);
+    assert.match(css, /\.td-opt-tx b\{[^}]*overflow-wrap:anywhere/);
+    assert.match(css, /\.td-opt-tx small\{[^}]*overflow-wrap:anywhere/);
+    assert.match(css, /\.td-pk-banner-wrap\{margin-bottom:20px\}/);
+
+    const tabSrc = fs.readFileSync('src/tab/index.ts', 'utf8');
+    assert.ok(tabSrc.includes('class="td-container td-pk-banner-wrap"'));
+  });
 });

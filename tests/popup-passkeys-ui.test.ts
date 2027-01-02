@@ -196,4 +196,99 @@ describe('v3.1 popup passkey approval prompt banner', () => {
     const block = cssSrc.slice(idx);
     assert.equal(/#[0-9a-f]{3,8}\b/i.test(block), false, 'passkeys CSS must use anchor tokens only');
   });
+
+  it('refreshes pending passkey prompt on stateChanged in both popup and full-tab dashboard', () => {
+    const popupSrc = fs.readFileSync(path.join(process.cwd(), 'src/popup/index.ts'), 'utf8');
+    const handleFnStart = popupSrc.indexOf('async function handleStateChanged()');
+    const handleFnEnd = popupSrc.indexOf('async function init()', handleFnStart);
+    assert.ok(handleFnStart >= 0 && handleFnEnd > handleFnStart);
+    const handleFnBody = popupSrc.slice(handleFnStart, handleFnEnd);
+    assert.ok(
+      handleFnBody.includes('loadPasskeyState()'),
+      'popup handleStateChanged must refresh pending passkey prompt',
+    );
+    assert.ok(
+      handleFnBody.includes("applyVaultUpdate(res.state)") &&
+        handleFnBody.indexOf('loadPasskeyState()', handleFnBody.indexOf('applyVaultUpdate(res.state)')) > 0,
+      'popup must call loadPasskeyState() inside the unlocked shouldKeepViewOnSync branch',
+    );
+
+    const tabSrc = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    const renderStart = tabSrc.indexOf('function render(): void');
+    const renderEnd = tabSrc.indexOf("rootEl.addEventListener('click'", renderStart);
+    assert.ok(renderStart >= 0 && renderEnd > renderStart);
+    const renderBody = tabSrc.slice(renderStart, renderEnd);
+    assert.ok(
+      renderBody.includes('renderPasskeyPromptBanner') && renderBody.includes('td-body'),
+      'full-tab dashboard must display pending passkey prompt banner outside the Passkeys section',
+    );
+    assert.ok(
+      tabSrc.includes('prevPromptId') || tabSrc.includes('promptId !== prevId'),
+      'full-tab dashboard must preserve candidate selection when the same prompt refreshes',
+    );
+  });
+
+  it('guards focus stability, ARIA semantics, disabled approve state, and stale-candidate fallback', () => {
+    const popupSrc = fs.readFileSync(path.join(process.cwd(), 'src/popup/index.ts'), 'utf8');
+    const loadPkStart = popupSrc.indexOf('async function loadPasskeyState()');
+    const loadPkEnd = popupSrc.indexOf('async function togglePasskeysEnabled', loadPkStart);
+    assert.ok(loadPkStart >= 0 && loadPkEnd > loadPkStart);
+    const loadPkBody = popupSrc.slice(loadPkStart, loadPkEnd);
+    assert.ok(
+      loadPkBody.includes('JSON.stringify(passkeyUi.prompt) !== JSON.stringify(nextPrompt)'),
+      'popup loadPasskeyState must skip changed=true when prompt snapshot is identical',
+    );
+    assert.ok(
+      loadPkBody.includes('JSON.stringify(passkeyUi.excludedSites) !== JSON.stringify(nextExcluded)'),
+      'popup loadPasskeyState must skip changed=true when settings snapshot is identical',
+    );
+    assert.ok(
+      loadPkBody.includes('const stillValid =') &&
+        loadPkBody.includes('nextPrompt.candidates?.[0]?.summary.credentialId ?? null'),
+      'popup loadPasskeyState must fall back when selected credential disappears on refresh',
+    );
+
+    const updateNotesStart = popupSrc.indexOf('function updateHomeNotes()');
+    const updateNotesEnd = popupSrc.indexOf('function updateHomeTabs()', updateNotesStart);
+    assert.ok(updateNotesStart >= 0 && updateNotesEnd > updateNotesStart);
+    const updateNotesBody = popupSrc.slice(updateNotesStart, updateNotesEnd);
+    assert.ok(
+      updateNotesBody.includes('if (lastHomeNotesHtml.get(notesSlot) === nextHtml) return;'),
+      'updateHomeNotes must skip rewriting notesSlot.innerHTML when generated HTML is identical',
+    );
+
+    const tabSrc = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    const bannerStart = tabSrc.indexOf('function renderPasskeyPromptBanner()');
+    const bannerEnd = tabSrc.indexOf('function renderPasskeysView', bannerStart);
+    assert.ok(bannerStart >= 0 && bannerEnd > bannerStart);
+    const bannerBody = tabSrc.slice(bannerStart, bannerEnd);
+    assert.ok(
+      bannerBody.includes(
+        '<section class="td-panel wide" role="region" aria-label="${prompt.op === \'create\' ? \'Save passkey request\' : \'Sign in with passkey request\'}" aria-live="polite">',
+      ),
+      'dashboard passkey banner must be a labelled live region section',
+    );
+    assert.ok(
+      bannerBody.includes('<div class="td-form-grid" role="radiogroup" aria-label="Matching passkeys">'),
+      'dashboard candidate list must expose radiogroup semantics',
+    );
+    assert.ok(
+      bannerBody.includes("prompt.op === 'get' && !ui.passkeySelectedCredId ? ' disabled' : ''"),
+      'dashboard approve button must be disabled for get prompts with no selected candidate',
+    );
+
+    const loadAuxStart = tabSrc.indexOf('async function loadAuxiliaryData()');
+    const loadAuxEnd = tabSrc.indexOf('async function refreshState', loadAuxStart);
+    assert.ok(loadAuxStart >= 0 && loadAuxEnd > loadAuxStart);
+    const loadAuxBody = tabSrc.slice(loadAuxStart, loadAuxEnd);
+    assert.ok(
+      loadAuxBody.includes('if (changed) render();'),
+      'dashboard loadAuxiliaryData must skip render() when auxiliary state did not change',
+    );
+    assert.ok(
+      loadAuxBody.includes('const stillValid =') &&
+        loadAuxBody.includes('nextPrompt.candidates?.[0]?.summary.credentialId ?? null'),
+      'dashboard loadAuxiliaryData must fall back when selected credential disappears on refresh',
+    );
+  });
 });

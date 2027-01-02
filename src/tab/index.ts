@@ -247,40 +247,95 @@ async function loadAuxiliaryData(): Promise<void> {
       rpc<BgPasskeyPopupResponse>({ type: 'getPendingPasskeyPrompt' }),
     ]);
   if (seq !== ui.loadSeq) return;
+  let changed = false;
+  const jsonChanged = (prev: unknown, next: unknown): boolean =>
+    JSON.stringify(prev) !== JSON.stringify(next);
   if (foldersRes?.ok && 'folders' in foldersRes) {
-    ui.folders = foldersRes.folders;
+    if (jsonChanged(ui.folders, foldersRes.folders)) {
+      ui.folders = foldersRes.folders;
+      changed = true;
+    }
+    const prevSection = ui.section;
     ui.section = resolveDashboardSection(ui.section, ui.folders);
+    if (ui.section !== prevSection) {
+      changed = true;
+    }
     if (ui.renamingFolderId && !ui.folders.some((f) => f.id === ui.renamingFolderId)) {
       ui.renamingFolderId = null;
       ui.renamingFolderName = '';
+      changed = true;
     }
   }
   if (trashRes?.ok && 'items' in trashRes) {
-    ui.trashedItems = trashRes.items;
+    if (jsonChanged(ui.trashedItems, trashRes.items)) {
+      ui.trashedItems = trashRes.items;
+      changed = true;
+    }
     if (ui.confirmPurgeId && !ui.trashedItems.some((it) => it.id === ui.confirmPurgeId)) {
       ui.confirmPurgeId = null;
+      changed = true;
     }
   }
-  if (healthRes?.ok && 'audit' in healthRes) {
+  if (healthRes?.ok && 'audit' in healthRes && jsonChanged(secrets.health, healthRes.audit)) {
     secrets.health = healthRes.audit;
+    changed = true;
   }
-  if (hygieneRes?.ok && 'authKinds' in hygieneRes) {
+  if (hygieneRes?.ok && 'authKinds' in hygieneRes && jsonChanged(ui.authKinds, hygieneRes.authKinds)) {
     ui.authKinds = hygieneRes.authKinds;
+    changed = true;
   }
-  if (inlineRes?.ok) {
+  if (inlineRes?.ok && jsonChanged(ui.inlineState, inlineRes)) {
     ui.inlineState = inlineRes;
+    changed = true;
   }
   if (pkSettingsRes?.ok && 'enabled' in pkSettingsRes) {
-    ui.passkeyEnabled = pkSettingsRes.enabled;
-    ui.passkeyExcluded = pkSettingsRes.excludedSites;
-  }
-  if (pkPromptRes?.ok && 'prompt' in pkPromptRes) {
-    secrets.passkeyPrompt = pkPromptRes.prompt;
-    if (pkPromptRes.prompt?.op === 'get') {
-      ui.passkeySelectedCredId = pkPromptRes.prompt.candidates?.[0]?.summary.credentialId ?? null;
+    if (
+      ui.passkeyEnabled !== pkSettingsRes.enabled ||
+      jsonChanged(ui.passkeyExcluded, pkSettingsRes.excludedSites)
+    ) {
+      ui.passkeyEnabled = pkSettingsRes.enabled;
+      ui.passkeyExcluded = pkSettingsRes.excludedSites;
+      changed = true;
     }
   }
-  render();
+  if (pkPromptRes?.ok && 'prompt' in pkPromptRes) {
+    const nextPrompt = pkPromptRes.prompt;
+    const prevPromptId = secrets.passkeyPrompt?.promptId ?? null;
+    if (jsonChanged(secrets.passkeyPrompt, nextPrompt)) {
+      secrets.passkeyPrompt = nextPrompt;
+      changed = true;
+    }
+    if (!nextPrompt) {
+      if (ui.passkeySelectedCredId !== null || ui.passkeyTargetCipherId !== '') {
+        ui.passkeySelectedCredId = null;
+        ui.passkeyTargetCipherId = '';
+        changed = true;
+      }
+    } else if (nextPrompt.promptId !== prevPromptId) {
+      const nextSelected =
+        nextPrompt.op === 'get'
+          ? (nextPrompt.candidates?.[0]?.summary.credentialId ?? null)
+          : null;
+      if (ui.passkeySelectedCredId !== nextSelected || ui.passkeyTargetCipherId !== '') {
+        ui.passkeySelectedCredId = nextSelected;
+        ui.passkeyTargetCipherId = '';
+        changed = true;
+      }
+    } else if (nextPrompt.op === 'get') {
+      const stillValid = Boolean(
+        ui.passkeySelectedCredId &&
+          nextPrompt.candidates?.some((c) => c.summary.credentialId === ui.passkeySelectedCredId),
+      );
+      if (!stillValid) {
+        const fallbackCredId = nextPrompt.candidates?.[0]?.summary.credentialId ?? null;
+        if (ui.passkeySelectedCredId !== fallbackCredId) {
+          ui.passkeySelectedCredId = fallbackCredId;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (changed) render();
 }
 
 async function refreshState(loadAux = true): Promise<void> {
@@ -1124,18 +1179,16 @@ function renderTrashView(): string {
   </div>`;
 }
 
-function renderPasskeysView(st: PopupStateSnapshot): string {
+function renderPasskeyPromptBanner(): string {
   const prompt = secrets.passkeyPrompt;
-  const passkeyItems = st.items.filter((it) => ui.authKinds[it.id] === 'passkey');
-
-  const promptHtml = prompt
-    ? `<div class="td-panel wide">
+  if (!prompt) return '';
+  return `<section class="td-panel wide" role="region" aria-label="${prompt.op === 'create' ? 'Save passkey request' : 'Sign in with passkey request'}" aria-live="polite">
         <h2>${ic('fingerprint', 18)}${prompt.op === 'create' ? 'Pending request: Save passkey' : 'Pending request: Sign in with passkey'}</h2>
         <p class="td-sub">RP ID: <span class="td-mono">${esc(prompt.rpId)}</span> &middot; Origin: <span class="td-mono">${esc(prompt.origin)}</span></p>
         ${prompt.userName ? `<p class="td-sub">Account: ${esc(prompt.userName)}</p>` : ''}
         ${
           prompt.op === 'get' && prompt.candidates && prompt.candidates.length > 0
-            ? `<div class="td-form-grid">${prompt.candidates
+            ? `<div class="td-form-grid" role="radiogroup" aria-label="Matching passkeys">${prompt.candidates
                 .map(
                   (c) => `<label class="td-opt">
                     <span class="td-opt-tx"><b>${esc(c.name)}</b><small>${esc(c.summary.userName || c.summary.rpId)}</small></span>
@@ -1146,12 +1199,16 @@ function renderPasskeysView(st: PopupStateSnapshot): string {
             : ''
         }
         <div class="td-gen-acts">
-          <button type="button" class="td-btn solid" data-act="resolvePk" data-x="approve">${prompt.op === 'create' ? 'Save passkey' : 'Use passkey'}</button>
+          <button type="button" class="td-btn solid" data-act="resolvePk" data-x="approve"${prompt.op === 'get' && !ui.passkeySelectedCredId ? ' disabled' : ''}>${prompt.op === 'create' ? 'Save passkey' : 'Use passkey'}</button>
           <button type="button" class="td-btn quiet" data-act="resolvePk" data-x="native">Use device passkey</button>
           <button type="button" class="td-btn bare" data-act="resolvePk" data-x="cancel">Cancel</button>
         </div>
-      </div>`
-    : '';
+      </section>`;
+}
+
+function renderPasskeysView(st: PopupStateSnapshot): string {
+  const passkeyItems = st.items.filter((it) => ui.authKinds[it.id] === 'passkey');
+  const promptHtml = renderPasskeyPromptBanner();
 
   return `<div class="td-container">
     <div class="td-page-hd"><div><h1>Passkeys</h1><p>Opt-in WebAuthn ES256 passkeys with instant device fallback.</p></div></div>
@@ -1689,7 +1746,7 @@ function render(): void {
     ${renderSidebar(st)}
     <div class="td-main">
       ${renderTopbar(st)}
-      <div class="td-body">${content}</div>
+      <div class="td-body">${ui.section !== 'passkeys' && secrets.passkeyPrompt ? `<div class="td-container td-pk-banner-wrap">${renderPasskeyPromptBanner()}</div>` : ''}${content}</div>
     </div>
     ${renderDrawer()}
     ${ui.toast ? `<div class="td-toast" role="status">${ic('check', 15)}${esc(ui.toast)}</div>` : ''}

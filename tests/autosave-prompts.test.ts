@@ -73,8 +73,39 @@ function makeFakePort(name: string, sender: ExtSender) {
   };
 }
 
-function flush(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 20));
+async function waitFor(cond: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+function hasPendingEntry(session: Map<string, unknown>, attemptId: string): boolean {
+  const map = session.get(SESSION_AUTOSAVE_PENDING) as Record<string, unknown> | undefined;
+  return Boolean(map && attemptId in map);
+}
+
+function hasPrompt(sent: unknown[], attemptId: string): boolean {
+  return sent.some(
+    (m) =>
+      (m as BgToAutoSaveMessage).t === 'prompt' &&
+      (m as Extract<BgToAutoSaveMessage, { t: 'prompt' }>).attemptId === attemptId,
+  );
+}
+
+function hasSaved(sent: unknown[], attemptId: string): boolean {
+  return sent.some(
+    (m) =>
+      (m as BgToAutoSaveMessage).t === 'saved' &&
+      (m as Extract<BgToAutoSaveMessage, { t: 'saved' }>).attemptId === attemptId,
+  );
+}
+
+function countStates(sent: unknown[]): number {
+  return sent.filter((m) => (m as BgToAutoSaveMessage).t === 'state').length;
 }
 
 function makeMockExt(initialTabUrls: Record<number, string> = {}, initialLocal: Record<string, unknown> = {}) {
@@ -84,6 +115,7 @@ function makeMockExt(initialTabUrls: Record<number, string> = {}, initialLocal: 
   const registered = new Set<string>();
   const tabUrls = new Map<number, string>(Object.entries(initialTabUrls).map(([k, v]) => [Number(k), v]));
   const removedListeners: Array<(tabId: number) => void> = [];
+  let sessionGetCalls = 0;
 
   const ext: WebExtApi = {
     storage: {
@@ -109,6 +141,7 @@ function makeMockExt(initialTabUrls: Record<number, string> = {}, initialLocal: 
       },
       session: {
         async get(keys) {
+          sessionGetCalls++;
           const out: Record<string, unknown> = {};
           if (!keys) {
             for (const [k, v] of session) out[k] = structuredClone(v);
@@ -166,7 +199,7 @@ function makeMockExt(initialTabUrls: Record<number, string> = {}, initialLocal: 
     },
   };
 
-  return { ext, local, session, alarms, registered, tabUrls, removedListeners };
+  return { ext, local, session, alarms, registered, tabUrls, removedListeners, getSessionGetCalls: () => sessionGetCalls };
 }
 
 function cand(overrides: Partial<AutoSaveTargetCandidate> = {}): AutoSaveTargetCandidate {
@@ -308,7 +341,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => countStates(p.sent) === 1, 'doc-1 hello state');
 
     // 1. Autofill-unchanged suppression.
     await handler.recordFill({
@@ -332,7 +365,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'mira@example.test',
       password: 'SamePassword-1!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-same'), 'att-same pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-same',
@@ -344,11 +377,10 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => !hasPendingEntry(mock.session, 'att-same'), 'att-same suppression');
     assert.equal(p.sent.some((m) => (m as BgToAutoSaveMessage).t === 'prompt'), false);
 
     // 2. Edited password prompts generic update (zero secrets in prompt/result!).
-    await new Promise((r) => setTimeout(r, 10));
     // Clear cooldown by using a second doc on same tab.
     p.emit({
       t: 'hello',
@@ -358,7 +390,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => countStates(p.sent) === 2, 'doc-2 hello state');
     p.emit({
       t: 'attempt',
       attemptId: 'att-edit',
@@ -370,7 +402,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'mira@example.test',
       password: 'EditedPassword-2!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-edit'), 'att-edit pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-edit',
@@ -382,7 +414,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-edit'), 'att-edit prompt');
     const promptMsg = p.sent.find((m) => (m as BgToAutoSaveMessage).t === 'prompt') as Extract<
       BgToAutoSaveMessage,
       { t: 'prompt' }
@@ -397,7 +429,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
     assert.equal(JSON.stringify(p.sent).includes('mira@example.test'), false);
 
     p.emit({ t: 'choice', attemptId: 'att-edit', choice: 'save' });
-    await flush();
+    await waitFor(() => hasSaved(p.sent, 'att-edit'), 'att-edit saved');
     assert.equal(saveCalls.length, 1);
     assert.equal(saveCalls[0]?.kind, 'update');
     assert.deepEqual(p.sent.at(-1), { t: 'saved', attemptId: 'att-edit', outcome: 'updated' });
@@ -412,7 +444,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => countStates(p.sent) === 3, 'doc-3 hello state');
     p.emit({
       t: 'attempt',
       attemptId: 'att-never',
@@ -424,7 +456,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'new@example.test',
       password: 'BrandNewPassword-3!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-never'), 'att-never pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-never',
@@ -436,9 +468,12 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-never'), 'att-never prompt');
     p.emit({ t: 'choice', attemptId: 'att-never', choice: 'never' });
-    await flush();
+    await waitFor(
+      () => Array.isArray(mock.local.get(LOCAL_SAVE_NEVER)) && (mock.local.get(LOCAL_SAVE_NEVER) as string[]).includes('example.test'),
+      'att-never saveNever persisted',
+    );
     assert.deepEqual(mock.local.get(LOCAL_SAVE_NEVER), ['example.test']);
 
     const listRes = await handler.handleMessage({ type: 'getSaveNever', pageUrl: 'https://sub.example.test/' });
@@ -494,7 +529,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => countStates(p.sent) === 1, 'doc-1 draft hello state');
     p.emit({
       t: 'attempt',
       attemptId: 'att-draft',
@@ -506,7 +541,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'new@example.test',
       password: 'NewPassword!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-draft'), 'att-draft pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-draft',
@@ -518,7 +553,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => !hasPendingEntry(mock.session, 'att-draft'), 'att-draft suppression');
     assert.equal(p.sent.some((m) => (m as BgToAutoSaveMessage).t === 'prompt'), false);
     assert.equal(createCalls, 0);
   });
@@ -575,7 +610,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => countStates(p.sent) === 1, 'doc-lock hello state');
     p.emit({
       t: 'attempt',
       attemptId: 'att-after-lock',
@@ -587,7 +622,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'mira@example.test',
       password: 'SamePassword-1!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-after-lock'), 'att-after-lock pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-after-lock',
@@ -599,7 +634,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-after-lock'), 'att-after-lock prompt');
     const promptMsg = p.sent.find((m) => (m as BgToAutoSaveMessage).t === 'prompt');
     assert.deepEqual(promptMsg, {
       t: 'prompt',
@@ -623,6 +658,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
     );
     mock.ext.tabs!.onUpdated = { addListener: (cb) => tabUpdatedListeners.push(cb) };
 
+    let targetCandidateCalls = 0;
     const handler = createAutoSaveHandler({
       ext: mock.ext,
       now: () => nowMs,
@@ -635,7 +671,10 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
             }
           : null,
       isUnlocked: async () => unlocked,
-      listTargetCandidates: async () => [cand()],
+      listTargetCandidates: async () => {
+        targetCandidateCalls++;
+        return [cand()];
+      },
       hasNewLoginDraft: async () => false,
       saveCreate: async (changes) => {
         saveCalls.push({ kind: 'create', args: changes });
@@ -663,7 +702,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => countStates(p.sent) === 1, 'doc-late hello state');
 
     // 1. Late duplicate observe (drop signal) + tabUpdated must NOT clobber prompted update toast.
     p.emit({
@@ -677,7 +716,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'mira@example.test',
       password: 'UpdatedPassword-1!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-late'), 'att-late pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-late',
@@ -689,7 +728,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-late'), 'att-late prompt');
     const msgsAfterFirst = p.sent.filter((m) => {
       const t = (m as BgToAutoSaveMessage).t;
       return t === 'decision' || t === 'prompt';
@@ -703,6 +742,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
     });
 
     // Late 2nd observe that evaluates to drop (error_indicator), plus tabUpdated URL change.
+    const sessionGetsBeforeLate = mock.getSessionGetCalls();
     p.emit({
       t: 'observe',
       attemptId: 'att-late',
@@ -717,7 +757,11 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
     for (const cb of tabUpdatedListeners) {
       cb(1, { url: 'https://app.example.test/account' }, { id: 1, url: 'https://app.example.test/account', active: true });
     }
-    await flush();
+    await waitFor(
+      () => mock.getSessionGetCalls() >= sessionGetsBeforeLate + 2,
+      'att-late late observe and tabUpdated sweep',
+    );
+    await new Promise((resolve) => setImmediate(resolve));
 
     // No duplicate decision or prompt emitted after prompted entry is live.
     const msgsAfterLate = p.sent.filter((m) => {
@@ -728,7 +772,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
 
     // Clicking Save/Update still updates the item once, posts saved:updated, and cleans up.
     p.emit({ t: 'choice', attemptId: 'att-late', choice: 'save' });
-    await flush();
+    await waitFor(() => hasSaved(p.sent, 'att-late'), 'att-late saved');
     assert.equal(saveCalls.length, 1);
     assert.equal(saveCalls[0]?.kind, 'update');
     assert.deepEqual(p.sent.at(-1), { t: 'saved', attemptId: 'att-late', outcome: 'updated' });
@@ -747,7 +791,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'mira@example.test',
       password: 'UpdatedPassword-2!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-ttl'), 'att-ttl pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-ttl',
@@ -759,12 +803,14 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-ttl'), 'att-ttl prompt');
     nowMs += 120_000;
     assert.equal(await handler.sweepExpired(), 1);
     assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+    const getsBeforeTtlChoice = mock.getSessionGetCalls();
     p.emit({ t: 'choice', attemptId: 'att-ttl', choice: 'save' });
-    await flush();
+    await waitFor(() => mock.getSessionGetCalls() > getsBeforeTtlChoice, 'att-ttl choice processed');
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(saveCalls.length, 1);
 
     // 3. Lock still wipes an already-prompted entry.
@@ -780,7 +826,7 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'mira@example.test',
       password: 'UpdatedPassword-3!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-lock'), 'att-lock pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-lock',
@@ -792,13 +838,15 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-lock'), 'att-lock prompt');
     unlocked = false;
     await handler.notifyStateChanged();
     unlocked = true;
     assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+    const getsBeforeLockChoice = mock.getSessionGetCalls();
     p.emit({ t: 'choice', attemptId: 'att-lock', choice: 'save' });
-    await flush();
+    await waitFor(() => mock.getSessionGetCalls() > getsBeforeLockChoice, 'att-lock choice processed');
+    await new Promise((resolve) => setImmediate(resolve));
     assert.equal(saveCalls.length, 1);
 
     // 4. Held classic-navigation prompt is not wiped by a late hello on the new document.
@@ -814,12 +862,17 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       username: 'mira@example.test',
       password: 'UpdatedPassword-4!',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-hello'), 'att-hello pending entry');
     p.port.disconnect();
+    const targetCallsBeforeHello = targetCandidateCalls;
     for (const cb of tabUpdatedListeners) {
       cb(1, { url: 'https://app.example.test/dashboard' }, { id: 1, url: 'https://app.example.test/dashboard', active: true });
     }
-    await flush();
+    await waitFor(
+      () => targetCandidateCalls > targetCallsBeforeHello,
+      'att-hello tabUpdated prompt staging',
+    );
+    await new Promise((resolve) => setImmediate(resolve));
     const p2 = makeFakePort(AUTOSAVE_PORT, {
       id: 'nk-ext-id',
       frameId: 0,
@@ -836,7 +889,10 @@ describe('autosave prompt/choice, suppression, and saveNever', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(
+      () => countStates(p2.sent) === 1 && hasPrompt(p2.sent, 'att-hello'),
+      'att-hello prompt delivered on p2 hello',
+    );
     const p2Events = p2.sent.filter((m) => {
       const t = (m as BgToAutoSaveMessage).t;
       return t === 'decision' || t === 'prompt';
@@ -1043,11 +1099,19 @@ describe('sign-out cleanup and unlockWithPin tab notifications', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(
+      () => countStates(inlinePort.sent) === 1 && countStates(autoSavePort.sent) === 1,
+      'initial inline and autoSave hello states',
+    );
 
     const unlocked = await ctrl.handleMessage({ type: 'unlockWithPin', pin: '123456' });
     assert.equal(unlocked.ok, true, JSON.stringify(unlocked));
-    await flush();
+    await waitFor(
+      () =>
+        inlinePort.sent.some((m) => (m as { t: string; locked?: boolean }).t === 'state' && (m as { locked?: boolean }).locked === false) &&
+        autoSavePort.sent.some((m) => (m as { t: string; locked?: boolean }).t === 'state' && (m as { locked?: boolean }).locked === false),
+      'inline and autoSave unlocked state notifications',
+    );
     assert.equal(
       inlinePort.sent.some((m) => (m as { t: string; locked?: boolean }).t === 'state' && (m as { locked?: boolean }).locked === false),
       true,

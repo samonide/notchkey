@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { scanBuffer, scanLockfileHosts, scanText } from '../scripts/check-public-hygiene.mjs';
 
 describe('public hygiene scanner', () => {
@@ -110,6 +112,79 @@ describe('public hygiene scanner', () => {
     assert.deepEqual(
       scanLockfileHosts(bad).map((f) => f.rule),
       ['lockfile-registry-host', 'lockfile-registry-host'],
+    );
+  });
+});
+
+function findFixedSleepFlushHelpers(source: string): number[] {
+  const declRe = /(?:(?:async\s+)?function\s+flush\b|(?:const|let)\s+flush\s*=)/g;
+  const delayRe = /setTimeout\s*\([^,]+,\s*([1-9]\d*)\s*\)/;
+  const lines: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = declRe.exec(source)) !== null) {
+    const start = m.index;
+    const braceStart = source.indexOf('{', start);
+    const semiEnd = source.indexOf(';', start);
+    let body = '';
+    if (braceStart !== -1 && (semiEnd === -1 || braceStart < semiEnd)) {
+      let depth = 0;
+      let i = braceStart;
+      for (; i < source.length; i++) {
+        if (source[i] === '{') depth++;
+        else if (source[i] === '}') {
+          depth--;
+          if (depth === 0) {
+            body = source.slice(braceStart, i + 1);
+            break;
+          }
+        }
+      }
+      if (!body) body = source.slice(braceStart);
+    } else if (semiEnd !== -1) {
+      body = source.slice(start, semiEnd + 1);
+    } else {
+      body = source.slice(start);
+    }
+    if (delayRe.test(body)) {
+      lines.push(source.slice(0, start).split('\n').length);
+    }
+  }
+  return lines;
+}
+
+describe('test determinism guards', () => {
+  it('rejects fixed-ms setTimeout flush() helpers in tests/', () => {
+    const timer = 'set' + 'Timeout';
+    assert.deepEqual(
+      findFixedSleepFlushHelpers(`function flush() {\n  return new Promise((r) => ${timer}(r, 20));\n}`),
+      [1],
+    );
+    assert.deepEqual(
+      findFixedSleepFlushHelpers(`const flush = () => new Promise((r) => ${timer}(r, 10));`),
+      [1],
+    );
+    assert.deepEqual(
+      findFixedSleepFlushHelpers(`const flush = async () => {\n  await new Promise((r) => ${timer}(r, 0));\n};`),
+      [],
+    );
+    assert.deepEqual(
+      findFixedSleepFlushHelpers(`const flush = async () => {\n  await new Promise((r) => setImmediate(r));\n};`),
+      [],
+    );
+
+    const testDir = path.join(process.cwd(), 'tests');
+    const offenders: string[] = [];
+    for (const entry of fs.readdirSync(testDir)) {
+      if (!entry.endsWith('.ts')) continue;
+      const content = fs.readFileSync(path.join(testDir, entry), 'utf8');
+      for (const line of findFixedSleepFlushHelpers(content)) {
+        offenders.push(`tests/${entry}:${line}`);
+      }
+    }
+    assert.deepEqual(
+      offenders,
+      [],
+      `Use condition-based waitFor() instead of fixed-ms setTimeout in flush(): ${offenders.join(', ')}`,
     );
   });
 });

@@ -59,8 +59,31 @@ function makeFakePort(name: string, sender: ExtSender) {
   };
 }
 
-function flush(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 20));
+async function waitFor(cond: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+function hasPendingEntry(session: Map<string, unknown>, attemptId: string): boolean {
+  const map = session.get(SESSION_AUTOSAVE_PENDING) as Record<string, unknown> | undefined;
+  return Boolean(map && attemptId in map);
+}
+
+function hasPrompt(sent: unknown[], attemptId: string): boolean {
+  return sent.some(
+    (m) =>
+      (m as BgToAutoSaveMessage).t === 'prompt' &&
+      (m as Extract<BgToAutoSaveMessage, { t: 'prompt' }>).attemptId === attemptId,
+  );
+}
+
+function hasState(sent: unknown[]): boolean {
+  return sent.some((m) => (m as BgToAutoSaveMessage).t === 'state');
 }
 
 function makeMockExt(
@@ -628,7 +651,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => hasState(p.sent), 'd1 hello state');
     p.emit({
       t: 'attempt',
       attemptId: 'att-edit',
@@ -640,7 +663,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       username: 'mira@northstar.example',
       password: 'VerySecretPassword!99',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-edit'), 'att-edit pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-edit',
@@ -652,7 +675,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-edit'), 'att-edit prompt');
 
     // Prompt sent to content script contains zero secrets.
     const promptMsg = p.sent.find((m) => (m as BgToAutoSaveMessage).t === 'prompt');
@@ -666,7 +689,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
 
     // Clicking Edit keeps encrypted draft and falls back to popup.html tab.
     p.emit({ t: 'choice', attemptId: 'att-edit', choice: 'edit' });
-    await flush();
+    await waitFor(() => mock.createdTabs.length === 1, 'att-edit popup tab fallback');
     assert.equal(mock.getOpenPopupCalls(), 1);
     assert.deepEqual(mock.createdTabs, [{ url: 'chrome-extension://nk-ext-id/popup.html' }]);
     assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), true);
@@ -747,7 +770,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       username: 'mira@northstar.example',
       password: 'AnotherSecretPassword!1',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-exp'), 'att-exp pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-exp',
@@ -759,9 +782,9 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-exp'), 'att-exp prompt');
     p.emit({ t: 'choice', attemptId: 'att-exp', choice: 'edit' });
-    await flush();
+    await waitFor(() => mock.createdTabs.length === 2, 'att-exp edit handoff');
     nowMs += AUTOSAVE_EDIT_TTL_MS + 1;
     const expRes = await handler.handleMessage({ type: 'consumeAutoSaveEdit' });
     assert.deepEqual(expRes, { ok: false, error: 'expired' });
@@ -779,7 +802,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       username: 'mira@northstar.example',
       password: 'LockedSecretPassword!1',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-lock'), 'att-lock pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-lock',
@@ -791,9 +814,9 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-lock'), 'att-lock prompt');
     p.emit({ t: 'choice', attemptId: 'att-lock', choice: 'edit' });
-    await flush();
+    await waitFor(() => mock.createdTabs.length === 3, 'att-lock edit handoff');
     unlocked = false;
     await handler.notifyStateChanged();
     const lockRes = await handler.handleMessage({ type: 'consumeAutoSaveEdit' });
@@ -848,7 +871,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       hasVisiblePassword: true,
       hasOtpChallenge: false,
     });
-    await flush();
+    await waitFor(() => hasState(p.sent), 'd2 hello state');
 
     // 1. Unchanged password matching saved item -> suppressed (no prompt).
     p.emit({
@@ -862,7 +885,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       username: 'mira@example.test',
       password: 'ExistingPw!1',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-same'), 'att-same pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-same',
@@ -874,7 +897,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => !hasPendingEntry(mock.session, 'att-same'), 'att-same suppression');
     assert.equal(p.sent.filter((m) => (m as BgToAutoSaveMessage).t === 'prompt').length, 0);
 
     // 2. Changed password -> update prompt includes optional folderName.
@@ -890,7 +913,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       username: 'mira@example.test',
       password: 'NewChangedPw!2',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-chg-1'), 'att-chg-1 pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-chg-1',
@@ -902,7 +925,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => hasPrompt(p.sent, 'att-chg-1'), 'att-chg-1 prompt');
     const prompts1 = p.sent.filter((m) => (m as BgToAutoSaveMessage).t === 'prompt');
     assert.deepEqual(prompts1, [
       {
@@ -927,7 +950,7 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       username: 'mira@example.test',
       password: 'NewChangedPw!3',
     });
-    await flush();
+    await waitFor(() => hasPendingEntry(mock.session, 'att-chg-2'), 'att-chg-2 pending entry');
     p.emit({
       t: 'observe',
       attemptId: 'att-chg-2',
@@ -939,12 +962,15 @@ describe('v3 PR 1B Edit handoff & B1/B11 suppression', () => {
       urlChanged: true,
       passwordCleared: false,
     });
-    await flush();
+    await waitFor(() => !hasPendingEntry(mock.session, 'att-chg-2'), 'att-chg-2 duplicate suppression');
     assert.equal(p.sent.filter((m) => (m as BgToAutoSaveMessage).t === 'prompt').length, 1);
 
     // 4. Never for this site suppresses future prompts.
     p.emit({ t: 'choice', attemptId: 'att-chg-1', choice: 'never' });
-    await flush();
+    await waitFor(
+      () => Array.isArray(mock.local.get(LOCAL_SAVE_NEVER)) && (mock.local.get(LOCAL_SAVE_NEVER) as string[]).includes('app.example.test'),
+      'att-chg-1 saveNever persisted',
+    );
     assert.deepEqual(mock.local.get(LOCAL_SAVE_NEVER), ['app.example.test']);
   });
 

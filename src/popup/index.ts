@@ -5130,18 +5130,25 @@ const vaultOpsActions: VaultOpsActions = {
   },
   onRequestPermanentDelete: (itemId) => {
     const target = vaultOpsState.trashedItems.find((it) => it.id === itemId);
-    if (!itemId || target?.locked === true) return;
+    if (!itemId || !target || target.locked === true) return;
     vaultOpsState.trashConfirmId = itemId;
     vaultOpsState.error = '';
     rerenderVaultOpsIfActive('#vo-trash-confirm-no');
   },
   onCancelPermanentDelete: () => {
+    const prevId = vaultOpsState.trashConfirmId;
     vaultOpsState.trashConfirmId = '';
     rerenderVaultOpsIfActive(null);
+    if (prevId) {
+      const target = [...app.querySelectorAll<HTMLElement>('[data-vo-trash-delete]')].find(
+        (node) => node.getAttribute('data-vo-trash-delete') === prevId,
+      );
+      target?.focus();
+    }
   },
   onConfirmPermanentDelete: (itemId) => {
     const target = vaultOpsState.trashedItems.find((it) => it.id === itemId);
-    if (!itemId || vaultOpsState.trashConfirmId !== itemId || target?.locked === true) return;
+    if (!itemId || vaultOpsState.trashConfirmId !== itemId || !target || target.locked === true) return;
     void runVaultOpsTask(async (started) => {
       const res = await sendVaultOps({
         type: 'vaultPermanentDeleteCipher',

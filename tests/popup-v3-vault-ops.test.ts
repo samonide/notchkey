@@ -274,7 +274,10 @@ describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () =>
       organizations: SAMPLE_ORGS,
       actions: noopActions(),
     }) as unknown as FakeNode;
-    assert.ok(findById(loadingRoot, 'vo-trash-loading'));
+    const loadingNode = findById(loadingRoot, 'vo-trash-loading')!;
+    assert.ok(loadingNode);
+    assert.equal(loadingNode.getAttribute('role'), 'status');
+    assert.equal(loadingNode.getAttribute('aria-live'), 'polite');
     assert.equal(findById(loadingRoot, 'vo-trash-empty'), undefined);
   });
 
@@ -306,6 +309,16 @@ describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () =>
     assert.ok(listText.includes('Locked'));
     assert.ok(listText.includes('Deleted Unknown date'));
     assert.ok(listText.includes('Secure note'));
+    const sharedOpenRow = walk(root1).find((n) => n.getAttribute('data-vo-trash-item') === 'trash-shared-open')!;
+    assert.ok(sharedOpenRow);
+    assert.equal(allText(sharedOpenRow).split('Acme Engineering').length - 1, 1);
+    assert.equal(
+      walk(sharedOpenRow).find((n) => n.className === 'tools-item-sub')!.textContent.includes('Acme Engineering'),
+      false,
+    );
+    const lockedRow = walk(root1).find((n) => n.getAttribute('data-vo-trash-item') === 'trash-locked')!;
+    assert.ok(lockedRow);
+    assert.equal(allText(lockedRow).split('Locked Team').length - 1, 1);
     assert.equal(walk(root1).some((n) => n.tagName === 'IMG'), false);
 
     // Already-trashed items are excluded from the Active items list.
@@ -551,6 +564,8 @@ describe('Wave 3 Vault Ops popup UI (Trash, Folders, Fields/URIs/Shared)', () =>
     assert.ok(clearHomeBlock[0].includes('resetVaultOpsState(vaultOpsState);'));
     assert.ok(clearHomeBlock[0].includes('vaultOpsTrashSeq++;'));
     assert.ok(indexSrc.includes("sendVaultOps({ type: 'vaultListTrash' })"));
-    assert.ok(indexSrc.includes('vaultOpsState.trashConfirmId !== itemId || target?.locked === true'));
+    assert.ok(indexSrc.includes('if (!itemId || !target || target.locked === true) return;'));
+    assert.ok(indexSrc.includes('vaultOpsState.trashConfirmId !== itemId || !target || target.locked === true'));
+    assert.ok(indexSrc.includes("node.getAttribute('data-vo-trash-delete') === prevId"));
   });
 });

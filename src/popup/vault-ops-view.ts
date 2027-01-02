@@ -425,6 +425,8 @@ function renderTrashPanel(ctx: VaultOpsRenderContext): HTMLElement {
   if (state.trashLoading && trashedCount === 0) {
     const loading = el(doc, 'p', 'tools-fine', 'Loading Trash…');
     loading.id = 'vo-trash-loading';
+    loading.setAttribute('role', 'status');
+    loading.setAttribute('aria-live', 'polite');
     trashCard.appendChild(loading);
   } else if (trashedCount === 0) {
     const empty = el(
@@ -448,7 +450,7 @@ function renderTrashPanel(ctx: VaultOpsRenderContext): HTMLElement {
       const metaParts: string[] = [];
       if (it.username) metaParts.push(it.username);
       metaParts.push(itemTypeLabel(it.type));
-      if (it.shared && it.organisation) metaParts.push(it.organisation);
+      if (isLocked && it.shared && it.organisation) metaParts.push(it.organisation);
       metaParts.push(`Deleted ${formatDeletedDate(it.deletedDate)}`);
       tx.appendChild(el(doc, 'span', 'tools-item-sub', metaParts.join(' · ')));
       row.appendChild(tx);

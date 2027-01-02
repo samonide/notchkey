@@ -598,32 +598,75 @@ export function createInlineRateLimiter(now: () => number = () => Date.now()): I
   };
 }
 
+export const INJECT_OPEN_TABS_MAX = 50;
+export const INJECT_OPEN_TABS_CONCURRENCY = 5;
+
 /**
- * Best-effort injection of an isolated top-frame content script into the currently active HTTP(S) tab
- * so enabling inline autofill / auto-save works immediately without a page reload.
+ * Best-effort injection of an isolated top-frame content script into eligible open HTTP(S) tabs
+ * (active tabs first, capped with bounded concurrency) so enabling inline autofill / auto-save
+ * works immediately without reloading open tabs.
  */
-export async function injectScriptIntoActiveTab(extApi: WebExtApi, file: string): Promise<void> {
+export async function injectScriptIntoOpenTabs(
+  extApi: WebExtApi,
+  file: string,
+  shouldSkipUrl?: (url: string) => boolean | Promise<boolean>,
+): Promise<void> {
   if (!extApi.tabs?.query || !extApi.scripting?.executeScript) return;
   try {
-    let tabs = await extApi.tabs.query({ active: true, lastFocusedWindow: true });
-    if (tabs.length === 0) {
-      tabs = await extApi.tabs.query({ active: true, currentWindow: true });
+    const queried = await extApi.tabs.query({});
+    const active: Array<{ id: number; url: string }> = [];
+    const background: Array<{ id: number; url: string }> = [];
+    const seen = new Set<number>();
+
+    for (const tab of queried) {
+      if (!tab || typeof tab.id !== 'number' || typeof tab.url !== 'string') continue;
+      if (tab.discarded === true || seen.has(tab.id)) continue;
+      if (!parsePageUrl(tab.url)) continue;
+      seen.add(tab.id);
+      if (tab.active) {
+        active.push({ id: tab.id, url: tab.url });
+      } else {
+        background.push({ id: tab.id, url: tab.url });
+      }
     }
-    const active = tabs[0];
-    if (!active || typeof active.id !== 'number' || typeof active.url !== 'string') return;
-    if (!/^https?:\/\//i.test(active.url)) return;
+
+    const targets: number[] = [];
+    for (const tab of [...active, ...background]) {
+      if (targets.length >= INJECT_OPEN_TABS_MAX) break;
+      if (shouldSkipUrl) {
+        const skip = await Promise.resolve(shouldSkipUrl(tab.url)).catch(() => true);
+        if (skip) continue;
+      }
+      targets.push(tab.id);
+    }
+
+    if (targets.length === 0) return;
+
     const exec = extApi.scripting.executeScript as unknown as (injection: {
       target: { tabId: number; allFrames?: boolean };
       files: string[];
       world?: 'ISOLATED' | 'MAIN';
     }) => Promise<unknown>;
-    await exec({
-      target: { tabId: active.id, allFrames: false },
-      files: [file],
-      world: 'ISOLATED',
+
+    let nextIdx = 0;
+    const workerCount = Math.min(INJECT_OPEN_TABS_CONCURRENCY, targets.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (nextIdx < targets.length) {
+        const tabId = targets[nextIdx++]!;
+        try {
+          await exec({
+            target: { tabId, allFrames: false },
+            files: [file],
+            world: 'ISOLATED',
+          });
+        } catch {
+          // Restricted/closed tabs fail closed; already-injected tabs skip via their global guard symbol.
+        }
+      }
     });
+    await Promise.all(workers);
   } catch {
-    // Restricted pages fail closed; already-injected tabs skip via their global guard symbol.
+    // Query failures fail closed so enabling never aborts settings persistence.
   }
 }
 
@@ -1224,7 +1267,13 @@ export function createInlineHandler(deps: InlineDeps) {
       }
       if (next.enabled !== current.enabled) {
         if (next.enabled) {
-          await injectScriptIntoActiveTab(ext, INLINE_SCRIPT_FILE);
+          const pausedList = await readPausedList();
+          await injectScriptIntoOpenTabs(ext, INLINE_SCRIPT_FILE, (url) => {
+            const parsed = parsePageUrl(url);
+            if (!parsed) return true;
+            const siteKey = inlineSiteKeyFromUrl(url, deps.registrableDomain);
+            return resolveSiteInlineMode(next, siteKey, parsed.host, pausedList) === 'off';
+          });
         }
         await deps.onSettingsChanged?.(next);
       }

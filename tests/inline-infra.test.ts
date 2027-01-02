@@ -13,6 +13,8 @@ import {
 import {
   createInlineHandler,
   createInlineRateLimiter,
+  INJECT_OPEN_TABS_CONCURRENCY,
+  INJECT_OPEN_TABS_MAX,
   inlineSiteKeyFromUrl,
   isSitePaused,
   normalizeInlineSettings,
@@ -20,6 +22,7 @@ import {
   parseInlineMessage,
   updatePausedList,
 } from '../src/background/inline.js';
+import { LOCAL_INLINE_PAUSED, LOCAL_INLINE_SETTINGS } from '../src/platform/storage-keys.js';
 import {
   INLINE_MENU_RATE_LIMIT,
   INLINE_MSG_RATE_LIMIT,
@@ -850,5 +853,124 @@ describe('createInlineHandler dark integration', () => {
       g.HTMLFormElement = prev.HTMLFormElement;
       g.getComputedStyle = prev.getComputedStyle;
     }
+  });
+});
+
+describe('multi-tab injection on enabling inline autofill', () => {
+  it('injects active tab first then eligible background tabs, skips ineligible/blocked sites, and survives rejections', async () => {
+    const mock = makeMockExt();
+    const queriedTabs = [
+      { id: 1, url: 'https://bg1.example.test/login', active: false },
+      { id: 2, url: 'chrome://settings/', active: false },
+      { id: 3, url: 'about:blank', active: false },
+      { id: 4, url: 'moz-extension://abc/page.html', active: false },
+      { id: 5, url: 'file:///etc/hosts', active: false },
+      { id: 6, url: 'http://discarded.example.test/', active: false, discarded: true },
+      { id: 7, url: 'https://paused.example.test/signin', active: false },
+      { id: 8, url: 'https://modeoff.example.test/signin', active: false },
+      { id: 9, url: 'https://icon.example.test/signin', active: false },
+      { id: 10, url: 'https://rejects.example.test/signin', active: false },
+      { id: 11, url: 'http://active.example.test/login', active: true },
+      { id: 11, url: 'http://active.example.test/login', active: true },
+      { id: 12, url: 'https://bg2.example.test/login', active: false },
+      { id: 13, active: false },
+    ];
+    mock.local.set(LOCAL_INLINE_PAUSED, ['paused.example.test']);
+    mock.local.set(LOCAL_INLINE_SETTINGS, {
+      enabled: false,
+      honorBwIgnore: false,
+      siteModes: { 'modeoff.example.test': 'off', 'icon.example.test': 'icon' },
+    });
+
+    const calls: Array<{ tabId: number; allFrames?: boolean; files?: string[]; world?: string }> = [];
+    mock.api.tabs!.query = async (info) => {
+      assert.deepEqual(info, {});
+      return queriedTabs;
+    };
+    (mock.api.scripting as unknown as { executeScript: (arg: { target: { tabId: number; allFrames?: boolean }; files?: string[]; world?: string }) => Promise<unknown> }).executeScript = async (arg) => {
+      calls.push({
+        tabId: arg.target.tabId,
+        allFrames: arg.target.allFrames,
+        files: arg.files,
+        world: arg.world,
+      });
+      if (arg.target.tabId === 10) {
+        throw new Error('tab closed or restricted');
+      }
+      return [];
+    };
+
+    const handler = createInlineHandler({
+      ext: mock.api,
+      isUnlocked: async () => true,
+      matchPage: async () => ({ ok: true, coreAvailable: true, totalMatched: 0, matches: [] }),
+      registrableDomain: (host) => host.split('.').slice(-3).join('.'),
+    });
+
+    const res = await handler.handleMessage({ type: 'setInlineSettings', enabled: true });
+    assert.equal(res.ok, true);
+    assert.deepEqual(
+      calls.map((c) => c.tabId),
+      [11, 1, 9, 10, 12],
+    );
+    for (const c of calls) {
+      assert.equal(c.allFrames, false);
+      assert.deepEqual(c.files, [INLINE_SCRIPT_FILE]);
+      assert.equal(c.world, 'ISOLATED');
+    }
+  });
+
+  it('caps injected tabs at INJECT_OPEN_TABS_MAX and bounds concurrency without timers', async () => {
+    const mock = makeMockExt();
+    const totalEligible = INJECT_OPEN_TABS_MAX + 5;
+    const queriedTabs = [
+      { id: 999, url: 'chrome://extensions/', active: false },
+      { id: 998, url: 'https://paused.example.test/', active: false },
+      ...Array.from({ length: totalEligible }, (_, i) => ({
+        id: 100 + i,
+        url: `https://tab${i}.example.test/`,
+        active: i === totalEligible - 1,
+      })),
+    ];
+    mock.local.set(LOCAL_INLINE_PAUSED, ['paused.example.test']);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const dispatched: number[] = [];
+    const resolvers: Array<() => void> = [];
+
+    mock.api.tabs!.query = async () => queriedTabs;
+    (mock.api.scripting as unknown as { executeScript: (arg: { target: { tabId: number } }) => Promise<unknown> }).executeScript = async (arg) => {
+      dispatched.push(arg.target.tabId);
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      await new Promise<void>((resolve) => resolvers.push(resolve));
+      inFlight--;
+      return [];
+    };
+
+    const handler = createInlineHandler({
+      ext: mock.api,
+      isUnlocked: async () => true,
+      matchPage: async () => ({ ok: true, coreAvailable: true, totalMatched: 0, matches: [] }),
+      registrableDomain: () => null,
+    });
+
+    const pending = handler.handleMessage({ type: 'setInlineSettings', enabled: true });
+    while (dispatched.length < INJECT_OPEN_TABS_MAX) {
+      while (resolvers.length === 0) await Promise.resolve();
+      const next = resolvers.shift()!;
+      next();
+    }
+    while (resolvers.length > 0) {
+      resolvers.shift()!();
+    }
+    const res = await pending;
+
+    assert.equal(res.ok, true);
+    assert.equal(dispatched.length, INJECT_OPEN_TABS_MAX);
+    assert.equal(dispatched[0], 100 + totalEligible - 1);
+    assert.ok(maxInFlight > 1, 'should inject concurrently');
+    assert.ok(maxInFlight <= INJECT_OPEN_TABS_CONCURRENCY);
   });
 });

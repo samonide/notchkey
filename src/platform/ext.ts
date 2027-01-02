@@ -149,6 +149,7 @@ export interface TabInfo {
   url?: string;
   windowId?: number;
   active?: boolean;
+  discarded?: boolean;
 }
 
 export interface TabChangeInfo {

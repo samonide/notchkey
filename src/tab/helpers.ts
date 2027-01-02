@@ -4,7 +4,7 @@
 import type { LocalHealthAuditResult } from '../background/health-controller.js';
 import type { LoginAuthKind } from '../core/hygiene.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
-import type { BgPendingPasskeyPrompt, PopupStateSnapshot } from '../types/messages.js';
+import type { BgPendingPasskeyPrompt, PopupStateSnapshot, SaveResult } from '../types/messages.js';
 import type { VaultItemSummary, VaultSortMode } from '../types/vault.js';
 import { ICONS } from '../popup/icons.js';
 
@@ -423,6 +423,99 @@ export function createEmptyTransientSecrets(): DashboardTransientSecrets {
 export function wipeDashboardState(secrets: DashboardTransientSecrets): void {
   const clean = createEmptyTransientSecrets();
   Object.assign(secrets, clean);
+}
+
+export interface LoginSaveMetaOutcome {
+  saved: boolean;
+  error: string | null;
+  toast: string | null;
+  updatedFavorite: boolean | null;
+}
+
+export async function finalizeLoginSaveMeta(
+  opts: {
+    isEdit: boolean;
+    editItemId: string | null;
+    prevFolderId: string | null;
+    prevFavorite: boolean;
+    nextFolderId: string | null;
+    nextFavorite: boolean;
+    saveRes: SaveResult | null;
+  },
+  applyMeta: (
+    itemId: string,
+    patch: { folderId: string | null; favorite: boolean },
+  ) => Promise<{ ok: true } | { ok: false; error?: string } | null>,
+): Promise<LoginSaveMetaOutcome> {
+  const needsMeta = opts.isEdit
+    ? opts.nextFolderId !== opts.prevFolderId || opts.nextFavorite !== opts.prevFavorite
+    : opts.nextFolderId !== null || opts.nextFavorite;
+  const metaOnly =
+    opts.isEdit &&
+    needsMeta &&
+    opts.editItemId !== null &&
+    opts.saveRes?.kind === 'notSaved' &&
+    opts.saveRes.reason === 'nothing_changed';
+
+  if (metaOnly) {
+    const metaRes = await applyMeta(opts.editItemId!, {
+      folderId: opts.nextFolderId,
+      favorite: opts.nextFavorite,
+    });
+    if (!metaRes?.ok) {
+      return {
+        saved: false,
+        error: metaRes?.error || 'Could not update folder or favorite.',
+        toast: null,
+        updatedFavorite: null,
+      };
+    }
+    return {
+      saved: true,
+      error: null,
+      toast: 'Login saved',
+      updatedFavorite: opts.nextFavorite,
+    };
+  }
+
+  if (!opts.saveRes || opts.saveRes.kind !== 'saved') {
+    return {
+      saved: false,
+      error: 'Could not save login.',
+      toast: null,
+      updatedFavorite: null,
+    };
+  }
+
+  if (needsMeta) {
+    const metaRes = await applyMeta(opts.saveRes.id, {
+      folderId: opts.nextFolderId,
+      favorite: opts.nextFavorite,
+    });
+    if (!metaRes?.ok) {
+      return {
+        saved: true,
+        error: null,
+        toast: metaRes?.error
+          ? `Login saved, but ${metaRes.error}`
+          : 'Login saved, but could not update folder or favorite.',
+        updatedFavorite: null,
+      };
+    }
+    return {
+      saved: true,
+      error: null,
+      toast: 'Login saved',
+      updatedFavorite: opts.nextFavorite,
+    };
+  }
+
+  return {
+    saved: true,
+    error: null,
+    toast: 'Login saved',
+    updatedFavorite: null,
+  };
 }
 
 export function formatSyncLabel(syncedAt: number | null, offline: boolean, syncing: boolean): string {

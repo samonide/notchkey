@@ -264,9 +264,27 @@ export function enhanceCustomSelect(
       (typeof window !== 'undefined' && window.innerWidth) ||
       document.documentElement.clientWidth ||
       0;
+    let boundTop = 0;
+    let boundBottom = vh;
+    const gcs = typeof window !== 'undefined' ? window.getComputedStyle : undefined;
+    if (typeof gcs === 'function') {
+      let cur = wrap.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        const oy = gcs.call(window, cur).overflowY;
+        if (oy === 'auto' || oy === 'scroll') {
+          const cr = cur.getBoundingClientRect();
+          boundTop = Math.max(boundTop, cr.top);
+          boundBottom = vh > 0 ? Math.min(boundBottom, cr.bottom) : cr.bottom;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    }
     const maxMenuH = opts.compact ? COMPACT_MENU_MAX_HEIGHT : DEFAULT_MENU_MAX_HEIGHT;
     const measuredH = menu.scrollHeight > 0 ? Math.min(menu.scrollHeight, maxMenuH) : maxMenuH;
-    wrap.classList.toggle('nk-sel-up', vh > 0 && shouldFlipUp(rect, vh, measuredH));
+    const availH = boundBottom - boundTop;
+    const relRect = { top: rect.top - boundTop, bottom: rect.bottom - boundTop };
+    wrap.classList.toggle('nk-sel-up', availH > 0 && shouldFlipUp(relRect, availH, measuredH));
 
     if (opts.align !== 'end' && vw > 0 && !opts.block) {
       const minW = Math.max(rect.width, opts.compact ? 152 : 172);

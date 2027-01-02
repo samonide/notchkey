@@ -39,6 +39,7 @@ import {
   defaultFolderForSection,
   esc,
   filterDashboardItems,
+  finalizeLoginSaveMeta,
   formatSyncLabel,
   glyphForItemType,
   hueClass,
@@ -488,25 +489,29 @@ async function saveEditor(): Promise<void> {
         base: secrets.editBase,
         changes,
       });
-      if (!res || res.kind !== 'saved') {
-        ui.error = 'Could not save login.';
+      const outcome = await finalizeLoginSaveMeta(
+        {
+          isEdit,
+          editItemId: isEdit && secrets.detail ? secrets.detail.id : null,
+          prevFolderId,
+          prevFavorite,
+          nextFolderId,
+          nextFavorite,
+          saveRes: res,
+        },
+        (itemId, patch) =>
+          rpc<BgVaultOpsResponse>({
+            type: 'vaultSetCipherMeta',
+            itemId,
+            patch,
+          }),
+      );
+      if (!outcome.saved) {
+        ui.error = outcome.error ?? 'Could not save login.';
         return;
       }
-      let metaError: string | null = null;
-      const needsMeta = isEdit
-        ? nextFolderId !== prevFolderId || nextFavorite !== prevFavorite
-        : nextFolderId !== null || nextFavorite;
-      if (needsMeta) {
-        const metaRes = await rpc<BgVaultOpsResponse>({
-          type: 'vaultSetCipherMeta',
-          itemId: res.id,
-          patch: { folderId: nextFolderId, favorite: nextFavorite },
-        });
-        if (!metaRes?.ok) {
-          metaError = metaRes?.error || 'Login saved, but could not update folder or favorite.';
-        } else if (isEdit && secrets.detail) {
-          secrets.detail = { ...secrets.detail, favorite: nextFavorite };
-        }
+      if (isEdit && secrets.detail && outcome.updatedFavorite !== null) {
+        secrets.detail = { ...secrets.detail, favorite: outcome.updatedFavorite };
       }
       secrets.editOpen = false;
       secrets.editPassword = '';
@@ -514,7 +519,7 @@ async function saveEditor(): Promise<void> {
       secrets.editFolderId = null;
       secrets.editFavorite = false;
       await refreshState(true);
-      showToast(metaError ?? 'Login saved');
+      showToast(outcome.toast ?? 'Login saved');
       if (ui.selectedId === '__new__') ui.selectedId = null;
       return;
     }
@@ -1142,8 +1147,8 @@ function renderSettingsView(st: PopupStateSnapshot): string {
               ? `<div class="td-opt">
                   <div class="td-inp-row td-opt-tx">
                     <input class="td-inp" id="td-rename-folder" type="text" value="${esc(ui.renamingFolderName)}" placeholder="Folder name" aria-label="Rename folder">
-                    <button type="button" class="td-btn solid sm" data-act="renameFolderSave"${ui.busy ? ' disabled' : ''}>Save</button>
-                    <button type="button" class="td-btn quiet sm" data-act="renameFolderCancel">Cancel</button>
+                    <button type="button" class="td-btn solid" data-act="renameFolderSave"${ui.busy ? ' disabled' : ''}>Save</button>
+                    <button type="button" class="td-btn quiet" data-act="renameFolderCancel">Cancel</button>
                   </div>
                 </div>`
               : `<div class="td-opt">
@@ -1255,7 +1260,7 @@ function renderDrawer(): string {
     <aside class="td-drawer" role="dialog" aria-label="${esc(title)}">
       <div class="td-drawer-plate hue ${hueClass(host)}">
         <div class="td-drawer-top">
-          ${d && !d.organisation ? `<button type="button" class="td-btn sm" data-act="editItem">${ic('pencil', 14)}Edit</button><button type="button" class="td-btn sm td-fav-btn" data-act="toggleFavorite" aria-pressed="${isFav}" aria-label="${isFav ? 'Remove from favorites' : 'Add to favorites'}"${ui.busy ? ' disabled' : ''}>${ic('star', 14)}${isFav ? 'Favorited' : 'Favorite'}</button>` : ''}
+          ${d && !d.organisation ? `<button type="button" class="td-btn sm" data-act="editItem">${ic('pencil', 14)}Edit</button><button type="button" class="td-btn sm td-fav-btn" data-act="toggleFavorite" aria-pressed="${isFav}"${ui.busy ? ' disabled' : ''}>${ic('star', 14)}Favorite</button>` : ''}
           <span class="td-sp"></span>
           <button type="button" class="td-ib" data-act="closeDrawer" aria-label="Close">${ic('x', 18)}</button>
         </div>

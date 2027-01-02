@@ -546,4 +546,69 @@ describe('custom themed select progressive enhancement DOM behavior', () => {
       dom.restore();
     }
   });
+
+  it('flips upward against the nearest scrolling ancestor bottom bound while keeping viewport fallback', () => {
+    const dom = installFakeDom(900, 1280);
+    try {
+      const scroller = new FakeNode('DIV');
+      scroller.className = 'td-drawer-scroll';
+      scroller.rect = { top: 120, bottom: 700, left: 880, right: 1280, width: 400 };
+      const selInScroll = makeSelect(
+        'td-det-folder',
+        [
+          { value: '', label: 'No folder' },
+          { value: 'f1', label: 'Work' },
+        ],
+        '',
+      );
+      scroller.appendChild(selInScroll);
+      dom.body.appendChild(scroller);
+
+      const selViewport = makeSelect(
+        'td-top-select',
+        [
+          { value: 'a', label: 'A' },
+          { value: 'b', label: 'B' },
+        ],
+        'a',
+      );
+      dom.body.appendChild(selViewport);
+
+      (globalThis.window as unknown as Record<string, unknown>).getComputedStyle = (el: FakeNode) => ({
+        overflowY: el === scroller ? 'auto' : 'visible',
+      });
+
+      const wrapScroll = enhanceCustomSelect(selInScroll as unknown as HTMLSelectElement, {
+        block: true,
+      }) as unknown as FakeNode;
+      const btnScroll = wrapScroll.querySelector('.nk-sel-btn')!;
+      const menuScroll = wrapScroll.querySelector('.nk-sel-menu')!;
+      // Plenty of room inside 900px viewport (260px below), but only 60px below inside 700px scroll container.
+      btnScroll.rect = { top: 604, bottom: 640, left: 898, right: 1262, width: 364 };
+      btnScroll.dispatchEvent(makeEvent('click', { target: btnScroll, bubbles: true }));
+      assert.equal(menuScroll.hidden, false);
+      assert.equal(wrapScroll.classList.contains('nk-sel-up'), true, 'should flip up inside scroll container');
+      closeOpenCustomSelect(false);
+
+      // Move button higher inside the same scroll container -> opens downward.
+      btnScroll.rect = { top: 200, bottom: 236, left: 898, right: 1262, width: 364 };
+      btnScroll.dispatchEvent(makeEvent('click', { target: btnScroll, bubbles: true }));
+      assert.equal(wrapScroll.classList.contains('nk-sel-up'), false);
+      closeOpenCustomSelect(false);
+
+      // Without a scroll ancestor, falls back to viewport height.
+      const wrapVp = enhanceCustomSelect(selViewport as unknown as HTMLSelectElement) as unknown as FakeNode;
+      const btnVp = wrapVp.querySelector('.nk-sel-btn')!;
+      btnVp.rect = { top: 604, bottom: 640, left: 20, right: 200, width: 180 };
+      btnVp.dispatchEvent(makeEvent('click', { target: btnVp, bubbles: true }));
+      assert.equal(wrapVp.classList.contains('nk-sel-up'), false, 'viewport has 260px space below');
+      closeOpenCustomSelect(false);
+
+      btnVp.rect = { top: 820, bottom: 856, left: 20, right: 200, width: 180 };
+      btnVp.dispatchEvent(makeEvent('click', { target: btnVp, bubbles: true }));
+      assert.equal(wrapVp.classList.contains('nk-sel-up'), true, 'viewport bottom triggers flip-up');
+    } finally {
+      dom.restore();
+    }
+  });
 });

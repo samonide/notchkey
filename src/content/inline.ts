@@ -164,7 +164,9 @@ function start(): void {
   g[GUARD_KEY] = true;
 
   const docId = randomId();
+  const hadRuntimeId = Boolean(runtime.id);
   let port: MinimalPort | null = null;
+  let destroyed = false;
   let enabled = false;
   let paused = true;
   let locked = true;
@@ -180,6 +182,7 @@ function start(): void {
   let pendingSuggestRequestId: string | null = null;
   let awaitingFieldNonce: string | null = null;
   let autoOpenPending = false;
+  let reconnectAutoOpen = false;
   let activeMode: 'fill' | 'suggest' | 'otp' = 'fill';
   let activeFieldKind: InlineFieldKind = 'username';
   let fieldObserver: MutationObserver | null = null;
@@ -194,12 +197,19 @@ function start(): void {
     void gErr.browser?.runtime?.lastError;
   };
 
+  const isContextAlive = (): boolean => {
+    const rt = getRuntime();
+    if (!rt?.connect) return false;
+    if (hadRuntimeId && !rt.id) return false;
+    return true;
+  };
+
   const send = (msg: InlineToBgMessage): void => {
     try {
       port?.postMessage(msg);
     } catch {
       consumeLastError();
-      // Port disconnected; teardown runs from onDisconnect.
+      // Port disconnected; disconnect handling runs from onDisconnect.
     }
   };
 
@@ -424,11 +434,27 @@ function start(): void {
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
+    if (!port) {
+      if (!document.hidden && ev.isTrusted === true && ev.key === 'Tab') {
+        autoOpen.recordTabKey(ev);
+      }
+      return;
+    }
     if (!enabled || paused || locked || siteMode === 'off' || document.hidden) return;
     autoOpen.recordTabKey(ev);
   };
 
   const onPointerDown = (ev: Event): void => {
+    if (!port) {
+      if (document.hidden) return;
+      const target = resolveEventInput(ev);
+      if (!target) return;
+      if (!autoOpen.recordPointerDown(target, ev as { isTrusted?: boolean })) return;
+      lastTarget = target;
+      reconnectAutoOpen = autoOpen.shouldAutoOpen(target, 'auto');
+      connectPort();
+      return;
+    }
     if (!enabled || paused || locked || siteMode === 'off' || document.hidden) return;
     const target = resolveEventInput(ev);
     if (!target) return;
@@ -460,6 +486,15 @@ function start(): void {
   };
 
   const onFocusIn = (ev: FocusEvent): void => {
+    if (!port) {
+      if (document.hidden) return;
+      const target = resolveFocusedInput(ev);
+      if (!target) return;
+      lastTarget = target;
+      reconnectAutoOpen = autoOpen.shouldAutoOpen(target, 'auto');
+      connectPort();
+      return;
+    }
     if (!enabled || paused || locked || siteMode === 'off' || document.hidden) return;
     const target = resolveFocusedInput(ev);
     if (!target) return;
@@ -529,29 +564,25 @@ function start(): void {
   const onBfcacheRestore = (ev: PageTransitionEvent): void => {
     if (!ev.persisted) return;
     window.removeEventListener('pageshow', onBfcacheRestore);
-    g[GUARD_KEY] = undefined;
+    delete g[GUARD_KEY];
     start();
   };
 
   const teardown = (): void => {
+    if (destroyed) return;
+    destroyed = true;
     removeCardIdentityListener();
     removeListeners();
     clearActiveUi();
     enabled = false;
     paused = true;
     locked = true;
+    reconnectAutoOpen = false;
+    const p = port;
     port = null;
     window.removeEventListener('pagehide', onPageHide);
     window.removeEventListener('pageshow', onBfcacheRestore);
-  };
-
-  const onPageHide = (ev?: PageTransitionEvent): void => {
-    const persisted = Boolean(ev?.persisted);
-    const p = port;
-    teardown();
-    if (persisted) {
-      window.addEventListener('pageshow', onBfcacheRestore);
-    }
+    delete g[GUARD_KEY];
     try {
       p?.disconnect();
     } catch {
@@ -559,14 +590,30 @@ function start(): void {
     }
   };
 
-  try {
-    port = runtime.connect({ name: INLINE_PORT });
-  } catch {
-    g[GUARD_KEY] = undefined;
-    return;
-  }
+  const handleDisconnect = (): void => {
+    port = null;
+    clearActiveUi();
+    lastTarget = null;
+    pendingIdle = false;
+    enabled = false;
+    paused = true;
+    locked = true;
+    reconnectAutoOpen = false;
+    if (!isContextAlive()) {
+      teardown();
+    }
+    // Context alive (MV3 SW idle sleep): keep page listeners so the next user gesture reconnects.
+  };
 
-  port.onMessage.addListener((raw) => {
+  const onPageHide = (ev?: PageTransitionEvent): void => {
+    const persisted = Boolean(ev?.persisted);
+    teardown();
+    if (persisted) {
+      window.addEventListener('pageshow', onBfcacheRestore);
+    }
+  };
+
+  const handlePortMessage = (raw: unknown): void => {
     if (!raw || typeof raw !== 'object') return;
     const msg = raw as BgToInlineMessage;
     if (msg.t === 'state') {
@@ -583,12 +630,17 @@ function start(): void {
       if (siteMode === 'off') paused = true;
       if (enabled && !paused && !locked && siteMode !== 'off') {
         installListeners();
-        if (!document.hidden && document.activeElement instanceof HTMLInputElement) {
-          autoOpenPending = false;
-          lastTarget = document.activeElement;
+        const focusTarget =
+          lastTarget ??
+          (document.activeElement instanceof HTMLInputElement ? document.activeElement : null);
+        if (!document.hidden && focusTarget) {
+          autoOpenPending = lastTarget ? reconnectAutoOpen : false;
+          reconnectAutoOpen = false;
+          lastTarget = focusTarget;
           scheduleEval();
         }
       } else {
+        reconnectAutoOpen = false;
         removeListeners();
         clearActiveUi();
       }
@@ -650,15 +702,35 @@ function start(): void {
     } else if (msg.t === 'close') {
       onPageHide();
     }
-  });
+  };
 
-  port.onDisconnect.addListener(() => {
-    consumeLastError();
-    teardown();
-  });
+  function connectPort(): boolean {
+    if (destroyed || port) return Boolean(port);
+    const rt = getRuntime();
+    if (!rt?.connect || (hadRuntimeId && !rt.id)) {
+      teardown();
+      return false;
+    }
+    let nextPort: MinimalPort;
+    try {
+      nextPort = rt.connect({ name: INLINE_PORT });
+    } catch {
+      teardown();
+      return false;
+    }
+    port = nextPort;
+    nextPort.onMessage.addListener(handlePortMessage);
+    nextPort.onDisconnect.addListener(() => {
+      consumeLastError();
+      if (port !== nextPort || destroyed) return;
+      handleDisconnect();
+    });
+    send({ t: 'hello', docId, origin: window.location.origin });
+    return true;
+  }
+
   window.addEventListener('pagehide', onPageHide);
-
-  send({ t: 'hello', docId, origin: window.location.origin });
+  connectPort();
 }
 
 start();

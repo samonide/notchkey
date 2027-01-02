@@ -143,7 +143,7 @@ describe('bfcache port onDisconnect runtime.lastError replay', () => {
     for (const rel of ['src/content/inline.ts', 'src/content/autosave.ts']) {
       const src = readFileSync(path.resolve(rel), 'utf8');
       assert.match(src, /consumeLastError/, `${rel} must consume runtime.lastError`);
-      assert.match(src, /onDisconnect\.addListener\(\(\) => \{\s*consumeLastError\(\);\s*teardown\(\);/, `${rel} onDisconnect must consume lastError before teardown`);
+      assert.match(src, /onDisconnect\.addListener\(\(\) => \{\s*consumeLastError\(\);[\s\S]{0,120}(?:handleDisconnect|teardown)\(\);/, `${rel} onDisconnect must consume lastError before handling disconnect`);
       assert.match(src, /ev\?\.persisted/, `${rel} must inspect PageTransitionEvent.persisted`);
       assert.match(src, /addEventListener\('pageshow', onBfcacheRestore\)/, `${rel} must reconnect on persisted pageshow`);
       assert.match(src, /removeEventListener\('pageshow', onBfcacheRestore\)/, `${rel} must clean up pageshow listener on teardown`);

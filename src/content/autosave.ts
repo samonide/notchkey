@@ -292,6 +292,7 @@ interface MinimalPort {
 }
 
 interface MinimalRuntime {
+  id?: string;
   connect?(info: { name: string }): MinimalPort;
 }
 
@@ -1084,14 +1085,27 @@ function start(): void {
   g[GUARD_KEY] = true;
 
   const docId = randomId();
+  const hadRuntimeId = Boolean(runtime.id);
   const deduper = createSubmitDeduper(SUBMIT_DEDUPE_MS);
   const formKeys = new WeakMap<Element, string>();
 
   let port: MinimalPort | null = null;
+  let destroyed = false;
   let enabled = false;
   let neverSave = false;
   let locked = true;
   let listenersInstalled = false;
+  let pendingReconnectAttempt: {
+    attemptId: string;
+    origin: string;
+    url: string;
+    actionHint: AutoSaveActionHint;
+    isSpa: boolean;
+    username: string;
+    password: string;
+    newPassword?: string;
+    pwInputs: HTMLInputElement[];
+  } | null = null;
 
   // Bounded observer state (active ONLY while an attempt is pending).
   let pendingAttemptId: string | null = null;
@@ -1109,12 +1123,19 @@ function start(): void {
     void gErr.browser?.runtime?.lastError;
   };
 
+  const isContextAlive = (): boolean => {
+    const rt = getRuntime();
+    if (!rt?.connect) return false;
+    if (hadRuntimeId && !rt.id) return false;
+    return true;
+  };
+
   const send = (msg: AutoSaveToBgMessage): void => {
     try {
       port?.postMessage(msg);
     } catch {
       consumeLastError();
-      // Port disconnected; teardown runs from onDisconnect.
+      // Port disconnected; disconnect handling runs from onDisconnect.
     }
   };
 
@@ -1223,7 +1244,7 @@ function start(): void {
   };
 
   const handleCandidateContainer = (container: Element, isSpa: boolean): void => {
-    if (!enabled || neverSave || locked || !port) return;
+    if (port && (!enabled || neverSave || locked)) return;
     const key = formKeyFor(container);
     if (!deduper.shouldProcess(key)) return;
 
@@ -1247,6 +1268,21 @@ function start(): void {
     if (!result.ok) return;
 
     const attemptId = randomId();
+    if (!port) {
+      pendingReconnectAttempt = {
+        attemptId,
+        origin: window.location.origin,
+        url: window.location.href,
+        actionHint: result.actionHint,
+        isSpa,
+        username: result.username,
+        password: result.password,
+        ...(result.newPassword !== undefined ? { newPassword: result.newPassword } : {}),
+        pwInputs,
+      };
+      connectPort();
+      return;
+    }
     send({
       t: 'attempt',
       attemptId,
@@ -1263,7 +1299,7 @@ function start(): void {
   };
 
   const onSubmit = (ev: SubmitEvent): void => {
-    if (!ev.isTrusted || !enabled || neverSave || locked) return;
+    if (!ev.isTrusted || (port && (!enabled || neverSave || locked))) return;
     const target = ev.target instanceof Element ? ev.target : null;
     const container = findContainer(target);
     if (!container) return;
@@ -1271,7 +1307,7 @@ function start(): void {
   };
 
   const onClick = (ev: MouseEvent): void => {
-    if (!ev.isTrusted || !enabled || neverSave || locked) return;
+    if (!ev.isTrusted || (port && (!enabled || neverSave || locked))) return;
     const target = ev.target instanceof Element ? ev.target : null;
     if (!target) return;
     const btn = Element.prototype.closest.call(
@@ -1294,7 +1330,7 @@ function start(): void {
 
   const onKeyDown = (ev: KeyboardEvent): void => {
     if (!ev.isTrusted || ev.key !== 'Enter' || ev.repeat) return;
-    if (!enabled || neverSave || locked) return;
+    if (port && (!enabled || neverSave || locked)) return;
     const target = ev.target instanceof HTMLInputElement ? ev.target : null;
     if (!target || target.type.toLowerCase() !== 'password') return;
     const container = findContainer(target);
@@ -1321,31 +1357,26 @@ function start(): void {
   const onBfcacheRestore = (ev: PageTransitionEvent): void => {
     if (!ev.persisted) return;
     window.removeEventListener('pageshow', onBfcacheRestore);
-    g[GUARD_KEY] = undefined;
+    delete g[GUARD_KEY];
     start();
   };
 
   const teardown = (): void => {
+    if (destroyed) return;
+    destroyed = true;
     removeListeners();
     stopObserving();
     promptUi.hide();
     deduper.clear();
+    pendingReconnectAttempt = null;
     enabled = false;
     neverSave = false;
     locked = true;
+    const p = port;
     port = null;
     window.removeEventListener('pagehide', onPageHide);
     window.removeEventListener('pageshow', onBfcacheRestore);
-  };
-
-  const onPageHide = (ev?: PageTransitionEvent): void => {
-    const persisted = Boolean(ev?.persisted);
-    send({ t: 'pagehide', docId, url: window.location.href });
-    const p = port;
-    teardown();
-    if (persisted) {
-      window.addEventListener('pageshow', onBfcacheRestore);
-    }
+    delete g[GUARD_KEY];
     try {
       p?.disconnect();
     } catch {
@@ -1353,22 +1384,56 @@ function start(): void {
     }
   };
 
-  try {
-    port = runtime.connect({ name: AUTOSAVE_PORT });
-  } catch {
-    g[GUARD_KEY] = undefined;
-    return;
-  }
+  const handleDisconnect = (): void => {
+    port = null;
+    stopObserving();
+    promptUi.hide();
+    deduper.clear();
+    pendingReconnectAttempt = null;
+    enabled = false;
+    neverSave = false;
+    locked = true;
+    if (!isContextAlive()) {
+      teardown();
+    }
+    // Context alive (MV3 SW idle sleep): keep page listeners so the next submit reconnects.
+  };
 
-  port.onMessage.addListener((raw) => {
+  const onPageHide = (ev?: PageTransitionEvent): void => {
+    const persisted = Boolean(ev?.persisted);
+    send({ t: 'pagehide', docId, url: window.location.href });
+    teardown();
+    if (persisted) {
+      window.addEventListener('pageshow', onBfcacheRestore);
+    }
+  };
+
+  const handlePortMessage = (raw: unknown): void => {
     if (!raw || typeof raw !== 'object') return;
     const msg = raw as BgToAutoSaveMessage;
     if (msg.t === 'state') {
       enabled = Boolean(msg.enabled);
       neverSave = Boolean(msg.neverSave);
       locked = Boolean(msg.locked);
+      const queued = pendingReconnectAttempt;
+      pendingReconnectAttempt = null;
       if (enabled && !neverSave && !locked) {
         installListeners();
+        if (queued && queued.origin === window.location.origin) {
+          send({
+            t: 'attempt',
+            attemptId: queued.attemptId,
+            docId,
+            origin: queued.origin,
+            url: queued.url,
+            actionHint: queued.actionHint,
+            isSpa: queued.isSpa,
+            username: queued.username,
+            password: queued.password,
+            ...(queued.newPassword !== undefined ? { newPassword: queued.newPassword } : {}),
+          });
+          startObserving(queued.attemptId, queued.pwInputs);
+        }
       } else {
         removeListeners();
         stopObserving();
@@ -1390,23 +1455,43 @@ function start(): void {
     } else if (msg.t === 'close') {
       onPageHide();
     }
-  });
+  };
 
-  port.onDisconnect.addListener(() => {
-    consumeLastError();
-    teardown();
-  });
+  function connectPort(): boolean {
+    if (destroyed || port) return Boolean(port);
+    const rt = getRuntime();
+    if (!rt?.connect || (hadRuntimeId && !rt.id)) {
+      teardown();
+      return false;
+    }
+    let nextPort: MinimalPort;
+    try {
+      nextPort = rt.connect({ name: AUTOSAVE_PORT });
+    } catch {
+      teardown();
+      return false;
+    }
+    port = nextPort;
+    nextPort.onMessage.addListener(handlePortMessage);
+    nextPort.onDisconnect.addListener(() => {
+      consumeLastError();
+      if (port !== nextPort || destroyed) return;
+      handleDisconnect();
+    });
+    const signals = detectPageSignals();
+    send({
+      t: 'hello',
+      docId,
+      origin: window.location.origin,
+      url: window.location.href,
+      hasVisiblePassword: signals.hasVisiblePassword,
+      hasOtpChallenge: signals.hasOtpChallenge,
+    });
+    return true;
+  }
+
   window.addEventListener('pagehide', onPageHide);
-
-  const signals = detectPageSignals();
-  send({
-    t: 'hello',
-    docId,
-    origin: window.location.origin,
-    url: window.location.href,
-    hasVisiblePassword: signals.hasVisiblePassword,
-    hasOtpChallenge: signals.hasOtpChallenge,
-  });
+  connectPort();
 }
 
 start();

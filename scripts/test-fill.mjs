@@ -42,9 +42,9 @@ const OUT = path.resolve(opt('out', 'out/fill'));
 fs.mkdirSync(OUT, { recursive: true });
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-fill-'));
 
-function rmTemp(target) {
+async function rmTemp(target) {
   try {
-    fs.rmSync(target, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+    await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
   } catch (e) {
     // Chrome helpers can outlive SIGKILL briefly and leave profile files behind; never fail a passing run on teardown.
     if (e?.code !== 'ENOTEMPTY' && e?.code !== 'EBUSY') throw e;
@@ -344,8 +344,7 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
       proc.kill('SIGKILL');
       orders.close();
       await exited;
-      await sleep(200);
-      rmTemp(dir);
+      await rmTemp(dir);
     },
   };
 }
@@ -363,6 +362,15 @@ async function runCase(b, c, index) {
   const tabId = await b.goto(c.url ?? put(c.at ?? '{APP}') + file);
   const inPage = (js) => b.ask('tab', 'page', { tabId, js: put(js) });
   const press = () => b.ask('tab', 'send', { req: { type: 'press', itemId: c.login ?? 'main', repeat: false } });
+  const waitForReload = (label) =>
+    until(async () => {
+      const tab = await b.call('tabs.get', tabId);
+      if (tab.status !== 'complete') return false;
+      const doc = await b.ask('tab', 'ready', { tabId }).catch(() => null);
+      if (doc?.[1] !== 'complete') return false;
+      const stillOld = await inPage('Boolean(window.__nkBeforeReload)').catch(() => true);
+      return !stillOld;
+    }, label);
   let changedVault = false;
   let locked = false;
   try {
@@ -370,6 +378,7 @@ async function runCase(b, c, index) {
     await b.ask('tab', 'connect');
     await b.ask('tab', 'send', { req: { type: 'open' } });
     if (c.hold) await b.ask('bg', 'hold', { at: c.hold.at });
+    if (c.needsNavigation) await inPage('window.__nkBeforeReload = true');
     let result = press();
     result.catch(() => {});
     if (c.hold) {
@@ -384,17 +393,27 @@ async function runCase(b, c, index) {
           await b.say({ type: 'sync' });
         },
       };
-      if (c.hold.do) await act[c.hold.do]();
-      else await inPage(`void setTimeout(() => { ${c.hold.js} })`);
-      if (c.hold.loads) {
-        await sleep(150);
-        await until(async () => (await b.call('tabs.get', tabId)).status === 'complete', 'page loads again');
+      if (c.hold.do) {
+        await act[c.hold.do]();
+        if (c.hold.do === 'switchTab') {
+          await until(async () => (await b.call('tabs.get', b.ownTab)).active, 'switched to own tab');
+        } else if (c.hold.do === 'closePopup') {
+          // Allow async port.onDisconnect delivery to reach the background before releasing the hold.
+          await sleep(80);
+        }
+      } else if (c.hold.loads) {
+        await inPage('window.__nkBeforeReload = true');
+        await inPage(`void setTimeout(() => { ${c.hold.js} })`);
+        await waitForReload('page loads again');
+      } else {
+        await inPage(`window.__nkHeldDone = false; void setTimeout(() => { ${c.hold.js}; window.__nkHeldDone = true; })`);
+        await until(() => inPage('Boolean(window.__nkHeldDone)'), 'held page change ran');
       }
-      await sleep(c.hold.wait ?? 80);
+      if (c.hold.wait != null) await sleep(c.hold.wait); // Intentional expiry wait (e.g. stuck write exceeding WRITE_WITHIN_MS).
       await b.ask('bg', 'release');
     }
     if (c.want === 'nothing') {
-      await sleep(400);
+      await sleep(400); // Intentional negative absence window: confirm no reply arrives after popup closes.
       result = null;
     } else {
       result = await result;
@@ -402,14 +421,14 @@ async function runCase(b, c, index) {
       if (c.to) same(new URL(result.to ?? result.warn.find((w) => w.to).to).href, new URL(put(c.to)).href, 'address');
     }
     if (c.again) {
-      if (!c.fast) await sleep(650);
+      if (!c.fast) await sleep(650); // Intentional cooldown wait past MIN_READ_MS (600 ms) so the second press is accepted.
       if (c.then) await inPage(c.then);
       same(brief(await press()), c.again, 'second press');
     }
     const heard = JSON.stringify(await b.ask('tab', 'heard'));
     if (heard.includes(PASS) || heard.includes(USER)) throw new Mismatch('the popup heard a value');
 
-    if (c.hold?.loads || c.needsNavigation) await sleep(300);
+    if (c.needsNavigation) await waitForReload('navigation after username handler');
     if (!c.noFields) {
       const fields = await b.ask('tab', 'fields', { tabId, allFrames: true }).catch((e) => {
         // Older Firefox keeps every extension out of it
@@ -522,6 +541,7 @@ async function race(b) {
   for (let i = 0; i < 20; i++) {
     await b.ask('tab', 'connect');
     await b.ask('tab', 'send', { req: { type: 'open' } });
+    // Intentional staggered delay (0-54 ms) to exercise navigation races across timings.
     await b.ask('tab', 'page', { tabId, js: `void setTimeout(() => location.assign('/race?${i}'), ${(i % 10) * 6})` });
     const answer = brief(await b.ask('tab', 'send', { req: { type: 'press', itemId: 'main', repeat: false } }));
     tally[answer] = (tally[answer] ?? 0) + 1;
@@ -565,7 +585,10 @@ async function headed(run) {
       const id = targetInfos.find((t) => t.url.startsWith('chrome-extension://')).url.split('/')[2];
       const { targetId } = await b.sock.send('Target.createTarget', { url: `chrome://extensions/?id=${id}` });
       const { sessionId } = await b.sock.send('Target.attachToTarget', { targetId, flatten: true });
-      await sleep(800);
+      await until(async () => {
+        const r = await b.sock.send('Runtime.evaluate', { returnByValue: true, expression: 'Boolean(globalThis.chrome?.developerPrivate?.updateExtensionConfiguration)' }, sessionId).catch(() => null);
+        return Boolean(r?.result?.value);
+      }, 'chrome://extensions developerPrivate ready');
       await b.sock.send('Runtime.evaluate', { awaitPromise: true, expression: `chrome.developerPrivate.updateExtensionConfiguration({ extensionId: '${id}', pinnedToToolbar: true })` }, sessionId);
       await b.sock.send('Target.closeTarget', { targetId });
     }
@@ -574,12 +597,12 @@ async function headed(run) {
         x('mousemove', 500, 650);
         const icon = await until(async () => {
           const one = findIcon();
-          await sleep(120);
+          await sleep(120); // Intentional icon position stability sampling interval.
           return one && String(one) === String(findIcon()) && one;
         }, 'toolbar button');
         x('mousemove', ...icon, 'click', 1);
         await until(() => b.isUp('popup'), 'popup', 3000).catch(() => {});
-        await sleep(400);
+        await sleep(400); // Intentional negative stability window: confirm popup does not auto-dismiss immediately.
         if (b.isUp('popup') && (await ask('popup', 'self', {}, 1500).catch(() => null))) return;
       }
       throw new Error('the popup did not open after 3 clicks');
@@ -588,21 +611,26 @@ async function headed(run) {
     const closed = () =>
       until(async () => {
         if (b.isUp('popup')) return false;
-        await sleep(200);
+        await sleep(200); // Intentional silence window: between /next polls the popup briefly appears offline.
         return !b.isUp('popup');
       }, 'popup closes');
     const closePopup = async () => {
       if (b.isUp('popup')) await ask('popup', 'close', {}, 2000).catch(() => {});
       await closed();
-      await sleep(300);
     };
     const send = (req) => ask('popup', 'send', { req });
     const press = (itemId = 'main') => send({ type: 'press', itemId, repeat: false });
     const start = async (html, at = '{APP}', file = '/popup-test') => {
       pages.set(file, put(html));
       hits.length = 0;
-      const tabId = await b.goto(put(at) + file);
-      await sleep(250);
+      const targetUrl = put(at) + file;
+      const wantUrl = new URL(targetUrl).href;
+      const tabId = await b.goto(targetUrl);
+      await until(async () => {
+        const tab = await b.call('tabs.get', tabId);
+        // Headed runs omit host permissions and "tabs", so tab.url is undefined until activeTab is granted on click.
+        return Boolean(tab.active && tab.status === 'complete' && (!tab.url || new URL(tab.url).href === wantUrl));
+      }, `headed tab active and loaded: ${wantUrl}`);
       return tabId;
     };
     const openAndLook = async () => {
@@ -628,7 +656,7 @@ async function headed(run) {
     /** The popup as it is on the screen, light next to dark. */
     const picture = async (name) => {
       x('mousemove', 40, 760);
-      await sleep(150);
+      await sleep(150); // Intentional hover/tooltip clear settle before screenshot.
       const parts = [];
       for (const theme of ['light', 'dark']) {
         const [left, top, width, height] = await ask('popup', 'theme', { theme });
@@ -653,10 +681,14 @@ async function popup({ b, ask, inPage, closePopup, closed, send, press, start, o
     same(await press(), { kind: 'done', done: 'filled' }, 'press');
     same(await values(tabId), [USER, PASS], 'fields');
     same((await ask('popup', 'heard')).some((m) => JSON.stringify(m).includes(PASS)), false, 'popup heard the password');
-    await sleep(1200); // "Filled" shows this long
+    await sleep(1200); // Intentional timer matching FILL_CLOSES_MS (1200 ms) so "Filled" remains visible.
     await closePopup();
+    await until(() => inPage(tabId, 'document.hasFocus() && document.activeElement?.id === "p"').catch(() => false), 'page password field focused after popup close');
     x('type', 'x');
-    await sleep(250);
+    await until(async () => {
+      const [u, p] = await values(tabId);
+      return u.length !== USER.length || p.length !== PASS.length;
+    }, 'typed key lands in page field');
     const [user, pass] = await values(tabId);
     same([user, pass.length], [USER, PASS.length + 1], 'the next key lands in the password field');
     same(hits, [], 'nothing sent before Enter');
@@ -678,7 +710,7 @@ async function popup({ b, ask, inPage, closePopup, closed, send, press, start, o
     const [px, py] = await inPage(tabId, `(() => { const r = p2.getBoundingClientRect(); return [(window.mozInnerScreenX ?? screenX) + r.x + 20, (window.mozInnerScreenY ?? screenY + outerHeight - innerHeight) + r.y + r.height / 2].map(Math.round); })()`);
     await closePopup();
     x('mousemove', px, py, 'click', 1);
-    await sleep(250);
+    await until(async () => (await inPage(tabId, 'document.activeElement?.id').catch(() => null)) === 'p2', 'second password field focused');
     await openAndLook();
     same(brief(await press()), 'done:filled', 'press');
     same(await values(tabId), ['', '', USER, PASS], 'fields');
@@ -690,7 +722,7 @@ async function popup({ b, ask, inPage, closePopup, closed, send, press, start, o
     same(brief(await press('http')), 'warn:http', 'first press');
     same(brief(await press('http')), 'ignored', 'double click');
     same(await values(tabId), ['', ''], 'fields');
-    await sleep(650);
+    await sleep(650); // Intentional cooldown wait past MIN_READ_MS (600 ms) before second press.
     same(brief(await press('http')), 'done:filled', 'second press');
   });
 
@@ -707,7 +739,7 @@ async function popup({ b, ask, inPage, closePopup, closed, send, press, start, o
       await close();
       await closed();
       await ask('bg', 'release');
-      await sleep(500);
+      await sleep(500); // Intentional negative absence window: confirm released write does not fill fields.
       same(await values(tabId), ['', ''], 'fields');
     });
   }
@@ -715,9 +747,7 @@ async function popup({ b, ask, inPage, closePopup, closed, send, press, start, o
   await test('popup: page reloads while it is open', async () => {
     const tabId = await start(LOGIN);
     await openAndLook();
-    await b.call('tabs.reload', tabId);
-    await sleep(300);
-    await until(async () => (await b.call('tabs.get', tabId)).status === 'complete', 'reload');
+    await b.ask('tab', 'reload', { tabId });
     if (!b.isUp('popup')) return { note: 'the browser closed the popup' };
     same(brief(await press()), 'stop:changed', 'press');
   });
@@ -727,14 +757,19 @@ async function popup({ b, ask, inPage, closePopup, closed, send, press, start, o
     await start(LOGIN);
     await openAndLook();
     await b.call('tabs.update', other, { active: true });
-    await sleep(300);
+    await until(async () => (await b.call('tabs.get', other)).active, 'other tab becomes active');
     if (!b.isUp('popup')) return { note: 'the browser closed the popup' };
     same(brief(await press()), 'stop:changed', 'press');
   });
 
   await test('popup: PDF', async () => {
-    await b.goto(`${PLACES['{APP}']}/doc.pdf`);
-    await sleep(700);
+    const pdfUrl = `${PLACES['{APP}']}/doc.pdf`;
+    const wantUrl = new URL(pdfUrl).href;
+    const pdfTabId = await b.goto(pdfUrl);
+    await until(async () => {
+      const tab = await b.call('tabs.get', pdfTabId);
+      return Boolean(tab.active && tab.status === 'complete' && (!tab.url || new URL(tab.url).href === wantUrl));
+    }, 'PDF tab active and loaded');
     same(brief(await openAndLook()), 'stop:blocked', 'open');
     same(brief(await press()), 'stop:blocked', 'press');
   });
@@ -759,6 +794,6 @@ for (const s of [secure, plain]) {
   s.close();
 }
 await vault.close();
-rmTemp(TMP);
+await rmTemp(TMP);
 console.log(failures.length ? `\n${failures.length} FAILED:\n${failures.join('\n')}` : `\nFILL TESTS PASSED (${BROWSER}, ${GROUP}, ${report.length})`);
 process.exit(failures.length || crashed || report.length === 0 ? 1 : 0);

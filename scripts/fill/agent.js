@@ -68,6 +68,28 @@
       const [ns, name] = path.split('.');
       return api[ns][name](...args);
     },
+    // Wait for loading -> complete on tabs.onUpdated so reload works even after Firefox drops activeTab.
+    reload: ({ tabId }) =>
+      new Promise((resolve, reject) => {
+        let loading = false;
+        const done = (fn, value) => {
+          clearTimeout(timer);
+          api.tabs.onUpdated.removeListener(onUpdated);
+          fn(value);
+        };
+        const timer = setTimeout(() => done(reject, new Error('timed out: reload')), 10000);
+        const onUpdated = (id, info) => {
+          if (id !== tabId) return;
+          if (info.status === 'loading') loading = true;
+          else if (loading && info.status === 'complete') done(resolve, true);
+        };
+        api.tabs.onUpdated.addListener(onUpdated);
+        try {
+          Promise.resolve(api.tabs.reload(tabId)).catch((e) => done(reject, e));
+        } catch (e) {
+          done(reject, e);
+        }
+      }),
     ready: async ({ tabId }) =>
       (await inject({ target: { tabId }, func: () => [document.documentURI, document.readyState] }))[0]?.result ?? null,
     // In the page's own world, like the page's own code

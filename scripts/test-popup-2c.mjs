@@ -1007,15 +1007,18 @@ async function launchChrome(extDir, userDataDir) {
     );
     if (!sw) return false;
     await cdp.send('Target.closeTarget', { targetId: sw.targetId });
-    await sleep(250);
+    await waitUntil(async () => {
+      const { targetInfos: now } = await cdp.send('Target.getTargets');
+      return !now.some((t) => t.targetId === sw.targetId);
+    }, 'Chrome service worker stop', 3000);
     return true;
   }
 
   async function stop() {
     cdp.close();
     proc.kill('SIGTERM');
-    await sleep(300);
-    if (proc.exitCode === null) proc.kill('SIGKILL');
+    await waitForExit(proc, 300);
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
   }
 
   return {
@@ -1115,7 +1118,7 @@ async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
       await chromeEval(`(async () => {
         const tab = gBrowser.tabs.find((t) => t.linkedBrowser.currentURI.spec.endsWith('/popup.html'));
         if (tab) { gBrowser.selectedTab = tab; window.focus(); tab.linkedBrowser.focus(); }
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 80)); // Intentional IPC focus-commit settle before nsITextInputProcessor key dispatch.
         const tip = Cc['@mozilla.org/text-input-processor;1'].createInstance(Ci.nsITextInputProcessor);
         if (!tip.beginInputTransactionForTests(window)) throw new Error('no input transaction');
         const map = { ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Escape: 27, '/': 191, Tab: 9 };
@@ -1200,8 +1203,8 @@ async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
     } catch {}
     bidi.close();
     proc.kill('SIGTERM');
-    await sleep(400);
-    if (proc.exitCode === null) proc.kill('SIGKILL');
+    await waitForExit(proc, 400);
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
   }
 
   return {
@@ -1214,6 +1217,25 @@ async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
     stopServiceWorker,
     stop,
   };
+}
+
+async function waitUntil(fn, desc, timeoutMs = 10000, intervalMs = 30) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const val = await fn();
+    if (val) return val;
+    await sleep(intervalMs);
+  }
+  throw new Error(`Timed out waiting for ${desc}`);
+}
+
+function waitForExit(proc, timeoutMs) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onExit = () => { clearTimeout(t); resolve(); };
+    const t = setTimeout(() => { proc.off('exit', onExit); resolve(); }, timeoutMs);
+    proc.once('exit', onExit);
+  });
 }
 
 async function waitFor(evalJs, expr, desc, timeoutMs = 10000) {
@@ -1277,16 +1299,24 @@ async function runStageA(browserName, servers) {
       const { targetId: sitePageTarget } = await inst.cdp.send('Target.createTarget', {
         url: servers.siteUrl,
       });
-      await sleep(400);
-      await inst.cdp.send('Target.activateTarget', { targetId: sitePageTarget });
-      await sleep(200);
-
       // CDP Extensions.triggerAction requires a `type: "tab"` target ID.
-      const { targetInfos: tabTargets } = await inst.cdp.send('Target.getTargets', {
-        filter: [{ type: 'tab' }],
-      });
-      const tabTarget = tabTargets.find((t) => t.url === servers.siteUrl);
-      assert(tabTarget, `chrome Stage A: type="tab" target not found for ${servers.siteUrl} in ${JSON.stringify(tabTargets)}`);
+      const tabTarget = await waitUntil(async () => {
+        const { targetInfos: tabTargets } = await inst.cdp.send('Target.getTargets', {
+          filter: [{ type: 'tab' }],
+        });
+        return tabTargets.find((t) => t.url === servers.siteUrl) ?? null;
+      }, `chrome Stage A type="tab" target for ${servers.siteUrl}`);
+      await inst.cdp.send('Target.activateTarget', { targetId: sitePageTarget });
+      const sitePage = await inst.attachTarget(sitePageTarget);
+      await waitUntil(
+        () =>
+          sitePage
+            .evalJs(
+              `document.readyState === 'complete' && location.href === ${JSON.stringify(servers.siteUrl)} && document.visibilityState === 'visible'`,
+            )
+            .catch(() => false),
+        `chrome Stage A active tab ready for ${servers.siteUrl}`,
+      );
 
       await inst.cdp.send('Extensions.triggerAction', {
         id: inst.extId,
@@ -1326,7 +1356,6 @@ async function runStageA(browserName, servers) {
       );
 
       // Navigate the active tab to another origin while the toolbar popup is open (real tabs API, no stub).
-      const sitePage = await inst.attachTarget(sitePageTarget);
       await inst.cdp.send('Page.navigate', { url: servers.otherSiteUrl }, sitePage.sessionId);
       let navOutcome = 'timeout';
       const navDeadline = Date.now() + 4000;
@@ -1363,10 +1392,22 @@ async function runStageA(browserName, servers) {
 
       // Open localhost test site as the selected tab in Firefox's real browser window.
       await inst.chromeEval(`(async () => {
-        const tab = gBrowser.addTab(${JSON.stringify(servers.siteUrl)}, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });
+        const want = ${JSON.stringify(servers.siteUrl)};
+        const tab = gBrowser.addTab(want, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });
         gBrowser.selectedTab = tab;
-        await new Promise((r) => setTimeout(r, 800));
-        return tab.linkedBrowser.currentURI.spec;
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+          if (
+            gBrowser.selectedTab === tab
+            && tab.linkedBrowser.currentURI.spec === want
+            && !tab.hasAttribute('busy')
+            && !tab.linkedBrowser.webProgress?.isLoadingDocument
+          ) {
+            return tab.linkedBrowser.currentURI.spec;
+          }
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        throw new Error('Timed out waiting for firefox Stage A tab to load ' + want + ' (got ' + tab.linkedBrowser.currentURI.spec + ')');
       })()`);
 
       // Pin widget to nav-bar and click the real inner toolbarbutton.
@@ -1375,8 +1416,16 @@ async function runStageA(browserName, servers) {
           || ChromeUtils.importESModule('moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs').CustomizableUI;
         const wid = 'notchkey_notchkey_example-browser-action';
         CUI.addWidgetToArea(wid, CUI.AREA_NAVBAR);
-        await new Promise((r) => setTimeout(r, 300));
-        const node = CUI.getWidget(wid)?.forWindow(window)?.node;
+        let node = null;
+        const widgetDeadline = Date.now() + 5000;
+        while (Date.now() < widgetDeadline) {
+          const candidate = CUI.getWidget(wid)?.forWindow(window)?.node;
+          if (candidate?.isConnected) {
+            node = candidate;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 30));
+        }
         if (!node) return { ok: false, reason: 'toolbar widget not found: ' + wid };
         const btn = node.querySelector('toolbarbutton') || node;
         btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
@@ -1506,10 +1555,10 @@ async function runPopup2cSuite(browserName, servers) {
   async function shot(popup, name) {
     if (!takeShots) return;
     await popup.evalJs('document.documentElement.dataset.theme = "light"');
-    await sleep(180);
+    await sleep(180); // Intentional CSS theme transition settle before screenshot.
     await popup.screenshot(`${name}-light`);
     await popup.evalJs('document.documentElement.dataset.theme = "dark"');
-    await sleep(180);
+    await sleep(180); // Intentional CSS theme transition settle before screenshot.
     await popup.screenshot(`${name}-dark`);
     await popup.evalJs('document.documentElement.dataset.theme = "light"');
   }
@@ -1596,8 +1645,9 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`document.getElementById('q')?.focus()`);
     for (let i = 0; i < 5; i++) {
       if (await popup.evalJs(`Boolean(document.activeElement?.matches('#site-accts [data-item-id]'))`)) break;
+      await popup.evalJs(`window.__nkPrevFocus = document.activeElement`);
       await popup.key('Tab', 'Tab');
-      await sleep(40);
+      await waitFor(popup.evalJs, `document.activeElement !== window.__nkPrevFocus`, 'Tab focus move', 1000);
     }
     assert(
       await popup.evalJs(`Boolean(document.activeElement?.matches('#site-accts [data-item-id]'))`),
@@ -1683,7 +1733,7 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`globalThis.__nk2c.setTab('https://one.example/login')`);
     await waitFor(popup.evalJs, `(document.getElementById('site-slot')?.textContent || '').includes('one.example') && document.querySelectorAll('#site-accts [data-item-id]').length === 1`, 'one.example active');
     await popup.evalJs(`globalThis.__nk2c.releaseHeldQueries()`);
-    await sleep(120);
+    await sleep(120); // Intentional negative absence window: confirm released stale query does not overwrite one.example.
     const afterRace = await popup.evalJs(`document.getElementById('site-slot')?.textContent || ''`);
     assert(afterRace.includes('one.example') && !afterRace.includes('two.example'), `${browserName}: slow older tabs.query overwrote newer site! got: ${afterRace}`);
     console.log(`  [ok] ${browserName}: #4 slow older tabs.query never overwrites newer site`);
@@ -1717,7 +1767,7 @@ async function runPopup2cSuite(browserName, servers) {
       assert(!snap.hasCurRow && !snap.hasSiteCur, `${browserName}: ${label} left stale .cur selection: ${JSON.stringify(snap)}`);
       await popup.evalJs(`document.getElementById('q')?.focus()`);
       await popup.key('Enter', 'Enter');
-      await sleep(100);
+      await sleep(100); // Intentional negative absence window: confirm Enter does not navigate away from #q.
       assert(
         Boolean(await popup.evalJs(`document.getElementById('q')`)),
         `${browserName}: ${label} Enter opened wrong item!`,
@@ -1852,7 +1902,7 @@ async function runPopup2cSuite(browserName, servers) {
     const whileLoadingText = await popup.evalJs(`document.getElementById('list')?.textContent || ''`);
     assert(whileLoadingText.includes('Two Site Ops'), `${browserName}: #5 expected held result while loading, got: ${whileLoadingText}`);
     await popup.key('Enter', 'Enter');
-    await sleep(80);
+    await sleep(80); // Intentional negative absence window: confirm Enter does not open stale result while search is held.
     assert(await popup.evalJs(`Boolean(document.getElementById('q'))`), `${browserName}: #5 Enter opened stale result while new search was loading!`);
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null); globalThis.__nk2c.releaseCoreWaiters();`);
     await waitFor(popup.evalJs, `document.querySelector('.ttl h1')?.textContent?.includes('One Site')`, 'pending Enter opens newest result One Site');
@@ -1969,7 +2019,7 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`globalThis.__nk2c.setTab('https://two.example/')`);
     await waitForSelector(popup.evalJs, '.site-loading');
     assert(!/No login for this site/.test(await popup.evalJs('document.getElementById("site-slot").textContent')));
-    await sleep(300);
+    await sleep(300); // Intentional loading-state animation settle and persistence check before screenshot.
     await shot(popup, 'site-loading');
     await popup.evalJs(`globalThis.__nk2c.setCoreOverride(null); globalThis.__nk2c.releaseCoreWaiters();`);
     await waitFor(popup.evalJs, `document.querySelectorAll('#site-accts [data-item-id]').length === 2`, 'two.example restored');
@@ -2115,11 +2165,11 @@ async function runPopup2cSuite(browserName, servers) {
     await waitFor(popup.evalJs, `globalThis.__nk2c.heldUnlockCount() === 1`, 'unlock reply held while busy');
     // Background locks while popup is still busy, firing stateChanged.
     await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'lock' })`);
-    await sleep(80);
+    await sleep(80); // Intentional event-delivery window so stateChanged arrives while ui.busy is still true.
     // Release the stale unlocked reply: popup must re-read state once busy ends and land on #uf.
     await popup.evalJs(`globalThis.__nk2c.releaseUnlockReplies()`);
     await waitForSelector(popup.evalJs, '#uf');
-    await sleep(120);
+    await sleep(120); // Intentional negative absence window: confirm items do not reappear after landing on #uf.
     assert(await popup.evalJs(`Boolean(document.getElementById('uf')) && document.querySelectorAll('[data-item-id]').length === 0`), `${browserName}: lock announced while busy left items on screen`);
     console.log(`  [ok] ${browserName}: lock announced while busy re-reads state and clears items`);
 
@@ -2188,7 +2238,7 @@ async function runPopup2cSuite(browserName, servers) {
     })()`);
     await waitForSelector(popup.evalJs, '#uf');
     await popup.evalJs(`globalThis.__nk2c.releaseSyncReplies()`);
-    await sleep(150);
+    await sleep(150); // Intentional negative absence window: confirm stale unlocked sync reply does not resurrect items.
     assert(
       await popup.evalJs(`Boolean(document.getElementById('uf')) && document.querySelectorAll('[data-item-id]').length === 0 && !document.body.innerText.includes('Digital Portal')`),
       `${browserName}: stale unlocked sync reply resurrected items after lock!`,
@@ -2202,7 +2252,12 @@ async function runPopup2cSuite(browserName, servers) {
     })()`);
     await popup.evalJs(`globalThis.__nk2c.setGetStateFailCount(2)`);
     await popup.evalJs(`(globalThis.browser ?? globalThis.chrome).runtime.sendMessage({ type: 'lock' })`);
-    await sleep(200);
+    await waitFor(
+      popup.evalJs,
+      `globalThis.__nk2c.getLog().includes('send:getState:failLeft=0')`,
+      'both simulated getState failures consumed',
+    );
+    await sleep(100); // Intentional negative absence window: confirm locked screen and password survive after both failures reject.
     const lockedPreserved = await popup.evalJs(`({
       hasUf: Boolean(document.getElementById('uf')),
       hasRetry: Boolean(document.querySelector('[data-act="retryInit"]')),
@@ -2233,7 +2288,7 @@ async function runPopup2cSuite(browserName, servers) {
     await popup.evalJs(`document.querySelector('[data-act="lock"]').click()`);
     await waitForSelector(popup.evalJs, '#uf');
     await popup.evalJs(`globalThis.__nk2c.releaseGetStateReplies()`);
-    await sleep(150);
+    await sleep(150); // Intentional negative absence window: confirm stale unlocked getState reply does not resurrect items.
     assert(
       await popup.evalJs(`Boolean(document.getElementById('uf')) && document.querySelectorAll('[data-item-id]').length === 0 && !document.body.innerText.includes('Digital Portal')`),
       `${browserName}: fault 3a — stale unlocked getState in handleStateChanged resurrected items after lock!`,
@@ -2264,7 +2319,7 @@ async function runPopup2cSuite(browserName, servers) {
     assert(await popup.evalJs(`Boolean(document.querySelector('#sf button[type="submit"]')?.disabled)`), `${browserName}: connect submit should be disabled while busy`);
     // Now release abandoned unlock #1: connect #2's submit button MUST stay disabled (busy)!
     await popup.evalJs(`globalThis.__nk2c.releaseUnlockReplies()`);
-    await sleep(100);
+    await sleep(100); // Intentional negative absence window: confirm abandoned unlock does not clear newer connect ui.busy.
     assert(
       await popup.evalJs(`Boolean(document.querySelector('#sf button[type="submit"]')?.disabled)`),
       `${browserName}: fault 2 — abandoned unlock cleared ui.busy while newer connect was still running!`,
@@ -2382,7 +2437,11 @@ async function runPopupPerf(browserName, servers) {
         })()`);
         keySamples.push(ms);
         await popup.evalJs(`(() => { const q = document.getElementById('q'); q.value = ''; q.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-        await sleep(30);
+        await waitFor(
+          popup.evalJs,
+          `!(document.getElementById('list')?.textContent || '').includes(${JSON.stringify(expectedName)})`,
+          'search cleared before next perf sample',
+        );
       }
       keySamples.sort((a, b) => a - b);
       const domRows = await popup.evalJs(`document.querySelectorAll('#list [data-item-id]').length`);

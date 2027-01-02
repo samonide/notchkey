@@ -475,8 +475,8 @@ export type BgToolRequest =
       domain?: string;
       timeoutMs?: number;
     }
-  | { type: 'exportEncryptedJson'; password: string }
-  | { type: 'exportPlaintextCsv'; allowPlaintextCsv: boolean }
+  | { type: 'exportEncryptedJson'; password: string; masterPassword?: string }
+  | { type: 'exportPlaintextCsv'; allowPlaintextCsv: boolean; masterPassword?: string }
   | { type: 'importPreview'; format: ImportFormat; raw: string }
   | {
       type: 'importCommit';

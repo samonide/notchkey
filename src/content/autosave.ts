@@ -439,6 +439,8 @@ export function savedOutcomeMessage(outcome: AutoSaveSaveOutcome): string {
       return 'Updated';
     case 'conflict':
       return 'Open notchkey to review';
+    case 'reprompt_required':
+      return 'Master password required — update this login in notchkey.';
     case 'pending':
     case 'failed':
       return 'Couldn’t save yet. Open notchkey.';

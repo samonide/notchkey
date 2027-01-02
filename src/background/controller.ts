@@ -4406,7 +4406,7 @@ export function createBackgroundController(
     | { status: 'invalid_protection'; error: string }
     | { status: 'failed' };
 
-  async function loadUnlockedItemInQueue(itemId: string): Promise<ItemLookupResult> {
+  async function loadUnlockedItemInQueue(itemId: string, opts?: { allowNonLogin?: boolean }): Promise<ItemLookupResult> {
     if (typeof itemId !== 'string' || !itemId) {
       return { status: 'not_found' };
     }
@@ -4444,7 +4444,7 @@ export function createBackgroundController(
           (c) => c && typeof c === 'object' && c.id === itemId && !c.deletedDate,
         );
         if (!cipher) return { status: 'not_found' };
-        if (cipher.type !== 1) return { status: 'not_login' };
+        if (!opts?.allowNonLogin && cipher.type !== 1) return { status: 'not_login' };
         const isShared = isSharedCipher(cipher);
         const prot = checkCipherProtection(
           isShared && (cipher.viewPassword === undefined || cipher.viewPassword === null)
@@ -5062,7 +5062,7 @@ export function createBackgroundController(
         snap = session;
         isOpen = () => isSessionOpen(session);
       } else {
-        const lookup = await loadUnlockedItemInQueue(itemId);
+        const lookup = await loadUnlockedItemInQueue(itemId, { allowNonLogin: true });
         if (lookup.status !== 'ok') return itemLookupError(lookup);
         const item = lookup.snap;
         snap = item;
@@ -5844,6 +5844,33 @@ export function createBackgroundController(
     }
   }
 
+  async function requireExportReprompt(
+    session: ToolSession,
+    masterPassword: string | undefined,
+  ): Promise<{ ok: true } | { ok: false; reason: string; error: string }> {
+    const needsReprompt = session.ciphers.some((cipher) => {
+      if (!cipher || cipher.deletedDate || isSharedCipher(cipher)) return false;
+      const prot = checkCipherProtection(cipher);
+      return !prot.ok || prot.reprompt;
+    });
+    if (!needsReprompt) return { ok: true };
+    if (typeof masterPassword !== 'string' || masterPassword.length === 0) {
+      return {
+        ok: false,
+        reason: 'reprompt_required',
+        error: 'Enter your master password to export protected items.',
+      };
+    }
+    const verified = await verifyMasterPassword(null, masterPassword, false);
+    if (!verified.ok) {
+      return { ok: false, reason: verified.reason, error: verified.error };
+    }
+    if (!(await openToolSession())) {
+      return { ok: false, reason: 'locked', error: 'Vault is locked.' };
+    }
+    return { ok: true };
+  }
+
   async function decryptPersonalLoginsForTools(session: ToolSession): Promise<
     Array<{
       cipher: RawCipher;
@@ -6266,6 +6293,8 @@ export function createBackgroundController(
         }
         case 'exportEncryptedJson': {
           try {
+            const gate = await requireExportReprompt(session, req.masterPassword);
+            if (!gate.ok) return gate;
             const decrypted = await decryptPersonalLoginsForTools(session);
             const exported = await importExportController.exportEncryptedJson({
               payload: { encrypted: false, items: decrypted.map((r) => r.hygiene) },
@@ -6281,6 +6310,8 @@ export function createBackgroundController(
         }
         case 'exportPlaintextCsv': {
           try {
+            const gate = await requireExportReprompt(session, req.masterPassword);
+            if (!gate.ok) return gate;
             const decrypted = await decryptPersonalLoginsForTools(session);
             const csv = importExportController.exportPlaintextCsv({
               rows: decrypted.map((r) => r.exportRow),
@@ -6468,6 +6499,7 @@ export function createBackgroundController(
     network_error: 'Could not reach the server.',
     server_error: 'Server error. Please try again.',
     save_refused: 'The server refused this change.',
+    reprompt_required: 'Enter your master password.',
     invalid_input: 'Invalid request.',
     invalid_folder_id: 'Invalid folder ID.',
     empty_name: 'Name is required.',
@@ -6617,12 +6649,16 @@ export function createBackgroundController(
     return fetchImpl(input, init);
   };
 
+  const hasItemRepromptAllowance = (itemId: string): boolean =>
+    hasValidRepromptAllowance(itemId, sessionGen, coreIndex.getLockWipeGen());
+
   const vaultOpsController = createVaultOpsController({
     getSession: openVaultOpsSession,
     fetch: vaultOpsFetch,
     getOrgKey: openOrgKeyFromProfile,
     listOrgCollections: listOrgCollectionsFromCache,
     registrableDomain: (host) => coreIndex.registrableDomain(host),
+    hasRepromptAllowance: hasItemRepromptAllowance,
     syncAfterWrite: async () => {
       if (await openToolSession()) {
         await handleSync();
@@ -6896,6 +6932,7 @@ export function createBackgroundController(
       };
     },
     fetch: vaultOpsFetch,
+    hasRepromptAllowance: hasItemRepromptAllowance,
     tabs: ext.tabs as SaveItemsTabsPort | undefined,
     scripting: ext.scripting as unknown as SaveItemsScriptingPort | undefined,
     syncAfterWrite: async () => {

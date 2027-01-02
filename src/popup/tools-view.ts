@@ -66,6 +66,8 @@ export interface ToolsState {
   // 3. Import / Export
   exportFormat: ExportFormat;
   exportPassphrase: string;
+  exportRepromptOpen: boolean;
+  exportMasterPassword: string;
   csvAck: boolean;
   importFormat: ImportFormat;
   importFileName: string;
@@ -118,6 +120,8 @@ export function createToolsState(defaultEmail = ''): ToolsState {
 
     exportFormat: 'json-enc',
     exportPassphrase: '',
+    exportRepromptOpen: false,
+    exportMasterPassword: '',
     csvAck: false,
     importFormat: 'bitwarden-json',
     importFileName: '',
@@ -159,6 +163,8 @@ export function resetToolsState(state: ToolsState): void {
   state.aliasProvidersConfigured = { simplelogin: false, addyio: false, relay: false };
 
   state.exportPassphrase = '';
+  state.exportRepromptOpen = false;
+  state.exportMasterPassword = '';
   state.csvAck = false;
   state.importFileName = '';
   state.importRaw = '';
@@ -777,6 +783,24 @@ function renderImportExportPanel(ctx: ToolsRenderContext): HTMLElement {
   expFld.appendChild(seg);
   pad.appendChild(expFld);
 
+  const appendExportReprompt = (): void => {
+    if (!state.exportRepromptOpen) return;
+    const mf = el(doc, 'div', 'tools-fld');
+    const ml = el(doc, 'label', undefined, 'Master password (required for protected items)');
+    ml.setAttribute('for', 'tools-export-mp');
+    const mi = el(doc, 'input', 'tools-inp');
+    mi.id = 'tools-export-mp';
+    mi.type = 'password';
+    mi.autocomplete = 'current-password';
+    mi.value = state.exportMasterPassword;
+    mi.addEventListener('input', () => {
+      state.exportMasterPassword = mi.value;
+    });
+    mf.appendChild(ml);
+    mf.appendChild(mi);
+    pad.appendChild(mf);
+  };
+
   if (state.exportFormat === 'json-enc') {
     pad.appendChild(
       el(doc, 'p', 'tools-fine', 'Recommended default. Protects your backup with a passphrase (12+ characters).'),
@@ -797,6 +821,7 @@ function renderImportExportPanel(ctx: ToolsRenderContext): HTMLElement {
     pf.appendChild(pi);
     pad.appendChild(pf);
 
+    appendExportReprompt();
     pad.appendChild(
       btn(
         doc,
@@ -828,6 +853,7 @@ function renderImportExportPanel(ctx: ToolsRenderContext): HTMLElement {
     warn.appendChild(chkLbl);
     pad.appendChild(warn);
 
+    appendExportReprompt();
     const csvBtn = btn(
       doc,
       state.busy ? 'Exporting…' : 'Export plaintext CSV',

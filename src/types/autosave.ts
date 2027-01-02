@@ -31,7 +31,7 @@ export type AutoSaveActionHint = 'login' | 'signup' | 'password-change';
 export type AutoSavePendingState = 'confirming' | 'otp-defer';
 export type AutoSavePromptKind = 'save' | 'update';
 export type AutoSaveChoice = 'save' | 'edit' | 'never' | 'dismiss';
-export type AutoSaveSaveOutcome = 'saved' | 'updated' | 'conflict' | 'pending' | 'failed';
+export type AutoSaveSaveOutcome = 'saved' | 'updated' | 'conflict' | 'pending' | 'reprompt_required' | 'failed';
 
 /** Trusted-popup-only handoff payload returned once by consumeAutoSaveEdit (never sent to content scripts). */
 export interface AutoSaveEditPrefill {

@@ -5,6 +5,7 @@ import { createBackgroundController } from '../src/background/controller.js';
 import { bytesToBase64, randomBytes, toArrayBuffer, utf8ToBytes } from '../src/crypto/bytes.js';
 import { decryptCustomField, FIELD_TYPE_HIDDEN, FIELD_TYPE_TEXT } from '../src/crypto/custom-fields.js';
 import { decryptV1String, encryptV1 } from '../src/crypto/enc-v1.js';
+import { deriveMasterKey, stretchMasterKey } from '../src/crypto/kdf.js';
 import { decryptFolderName } from '../src/crypto/folders.js';
 import { LOCAL_ACCOUNT, LOCAL_SYNC_CACHE } from '../src/platform/storage-keys.js';
 import type { WebExtApi } from '../src/platform/ext.js';
@@ -879,5 +880,191 @@ describe('Wave 3 vault-ops background controller wiring', () => {
     const res = await listPromise;
     assert.equal(res.ok, false);
     if (!res.ok) assert.equal(res.code, 'locked');
+  });
+
+  it('enforces master-password reprompt on setCipherMeta, saveCustomFields, and editOrgLogin', async () => {
+    const now = 1_700_000_000_000;
+    const mock = createMockExt();
+    const password = 'Master-Test-Password-99!';
+    const email = 'owner@example.test';
+    const kdf = { kdf: 0 as const, iterations: 5000 };
+    const mk = await deriveMasterKey(password, email, kdf);
+    const stretched = await stretchMasterKey(mk);
+    const userKey = randomBytes(64);
+    const wrappedUserKey = await encryptV1(userKey, stretched);
+    const { orgKey, wrappedPrivateKey, wrappedOrgKey } = await createWrappedOrgFixture(userKey);
+    const orgProfile = {
+      privateKey: wrappedPrivateKey,
+      organizations: [{ id: 'org-1', name: 'Acme', status: 2, enabled: true, key: wrappedOrgKey }],
+    };
+    const orgCollections = [{ id: 'col-w', organizationId: 'org-1', readOnly: false, hidePasswords: false }];
+    const encUser = (s: string) => encryptV1(utf8ToBytes(s), userKey);
+    const encOrg = (s: string) => encryptV1(utf8ToBytes(s), orgKey);
+
+    const personalRep: Record<string, unknown> = {
+      id: 'p-rep',
+      type: 1,
+      reprompt: 1,
+      favorite: false,
+      folderId: null,
+      name: await encUser('Protected Personal'),
+      login: { username: await encUser('alice'), password: await encUser('pw') },
+      fields: [],
+    };
+    const badRep: Record<string, unknown> = {
+      id: 'p-bad-rep',
+      type: 1,
+      reprompt: 2,
+      favorite: false,
+      folderId: null,
+      name: await encUser('Bad Reprompt'),
+      login: { username: await encUser('alice'), password: await encUser('pw') },
+    };
+    const orgRep: Record<string, unknown> = {
+      id: 'org-rep',
+      type: 1,
+      reprompt: 1,
+      organizationId: 'org-1',
+      collectionIds: ['col-w'],
+      viewPassword: true,
+      edit: true,
+      name: await encOrg('Protected Shared'),
+      login: { username: await encOrg('team'), password: await encOrg('shared-pw') },
+      fields: [],
+    };
+    const byId = new Map<string, Record<string, unknown>>([
+      ['p-rep', personalRep],
+      ['p-bad-rep', badRep],
+      ['org-rep', orgRep],
+    ]);
+
+    const account: StoredAccount = {
+      serverUrl: BASE,
+      email,
+      kdf,
+      wrappedUserKey,
+      deviceId: 'dev-1',
+      encryptedRefreshToken: null,
+    };
+    await mock.ext.storage.local.set({
+      [LOCAL_ACCOUNT]: account,
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: now,
+        ciphers: [personalRep, badRep, orgRep],
+        profile: orgProfile,
+        collections: orgCollections,
+      },
+    });
+    await mock.ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey),
+      userKeyVersion: 1,
+      accessToken: TOKEN,
+      lockAt: now + 300_000,
+      stayDuration: '12h',
+    });
+
+    const puts: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && url.includes('/api/ciphers/')) {
+        const id = url.split('/api/ciphers/')[1]!;
+        return byId.has(id) ? jsonRes(byId.get(id)) : jsonRes({}, 404);
+      }
+      if (method === 'PUT' && url.includes('/api/ciphers/')) {
+        const id = url.split('/api/ciphers/')[1]!;
+        puts.push(id);
+        return jsonRes({ id });
+      }
+      return jsonRes({});
+    };
+
+    const ctrl = createBackgroundController(mock.ext, fetchImpl, {
+      now: () => now,
+      repromptTtlMs: 60_000,
+      repromptBackoffMs: [0],
+    });
+
+    // Unverified reprompt mutations fail closed with zero PUTs.
+    const metaBlocked = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSetCipherMeta',
+      itemId: 'p-rep',
+      patch: { favorite: true },
+    });
+    assert.equal(metaBlocked.ok, false);
+    if (!metaBlocked.ok) assert.equal(metaBlocked.code, 'reprompt_required');
+
+    const fieldsBlocked = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSaveCustomFields',
+      itemId: 'p-rep',
+      fields: [{ name: 'PIN', value: '1234', type: FIELD_TYPE_HIDDEN }],
+    });
+    assert.equal(fieldsBlocked.ok, false);
+    if (!fieldsBlocked.ok) assert.equal(fieldsBlocked.code, 'reprompt_required');
+
+    const orgBlocked = await ctrl.handleVaultOpsMessage({
+      type: 'vaultEditOrgLogin',
+      itemId: 'org-rep',
+      changes: { name: 'Tampered Shared' },
+    });
+    assert.equal(orgBlocked.ok, false);
+    if (!orgBlocked.ok) assert.equal(orgBlocked.code, 'reprompt_required');
+
+    const badMeta = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSetCipherMeta',
+      itemId: 'p-bad-rep',
+      patch: { favorite: true },
+    });
+    assert.equal(badMeta.ok, false);
+    if (!badMeta.ok) assert.equal(badMeta.code, 'org_protection_invalid');
+    assert.equal(puts.length, 0);
+
+    // After verifyReprompt on p-rep, meta & custom fields succeed; org-rep still blocked.
+    const verPersonal = await ctrl.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'p-rep',
+      masterPassword: password,
+    });
+    assert.equal(verPersonal.ok, true);
+    assert.equal(
+      (await ctrl.handleVaultOpsMessage({ type: 'vaultSetCipherMeta', itemId: 'p-rep', patch: { favorite: true } })).ok,
+      true,
+    );
+    assert.equal(
+      (
+        await ctrl.handleVaultOpsMessage({
+          type: 'vaultSaveCustomFields',
+          itemId: 'p-rep',
+          fields: [{ name: 'Hint', value: 'blue', type: FIELD_TYPE_TEXT }],
+        })
+      ).ok,
+      true,
+    );
+    const orgStillBlocked = await ctrl.handleVaultOpsMessage({
+      type: 'vaultEditOrgLogin',
+      itemId: 'org-rep',
+      changes: { name: 'Still Blocked' },
+    });
+    assert.equal(orgStillBlocked.ok, false);
+    if (!orgStillBlocked.ok) assert.equal(orgStillBlocked.code, 'reprompt_required');
+
+    // After verifyReprompt on org-rep, editOrgLogin succeeds.
+    const verOrg = await ctrl.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'org-rep',
+      masterPassword: password,
+    });
+    assert.equal(verOrg.ok, true);
+    assert.equal(
+      (
+        await ctrl.handleVaultOpsMessage({
+          type: 'vaultEditOrgLogin',
+          itemId: 'org-rep',
+          changes: { name: 'Renamed Shared' },
+        })
+      ).ok,
+      true,
+    );
+    assert.deepEqual(puts, ['p-rep', 'p-rep', 'org-rep']);
   });
 });

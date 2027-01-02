@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { createBackgroundController } from '../src/background/controller.js';
 import { bytesToBase64, randomBytes, utf8ToBytes } from '../src/crypto/bytes.js';
 import { decryptV1String, encryptV1 } from '../src/crypto/enc-v1.js';
+import { deriveMasterKey, stretchMasterKey } from '../src/crypto/kdf.js';
 import { unwrapCipherKey, type UnwrappedUserKey } from '../src/crypto/vault.js';
 import { LOCAL_ACCOUNT, LOCAL_SYNC_CACHE } from '../src/platform/storage-keys.js';
 import type { TabInfo, WebExtApi } from '../src/platform/ext.js';
@@ -506,6 +507,214 @@ describe('save-items CRUD and click-only card/identity fill wiring', () => {
       if (!r.ok) assert.equal(r.code, 'restricted_url');
     }
 
+    assert.equal(dispatched.length, 2);
+  });
+
+  it('enforces master-password reprompt on vaultEditItem, fillCardItem, and fillIdentityItem', async () => {
+    let now = 1_700_000_000_000;
+    const dispatched: Array<{ tabId: number; msg: unknown }> = [];
+    const mock = createMockExt({
+      tabs: [{ id: 10, url: 'https://checkout.example.test/pay', active: true }],
+      onSendMessage: (tabId, msg) => dispatched.push({ tabId, msg }),
+    });
+    const password = 'Master-Test-Password-99!';
+    const email = 'owner@example.test';
+    const kdf = { kdf: 0 as const, iterations: 5000 };
+    const mk = await deriveMasterKey(password, email, kdf);
+    const stretched = await stretchMasterKey(mk);
+    const userKey: UnwrappedUserKey = { version: 1, rawKey: randomBytes(64) };
+    const wrappedUserKey = await encryptV1(userKey.rawKey, stretched);
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey.rawKey);
+
+    const noteCipher: Record<string, unknown> = {
+      id: 'note-rep',
+      type: 2,
+      reprompt: 1,
+      name: await enc('Protected Note'),
+      notes: await enc('top-secret'),
+      secureNote: { type: 0 },
+    };
+    const cardCipher: Record<string, unknown> = {
+      id: 'card-rep',
+      type: 3,
+      reprompt: 1,
+      name: await enc('Protected Card'),
+      card: {
+        cardholderName: await enc('Ada Lovelace'),
+        brand: await enc('Visa'),
+        number: await enc(TEST_CARD_LUHN_OK),
+        expMonth: await enc('10'),
+        expYear: await enc('2029'),
+        code: await enc(TEST_CVV),
+      },
+    };
+    const idCipher: Record<string, unknown> = {
+      id: 'id-rep',
+      type: 4,
+      reprompt: 1,
+      name: await enc('Protected ID'),
+      identity: {
+        firstName: await enc('Ada'),
+        lastName: await enc('Lovelace'),
+        ssn: await enc(TEST_SSN),
+      },
+    };
+    const badCardCipher: Record<string, unknown> = {
+      id: 'card-bad-rep',
+      type: 3,
+      reprompt: 2,
+      name: await enc('Invalid Reprompt Card'),
+      card: { number: await enc(TEST_CARD_LUHN_OK) },
+    };
+    const byId = new Map<string, Record<string, unknown>>([
+      ['note-rep', noteCipher],
+      ['card-rep', cardCipher],
+      ['id-rep', idCipher],
+      ['card-bad-rep', badCardCipher],
+    ]);
+
+    const account: StoredAccount = {
+      serverUrl: BASE,
+      email,
+      kdf,
+      wrappedUserKey,
+      deviceId: 'dev-1',
+      encryptedRefreshToken: null,
+    };
+    await mock.ext.storage.local.set({
+      [LOCAL_ACCOUNT]: account,
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: now,
+        ciphers: [noteCipher, cardCipher, idCipher, badCardCipher],
+      },
+    });
+    await mock.ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey.rawKey),
+      userKeyVersion: userKey.version,
+      accessToken: TOKEN,
+      lockAt: now + 300_000,
+      stayDuration: '12h',
+    });
+
+    const putBodies: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' && url.includes('/api/ciphers/')) {
+        const id = url.split('/api/ciphers/')[1]!;
+        return byId.has(id) ? jsonRes(byId.get(id)) : jsonRes({}, 404);
+      }
+      if (method === 'PUT' && url.includes('/api/ciphers/')) {
+        putBodies.push(String(init?.body ?? ''));
+        const id = url.split('/api/ciphers/')[1]!;
+        return jsonRes({ id });
+      }
+      return jsonRes({});
+    };
+
+    const ctrl = createBackgroundController(mock.ext, fetchImpl, {
+      now: () => now,
+      repromptTtlMs: 60_000,
+      repromptBackoffMs: [0],
+    });
+
+    // Unverified reprompt items fail closed with zero PUTs and zero tab dispatches.
+    const editBlocked = await ctrl.handleSaveItemsMessage({
+      type: 'vaultEditItem',
+      itemId: 'note-rep',
+      kind: 'note',
+      draft: { name: 'Tampered' },
+    });
+    assert.equal(editBlocked.ok, false);
+    if (!editBlocked.ok) assert.equal(editBlocked.code, 'reprompt_required');
+    assert.equal(putBodies.length, 0);
+
+    const cardBlocked = await ctrl.handleSaveItemsMessage({
+      type: 'fillCardItem',
+      itemId: 'card-rep',
+      tabId: 10,
+    });
+    assert.equal(cardBlocked.ok, false);
+    if (!cardBlocked.ok) assert.equal(cardBlocked.code, 'reprompt_required');
+
+    const idBlocked = await ctrl.handleSaveItemsMessage({
+      type: 'fillIdentityItem',
+      itemId: 'id-rep',
+      tabId: 10,
+    });
+    assert.equal(idBlocked.ok, false);
+    if (!idBlocked.ok) assert.equal(idBlocked.code, 'reprompt_required');
+
+    const badRep = await ctrl.handleSaveItemsMessage({
+      type: 'fillCardItem',
+      itemId: 'card-bad-rep',
+      tabId: 10,
+    });
+    assert.equal(badRep.ok, false);
+    if (!badRep.ok) assert.equal(badRep.code, 'invalid_reprompt');
+    assert.equal(dispatched.length, 0);
+
+    // Verify note-rep -> editItem succeeds, card-rep still blocked (per-item allowance).
+    const verNote = await ctrl.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'note-rep',
+      masterPassword: password,
+    });
+    assert.equal(verNote.ok, true);
+    const editOk = await ctrl.handleSaveItemsMessage({
+      type: 'vaultEditItem',
+      itemId: 'note-rep',
+      kind: 'note',
+      draft: { name: 'Updated Note' },
+    });
+    assert.equal(editOk.ok, true);
+    assert.equal(putBodies.length, 1);
+    const cardStillBlocked = await ctrl.handleSaveItemsMessage({
+      type: 'fillCardItem',
+      itemId: 'card-rep',
+      tabId: 10,
+    });
+    assert.equal(cardStillBlocked.ok, false);
+    if (!cardStillBlocked.ok) assert.equal(cardStillBlocked.code, 'reprompt_required');
+
+    // Verify card-rep -> fillCardItem succeeds, then fails again once TTL expires.
+    const verCard = await ctrl.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'card-rep',
+      masterPassword: password,
+    });
+    assert.equal(verCard.ok, true);
+    const cardOk = await ctrl.handleSaveItemsMessage({
+      type: 'fillCardItem',
+      itemId: 'card-rep',
+      tabId: 10,
+    });
+    assert.equal(cardOk.ok, true);
+    assert.equal(dispatched.length, 1);
+
+    now += 61_000;
+    const cardExpired = await ctrl.handleSaveItemsMessage({
+      type: 'fillCardItem',
+      itemId: 'card-rep',
+      tabId: 10,
+    });
+    assert.equal(cardExpired.ok, false);
+    if (!cardExpired.ok) assert.equal(cardExpired.code, 'reprompt_required');
+    assert.equal(dispatched.length, 1);
+
+    // Verify id-rep -> fillIdentityItem succeeds.
+    const verId = await ctrl.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'id-rep',
+      masterPassword: password,
+    });
+    assert.equal(verId.ok, true);
+    const idOk = await ctrl.handleSaveItemsMessage({
+      type: 'fillIdentityItem',
+      itemId: 'id-rep',
+      tabId: 10,
+    });
+    assert.equal(idOk.ok, true);
     assert.equal(dispatched.length, 2);
   });
 });

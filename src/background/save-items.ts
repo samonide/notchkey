@@ -34,7 +34,7 @@ import {
   type ItemValidationErrorReason,
   type SecureNoteDraft,
 } from '../crypto/save-items.js';
-import { isSharedCipher, unwrapCipherKey, type RawCipher, type UnwrappedUserKey } from '../crypto/vault.js';
+import { checkCipherProtection, isSharedCipher, unwrapCipherKey, type RawCipher, type UnwrappedUserKey } from '../crypto/vault.js';
 import type { TabInfo } from '../platform/ext.js';
 
 export type SaveItemKind = 'note' | 'card' | 'identity';
@@ -56,6 +56,7 @@ export type SaveItemsErrorCode =
   | 'server_error'
   | 'save_refused'
   | 'decrypt_failed'
+  | 'reprompt_required'
   | ItemValidationErrorReason;
 
 export interface CardFillData {
@@ -125,6 +126,7 @@ export interface SaveItemsControllerDeps {
   tabs?: SaveItemsTabsPort;
   scripting?: SaveItemsScriptingPort;
   syncAfterWrite?: () => Promise<void>;
+  hasRepromptAllowance?: (itemId: string) => boolean;
 }
 
 const CARD_KEYS = ['cardholderName', 'brand', 'number', 'expMonth', 'expYear', 'code'] as const;
@@ -171,6 +173,7 @@ const ERROR_MESSAGES: Record<SaveItemsErrorCode, string> = {
   server_error: 'Server error. Please try again.',
   save_refused: 'The server refused this change.',
   decrypt_failed: 'Could not decrypt item.',
+  reprompt_required: 'Enter your master password.',
   wrong_type: 'Item type does not match.',
   no_name: 'Name is required.',
   invalid_input: 'Invalid item request.',
@@ -370,6 +373,13 @@ export function createSaveItemsController(deps: SaveItemsControllerDeps) {
     });
   }
 
+  function checkRepromptGate(raw: Record<string, unknown>, itemId: string): SaveItemsErrorCode | null {
+    const prot = checkCipherProtection(raw as unknown as RawCipher);
+    if (!prot.ok) return 'invalid_reprompt';
+    if (prot.reprompt && !deps.hasRepromptAllowance?.(itemId)) return 'reprompt_required';
+    return null;
+  }
+
   async function editItem(
     itemId: string,
     kind: SaveItemKind,
@@ -400,6 +410,8 @@ export function createSaveItemsController(deps: SaveItemsControllerDeps) {
       if (isSharedCipher(raw as unknown as RawCipher)) return fail('shared_unsupported');
       if (typeof raw.data === 'string') return fail('unsupported_format');
       if (raw.type !== KIND_TO_TYPE[kind]) return fail('wrong_type');
+      const repErr = checkRepromptGate(raw, itemId);
+      if (repErr) return fail(repErr);
 
       const draftRecord = draft as Record<string, unknown>;
       const hasExistingName = typeof raw.name === 'string' && raw.name.trim().length > 0;
@@ -527,6 +539,8 @@ export function createSaveItemsController(deps: SaveItemsControllerDeps) {
     if (isSharedCipher(raw as unknown as RawCipher)) return fail('shared_unsupported');
     if (typeof raw.data === 'string') return fail('unsupported_format');
     if (raw.type !== KIND_TO_TYPE[kind]) return fail('wrong_type');
+    const repErr = checkRepromptGate(raw, params.itemId);
+    if (repErr) return fail(repErr);
 
     if (!deps.tabs || typeof deps.tabs.sendMessage !== 'function') {
       return fail('fill_unavailable');
@@ -580,6 +594,8 @@ export function createSaveItemsController(deps: SaveItemsControllerDeps) {
 
       const stillOpen = await deps.getReadSession().catch(() => null);
       if (!stillOpen) return fail('locked');
+      const repStillErr = checkRepromptGate(raw, params.itemId);
+      if (repStillErr) return fail(repStillErr);
 
       try {
         await deps.tabs.sendMessage(tab.id, message, { frameId: 0 });

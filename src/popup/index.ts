@@ -4368,6 +4368,8 @@ function getToolItems(): VaultItemSummary[] {
 
 function clearToolsTransientSecrets(): void {
   toolsState.exportPassphrase = '';
+  toolsState.exportRepromptOpen = false;
+  toolsState.exportMasterPassword = '';
   toolsState.aliasApiKeyInput = '';
   toolsState.importFileName = '';
   toolsState.importRaw = '';
@@ -4643,6 +4645,8 @@ const toolsActions: ToolsActions = {
   // Import / Export
   onSelectExportFormat: (fmt) => {
     toolsState.exportFormat = fmt;
+    toolsState.exportRepromptOpen = false;
+    toolsState.exportMasterPassword = '';
     toolsState.csvAck = false;
     toolsState.error = '';
     rerenderToolsIfActive(null);
@@ -4658,12 +4662,21 @@ const toolsActions: ToolsActions = {
       rerenderToolsIfActive('#tools-export-pw');
       return;
     }
+    const mp = toolsState.exportMasterPassword;
+    toolsState.exportMasterPassword = '';
     void runToolTask(async (started) => {
-      const res = await sendTool({ type: 'exportEncryptedJson', password: pw });
-      toolsState.exportPassphrase = '';
+      const res = await sendTool({ type: 'exportEncryptedJson', password: pw, ...(mp ? { masterPassword: mp } : {}) });
       if (started !== visit) return;
-      if (!res.ok) handleToolFailure(res);
-      else if ('serialized' in res) {
+      if (!res.ok) {
+        if (res.reason === 'reprompt_required') {
+          toolsState.exportRepromptOpen = true;
+        } else {
+          toolsState.exportPassphrase = '';
+        }
+        handleToolFailure(res);
+      } else if ('serialized' in res) {
+        toolsState.exportPassphrase = '';
+        toolsState.exportRepromptOpen = false;
         triggerDownload('notchkey-export-encrypted.json', res.serialized, 'application/json');
         setToolsNotice(`Exported encrypted JSON (${res.metadata.byteLength} bytes).`);
       }
@@ -4671,12 +4684,21 @@ const toolsActions: ToolsActions = {
   },
   onExportPlaintextCsv: () => {
     if (!toolsState.csvAck) return;
+    const mp = toolsState.exportMasterPassword;
+    toolsState.exportMasterPassword = '';
     void runToolTask(async (started) => {
-      const res = await sendTool({ type: 'exportPlaintextCsv', allowPlaintextCsv: true });
-      toolsState.csvAck = false;
+      const res = await sendTool({ type: 'exportPlaintextCsv', allowPlaintextCsv: true, ...(mp ? { masterPassword: mp } : {}) });
       if (started !== visit) return;
-      if (!res.ok) handleToolFailure(res);
-      else if ('csv' in res) {
+      if (!res.ok) {
+        if (res.reason === 'reprompt_required') {
+          toolsState.exportRepromptOpen = true;
+        } else {
+          toolsState.csvAck = false;
+        }
+        handleToolFailure(res);
+      } else if ('csv' in res) {
+        toolsState.csvAck = false;
+        toolsState.exportRepromptOpen = false;
         triggerDownload('notchkey-export-plaintext.csv', res.csv, 'text/csv;charset=utf-8');
         const note =
           res.formulaRiskCount > 0

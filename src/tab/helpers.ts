@@ -376,6 +376,7 @@ export interface DashboardTransientSecrets {
   editName: string;
   editUsername: string;
   editPassword: string;
+  editMasterPassword: string;
   editTotp: string;
   editUri: string;
   editNotes: string;
@@ -393,6 +394,7 @@ export interface DashboardTransientSecrets {
   genValue: string;
   passkeyPrompt: BgPendingPasskeyPrompt | null;
   exportPassword: string;
+  exportMasterPassword: string;
   importRaw: string;
   unlockPassword: string;
   pinValue: string;
@@ -418,6 +420,7 @@ export function createEmptyTransientSecrets(): DashboardTransientSecrets {
     editName: '',
     editUsername: '',
     editPassword: '',
+    editMasterPassword: '',
     editTotp: '',
     editUri: '',
     editNotes: '',
@@ -435,6 +438,7 @@ export function createEmptyTransientSecrets(): DashboardTransientSecrets {
     genValue: '',
     passkeyPrompt: null,
     exportPassword: '',
+    exportMasterPassword: '',
     importRaw: '',
     unlockPassword: '',
     pinValue: '',
@@ -505,9 +509,18 @@ export async function finalizeLoginSaveMeta(
   }
 
   if (!opts.saveRes || opts.saveRes.kind !== 'saved') {
+    const reason = opts.saveRes?.kind === 'notSaved' ? opts.saveRes.reason : null;
+    const error =
+      reason === 'reprompt_required'
+        ? 'Enter your master password to save this login.'
+        : reason === 'wrong_password'
+          ? 'That master password didn’t match.'
+          : reason === 'rate_limited'
+            ? 'Too many wrong tries. Wait a moment and try again.'
+            : 'Could not save login.';
     return {
       saved: false,
-      error: 'Could not save login.',
+      error,
       toast: null,
       updatedFavorite: null,
     };

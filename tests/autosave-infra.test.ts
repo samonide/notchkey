@@ -1604,4 +1604,32 @@ describe('multi-tab injection on enabling autosave', () => {
     assert.equal(injectedIds[0], 200 + INJECT_OPEN_TABS_MAX + 2);
     assert.equal(injectedIds.includes(500), false);
   });
+
+  it('fails closed when isNeverSave rejects on one tab while injecting other eligible tabs', async () => {
+    const mock = makeMockExt();
+    const injectedIds: number[] = [];
+    mock.ext.tabs!.query = async () => [
+      { id: 1, url: 'https://ok-before.example.test/login', active: false },
+      { id: 2, url: 'https://reject-policy.example.test/login', active: false },
+      { id: 3, url: 'https://ok-after.example.test/login', active: false },
+    ];
+    (mock.ext.scripting as unknown as { executeScript: (arg: { target: { tabId: number } }) => Promise<unknown> }).executeScript = async (arg) => {
+      injectedIds.push(arg.target.tabId);
+      return [];
+    };
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      getSession: async () => null,
+      isUnlocked: async () => true,
+      isNeverSave: async (url) => {
+        if (url.includes('reject-policy.example.test')) throw new Error('policy check failed');
+        return false;
+      },
+      registrableDomain: () => null,
+    });
+
+    assert.equal(await handler.syncScriptRegistration(true), true);
+    assert.deepEqual(injectedIds, [1, 3]);
+  });
 });

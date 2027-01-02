@@ -973,4 +973,36 @@ describe('multi-tab injection on enabling inline autofill', () => {
     assert.ok(maxInFlight > 1, 'should inject concurrently');
     assert.ok(maxInFlight <= INJECT_OPEN_TABS_CONCURRENCY);
   });
+
+  it('skips tabs with invalid ids and tabs whose shouldSkipUrl throws synchronously', async () => {
+    const mock = makeMockExt();
+    const queriedTabs = [
+      { id: -1, url: 'https://tab-none.example.test/login', active: false },
+      { id: 1.5, url: 'https://fractional.example.test/login', active: false },
+      { id: 1, url: 'https://ok-before.example.test/login', active: false },
+      { id: 2, url: 'https://throw.example.test/login', active: false },
+      { id: 3, url: 'https://ok-after.example.test/login', active: false },
+    ];
+
+    const calls: number[] = [];
+    mock.api.tabs!.query = async () => queriedTabs;
+    (mock.api.scripting as unknown as { executeScript: (arg: { target: { tabId: number } }) => Promise<unknown> }).executeScript = async (arg) => {
+      calls.push(arg.target.tabId);
+      return [];
+    };
+
+    const handler = createInlineHandler({
+      ext: mock.api,
+      isUnlocked: async () => true,
+      matchPage: async () => ({ ok: true, coreAvailable: true, totalMatched: 0, matches: [] }),
+      registrableDomain: (host) => {
+        if (host === 'throw.example.test') throw new Error('sync domain failure');
+        return null;
+      },
+    });
+
+    const res = await handler.handleMessage({ type: 'setInlineSettings', enabled: true });
+    assert.equal(res.ok, true);
+    assert.deepEqual(calls, [1, 3]);
+  });
 });

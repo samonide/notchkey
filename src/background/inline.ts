@@ -619,7 +619,7 @@ export async function injectScriptIntoOpenTabs(
     const seen = new Set<number>();
 
     for (const tab of queried) {
-      if (!tab || typeof tab.id !== 'number' || typeof tab.url !== 'string') continue;
+      if (!tab || typeof tab.id !== 'number' || !Number.isInteger(tab.id) || tab.id < 0 || typeof tab.url !== 'string') continue;
       if (tab.discarded === true || seen.has(tab.id)) continue;
       if (!parsePageUrl(tab.url)) continue;
       seen.add(tab.id);
@@ -634,8 +634,11 @@ export async function injectScriptIntoOpenTabs(
     for (const tab of [...active, ...background]) {
       if (targets.length >= INJECT_OPEN_TABS_MAX) break;
       if (shouldSkipUrl) {
-        const skip = await Promise.resolve(shouldSkipUrl(tab.url)).catch(() => true);
-        if (skip) continue;
+        try {
+          if (await shouldSkipUrl(tab.url)) continue;
+        } catch {
+          continue;
+        }
       }
       targets.push(tab.id);
     }

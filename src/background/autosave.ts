@@ -1393,7 +1393,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
           ]);
           const neverList = deps.isNeverSave ? null : await readNeverList();
           await injectScriptIntoOpenTabs(ext, AUTOSAVE_SCRIPT_FILE, (url) => {
-            if (deps.isNeverSave) return deps.isNeverSave(url).catch(() => false);
+            if (deps.isNeverSave) return deps.isNeverSave(url).catch(() => true);
             const parsed = parsePageUrl(url);
             if (!parsed) return true;
             const siteKey = inlineSiteKeyFromUrl(url, regDomain);

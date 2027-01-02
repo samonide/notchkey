@@ -679,18 +679,22 @@ async function restoreTrashItem(itemId: string): Promise<void> {
   ui.busy = true;
   ui.error = '';
   render();
+  let ok = false;
   try {
     const res = await rpc<BgVaultOpsResponse>({ type: 'vaultRestoreCipher', itemId });
     if (!res?.ok) {
       ui.error = res?.error || 'Could not restore item.';
-      render();
       return;
     }
+    ok = true;
     if (ui.confirmPurgeId === itemId) ui.confirmPurgeId = null;
-    await refreshState(true);
-    showToast('Item restored');
   } finally {
     ui.busy = false;
+    render();
+  }
+  if (ok) {
+    await refreshState(true);
+    showToast('Item restored');
   }
 }
 
@@ -706,6 +710,7 @@ async function purgeTrashItem(itemId: string): Promise<void> {
   ui.busy = true;
   ui.error = '';
   render();
+  let ok = false;
   try {
     const res = await rpc<BgVaultOpsResponse>({
       type: 'vaultPermanentDeleteCipher',
@@ -714,14 +719,17 @@ async function purgeTrashItem(itemId: string): Promise<void> {
     });
     if (!res?.ok) {
       ui.error = res?.error || 'Could not permanently delete item.';
-      render();
       return;
     }
-    await refreshState(true);
-    showToast('Permanently deleted');
+    ok = true;
   } finally {
     ui.confirmPurgeId = null;
     ui.busy = false;
+    render();
+  }
+  if (ok) {
+    await refreshState(true);
+    showToast('Permanently deleted');
   }
 }
 

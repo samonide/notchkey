@@ -534,9 +534,12 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     const restoreBlock = index.slice(index.indexOf('async function restoreTrashItem('), index.indexOf('async function purgeTrashItem('));
     const purgeBlock = index.slice(index.indexOf('async function purgeTrashItem('), index.indexOf('function focusPurgeTrigger('));
     assert.ok(restoreBlock.includes('if (ui.busy) return;'));
+    assert.ok(restoreBlock.includes('} finally {\n    ui.busy = false;\n    render();\n  }'));
+    assert.equal(restoreBlock.includes("Could not restore item.';\n      render();"), false);
     assert.ok(purgeBlock.includes('if (ui.busy) return;'));
     assert.ok(purgeBlock.includes('if (!target || target.locked)'));
-    assert.ok(purgeBlock.includes('} finally {\n    ui.confirmPurgeId = null;\n    ui.busy = false;\n  }'));
+    assert.ok(purgeBlock.includes('} finally {\n    ui.confirmPurgeId = null;\n    ui.busy = false;\n    render();\n  }'));
+    assert.equal(purgeBlock.includes("Could not permanently delete item.';\n      render();"), false);
     assert.ok(index.includes('const canPurge = !it.locked;'));
     assert.ok(index.includes("type: 'vaultRestoreCipher', itemId"));
     assert.ok(index.includes("act === 'askPurge' && x"));

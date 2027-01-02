@@ -66,6 +66,7 @@ export type VaultOpsErrorCode =
   | 'server_error'
   | 'save_refused'
   | 'reprompt_required'
+  | 'conflict'
   | FolderErrorCode
   | CustomFieldErrorCode
   | OrgSaveErrorCode;
@@ -108,6 +109,7 @@ export interface VaultOpsDeps {
     fetchImpl: typeof fetch,
   ) => Promise<SendCipherResult>;
   syncAfterWrite?: () => Promise<void>;
+  getCachedRevisionDate?: (itemId: string) => Promise<string | null>;
   getOrgKey?: (organizationId: string) => Promise<UnwrappedUserKey | null>;
   listOrgCollections?: (organizationId: string) => Promise<readonly OrgCollectionAccess[]>;
   registrableDomain?: RegistrableDomainFn;
@@ -121,6 +123,12 @@ export interface UriMatchEntry {
 }
 
 const fail = (code: VaultOpsErrorCode): VaultOpsFail => ({ ok: false, code });
+
+const normalizeRevision = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
 
 function mapError(err: unknown): VaultOpsErrorCode {
   if (err instanceof SessionEndedError) return 'session_ended';
@@ -316,17 +324,35 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
     return null;
   }
 
+  async function hasRevisionConflict(
+    itemId: string,
+    serverRevision: unknown,
+    expectedRevisionDate?: string | null,
+  ): Promise<boolean> {
+    const serverRev = normalizeRevision(serverRevision);
+    if (!serverRev) return false;
+    const expected =
+      normalizeRevision(expectedRevisionDate) ??
+      normalizeRevision(await deps.getCachedRevisionDate?.(itemId).catch(() => null));
+    return expected !== null && expected !== serverRev;
+  }
+
   // --- T1 #6: Favourites & folderId move ---
 
   async function setCipherMeta(
     itemId: string,
     patch: CipherOrgMetaPatch,
+    options?: { expectedRevisionDate?: string | null },
   ): Promise<VaultOpsResult<{ id: string }>> {
     return runWrite(async (s) => {
       const raw = await fetchCipherImpl(s.serverUrl, s.accessToken, itemId, fetchImpl);
       if (!raw) return fail('item_not_found');
       const repErr = checkRepromptGate(raw, itemId);
       if (repErr) return fail(repErr);
+      if (await hasRevisionConflict(itemId, raw.revisionDate, options?.expectedRevisionDate)) {
+        await notifySync();
+        return fail('conflict');
+      }
       const patched = buildCipherOrgMetaPatch(raw, patch);
       const res = await sendCipherImpl(
         s.serverUrl,
@@ -347,7 +373,7 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
   async function saveCustomFields(
     itemId: string,
     fields: readonly PlainCustomField[],
-    options?: { allowNullName?: boolean },
+    options?: { allowNullName?: boolean; expectedRevisionDate?: string | null },
   ): Promise<VaultOpsResult<{ id: string; fieldCount: number }>> {
     return runWrite(async (s) => {
       if (!Array.isArray(fields)) return fail('invalid_input');
@@ -355,6 +381,10 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
       if (!raw) return fail('item_not_found');
       const repErr = checkRepromptGate(raw, itemId);
       if (repErr) return fail(repErr);
+      if (await hasRevisionConflict(itemId, raw.revisionDate, options?.expectedRevisionDate)) {
+        await notifySync();
+        return fail('conflict');
+      }
       if (typeof raw.data === 'string') return fail('org_unknown_format');
 
       const orgId = typeof raw.organizationId === 'string' ? raw.organizationId.trim() : '';
@@ -442,12 +472,17 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
   async function editOrgLogin(
     itemId: string,
     changes: OrgEditCipherChanges,
+    options?: { expectedRevisionDate?: string | null },
   ): Promise<VaultOpsResult<{ id: string }>> {
     return runWrite(async (s) => {
       const raw = await fetchCipherImpl(s.serverUrl, s.accessToken, itemId, fetchImpl);
       if (!raw) return fail('item_not_found');
       const repErr = checkRepromptGate(raw, itemId);
       if (repErr) return fail(repErr);
+      if (await hasRevisionConflict(itemId, raw.revisionDate, options?.expectedRevisionDate)) {
+        await notifySync();
+        return fail('conflict');
+      }
       const orgId = typeof raw.organizationId === 'string' ? raw.organizationId.trim() : '';
       if (!orgId) return fail('org_id_required');
       const orgKey = (await deps.getOrgKey?.(orgId)) ?? null;

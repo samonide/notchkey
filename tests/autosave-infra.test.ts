@@ -1353,4 +1353,173 @@ describe('autosave pending-map concurrency & serialization', () => {
     assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false, 'stale attempt must not write after lock');
     assert.equal(mock.alarms.has(ALARM_AUTOSAVE_SWEEP), false, 'sweep alarm must stay cleared after lock');
   });
+
+  it('returns null from openCandidate when wipeTab fires while getSession is paused', async () => {
+    const sessionCtx = {
+      userKey: makeFakeUserKey(),
+      binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+      stamp: '1:1',
+    };
+    const mock = makeMockExt(
+      { 28: 'https://openwipe.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+
+    let pauseOpenSession = false;
+    const sessionEntered = createDeferred<void>();
+    const releaseSession = createDeferred<void>();
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => 60_000,
+      getSession: async () => {
+        if (pauseOpenSession) {
+          pauseOpenSession = false;
+          sessionEntered.resolve();
+          await releaseSession.promise;
+        }
+        return sessionCtx;
+      },
+    });
+
+    const p = makeReadyPort(handler, 28, 'doc-28', 'https://openwipe.example.test');
+    await p.ready;
+
+    const entryStored = createDeferred<void>();
+    const origSet = mock.ext.storage.session.set.bind(mock.ext.storage.session);
+    mock.ext.storage.session.set = async (items) => {
+      await origSet(items);
+      const map = items[SESSION_AUTOSAVE_PENDING] as Record<string, AutoSavePendingEntry> | undefined;
+      if (map && 'att-open-wipe' in map) entryStored.resolve();
+    };
+
+    try {
+      p.emit({
+        t: 'attempt',
+        attemptId: 'att-open-wipe',
+        docId: 'doc-28',
+        origin: 'https://openwipe.example.test',
+        url: 'https://openwipe.example.test/login',
+        actionHint: 'login',
+        username: 'mira@example.test',
+        password: 'Password-Open-Wipe!',
+      });
+      await entryStored.promise;
+
+      pauseOpenSession = true;
+      const openPromise = handler.openCandidate('att-open-wipe');
+      await sessionEntered.promise;
+
+      for (const cb of mock.removedListeners) cb(28);
+      releaseSession.resolve();
+
+      assert.equal(await openPromise, null, 'openCandidate must return null after tab wipe');
+    } finally {
+      mock.ext.storage.session.set = origSet;
+    }
+  });
+
+  it('does not retain or post a prompt when vault locks during prepareAndPrompt listTargetCandidates', async () => {
+    let unlocked = true;
+    const sessionCtx = {
+      userKey: makeFakeUserKey(),
+      binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+      stamp: '1:1',
+    };
+    const mock = makeMockExt(
+      { 29: 'https://promptlock.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+
+    const listEntered = createDeferred<void>();
+    const releaseList = createDeferred<void>();
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => 70_000,
+      isUnlocked: async () => unlocked,
+      getSession: async () => (unlocked ? sessionCtx : null),
+      listTargetCandidates: async () => {
+        listEntered.resolve();
+        await releaseList.promise;
+        return [];
+      },
+      saveCreate: async () => ({ kind: 'saved', id: 'x', copy: 'ok' }),
+      saveUpdate: async () => ({ kind: 'saved', id: 'x', copy: 'ok' }),
+    });
+
+    const p = makeReadyPort(handler, 29, 'doc-29', 'https://promptlock.example.test');
+    await p.ready;
+
+    const entryStored = createDeferred<void>();
+    const origSet = mock.ext.storage.session.set.bind(mock.ext.storage.session);
+    mock.ext.storage.session.set = async (items) => {
+      await origSet(items);
+      const map = items[SESSION_AUTOSAVE_PENDING] as Record<string, AutoSavePendingEntry> | undefined;
+      if (map && 'att-prompt-lock' in map) entryStored.resolve();
+    };
+
+    try {
+      p.emit({
+        t: 'attempt',
+        attemptId: 'att-prompt-lock',
+        docId: 'doc-29',
+        origin: 'https://promptlock.example.test',
+        url: 'https://promptlock.example.test/login',
+        actionHint: 'login',
+        isSpa: true,
+        username: 'mira@example.test',
+        password: 'Password-Prompt-Lock!',
+      });
+      await entryStored.promise;
+
+      const unlockedState = createDeferred<void>();
+      let statesAfterLock = 0;
+      const origPost = p.port.postMessage.bind(p.port);
+      p.port.postMessage = (m) => {
+        origPost(m);
+        if (!unlocked && (m as BgToAutoSaveMessage).t === 'state') {
+          statesAfterLock++;
+          if (statesAfterLock === 2) unlockedState.resolve();
+        }
+      };
+
+      p.emit({
+        t: 'observe',
+        attemptId: 'att-prompt-lock',
+        docId: 'doc-29',
+        url: 'https://promptlock.example.test/dashboard',
+        passwordGone: true,
+        hasErrorIndicator: false,
+        hasOtpChallenge: false,
+        urlChanged: true,
+        passwordCleared: false,
+      });
+
+      await listEntered.promise;
+      unlocked = false;
+      await handler.notifyStateChanged();
+
+      releaseList.resolve();
+      // Same-port hello drains behind observe/prepareAndPrompt on the port chain.
+      p.emit({
+        t: 'hello',
+        docId: 'doc-29',
+        origin: 'https://promptlock.example.test',
+        url: 'https://promptlock.example.test/login',
+        hasVisiblePassword: true,
+        hasOtpChallenge: false,
+      });
+      await unlockedState.promise;
+
+      assert.equal(
+        p.sent.some((m) => (m as BgToAutoSaveMessage).t === 'prompt'),
+        false,
+        'no prompt message may be posted after vault lock',
+      );
+      assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false);
+    } finally {
+      mock.ext.storage.session.set = origSet;
+    }
+  });
 });

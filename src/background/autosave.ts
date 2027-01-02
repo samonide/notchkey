@@ -787,7 +787,15 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     });
   }
 
-  async function prepareAndPrompt(attemptId: string, entry: AutoSavePendingEntry): Promise<void> {
+  async function prepareAndPrompt(
+    attemptId: string,
+    entry: AutoSavePendingEntry,
+    epoch = wipeEpoch,
+    tabEpoch = tabWipeEpochs.get(entry.tabId) ?? 0,
+  ): Promise<void> {
+    const isStale = () => epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(entry.tabId) ?? 0);
+    if (isStale()) return;
+
     // Emit non-secret internal decision first.
     emitDecision(attemptId, entry, 'confirm', 'ready');
 
@@ -802,12 +810,14 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       checkNeverSave(entry.url),
       deps.getSession().catch(() => null),
     ]);
+    if (isStale()) return;
     if (!enabled || neverSave || !session || session.stamp !== entry.stamp) {
       await deletePendingEntry(attemptId);
       return;
     }
 
     const candidate = await openCandidate(attemptId);
+    if (isStale()) return;
     if (!candidate) {
       await deletePendingEntry(attemptId);
       return;
@@ -848,6 +858,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     }
 
     const candidates = await deps.listTargetCandidates(entry.url).catch(() => null);
+    if (isStale()) return;
     if (!candidates) {
       await deletePendingEntry(attemptId);
       return;
@@ -861,6 +872,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     // B1/B11: suppress unchanged prompt when submitted password matches the existing saved login.
     if (target.kind === 'update' && deps.matchesItemPassword) {
       const unchanged = await deps.matchesItemPassword(target.itemId, submittedPassword).catch(() => false);
+      if (isStale()) return;
       if (unchanged) {
         await deletePendingEntry(attemptId);
         return;
@@ -884,11 +896,14 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
 
     if (target.kind === 'save' && deps.hasNewLoginDraft) {
       const hasDraft = await deps.hasNewLoginDraft().catch(() => false);
+      if (isStale()) return;
       if (hasDraft) {
         await deletePendingEntry(attemptId);
         return;
       }
     }
+
+    if (isStale()) return;
 
     let host = '';
     try {
@@ -938,7 +953,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     const hasSaveWiring = Boolean(deps.listTargetCandidates && deps.saveCreate && deps.saveUpdate);
     type PendingEffect =
       | { kind: 'otp-defer'; attemptId: string; entry: AutoSavePendingEntry; reason: string }
-      | { kind: 'prompt'; attemptId: string; entry: AutoSavePendingEntry }
+      | { kind: 'prompt'; attemptId: string; entry: AutoSavePendingEntry; tabEpoch: number }
       | { kind: 'decision'; attemptId: string; entry: AutoSavePendingEntry; outcome: 'confirm' | 'drop'; reason: string };
     const effects: PendingEffect[] = [];
 
@@ -958,7 +973,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
           }
           effects.push({ kind: 'otp-defer', attemptId, entry, reason: ev.reason });
         } else if (ev.action === 'confirm' && hasSaveWiring) {
-          effects.push({ kind: 'prompt', attemptId, entry });
+          effects.push({ kind: 'prompt', attemptId, entry, tabEpoch: tabWipeEpochs.get(entry.tabId) ?? 0 });
         } else {
           delete map[attemptId];
           prompted.delete(attemptId);
@@ -973,8 +988,8 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       if (eff.kind === 'otp-defer') {
         postToTab(eff.entry.tabId, { t: 'decision', attemptId: eff.attemptId, outcome: 'otp-defer', reason: eff.reason });
       } else if (eff.kind === 'prompt') {
-        if (epoch !== wipeEpoch) continue;
-        await prepareAndPrompt(eff.attemptId, eff.entry);
+        if (epoch !== wipeEpoch || eff.tabEpoch !== (tabWipeEpochs.get(eff.entry.tabId) ?? 0)) continue;
+        await prepareAndPrompt(eff.attemptId, eff.entry, epoch, eff.tabEpoch);
       } else {
         emitDecision(eff.attemptId, eff.entry, eff.outcome, eff.reason);
       }
@@ -985,7 +1000,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   async function openCandidate(attemptId: string): Promise<AutoSaveCandidate | null> {
     const epoch = wipeEpoch;
     await sweepExpired();
-    const entry = await withPendingMapLock(async () => {
+    const loaded = await withPendingMapLock(async () => {
       if (epoch !== wipeEpoch) return null;
       const map = await readPendingMap();
       const found = map[attemptId];
@@ -995,11 +1010,13 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
         await writePendingMap(map);
         return null;
       }
-      return found;
+      return { entry: found, tabEpoch: tabWipeEpochs.get(found.tabId) ?? 0 };
     });
-    if (!entry) return null;
+    if (!loaded) return null;
+    const { entry, tabEpoch } = loaded;
+    const isStale = () => epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(entry.tabId) ?? 0);
     const session = await deps.getSession().catch(() => null);
-    if (epoch !== wipeEpoch) return null;
+    if (isStale()) return null;
     if (!session || session.stamp !== entry.stamp) {
       await deletePendingEntry(attemptId);
       return null;
@@ -1011,7 +1028,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
         session.userKey,
         session.binding,
       );
-      if (epoch !== wipeEpoch) return null;
+      if (isStale()) return null;
       const parsed = JSON.parse(plain) as Partial<AutoSaveCandidate>;
       if (typeof parsed.username !== 'string' || typeof parsed.password !== 'string') {
         await deletePendingEntry(attemptId);
@@ -1023,7 +1040,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
         ...(typeof parsed.newPassword === 'string' ? { newPassword: parsed.newPassword } : {}),
       };
     } catch {
-      await deletePendingEntry(attemptId);
+      if (!isStale()) await deletePendingEntry(attemptId);
       return null;
     }
   }

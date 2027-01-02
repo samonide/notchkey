@@ -545,7 +545,20 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   const lastFills = new Map<number, { origin: string; digest: string }>();
   const prompted = new Map<string, PromptEntry>();
   let pendingEdit: PendingEditPointer | null = null;
+  let pendingQueue: Promise<void> = Promise.resolve();
+  // Bumped synchronously by wipeAll() / wipeTab() so in-flight writes started before lock or tab close fail closed.
+  let wipeEpoch = 0;
+  const tabWipeEpochs = new Map<number, number>();
   const regDomain = deps.registrableDomain ?? (() => null);
+
+  function withPendingMapLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = pendingQueue.then(fn, fn);
+    pendingQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   function promptMsgFor(p: PromptEntry): BgToAutoSaveMessage {
     return {
@@ -681,31 +694,36 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   }
 
   async function sweepExpired(): Promise<number> {
-    const map = await readPendingMap();
-    const keys = Object.keys(map);
-    if (keys.length === 0) {
-      await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
-      return 0;
-    }
-    const now = nowFn();
-    let removed = 0;
-    const next: Record<string, AutoSavePendingEntry> = {};
-    for (const k of keys) {
-      const entry = map[k]!;
-      if (now >= entry.expiresAt) {
-        removed++;
-        prompted.delete(k);
-        emitDecision(k, entry, 'drop', 'ttl_expired');
-      } else {
-        next[k] = entry;
+    const drops = await withPendingMapLock(async () => {
+      const map = await readPendingMap();
+      const keys = Object.keys(map);
+      if (keys.length === 0) {
+        await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
+        return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
       }
+      const now = nowFn();
+      const next: Record<string, AutoSavePendingEntry> = {};
+      const expired: Array<{ id: string; entry: AutoSavePendingEntry }> = [];
+      for (const k of keys) {
+        const entry = map[k]!;
+        if (now >= entry.expiresAt) {
+          prompted.delete(k);
+          expired.push({ id: k, entry });
+        } else {
+          next[k] = entry;
+        }
+      }
+      if (expired.length > 0) {
+        await writePendingMap(next);
+      } else {
+        await scheduleSweepAlarm(next);
+      }
+      return expired;
+    });
+    for (const { id, entry } of drops) {
+      emitDecision(id, entry, 'drop', 'ttl_expired');
     }
-    if (removed > 0) {
-      await writePendingMap(next);
-    } else {
-      await scheduleSweepAlarm(next);
-    }
-    return removed;
+    return drops.length;
   }
 
   function emitDecision(
@@ -727,36 +745,46 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     });
   }
 
-  async function wipeAll(): Promise<void> {
+  async function wipeAll(onlyIfPresent = false): Promise<void> {
+    wipeEpoch++;
+    tabWipeEpochs.clear();
     prompted.clear();
     lastFills.clear();
     pendingEdit = null;
-    await ext.storage.session.remove(SESSION_AUTOSAVE_PENDING).catch(() => {});
-    await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
+    await withPendingMapLock(async () => {
+      if (onlyIfPresent && Object.keys(await readPendingMap()).length === 0) return;
+      await ext.storage.session.remove(SESSION_AUTOSAVE_PENDING).catch(() => {});
+      await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
+    });
   }
 
   async function wipeTab(tabId: number): Promise<void> {
+    tabWipeEpochs.set(tabId, (tabWipeEpochs.get(tabId) ?? 0) + 1);
     limiter.clearTab(tabId);
     lastFills.delete(tabId);
     clearPromptedForTab(tabId);
     if (pendingEdit?.tabId === tabId) pendingEdit = null;
-    const map = await readPendingMap();
-    let changed = false;
-    const next: Record<string, AutoSavePendingEntry> = {};
-    for (const [id, entry] of Object.entries(map)) {
-      if (entry.tabId === tabId) changed = true;
-      else next[id] = entry;
-    }
-    if (changed) await writePendingMap(next);
+    await withPendingMapLock(async () => {
+      const map = await readPendingMap();
+      let changed = false;
+      const next: Record<string, AutoSavePendingEntry> = {};
+      for (const [id, entry] of Object.entries(map)) {
+        if (entry.tabId === tabId) changed = true;
+        else next[id] = entry;
+      }
+      if (changed) await writePendingMap(next);
+    });
   }
 
   async function deletePendingEntry(attemptId: string): Promise<void> {
     prompted.delete(attemptId);
-    const map = await readPendingMap();
-    if (attemptId in map) {
-      delete map[attemptId];
-      await writePendingMap(map);
-    }
+    await withPendingMapLock(async () => {
+      const map = await readPendingMap();
+      if (attemptId in map) {
+        delete map[attemptId];
+        await writePendingMap(map);
+      }
+    });
   }
 
   async function prepareAndPrompt(attemptId: string, entry: AutoSavePendingEntry): Promise<void> {
@@ -903,51 +931,77 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     prompted.set(attemptId, pEntry);
   }
 
-  async function applyEvalToEntry(
-    attemptId: string,
-    entry: AutoSavePendingEntry,
-    map: Record<string, AutoSavePendingEntry>,
-    ev: SignalEval,
-  ): Promise<boolean> {
-    if (prompted.has(attemptId)) return false;
-    if (ev.action === 'wait') return false;
-    if (ev.action === 'otp-defer') {
-      if (entry.state !== 'otp-defer') {
-        map[attemptId] = { ...entry, state: 'otp-defer' };
-        await writePendingMap(map);
+  async function applyPendingEvaluations(
+    evaluate: (attemptId: string, entry: AutoSavePendingEntry, now: number) => SignalEval | null,
+  ): Promise<void> {
+    const epoch = wipeEpoch;
+    const hasSaveWiring = Boolean(deps.listTargetCandidates && deps.saveCreate && deps.saveUpdate);
+    type PendingEffect =
+      | { kind: 'otp-defer'; attemptId: string; entry: AutoSavePendingEntry; reason: string }
+      | { kind: 'prompt'; attemptId: string; entry: AutoSavePendingEntry }
+      | { kind: 'decision'; attemptId: string; entry: AutoSavePendingEntry; outcome: 'confirm' | 'drop'; reason: string };
+    const effects: PendingEffect[] = [];
+
+    await withPendingMapLock(async () => {
+      if (epoch !== wipeEpoch) return;
+      const map = await readPendingMap();
+      const now = nowFn();
+      let changed = false;
+      for (const [attemptId, entry] of Object.entries(map)) {
+        if (prompted.has(attemptId)) continue;
+        const ev = evaluate(attemptId, entry, now);
+        if (!ev || ev.action === 'wait') continue;
+        if (ev.action === 'otp-defer') {
+          if (entry.state !== 'otp-defer') {
+            map[attemptId] = { ...entry, state: 'otp-defer' };
+            changed = true;
+          }
+          effects.push({ kind: 'otp-defer', attemptId, entry, reason: ev.reason });
+        } else if (ev.action === 'confirm' && hasSaveWiring) {
+          effects.push({ kind: 'prompt', attemptId, entry });
+        } else {
+          delete map[attemptId];
+          prompted.delete(attemptId);
+          changed = true;
+          effects.push({ kind: 'decision', attemptId, entry, outcome: ev.action, reason: ev.reason });
+        }
       }
-      postToTab(entry.tabId, { t: 'decision', attemptId, outcome: 'otp-defer', reason: ev.reason });
-      return true;
-    }
-    if (ev.action === 'confirm') {
-      if (deps.listTargetCandidates && deps.saveCreate && deps.saveUpdate) {
-        await prepareAndPrompt(attemptId, entry);
-        return true;
+      if (changed) await writePendingMap(map);
+    });
+
+    for (const eff of effects) {
+      if (eff.kind === 'otp-defer') {
+        postToTab(eff.entry.tabId, { t: 'decision', attemptId: eff.attemptId, outcome: 'otp-defer', reason: eff.reason });
+      } else if (eff.kind === 'prompt') {
+        if (epoch !== wipeEpoch) continue;
+        await prepareAndPrompt(eff.attemptId, eff.entry);
+      } else {
+        emitDecision(eff.attemptId, eff.entry, eff.outcome, eff.reason);
       }
     }
-    delete map[attemptId];
-    prompted.delete(attemptId);
-    await writePendingMap(map);
-    emitDecision(attemptId, entry, ev.action, ev.reason);
-    return true;
   }
 
   /** Decrypts a pending encrypted candidate only when unlocked with matching session stamp & binding. */
   async function openCandidate(attemptId: string): Promise<AutoSaveCandidate | null> {
+    const epoch = wipeEpoch;
     await sweepExpired();
-    const map = await readPendingMap();
-    const entry = map[attemptId];
+    const entry = await withPendingMapLock(async () => {
+      if (epoch !== wipeEpoch) return null;
+      const map = await readPendingMap();
+      const found = map[attemptId];
+      if (!found) return null;
+      if (nowFn() >= found.expiresAt) {
+        delete map[attemptId];
+        await writePendingMap(map);
+        return null;
+      }
+      return found;
+    });
     if (!entry) return null;
-    const now = nowFn();
-    if (now >= entry.expiresAt) {
-      delete map[attemptId];
-      await writePendingMap(map);
-      return null;
-    }
     const session = await deps.getSession().catch(() => null);
+    if (epoch !== wipeEpoch) return null;
     if (!session || session.stamp !== entry.stamp) {
-      delete map[attemptId];
-      await writePendingMap(map);
+      await deletePendingEntry(attemptId);
       return null;
     }
     try {
@@ -957,10 +1011,10 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
         session.userKey,
         session.binding,
       );
+      if (epoch !== wipeEpoch) return null;
       const parsed = JSON.parse(plain) as Partial<AutoSaveCandidate>;
       if (typeof parsed.username !== 'string' || typeof parsed.password !== 'string') {
-        delete map[attemptId];
-        await writePendingMap(map);
+        await deletePendingEntry(attemptId);
         return null;
       }
       return {
@@ -969,8 +1023,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
         ...(typeof parsed.newPassword === 'string' ? { newPassword: parsed.newPassword } : {}),
       };
     } catch {
-      delete map[attemptId];
-      await writePendingMap(map);
+      await deletePendingEntry(attemptId);
       return null;
     }
   }
@@ -1024,13 +1077,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     ]);
     const locked = !unlocked;
     if (!enabled || locked) {
-      prompted.clear();
-      lastFills.clear();
-      pendingEdit = null;
-      const map = await readPendingMap();
-      if (Object.keys(map).length > 0) {
-        await wipeAll();
-      }
+      await wipeAll(true);
     }
     if (sessions.size === 0) return;
     for (const [port, s] of [...sessions]) {
@@ -1043,17 +1090,15 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   }
 
   async function handleTabUpdated(tabId: number, changeInfo: TabChangeInfo, _tab: TabInfo): Promise<void> {
-    if (!changeInfo.url) return;
+    const url = changeInfo.url;
+    if (!url) return;
     await sweepExpired();
-    const map = await readPendingMap();
-    const now = nowFn();
-    for (const [id, entry] of Object.entries(map)) {
-      if (entry.tabId !== tabId || entry.state !== 'confirming' && entry.state !== 'otp-defer') continue;
-      const ev = evaluateTabUrlChange(entry, changeInfo.url, now);
-      if (ev.action !== 'wait') {
-        await applyEvalToEntry(id, entry, map, ev);
+    await applyPendingEvaluations((_id, entry, now) => {
+      if (entry.tabId !== tabId || (entry.state !== 'confirming' && entry.state !== 'otp-defer')) {
+        return null;
       }
-    }
+      return evaluateTabUrlChange(entry, url, now);
+    });
   }
 
   async function handleTabRemoved(tabId: number): Promise<void> {
@@ -1186,16 +1231,12 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
             session.docId = msg.docId;
 
             // Classic navigation completion check for any pending entry on this tab from a prior doc.
-            const map = await readPendingMap();
-            const now = nowFn();
-            for (const [id, entry] of Object.entries(map)) {
-              if (entry.tabId === session.tabId && entry.docId !== msg.docId) {
-                const ev = evaluateClassicHello(entry, msg, now);
-                if (ev.action !== 'wait') {
-                  await applyEvalToEntry(id, entry, map, ev);
-                }
-              }
-            }
+            const helloTabId = session.tabId;
+            const helloDocId = msg.docId;
+            await applyPendingEvaluations((_id, entry, now) => {
+              if (entry.tabId !== helloTabId || entry.docId === helloDocId) return null;
+              return evaluateClassicHello(entry, msg, now);
+            });
 
             const [enabled, auth, neverSave] = await Promise.all([
               readEnabled(),
@@ -1237,25 +1278,39 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
               return;
             }
             if (msg.choice === 'edit') {
+              const epoch = wipeEpoch;
+              const editTabId = session.tabId;
+              const tabEpoch = tabWipeEpochs.get(editTabId) ?? 0;
               const [enabled, auth] = await Promise.all([
                 readEnabled(),
                 deps.getSession().catch(() => null),
               ]);
-              if (!enabled || !auth) {
+              if (!enabled || !auth || epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(editTabId) ?? 0)) {
                 await deletePendingEntry(msg.attemptId);
                 return;
               }
-              const map = await readPendingMap();
-              const entry = map[msg.attemptId];
-              const now = nowFn();
-              if (!entry || entry.stamp !== auth.stamp || now >= entry.expiresAt) {
-                await deletePendingEntry(msg.attemptId);
+              const expiresAt = await withPendingMapLock(async () => {
+                if (epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(editTabId) ?? 0)) return null;
+                const map = await readPendingMap();
+                const entry = map[msg.attemptId];
+                const now = nowFn();
+                if (!entry || entry.stamp !== auth.stamp || now >= entry.expiresAt) {
+                  if (entry) {
+                    delete map[msg.attemptId];
+                    await writePendingMap(map);
+                  }
+                  prompted.delete(msg.attemptId);
+                  return null;
+                }
+                const nextExpiresAt = Math.max(entry.expiresAt, now + AUTOSAVE_EDIT_TTL_MS);
+                if (nextExpiresAt !== entry.expiresAt) {
+                  map[msg.attemptId] = { ...entry, expiresAt: nextExpiresAt };
+                  await writePendingMap(map);
+                }
+                return nextExpiresAt;
+              });
+              if (expiresAt === null || epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(editTabId) ?? 0)) {
                 return;
-              }
-              const expiresAt = Math.max(entry.expiresAt, now + AUTOSAVE_EDIT_TTL_MS);
-              if (expiresAt !== entry.expiresAt) {
-                map[msg.attemptId] = { ...entry, expiresAt };
-                await writePendingMap(map);
               }
               pendingEdit = {
                 attemptId: msg.attemptId,
@@ -1317,12 +1372,23 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
             if (!valid.ok) return;
             if (!limiter.allow(session.tabId, msg.docId)) return;
 
+            const epoch = wipeEpoch;
+            const attemptTabId = session.tabId;
+            const tabEpoch = tabWipeEpochs.get(attemptTabId) ?? 0;
             const [enabled, auth, neverSave] = await Promise.all([
               readEnabled(),
               deps.getSession().catch(() => null),
               checkNeverSave(freshUrl),
             ]);
-            if (!enabled || !auth || neverSave) return;
+            if (
+              !enabled ||
+              !auth ||
+              neverSave ||
+              epoch !== wipeEpoch ||
+              tabEpoch !== (tabWipeEpochs.get(attemptTabId) ?? 0)
+            ) {
+              return;
+            }
 
             const candidate: AutoSaveCandidate = {
               username: msg.username,
@@ -1340,9 +1406,10 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
             } catch {
               return;
             }
+            if (epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(attemptTabId) ?? 0)) return;
             const now = nowFn();
             const entry: AutoSavePendingEntry = {
-              tabId: session.tabId,
+              tabId: attemptTabId,
               frameId: 0,
               docId: msg.docId,
               origin: session.origin,
@@ -1355,20 +1422,23 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
               state: 'confirming',
               isSpa: msg.isSpa === true,
             };
-            const map = await readPendingMap();
-            map[msg.attemptId] = entry;
-            // Fail closed if storage.session.set fails: drop silently, retain no plaintext.
-            await writePendingMap(map);
+            await withPendingMapLock(async () => {
+              if (epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(attemptTabId) ?? 0)) return;
+              const map = await readPendingMap();
+              map[msg.attemptId] = entry;
+              // Fail closed if storage.session.set fails: drop silently, retain no plaintext.
+              await writePendingMap(map);
+            });
             return;
           }
 
           if (msg.t === 'observe') {
             if (prompted.has(msg.attemptId)) return;
-            const map = await readPendingMap();
-            const entry = map[msg.attemptId];
-            if (!entry || entry.tabId !== session.tabId || entry.docId !== msg.docId) return;
-            const ev = evaluateObserveSignal(entry, msg, nowFn());
-            await applyEvalToEntry(msg.attemptId, entry, map, ev);
+            const obsTabId = session.tabId;
+            await applyPendingEvaluations((id, entry, now) => {
+              if (id !== msg.attemptId || entry.tabId !== obsTabId || entry.docId !== msg.docId) return null;
+              return evaluateObserveSignal(entry, msg, now);
+            });
           }
         })
         .catch(() => {
@@ -1451,7 +1521,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     recordFill,
     openCandidate,
     sweepExpired,
-    wipeAll,
+    wipeAll: () => wipeAll(),
     notifyStateChanged: broadcastState,
     syncScriptRegistration,
     reconcileScriptRegistration,

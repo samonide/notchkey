@@ -911,3 +911,446 @@ describe('autosave background encrypted drafts & lifecycle', () => {
     assert.equal(mock.alarms.has(ALARM_AUTOSAVE_SWEEP), false);
   });
 });
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeSeededPending(tabId: number, docId: string, origin: string, expiresAt: number): AutoSavePendingEntry {
+  return {
+    tabId,
+    frameId: 0,
+    docId,
+    origin,
+    url: `${origin}/login`,
+    actionHint: 'login',
+    box: 'v1.seed.seed',
+    stamp: '1:1',
+    createdAt: expiresAt - TEMP_TTL_MS,
+    expiresAt,
+    state: 'confirming',
+    isSpa: false,
+  };
+}
+
+function makeReadyPort(
+  handler: ReturnType<typeof createAutoSaveHandler>,
+  tabId: number,
+  docId: string,
+  origin: string,
+) {
+  const stateDeferred = createDeferred<void>();
+  const fake = makeFakePort(AUTOSAVE_PORT, {
+    id: 'nk-ext-id',
+    frameId: 0,
+    url: `${origin}/login`,
+    origin,
+    tab: { id: tabId, url: `${origin}/login`, active: true },
+  });
+  const origPost = fake.port.postMessage.bind(fake.port);
+  fake.port.postMessage = (m) => {
+    origPost(m);
+    if ((m as BgToAutoSaveMessage).t === 'state') stateDeferred.resolve();
+  };
+  handler.handleAutoSavePort(fake.port);
+  fake.emit({
+    t: 'hello',
+    docId,
+    origin,
+    url: `${origin}/login`,
+    hasVisiblePassword: true,
+    hasOtpChallenge: false,
+  });
+  return { ...fake, ready: stateDeferred.promise };
+}
+
+describe('autosave pending-map concurrency & serialization', () => {
+  it('preserves both entries when two ports submit concurrent attempts', async () => {
+    const userKey = makeFakeUserKey();
+    const sessionCtx = {
+      userKey,
+      binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+      stamp: '1:1',
+    };
+    const mock = makeMockExt(
+      { 21: 'https://a.example.test/login', 22: 'https://b.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+
+    let bothReadyForAttempt = false;
+    let attemptGetSessions = 0;
+    const bothInGetSession = createDeferred<void>();
+    const releaseGetSessions = createDeferred<void>();
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => 10_000,
+      getSession: async () => {
+        if (bothReadyForAttempt) {
+          attemptGetSessions++;
+          if (attemptGetSessions === 2) bothInGetSession.resolve();
+          await releaseGetSessions.promise;
+        }
+        return sessionCtx;
+      },
+    });
+
+    const p1 = makeReadyPort(handler, 21, 'doc-21', 'https://a.example.test');
+    const p2 = makeReadyPort(handler, 22, 'doc-22', 'https://b.example.test');
+    await Promise.all([p1.ready, p2.ready]);
+
+    bothReadyForAttempt = true;
+
+    const bothEncryptsDone = createDeferred<void>();
+    let encryptsDone = 0;
+    const origEncrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+    crypto.subtle.encrypt = (async (...args: Parameters<SubtleCrypto['encrypt']>) => {
+      const res = await origEncrypt(...args);
+      encryptsDone++;
+      if (encryptsDone === 2) bothEncryptsDone.resolve();
+      return res;
+    }) as SubtleCrypto['encrypt'];
+
+    const origSessionSet = mock.ext.storage.session.set.bind(mock.ext.storage.session);
+    let armedSetDefer = false;
+    let deferredFirstSet = false;
+    let setCount = 0;
+    const bothSetsDone = createDeferred<void>();
+    mock.ext.storage.session.set = async (items) => {
+      if (armedSetDefer && !deferredFirstSet) {
+        deferredFirstSet = true;
+        // Wait until both ports finish sealing so on unserialized code the second port reads and writes stale `{}` first.
+        await bothEncryptsDone.promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      await origSessionSet(items);
+      setCount++;
+      if (setCount === 2) bothSetsDone.resolve();
+    };
+
+    try {
+      p1.emit({
+        t: 'attempt',
+        attemptId: 'att-race-1',
+        docId: 'doc-21',
+        origin: 'https://a.example.test',
+        url: 'https://a.example.test/login',
+        actionHint: 'login',
+        username: 'one@example.test',
+        password: 'Password-One-1!',
+      });
+      p2.emit({
+        t: 'attempt',
+        attemptId: 'att-race-2',
+        docId: 'doc-22',
+        origin: 'https://b.example.test',
+        url: 'https://b.example.test/login',
+        actionHint: 'login',
+        username: 'two@example.test',
+        password: 'Password-Two-2!',
+      });
+
+      await bothInGetSession.promise;
+      armedSetDefer = true;
+      releaseGetSessions.resolve();
+      await bothEncryptsDone.promise;
+      await bothSetsDone.promise;
+
+      assert.equal(hasPendingEntry(mock.session, 'att-race-1'), true, 'att-race-1 must not be overwritten');
+      assert.equal(hasPendingEntry(mock.session, 'att-race-2'), true, 'att-race-2 must not be overwritten');
+    } finally {
+      crypto.subtle.encrypt = origEncrypt;
+      mock.ext.storage.session.set = origSessionSet;
+    }
+  });
+
+  it('does not resurrect an expired entry when sweepExpired races an attempt write', async () => {
+    let nowMs = 20_000;
+    const sessionCtx = {
+      userKey: makeFakeUserKey(),
+      binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+      stamp: '1:1',
+    };
+    const mock = makeMockExt(
+      { 23: 'https://sweep.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => nowMs,
+      getSession: async () => sessionCtx,
+    });
+
+    const p = makeReadyPort(handler, 23, 'doc-23', 'https://sweep.example.test');
+    await p.ready;
+
+    mock.session.set(SESSION_AUTOSAVE_PENDING, {
+      'att-exp-old': makeSeededPending(99, 'doc-99', 'https://old.example.test', nowMs + 500),
+    });
+
+    const setEntered = createDeferred<void>();
+    const releaseSet = createDeferred<void>();
+    const setDone = createDeferred<void>();
+    const origSet = mock.ext.storage.session.set.bind(mock.ext.storage.session);
+    let intercepted = false;
+    mock.ext.storage.session.set = async (items) => {
+      const map = items[SESSION_AUTOSAVE_PENDING] as Record<string, AutoSavePendingEntry> | undefined;
+      if (!intercepted && map && 'att-exp-new' in map) {
+        intercepted = true;
+        nowMs += 1_000; // att-exp-old is now expired while att-exp-new's write is in flight.
+        setEntered.resolve();
+        await releaseSet.promise;
+        await origSet(items);
+        setDone.resolve();
+        return;
+      }
+      await origSet(items);
+    };
+
+    try {
+      p.emit({
+        t: 'attempt',
+        attemptId: 'att-exp-new',
+        docId: 'doc-23',
+        origin: 'https://sweep.example.test',
+        url: 'https://sweep.example.test/login',
+        actionHint: 'login',
+        username: 'mira@example.test',
+        password: 'Password-New-3!',
+      });
+
+      await setEntered.promise;
+      const sweepPromise = handler.sweepExpired();
+      setImmediate(() => releaseSet.resolve());
+      await Promise.all([setDone.promise, sweepPromise]);
+
+      assert.equal(hasPendingEntry(mock.session, 'att-exp-old'), false, 'expired entry must not be resurrected');
+      assert.equal(hasPendingEntry(mock.session, 'att-exp-new'), true, 'fresh attempt entry must survive sweep');
+    } finally {
+      mock.ext.storage.session.set = origSet;
+    }
+  });
+
+  it('does not resurrect a closed tab entry when wipeTab races another tab attempt write', async () => {
+    const nowMs = 30_000;
+    const sessionCtx = {
+      userKey: makeFakeUserKey(),
+      binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+      stamp: '1:1',
+    };
+    const mock = makeMockExt(
+      { 24: 'https://tab1.example.test/login', 25: 'https://tab2.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => nowMs,
+      getSession: async () => sessionCtx,
+    });
+
+    const p2 = makeReadyPort(handler, 25, 'doc-25', 'https://tab2.example.test');
+    await p2.ready;
+
+    mock.session.set(SESSION_AUTOSAVE_PENDING, {
+      'att-tab1-old': makeSeededPending(24, 'doc-24', 'https://tab1.example.test', nowMs + TEMP_TTL_MS),
+    });
+
+    const setEntered = createDeferred<void>();
+    const releaseSet = createDeferred<void>();
+    const setDone = createDeferred<void>();
+    const wipeMutated = createDeferred<void>();
+    const origSet = mock.ext.storage.session.set.bind(mock.ext.storage.session);
+    const origRemove = mock.ext.storage.session.remove.bind(mock.ext.storage.session);
+    let intercepted = false;
+    mock.ext.storage.session.set = async (items) => {
+      const map = items[SESSION_AUTOSAVE_PENDING] as Record<string, AutoSavePendingEntry> | undefined;
+      if (!intercepted && map && 'att-tab2-new' in map) {
+        intercepted = true;
+        setEntered.resolve();
+        await releaseSet.promise;
+        await origSet(items);
+        setDone.resolve();
+        return;
+      }
+      await origSet(items);
+      if (intercepted) wipeMutated.resolve();
+    };
+    mock.ext.storage.session.remove = async (keys) => {
+      await origRemove(keys);
+      if (intercepted) wipeMutated.resolve();
+    };
+
+    try {
+      p2.emit({
+        t: 'attempt',
+        attemptId: 'att-tab2-new',
+        docId: 'doc-25',
+        origin: 'https://tab2.example.test',
+        url: 'https://tab2.example.test/login',
+        actionHint: 'login',
+        username: 'mira@example.test',
+        password: 'Password-Tab2-4!',
+      });
+
+      await setEntered.promise;
+      for (const cb of mock.removedListeners) cb(24);
+      setImmediate(() => releaseSet.resolve());
+      await Promise.all([setDone.promise, wipeMutated.promise]);
+
+      assert.equal(hasPendingEntry(mock.session, 'att-tab1-old'), false, 'wiped tab entry must not be resurrected');
+      assert.equal(hasPendingEntry(mock.session, 'att-tab2-new'), true, 'other tab attempt must be preserved');
+    } finally {
+      mock.ext.storage.session.set = origSet;
+      mock.ext.storage.session.remove = origRemove;
+    }
+  });
+
+  it('keeps lock fail-closed when an attempt write is already in flight', async () => {
+    let unlocked = true;
+    const sessionCtx = {
+      userKey: makeFakeUserKey(),
+      binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+      stamp: '1:1',
+    };
+    const mock = makeMockExt(
+      { 26: 'https://locka.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => 40_000,
+      isUnlocked: async () => unlocked,
+      getSession: async () => (unlocked ? sessionCtx : null),
+    });
+
+    const p = makeReadyPort(handler, 26, 'doc-26', 'https://locka.example.test');
+    await p.ready;
+
+    const setEntered = createDeferred<void>();
+    const releaseSet = createDeferred<void>();
+    const setDone = createDeferred<void>();
+    const origSet = mock.ext.storage.session.set.bind(mock.ext.storage.session);
+    let intercepted = false;
+    mock.ext.storage.session.set = async (items) => {
+      const map = items[SESSION_AUTOSAVE_PENDING] as Record<string, AutoSavePendingEntry> | undefined;
+      if (!intercepted && map && 'att-lock-inflight' in map) {
+        intercepted = true;
+        setEntered.resolve();
+        await releaseSet.promise;
+        await origSet(items);
+        setDone.resolve();
+        return;
+      }
+      await origSet(items);
+    };
+
+    try {
+      p.emit({
+        t: 'attempt',
+        attemptId: 'att-lock-inflight',
+        docId: 'doc-26',
+        origin: 'https://locka.example.test',
+        url: 'https://locka.example.test/login',
+        actionHint: 'login',
+        username: 'mira@example.test',
+        password: 'Password-Lock-A!',
+      });
+
+      await setEntered.promise;
+      unlocked = false;
+      const lockPromise = handler.notifyStateChanged();
+      setImmediate(() => releaseSet.resolve());
+      await Promise.all([setDone.promise, lockPromise]);
+
+      assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false, 'lock must wipe in-flight pending entry');
+      assert.equal(mock.alarms.has(ALARM_AUTOSAVE_SWEEP), false, 'lock must clear sweep alarm');
+    } finally {
+      mock.ext.storage.session.set = origSet;
+    }
+  });
+
+  it('keeps lock fail-closed when an attempt pauses in getSession before lock completes', async () => {
+    let unlocked = true;
+    const staleSession = {
+      userKey: makeFakeUserKey(),
+      binding: { serverUrl: 'https://vault.example.test', email: 'mira@example.test', deviceId: 'dev-1' },
+      stamp: '1:1',
+    };
+    const mock = makeMockExt(
+      { 27: 'https://lockb.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true, honorBwIgnore: false } },
+    );
+
+    let pauseAttemptSession = false;
+    const sessionEntered = createDeferred<void>();
+    const releaseSession = createDeferred<void>();
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => 50_000,
+      isUnlocked: async () => unlocked,
+      getSession: async () => {
+        if (pauseAttemptSession) {
+          pauseAttemptSession = false;
+          sessionEntered.resolve();
+          await releaseSession.promise;
+          return staleSession;
+        }
+        return unlocked ? staleSession : null;
+      },
+    });
+
+    const p = makeReadyPort(handler, 27, 'doc-27', 'https://lockb.example.test');
+    await p.ready;
+
+    pauseAttemptSession = true;
+    const secondState = createDeferred<void>();
+    let stateSeen = 0;
+    const origPost = p.port.postMessage.bind(p.port);
+    p.port.postMessage = (m) => {
+      origPost(m);
+      if ((m as BgToAutoSaveMessage).t === 'state') {
+        stateSeen++;
+        if (stateSeen === 2) secondState.resolve();
+      }
+    };
+
+    p.emit({
+      t: 'attempt',
+      attemptId: 'att-lock-stale',
+      docId: 'doc-27',
+      origin: 'https://lockb.example.test',
+      url: 'https://lockb.example.test/login',
+      actionHint: 'login',
+      username: 'mira@example.test',
+      password: 'Password-Lock-B!',
+    });
+
+    await sessionEntered.promise;
+    unlocked = false;
+    await handler.notifyStateChanged();
+
+    releaseSession.resolve();
+    // Same-port hello queues behind the attempt handler, proving it finished without touching crypto mocks.
+    p.emit({
+      t: 'hello',
+      docId: 'doc-27',
+      origin: 'https://lockb.example.test',
+      url: 'https://lockb.example.test/login',
+      hasVisiblePassword: true,
+      hasOtpChallenge: false,
+    });
+    await secondState.promise;
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), false, 'stale attempt must not write after lock');
+    assert.equal(mock.alarms.has(ALARM_AUTOSAVE_SWEEP), false, 'sweep alarm must stay cleared after lock');
+  });
+});

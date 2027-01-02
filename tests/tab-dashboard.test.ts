@@ -549,4 +549,70 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.ok(index.includes("type: 'vaultPermanentDeleteCipher'"));
     assert.ok(index.includes('confirmed: true'));
   });
+
+  it('wires dashboard login/item/export reprompt password handling and wipes it cleanly', () => {
+    const s = createEmptyTransientSecrets();
+    s.editMasterPassword = 'secret-edit-mp';
+    s.exportMasterPassword = 'secret-export-mp';
+    wipeDashboardState(s);
+    assert.equal(s.editMasterPassword, '');
+    assert.equal(s.exportMasterPassword, '');
+
+    const index = fs.readFileSync('src/tab/index.ts', 'utf8');
+    assert.ok(index.includes('id="td-ed-mp"'));
+    assert.ok(index.includes('id="td-exp-mp"'));
+    assert.ok(index.includes("else if (el.id === 'td-ed-mp') secrets.editMasterPassword = el.value;"));
+    assert.ok(index.includes("else if (el.id === 'td-exp-mp') secrets.exportMasterPassword = el.value;"));
+    assert.ok(index.includes('...(mp ? { masterPassword: mp } : {})'));
+    assert.ok(index.includes("if (res?.code === 'reprompt_required')"));
+    assert.ok(index.includes("if (res && !res.ok && res.reason === 'reprompt_required')"));
+    assert.ok(index.includes('ui.editRepromptNeeded = false;'));
+    assert.ok(index.includes('ui.exportRepromptOpen = false;'));
+
+    const toolsView = fs.readFileSync('src/popup/tools-view.ts', 'utf8');
+    assert.ok(toolsView.includes("mi.id = 'tools-export-mp';"));
+    assert.ok(toolsView.includes("state.exportMasterPassword = '';"));
+    assert.ok(toolsView.includes('state.exportRepromptOpen = false;'));
+
+    const popupIndex = fs.readFileSync('src/popup/index.ts', 'utf8');
+    assert.ok(popupIndex.includes("toolsState.exportMasterPassword = '';"));
+    assert.ok(popupIndex.includes("if (res.reason === 'reprompt_required')"));
+    assert.ok(popupIndex.includes('toolsState.exportRepromptOpen = true;'));
+  });
+
+  it('maps reprompt save errors to clear dashboard messages', async () => {
+    const noopMeta = async () => ({ ok: true as const });
+    const req = await finalizeLoginSaveMeta(
+      {
+        isEdit: true,
+        editItemId: 'id-1',
+        prevFolderId: null,
+        prevFavorite: false,
+        nextFolderId: null,
+        nextFavorite: false,
+        saveRes: { kind: 'notSaved', reason: 'reprompt_required', error: 'Enter your master password.' },
+      },
+      noopMeta,
+    );
+    assert.deepEqual(req, {
+      saved: false,
+      error: 'Enter your master password to save this login.',
+      toast: null,
+      updatedFavorite: null,
+    });
+
+    const wrong = await finalizeLoginSaveMeta(
+      {
+        isEdit: true,
+        editItemId: 'id-1',
+        prevFolderId: null,
+        prevFavorite: false,
+        nextFolderId: null,
+        nextFavorite: false,
+        saveRes: { kind: 'notSaved', reason: 'wrong_password', error: 'Wrong password.' },
+      },
+      noopMeta,
+    );
+    assert.equal(wrong.error, 'That master password didn’t match.');
+  });
 });

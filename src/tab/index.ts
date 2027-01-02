@@ -105,6 +105,8 @@ const ui = {
   passkeySelectedCredId: null as string | null,
   passkeyTargetCipherId: '',
   exportMode: 'json-enc' as 'json-enc' | 'csv',
+  exportRepromptOpen: false,
+  editRepromptNeeded: false,
   csvAck: false,
   importFormat: 'bitwarden-json' as ImportFormat,
   importPreview: null as ImportPreviewSummary | null,
@@ -156,6 +158,8 @@ function wipeAllSecrets(): void {
   ui.importMsg = '';
   ui.passkeySelectedCredId = null;
   ui.passkeyTargetCipherId = '';
+  ui.exportRepromptOpen = false;
+  ui.editRepromptNeeded = false;
   ui.signOutConfirm = false;
 }
 
@@ -307,6 +311,8 @@ async function loadDetail(itemId: string): Promise<void> {
   secrets.revealedFields = {};
   secrets.totpCode = null;
   secrets.editOpen = false;
+  secrets.editMasterPassword = '';
+  ui.editRepromptNeeded = false;
   secrets.confirmDeleteId = null;
   secrets.repromptOpen = false;
   secrets.repromptGranted = false;
@@ -401,6 +407,8 @@ async function openNewItem(kind: 'login' | 'note' | 'card' | 'identity'): Promis
   secrets.editName = '';
   secrets.editUsername = '';
   secrets.editPassword = '';
+  secrets.editMasterPassword = '';
+  ui.editRepromptNeeded = false;
   secrets.editTotp = '';
   secrets.editUri = '';
   secrets.editNotes = '';
@@ -439,6 +447,11 @@ async function openEditCurrent(): Promise<void> {
   secrets.editName = d.name;
   secrets.editUsername = d.username;
   secrets.editPassword = '';
+  secrets.editMasterPassword = '';
+  ui.editRepromptNeeded = Boolean(d.reprompt && !secrets.repromptGranted);
+  secrets.editFormId = null;
+  secrets.editRev = 0;
+  secrets.editBase = null;
   secrets.editTotp = '';
   secrets.editUri = d.uris[0]?.uri ?? '';
   secrets.editNotes = d.notes;
@@ -461,6 +474,9 @@ async function openEditCurrent(): Promise<void> {
       secrets.editFormId = res.form;
       secrets.editRev = res.rev;
       secrets.editBase = res.revision;
+      ui.editRepromptNeeded = false;
+    } else if (res?.reason === 'reprompt_required') {
+      ui.editRepromptNeeded = true;
     }
   }
   render();
@@ -479,8 +495,27 @@ async function saveEditor(): Promise<void> {
   render();
 
   try {
+    const mp = secrets.editMasterPassword;
+    secrets.editMasterPassword = '';
     if (secrets.editKind === 'login') {
       const isEdit = Boolean(secrets.detail && ui.selectedId !== '__new__');
+      if (isEdit && secrets.detail && secrets.editFormId === null) {
+        const opened = await rpc<BgOpenFormResponse>({
+          type: 'openForm',
+          itemId: secrets.detail.id,
+          ...(mp ? { masterPassword: mp } : {}),
+        });
+        if (!opened?.ok) {
+          if (opened?.reason === 'reprompt_required' || opened?.reason === 'wrong_password') {
+            ui.editRepromptNeeded = true;
+          }
+          ui.error = opened?.error || 'Could not save login.';
+          return;
+        }
+        secrets.editFormId = opened.form;
+        secrets.editRev = opened.rev;
+        secrets.editBase = opened.revision;
+      }
       const prevItem =
         isEdit && secrets.detail ? ui.state?.items.find((x) => x.id === secrets.detail!.id) : undefined;
       const prevFolderId = prevItem?.folderId ? prevItem.folderId : null;
@@ -503,7 +538,11 @@ async function saveEditor(): Promise<void> {
         rev: secrets.editRev,
         base: secrets.editBase,
         changes,
+        ...(mp ? { masterPassword: mp } : {}),
       });
+      if (res?.kind === 'notSaved' && (res.reason === 'reprompt_required' || res.reason === 'wrong_password')) {
+        ui.editRepromptNeeded = true;
+      }
       const outcome = await finalizeLoginSaveMeta(
         {
           isEdit,
@@ -530,6 +569,8 @@ async function saveEditor(): Promise<void> {
       }
       secrets.editOpen = false;
       secrets.editPassword = '';
+      secrets.editMasterPassword = '';
+      ui.editRepromptNeeded = false;
       secrets.editTotp = '';
       secrets.editFolderId = null;
       secrets.editFavorite = false;
@@ -564,12 +605,28 @@ async function saveEditor(): Promise<void> {
               ...(secrets.editIdentityEmail.trim() ? { email: secrets.editIdentityEmail.trim() } : {}),
               ...(secrets.editIdentityPhone.trim() ? { phone: secrets.editIdentityPhone.trim() } : {}),
             };
+    if (isEdit && secrets.detail && mp) {
+      const ver = await rpc<BgVerifyRepromptResponse>({
+        type: 'verifyReprompt',
+        itemId: secrets.detail.id,
+        masterPassword: mp,
+      });
+      if (!ver?.ok) {
+        ui.editRepromptNeeded = true;
+        ui.error = ver?.error || 'That master password didn’t match.';
+        return;
+      }
+      secrets.repromptGranted = true;
+    }
     const res = await rpc<BgSaveItemsResponse>(
       isEdit && secrets.detail
         ? { type: 'vaultEditItem', itemId: secrets.detail.id, kind: secrets.editKind, draft }
         : { type: 'vaultCreateItem', kind: secrets.editKind, draft },
     );
     if (!res?.ok) {
+      if (res?.code === 'reprompt_required') {
+        ui.editRepromptNeeded = true;
+      }
       ui.error = res?.error || 'Could not save item.';
       return;
     }
@@ -577,6 +634,8 @@ async function saveEditor(): Promise<void> {
       secrets.detail = { ...secrets.detail, favorite: secrets.editFavorite };
     }
     secrets.editOpen = false;
+    secrets.editMasterPassword = '';
+    ui.editRepromptNeeded = false;
     secrets.editCardNumber = '';
     secrets.editCardCode = '';
     secrets.editFolderId = null;
@@ -1209,6 +1268,7 @@ function renderImportExportView(): string {
             : `<div class="td-notice bad"><div><b>Unencrypted CSV</b>Anyone with this file can read all passwords.</div></div>
                <label class="td-opt"><span class="td-opt-tx"><b>I understand this export is plaintext</b></span><input type="checkbox" class="td-switch" id="td-csv-ack"${ui.csvAck ? ' checked' : ''}></label>`
         }
+        ${ui.exportRepromptOpen ? `<div class="td-fld"><label for="td-exp-mp">Master password (required for protected items)</label><input class="td-inp" id="td-exp-mp" type="password" value="${esc(secrets.exportMasterPassword)}" autocomplete="current-password"></div>` : ''}
         <button type="button" class="td-btn solid" data-act="runExport">Download export</button>
       </section>
       <section class="td-panel">
@@ -1376,6 +1436,11 @@ function renderDrawer(): string {
                     : ''
             }
             <div class="td-fld"><label for="td-ed-notes">Notes</label><textarea class="td-textarea" id="td-ed-notes">${esc(secrets.editNotes)}</textarea></div>
+            ${
+              ui.editRepromptNeeded
+                ? `<div class="td-fld"><label for="td-ed-mp">Master password (required to save)</label><input class="td-inp" id="td-ed-mp" type="password" value="${esc(secrets.editMasterPassword)}" autocomplete="current-password"></div>`
+                : ''
+            }
             ${
               isNew || !secrets.detail?.organisation
                 ? `<div class="td-fld"><label for="td-ed-folder">Folder</label><select class="td-select" id="td-ed-folder">${renderFolderOptions(secrets.editFolderId)}</select></div>
@@ -1687,6 +1752,8 @@ rootEl.addEventListener('click', (ev) => {
     secrets.revealedFields = {};
     secrets.totpCode = null;
     secrets.editOpen = false;
+    secrets.editMasterPassword = '';
+    ui.editRepromptNeeded = false;
     secrets.editFolderId = null;
     secrets.editFavorite = false;
     secrets.confirmDeleteId = null;
@@ -1863,12 +1930,16 @@ rootEl.addEventListener('click', (ev) => {
     });
   } else if (act === 'exportMode') {
     ui.exportMode = x === 'csv' ? 'csv' : 'json-enc';
+    secrets.exportMasterPassword = '';
+    ui.exportRepromptOpen = false;
     render();
   } else if (act === 'runExport') {
+    const mp = secrets.exportMasterPassword;
+    secrets.exportMasterPassword = '';
     const req =
       ui.exportMode === 'json-enc'
-        ? { type: 'exportEncryptedJson', password: secrets.exportPassword }
-        : { type: 'exportPlaintextCsv', allowPlaintextCsv: ui.csvAck };
+        ? { type: 'exportEncryptedJson', password: secrets.exportPassword, ...(mp ? { masterPassword: mp } : {}) }
+        : { type: 'exportPlaintextCsv', allowPlaintextCsv: ui.csvAck, ...(mp ? { masterPassword: mp } : {}) };
     void rpc<BgToolResponse>(req).then((res) => {
       const payload =
         res && res.ok
@@ -1879,7 +1950,12 @@ rootEl.addEventListener('click', (ev) => {
               : null
           : null;
       if (payload === null) {
-        showToast('Export failed');
+        if (res && !res.ok && res.reason === 'reprompt_required') {
+          ui.exportRepromptOpen = true;
+          showToast(res.error || 'Enter your master password.');
+          return;
+        }
+        showToast(res && !res.ok ? res.error || 'Export failed' : 'Export failed');
         return;
       }
       const blob = new Blob([payload], { type: ui.exportMode === 'csv' ? 'text/csv' : 'application/json' });
@@ -1890,6 +1966,7 @@ rootEl.addEventListener('click', (ev) => {
       a.click();
       URL.revokeObjectURL(url);
       secrets.exportPassword = '';
+      ui.exportRepromptOpen = false;
       render();
       showToast('Export downloaded');
     });
@@ -1957,6 +2034,7 @@ rootEl.addEventListener('input', (ev) => {
   else if (el.id === 'td-ed-name') secrets.editName = el.value;
   else if (el.id === 'td-ed-user') secrets.editUsername = el.value;
   else if (el.id === 'td-ed-pw') secrets.editPassword = el.value;
+  else if (el.id === 'td-ed-mp') secrets.editMasterPassword = el.value;
   else if (el.id === 'td-ed-uri') secrets.editUri = el.value;
   else if (el.id === 'td-ed-totp') secrets.editTotp = el.value;
   else if (el.id === 'td-ed-ch') secrets.editCardHolder = el.value;
@@ -1973,6 +2051,7 @@ rootEl.addEventListener('input', (ev) => {
   else if (el.id === 'td-new-folder') ui.newFolderName = el.value;
   else if (el.id === 'td-rename-folder') ui.renamingFolderName = el.value;
   else if (el.id === 'td-exp-pw') secrets.exportPassword = el.value;
+  else if (el.id === 'td-exp-mp') secrets.exportMasterPassword = el.value;
   else if (el.id === 'td-imp-raw') secrets.importRaw = el.value;
   else if (el.id === 'td-gen-len') {
     ui.genLen = Number.parseInt(el.value, 10) || 22;
@@ -2109,6 +2188,8 @@ window.addEventListener('keydown', (ev) => {
     secrets.detail = null;
     secrets.revealedPassword = null;
     secrets.editOpen = false;
+    secrets.editMasterPassword = '';
+    ui.editRepromptNeeded = false;
     secrets.editFolderId = null;
     secrets.editFavorite = false;
     render();

@@ -1127,4 +1127,19 @@ describe('sign-out cleanup and unlockWithPin tab notifications', () => {
     assert.equal(mock.local.has(LOCAL_SAVE_NEVER), false);
     assert.ok(bytesToBase64(key).length > 0);
   });
+
+  it('maps reprompt_required save result to a clear non-silent autosave outcome and message', async () => {
+    const { mapSaveResultToOutcome } = await import('../src/background/autosave.js');
+    const { savedOutcomeMessage } = await import('../src/content/autosave.js');
+    const outcome = mapSaveResultToOutcome('update', {
+      kind: 'notSaved',
+      reason: 'reprompt_required',
+      error: 'Enter your master password.',
+    });
+    assert.equal(outcome, 'reprompt_required');
+    assert.equal(
+      savedOutcomeMessage(outcome),
+      'Master password required — update this login in notchkey.',
+    );
+  });
 });

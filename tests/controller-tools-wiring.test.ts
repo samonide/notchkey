@@ -5,6 +5,7 @@ import { LOCAL_ARCHIVED_IDS_KEY } from '../src/background/hygiene.js';
 import { LOCAL_CUSTOM_ICONS_KEY } from '../src/background/icons.js';
 import { bytesToBase64, utf8ToBytes } from '../src/crypto/bytes.js';
 import { encryptV1 } from '../src/crypto/enc-v1.js';
+import { deriveMasterKey, stretchMasterKey } from '../src/crypto/kdf.js';
 import { decryptExportJson } from '../src/crypto/export.js';
 import { hibpPrefixAndSuffix } from '../src/core/health.js';
 import {
@@ -509,5 +510,120 @@ describe('Wave 3/4/5 background controller message wiring', () => {
     }
     assert.equal(mock.local.has(LOCAL_ARCHIVED_IDS_KEY), false);
     assert.equal(mock.local.has(LOCAL_ALIAS_KEYS), false);
+  });
+
+  it('requires master password verification for bulk exports when any personal item has reprompt or invalid protection', async () => {
+    const now = 1_700_000_000_000;
+    const mock = createMockExt();
+    const password = 'Master-Test-Password-99!';
+    const email = 'owner@example.test';
+    const kdf = { kdf: 0 as const, iterations: 5000 };
+    const mk = await deriveMasterKey(password, email, kdf);
+    const stretched = await stretchMasterKey(mk);
+    const userKey = crypto.getRandomValues(new Uint8Array(64));
+    const wrappedUserKey = await encryptV1(userKey, stretched);
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), userKey);
+
+    const account: StoredAccount = {
+      serverUrl: 'https://vault.example.test',
+      email,
+      kdf,
+      wrappedUserKey,
+      deviceId: 'dev-1',
+      encryptedRefreshToken: null,
+    };
+    const normalLogin = {
+      id: 'item-normal',
+      type: 1,
+      name: await enc('Normal Login'),
+      notes: null,
+      revisionDate: '2026-10-01T00:00:00Z',
+      login: {
+        username: await enc('ada@example.test'),
+        password: await enc(DEMO_STRONG_PW),
+        totp: null,
+        uris: [{ uri: await enc('https://normal.example.test/'), match: 0 }],
+      },
+    };
+    const repNote = {
+      id: 'note-rep',
+      type: 2,
+      reprompt: 1,
+      name: await enc('Protected Note'),
+      notes: await enc('secret-note'),
+      secureNote: { type: 0 },
+    };
+    await mock.ext.storage.local.set({
+      [LOCAL_ACCOUNT]: account,
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: now,
+        ciphers: [normalLogin, repNote],
+      },
+    });
+    await mock.ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey),
+      userKeyVersion: 1,
+      accessToken: 'live-access-token',
+      lockAt: now + 300_000,
+      stayDuration: '12h',
+    });
+
+    const ctrl = createBackgroundController(mock.ext, (async () => new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch, {
+      now: () => now,
+      repromptBackoffMs: [0],
+    });
+
+    // Missing masterPassword fails closed for both export formats even when reprompt is on a note.
+    const jsonBlocked = await ctrl.handleToolMessage({ type: 'exportEncryptedJson', password: EXPORT_PW });
+    assert.equal(jsonBlocked.ok, false);
+    if (!jsonBlocked.ok) assert.equal(jsonBlocked.reason, 'reprompt_required');
+
+    const csvBlocked = await ctrl.handleToolMessage({ type: 'exportPlaintextCsv', allowPlaintextCsv: true });
+    assert.equal(csvBlocked.ok, false);
+    if (!csvBlocked.ok) assert.equal(csvBlocked.reason, 'reprompt_required');
+
+    // Wrong masterPassword fails closed.
+    const wrongJson = await ctrl.handleToolMessage({
+      type: 'exportEncryptedJson',
+      password: EXPORT_PW,
+      masterPassword: 'wrong-password',
+    });
+    assert.equal(wrongJson.ok, false);
+    if (!wrongJson.ok) assert.equal(wrongJson.reason, 'wrong_password');
+
+    const wrongCsv = await ctrl.handleToolMessage({
+      type: 'exportPlaintextCsv',
+      allowPlaintextCsv: true,
+      masterPassword: 'wrong-password',
+    });
+    assert.equal(wrongCsv.ok, false);
+    if (!wrongCsv.ok) assert.equal(wrongCsv.reason, 'wrong_password');
+
+    // Valid masterPassword allows both exports.
+    const okJson = await ctrl.handleToolMessage({
+      type: 'exportEncryptedJson',
+      password: EXPORT_PW,
+      masterPassword: password,
+    });
+    assert.equal(okJson.ok, true);
+
+    const okCsv = await ctrl.handleToolMessage({
+      type: 'exportPlaintextCsv',
+      allowPlaintextCsv: true,
+      masterPassword: password,
+    });
+    assert.equal(okCsv.ok, true);
+    if (okCsv.ok && 'csv' in okCsv) assert.match(okCsv.csv, /Normal Login/);
+
+    // Unrecognized protection flag also fails closed.
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: now,
+        ciphers: [normalLogin, { ...repNote, reprompt: 2 }],
+      },
+    });
+    const invalidBlocked = await ctrl.handleToolMessage({ type: 'exportPlaintextCsv', allowPlaintextCsv: true });
+    assert.equal(invalidBlocked.ok, false);
+    if (!invalidBlocked.ok) assert.equal(invalidBlocked.reason, 'reprompt_required');
   });
 });

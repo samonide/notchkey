@@ -54,7 +54,7 @@ import {
   type OrgEditCipherChanges,
   type OrgSaveErrorCode,
 } from '../crypto/org-save.js';
-import { unwrapCipherKey, type UnwrappedUserKey } from '../crypto/vault.js';
+import { checkCipherProtection, unwrapCipherKey, type RawCipher, type UnwrappedUserKey } from '../crypto/vault.js';
 
 export type VaultOpsErrorCode =
   | 'locked'
@@ -65,6 +65,7 @@ export type VaultOpsErrorCode =
   | 'network_error'
   | 'server_error'
   | 'save_refused'
+  | 'reprompt_required'
   | FolderErrorCode
   | CustomFieldErrorCode
   | OrgSaveErrorCode;
@@ -111,6 +112,7 @@ export interface VaultOpsDeps {
   listOrgCollections?: (organizationId: string) => Promise<readonly OrgCollectionAccess[]>;
   registrableDomain?: RegistrableDomainFn;
   defaultUriMatch?: number | null;
+  hasRepromptAllowance?: (itemId: string) => boolean;
 }
 
 export interface UriMatchEntry {
@@ -307,6 +309,13 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
     });
   }
 
+  function checkRepromptGate(raw: Record<string, unknown>, itemId: string): VaultOpsErrorCode | null {
+    const prot = checkCipherProtection(raw as unknown as RawCipher);
+    if (!prot.ok) return 'org_protection_invalid';
+    if (prot.reprompt && !deps.hasRepromptAllowance?.(itemId)) return 'reprompt_required';
+    return null;
+  }
+
   // --- T1 #6: Favourites & folderId move ---
 
   async function setCipherMeta(
@@ -316,6 +325,8 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
     return runWrite(async (s) => {
       const raw = await fetchCipherImpl(s.serverUrl, s.accessToken, itemId, fetchImpl);
       if (!raw) return fail('item_not_found');
+      const repErr = checkRepromptGate(raw, itemId);
+      if (repErr) return fail(repErr);
       const patched = buildCipherOrgMetaPatch(raw, patch);
       const res = await sendCipherImpl(
         s.serverUrl,
@@ -342,6 +353,8 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
       if (!Array.isArray(fields)) return fail('invalid_input');
       const raw = await fetchCipherImpl(s.serverUrl, s.accessToken, itemId, fetchImpl);
       if (!raw) return fail('item_not_found');
+      const repErr = checkRepromptGate(raw, itemId);
+      if (repErr) return fail(repErr);
       if (typeof raw.data === 'string') return fail('org_unknown_format');
 
       const orgId = typeof raw.organizationId === 'string' ? raw.organizationId.trim() : '';
@@ -433,6 +446,8 @@ export function createVaultOpsController(deps: VaultOpsDeps) {
     return runWrite(async (s) => {
       const raw = await fetchCipherImpl(s.serverUrl, s.accessToken, itemId, fetchImpl);
       if (!raw) return fail('item_not_found');
+      const repErr = checkRepromptGate(raw, itemId);
+      if (repErr) return fail(repErr);
       const orgId = typeof raw.organizationId === 'string' ? raw.organizationId.trim() : '';
       if (!orgId) return fail('org_id_required');
       const orgKey = (await deps.getOrgKey?.(orgId)) ?? null;

@@ -179,6 +179,7 @@ export function mapSaveResultToOutcome(
   if (result.kind === 'saved') return targetKind === 'update' ? 'updated' : 'saved';
   if (result.kind === 'changed') return 'conflict';
   if (result.kind === 'unsure') return 'pending';
+  if (result.kind === 'notSaved' && result.reason === 'reprompt_required') return 'reprompt_required';
   return 'failed';
 }
 

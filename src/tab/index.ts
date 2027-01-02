@@ -35,11 +35,15 @@ import {
   colorPw,
   computeDashboardOverview,
   computeFolderCounts,
+  computeHealthFilterCounts,
+  computeWindowSlice,
   createEmptyTransientSecrets,
   cutEdge,
   defaultFolderForSection,
   esc,
+  evaluateRefreshGuard,
   filterDashboardItems,
+  filterHealthFindings,
   filterTrashedItems,
   finalizeLoginSaveMeta,
   formatDeletedDate,
@@ -47,14 +51,18 @@ import {
   glyphForItemType,
   hueClass,
   ic,
+  isEditableElement,
   keyTile,
   labelForItemType,
   resolveDashboardSection,
   safeLaunchUrl,
+  shouldSearchAutoSwitch,
   sortModeFromDashboard,
   wipeDashboardState,
   type DashboardSection,
   type DashboardSort,
+  type SecurityFilter,
+  type WindowSlice,
 } from './helpers.js';
 
 const TAB_ORIGIN_ID = `tab-${Math.random().toString(36).slice(2, 10)}`;
@@ -84,9 +92,19 @@ const ui = {
   folders: [] as Array<{ id: string; name: string }>,
   trashedItems: [] as TrashedItemSummary[],
   confirmPurgeId: null as string | null,
+  confirmDeleteFolderId: null as string | null,
+  sidebarFolderOpen: false,
+  sidebarFolderName: '',
   newFolderName: '',
   renamingFolderId: null as string | null,
   renamingFolderName: '',
+  securityFilter: 'all' as SecurityFilter,
+  editPwVisible: false,
+  pendingRefresh: false,
+  genSeq: 0,
+  renderedSection: 'start' as DashboardSection,
+  lastWindow: null as { total: number; mode: 'grid' | 'list'; start: number; end: number; cols: number } | null,
+  scrollRaf: 0,
   authKinds: {} as Record<string, LoginAuthKind>,
   hibpOptIn: false,
   hibpResult: null as HibpCheckSummary | null,
@@ -140,6 +158,14 @@ function clearTimers(): void {
 
 function wipeAllSecrets(): void {
   clearTimers();
+  if (ui.scrollRaf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(ui.scrollRaf);
+  }
+  ui.scrollRaf = 0;
+  ui.pendingRefresh = false;
+  ui.genSeq++;
+  ui.lastWindow = null;
+  ui.editPwVisible = false;
   wipeDashboardState(secrets);
   ui.selectedId = null;
   ui.error = '';
@@ -148,8 +174,12 @@ function wipeAllSecrets(): void {
   ui.folders = [];
   ui.trashedItems = [];
   ui.confirmPurgeId = null;
+  ui.confirmDeleteFolderId = null;
+  ui.sidebarFolderOpen = false;
+  ui.sidebarFolderName = '';
   ui.renamingFolderId = null;
   ui.renamingFolderName = '';
+  ui.securityFilter = 'all';
   if (ui.section.startsWith('folder:')) ui.section = 'start';
   if (ui.section === 'trash') ui.section = 'start';
   ui.authKinds = {};
@@ -161,6 +191,17 @@ function wipeAllSecrets(): void {
   ui.exportRepromptOpen = false;
   ui.editRepromptNeeded = false;
   ui.signOutConfirm = false;
+}
+
+function isDashboardEditingFocused(): boolean {
+  const active = document.activeElement as HTMLElement | null;
+  return Boolean(active && rootEl.contains(active) && isEditableElement(active));
+}
+
+function flushPendingRefresh(): void {
+  if (!ui.pendingRefresh) return;
+  ui.pendingRefresh = false;
+  void refreshState(true);
 }
 
 function applyTheme(theme: ThemeMode | null): void {
@@ -265,6 +306,10 @@ async function loadAuxiliaryData(): Promise<void> {
       ui.renamingFolderName = '';
       changed = true;
     }
+    if (ui.confirmDeleteFolderId && !ui.folders.some((f) => f.id === ui.confirmDeleteFolderId)) {
+      ui.confirmDeleteFolderId = null;
+      changed = true;
+    }
   }
   if (trashRes?.ok && 'items' in trashRes) {
     if (jsonChanged(ui.trashedItems, trashRes.items)) {
@@ -335,18 +380,87 @@ async function loadAuxiliaryData(): Promise<void> {
       }
     }
   }
+  if (isDashboardEditingFocused()) {
+    if (changed) ui.pendingRefresh = true;
+    return;
+  }
   if (changed) render();
 }
 
-async function refreshState(loadAux = true): Promise<void> {
+async function refreshState(loadAux = true, opts?: { fromStateChanged?: boolean }): Promise<void> {
   const prevScreen = ui.state?.screen ?? null;
+  const prevEmail = ui.state?.email ?? null;
+  const prevServerUrl = ui.state?.serverUrl ?? null;
+  const prevSelectedId = ui.selectedId;
+  const prevDetailReprompt = Boolean(secrets.detail?.reprompt);
   const res = await rpc<{ ok: true; state: PopupStateSnapshot }>({ type: 'getState' });
   if (!res?.ok || !res.state) return;
   const next = res.state;
-  const becameLocked = next.screen !== 'unlocked';
-  if (becameLocked && prevScreen === 'unlocked') {
-    wipeAllSecrets();
+
+  let nextDetailReprompt = prevDetailReprompt;
+  let openItemCheck: BgItemDetailResponse | null = null;
+  let openItemMissing = false;
+  if (
+    opts?.fromStateChanged &&
+    prevScreen === 'unlocked' &&
+    next.screen === 'unlocked' &&
+    prevSelectedId &&
+    prevSelectedId !== '__new__' &&
+    next.items.some((x) => x.id === prevSelectedId) &&
+    !prevDetailReprompt
+  ) {
+    openItemCheck = await rpc<BgItemDetailResponse>({ type: 'getItemDetail', itemId: prevSelectedId });
+    if (openItemCheck?.ok) {
+      nextDetailReprompt = openItemCheck.detail.reprompt;
+    } else if (openItemCheck?.reason === 'locked') {
+      wipeAllSecrets();
+      ui.state = { ...next, screen: 'locked', items: [] };
+      ui.loadSeq++;
+      applyTheme(next.theme);
+      render();
+      return;
+    } else if (openItemCheck?.reason === 'not_found') {
+      openItemMissing = true;
+    }
   }
+
+  const guard = evaluateRefreshGuard(
+    {
+      screen: prevScreen,
+      email: prevEmail,
+      serverUrl: prevServerUrl,
+      selectedId: prevSelectedId,
+      detailReprompt: prevDetailReprompt,
+    },
+    next,
+    nextDetailReprompt,
+  );
+
+  if (guard.wipe || openItemMissing) {
+    if (guard.itemGainedReprompt && !guard.accountChanged && next.screen === 'unlocked' && openItemCheck?.ok) {
+      clearTimers();
+      ui.pendingRefresh = false;
+      ui.editPwVisible = false;
+      wipeDashboardState(secrets);
+      ui.selectedId = prevSelectedId;
+      secrets.detail = openItemCheck.detail;
+      secrets.repromptGranted = false;
+      secrets.repromptOpen = true;
+      ui.editRepromptNeeded = true;
+      ui.state = next;
+      ui.loadSeq++;
+      applyTheme(next.theme);
+      render();
+      if (loadAux) void loadAuxiliaryData();
+      return;
+    }
+    wipeAllSecrets();
+  } else if (!guard.force && opts?.fromStateChanged && isDashboardEditingFocused()) {
+    ui.pendingRefresh = true;
+    return;
+  }
+
+  ui.pendingRefresh = false;
   ui.state = next;
   ui.loadSeq++;
   applyTheme(next.theme);
@@ -378,6 +492,7 @@ async function loadDetail(itemId: string): Promise<void> {
   secrets.totpCode = null;
   secrets.editOpen = false;
   secrets.editMasterPassword = '';
+  ui.editPwVisible = false;
   ui.editRepromptNeeded = false;
   secrets.confirmDeleteId = null;
   secrets.repromptOpen = false;
@@ -480,6 +595,7 @@ async function openNewItem(kind: 'login' | 'note' | 'card' | 'identity'): Promis
   secrets.editUsername = '';
   secrets.editPassword = '';
   secrets.editMasterPassword = '';
+  ui.editPwVisible = false;
   ui.editRepromptNeeded = false;
   secrets.editTotp = '';
   secrets.editUri = '';
@@ -642,6 +758,7 @@ async function saveEditor(): Promise<void> {
       secrets.editOpen = false;
       secrets.editPassword = '';
       secrets.editMasterPassword = '';
+      ui.editPwVisible = false;
       ui.editRepromptNeeded = false;
       secrets.editTotp = '';
       secrets.editFolderId = null;
@@ -739,6 +856,17 @@ async function updateItemMeta(
       patch: { folderId, favorite },
     });
     if (!res?.ok) {
+      if (res?.code === 'reprompt_required') {
+        if (ui.selectedId !== itemId) {
+          void loadDetail(itemId);
+          return;
+        }
+        secrets.repromptGranted = false;
+        secrets.repromptOpen = true;
+        secrets.repromptError = '';
+        render();
+        return;
+      }
       ui.error = res?.error || errMsg;
       return;
     }
@@ -875,24 +1003,102 @@ function focusPurgeTrigger(itemId: string): void {
   }
 }
 
+function focusFolderDeleteTrigger(folderId: string): void {
+  const buttons = rootEl.querySelectorAll<HTMLButtonElement>('[data-act="askDeleteFolder"]');
+  for (const b of buttons) {
+    if (b.dataset.x === folderId) {
+      b.focus();
+      return;
+    }
+  }
+}
+
+async function createFolderByName(rawName: string): Promise<boolean> {
+  const name = rawName.trim();
+  if (!name || ui.busy) return false;
+  ui.busy = true;
+  render();
+  try {
+    const res = await rpc<BgVaultOpsResponse>({ type: 'vaultCreateFolder', name });
+    if (!res?.ok) {
+      showToast(res?.error || 'Could not create folder');
+      return false;
+    }
+    return true;
+  } finally {
+    ui.busy = false;
+  }
+}
+
+async function deleteFolderConfirmed(folderId: string): Promise<void> {
+  if (ui.busy || ui.confirmDeleteFolderId !== folderId) return;
+  ui.busy = true;
+  ui.error = '';
+  render();
+  let ok = false;
+  try {
+    const res = await rpc<BgVaultOpsResponse>({ type: 'vaultDeleteFolder', folderId, confirmed: true });
+    if (!res?.ok) {
+      showToast(res?.error || 'Could not delete folder');
+      return;
+    }
+    ok = true;
+  } finally {
+    ui.confirmDeleteFolderId = null;
+    ui.busy = false;
+    render();
+  }
+  if (ok) {
+    if (ui.section === `folder:${folderId}`) ui.section = 'all';
+    if (ui.renamingFolderId === folderId) {
+      ui.renamingFolderId = null;
+      ui.renamingFolderName = '';
+    }
+    await refreshState(true);
+    showToast('Folder deleted');
+  }
+}
+
+function buildGeneratorOptions() {
+  return ui.genMode === 'words'
+    ? { kind: 'words' as const, words: ui.genWords, separator: '-', capitalize: ui.genCaps, includeNumber: ui.genNum }
+    : {
+        kind: 'random' as const,
+        length: ui.genLen,
+        lower: true,
+        caps: ui.genCaps,
+        num: ui.genNum,
+        sym: ui.genSym,
+        excludeAmbiguous: ui.genExcludeAmbig,
+      };
+}
+
+function updateGeneratorPlateInPlace(): boolean {
+  const outEl = rootEl.querySelector<HTMLElement>('.td-gen-plate .td-gen-out');
+  if (!outEl) return false;
+  outEl.innerHTML = secrets.genValue ? colorPw(secrets.genValue) : 'Press Generate to create a password';
+  const acts = rootEl.querySelector<HTMLElement>('.td-gen-plate .td-gen-acts');
+  if (acts) {
+    const copyBtn = acts.querySelector<HTMLButtonElement>('[data-act="genCopy"]');
+    if (secrets.genValue && !copyBtn) {
+      acts.insertAdjacentHTML('beforeend', `<button type="button" class="td-btn quiet" data-act="genCopy">${ic('copy', 15)}Copy</button>`);
+    } else if (!secrets.genValue && copyBtn) {
+      copyBtn.remove();
+    }
+  }
+  return true;
+}
+
 async function generateValue(): Promise<void> {
+  const seq = ++ui.genSeq;
   const res = await rpc<{ ok: true; value: string } | { ok: false; error: string }>({
     type: 'generatePassword',
-    options:
-      ui.genMode === 'words'
-        ? { kind: 'words', words: ui.genWords, separator: '-', capitalize: ui.genCaps, includeNumber: ui.genNum }
-        : {
-            kind: 'random',
-            length: ui.genLen,
-            lower: true,
-            caps: ui.genCaps,
-            num: ui.genNum,
-            sym: ui.genSym,
-            excludeAmbiguous: ui.genExcludeAmbig,
-          },
+    options: buildGeneratorOptions(),
   });
+  if (seq !== ui.genSeq || ui.state?.screen !== 'unlocked') return;
   if (res?.ok) {
     secrets.genValue = res.value;
+    if (ui.section === 'generator' && updateGeneratorPlateInPlace()) return;
     render();
   }
 }
@@ -940,7 +1146,19 @@ function renderSidebar(st: PopupStateSnapshot): string {
         ${navBtn('trash', 'trash', 'Trash', ui.trashedItems.length)}
       </div>
       <div class="td-nav-group">
-        <div class="td-nav-label">Folders</div>
+        <div class="td-nav-hd">
+          <span class="td-nav-label">Folders</span>
+          <button type="button" class="td-ib sm td-nav-add" data-act="sidebarFolderOpen" aria-label="Create folder" aria-expanded="${ui.sidebarFolderOpen}">${ic('plus', 14)}</button>
+        </div>
+        ${
+          ui.sidebarFolderOpen
+            ? `<div class="td-sidebar-fld-add">
+                <input class="td-inp" id="td-sidebar-folder-inp" type="text" value="${esc(ui.sidebarFolderName)}" placeholder="Folder name" aria-label="New folder name">
+                <button type="button" class="td-ib sm" data-act="sidebarFolderSave" aria-label="Save folder"${ui.busy ? ' disabled' : ''}>${ic('check', 14)}</button>
+                <button type="button" class="td-ib sm" data-act="sidebarFolderCancel" aria-label="Cancel creating folder">${ic('x', 14)}</button>
+              </div>`
+            : ''
+        }
         ${folderHtml}
       </div>
       <div class="td-nav-group">
@@ -972,7 +1190,8 @@ function renderTopbar(st: PopupStateSnapshot): string {
     <label class="td-search">
       ${ic('search', 16)}
       <input id="td-q" type="text" value="${esc(ui.query)}" placeholder="${searchPlaceholder}" aria-label="${searchLabel}" autocomplete="off" spellcheck="false">
-      <span class="td-kbd">/</span>
+      <button type="button" class="td-ib sm td-q-clear${ui.query ? '' : ' td-hidden'}" id="td-q-clear" data-act="clearSearch" aria-label="Clear search">${ic('x', 14)}</button>
+      <span class="td-kbd${ui.query ? ' td-hidden' : ''}" id="td-q-kbd">/</span>
     </label>
     <div class="td-topbar-right">
       ${
@@ -1007,15 +1226,15 @@ function renderOverviewStrip(st: PopupStateSnapshot): string {
   const scoreVal = ov.score !== null ? `${ov.score}%` : '--';
   const scoreCls = ov.score === null ? '' : ov.score >= 80 ? ' good' : ' bad';
   return `<div class="td-overview">
-    <button type="button" class="td-stat-btn" data-nav="security">
+    <button type="button" class="td-stat-btn" data-nav="security" data-sec-filter="all">
       <span class="td-stat-meta"><span class="td-stat-val${scoreCls}">${esc(scoreVal)}</span><span class="td-stat-lbl">Vault Score</span></span>
       ${ic('chevron-right', 16)}
     </button>
-    <button type="button" class="td-stat-btn" data-nav="security">
+    <button type="button" class="td-stat-btn" data-nav="security" data-sec-filter="weak">
       <span class="td-stat-meta"><span class="td-stat-val${ov.weakCount > 0 ? ' bad' : ''}">${ov.weakCount}</span><span class="td-stat-lbl">Weak passwords</span></span>
       ${ic('chevron-right', 16)}
     </button>
-    <button type="button" class="td-stat-btn" data-nav="security">
+    <button type="button" class="td-stat-btn" data-nav="security" data-sec-filter="reused">
       <span class="td-stat-meta"><span class="td-stat-val${ov.reusedCount > 0 ? ' bad' : ''}">${ov.reusedCount}</span><span class="td-stat-lbl">Reused passwords</span></span>
       ${ic('chevron-right', 16)}
     </button>
@@ -1026,8 +1245,75 @@ function renderOverviewStrip(st: PopupStateSnapshot): string {
   </div>`;
 }
 
-function renderItemWorkspace(st: PopupStateSnapshot): string {
-  const items = filterDashboardItems(st.items, {
+function renderItemCard(it: VaultItemSummary): string {
+  const launch = safeLaunchUrl(it.host);
+  const selected = ui.selectedId === it.id;
+  const canFav = !it.organisation && !it.shared;
+  const isFav = Boolean(it.favorite);
+  const favHtml = canFav
+    ? `<button type="button" class="td-ib sm td-fav-btn" data-act="cardToggleFav" data-x="${esc(it.id)}" aria-pressed="${isFav}" aria-label="${isFav ? `Remove ${esc(it.name)} from favorites` : `Add ${esc(it.name)} to favorites`}">${ic('star', 14)}</button>`
+    : isFav
+      ? `<span class="td-fav-ind" aria-label="Favorite">${ic('star', 13)}</span>`
+      : '';
+  const tags = [
+    it.hasTotp ? '<span class="td-pill good">2FA</span>' : '',
+    ui.authKinds[it.id] === 'passkey' ? '<span class="td-pill">Passkey</span>' : '',
+    it.shared && it.organisation ? `<span class="td-pill">${esc(it.organisation)}</span>` : '',
+  ].join('');
+  return `<article class="td-card${selected ? ' selected' : ''}">
+    <div class="td-card-head hue ${hueClass(it.host)}" data-open="${esc(it.id)}">
+      ${itemTile(it, 30)}
+      <span class="td-card-dom td-trunc">${esc(it.host || labelForItemType(it.type))}</span>
+      ${favHtml}
+      ${launch ? `<a class="td-ib sm" href="${esc(launch)}" target="_blank" rel="noopener noreferrer" aria-label="Launch ${esc(it.name)}">${ic('external-link', 14)}</a>` : ''}
+    </div>
+    <div class="td-card-body" data-open="${esc(it.id)}">
+      <div class="td-card-title td-trunc">${esc(it.name)}</div>
+      <div class="td-card-user">${esc(it.username || labelForItemType(it.type))}</div>
+      ${tags ? `<div class="td-card-tags">${tags}</div>` : ''}
+    </div>
+    <div class="td-card-acts">
+      ${it.username ? `<button type="button" class="td-btn sm" data-act="copyUser" data-x="${esc(it.id)}">User</button>` : ''}
+      ${it.type === 1 && it.viewPassword !== false && !it.noPassword ? `<button type="button" class="td-btn sm" data-act="copyPass" data-x="${esc(it.id)}">Pass</button>` : ''}
+      ${it.hasTotp ? `<button type="button" class="td-btn sm" data-act="copyTotp" data-x="${esc(it.id)}" aria-label="Copy 2FA code for ${esc(it.name)}">2FA</button>` : ''}
+      <button type="button" class="td-btn sm" data-open="${esc(it.id)}">Open</button>
+    </div>
+  </article>`;
+}
+
+function renderItemRow(it: VaultItemSummary): string {
+  const launch = safeLaunchUrl(it.host);
+  const selected = ui.selectedId === it.id;
+  const canFav = !it.organisation && !it.shared;
+  const isFav = Boolean(it.favorite);
+  const favHtml = canFav
+    ? `<button type="button" class="td-ib sm td-fav-btn" data-act="cardToggleFav" data-x="${esc(it.id)}" aria-pressed="${isFav}" aria-label="${isFav ? `Remove ${esc(it.name)} from favorites` : `Add ${esc(it.name)} to favorites`}">${ic('star', 14)}</button>`
+    : isFav
+      ? `<span class="td-fav-ind" aria-label="Favorite">${ic('star', 13)}</span>`
+      : '';
+  return `<div class="td-list-row${selected ? ' selected' : ''}" data-open="${esc(it.id)}">
+    <div class="td-list-main">
+      ${itemTile(it, 28)}
+      <span class="td-list-title td-trunc">${esc(it.name)}</span>
+    </div>
+    <span class="td-list-user td-trunc"${it.username ? ` title="${esc(it.username)}"` : ''}>${esc(it.username || '')}</span>
+    <div class="td-list-meta">
+      <span class="td-pill">${esc(labelForItemType(it.type))}</span>
+      ${it.hasTotp ? '<span class="td-pill good">2FA</span>' : ''}
+      ${ui.authKinds[it.id] === 'passkey' ? '<span class="td-pill">Passkey</span>' : ''}
+    </div>
+    <div class="td-list-acts">
+      ${favHtml}
+      ${it.hasTotp ? `<button type="button" class="td-ib sm" data-act="copyTotp" data-x="${esc(it.id)}" aria-label="Copy 2FA code for ${esc(it.name)}">${ic('clock', 14)}</button>` : ''}
+      ${launch ? `<a class="td-ib sm" href="${esc(launch)}" target="_blank" rel="noopener noreferrer" aria-label="Launch ${esc(it.name)}">${ic('external-link', 14)}</a>` : ''}
+      ${it.username ? `<button type="button" class="td-ib sm" data-act="copyUser" data-x="${esc(it.id)}" aria-label="Copy username">${ic('user', 14)}</button>` : ''}
+      ${it.type === 1 && it.viewPassword !== false && !it.noPassword ? `<button type="button" class="td-ib sm" data-act="copyPass" data-x="${esc(it.id)}" aria-label="Copy password">${ic('copy', 14)}</button>` : ''}
+    </div>
+  </div>`;
+}
+
+function getFilteredWorkspaceItems(st: PopupStateSnapshot): VaultItemSummary[] {
+  return filterDashboardItems(st.items, {
     section: ui.section,
     query: ui.query,
     sort: ui.sort,
@@ -1035,6 +1321,117 @@ function renderItemWorkspace(st: PopupStateSnapshot): string {
     usageById: st.usageById,
     recentIds: st.recentIds,
   });
+}
+
+function computeCurrentWindow(items: readonly VaultItemSummary[], bodyEl?: HTMLElement | null): WindowSlice {
+  const virtualEl = bodyEl?.querySelector<HTMLElement>('[data-virtual]') ?? null;
+  const bodyRect = bodyEl?.getBoundingClientRect();
+  const virtualOffset =
+    bodyEl && virtualEl && bodyRect ? Math.max(0, virtualEl.getBoundingClientRect().top - bodyRect.top + bodyEl.scrollTop) : 0;
+  const scrollTop = bodyEl ? Math.max(0, bodyEl.scrollTop - virtualOffset) : 0;
+  const viewportHeight = bodyEl?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 800);
+  const gridEl = bodyEl?.querySelector<HTMLElement>('.td-grid') ?? null;
+  const bodyWidth = bodyEl ? Math.min(1180, Math.max(0, bodyEl.clientWidth - 56)) : 0;
+  const containerWidth =
+    gridEl?.clientWidth ||
+    bodyWidth ||
+    (typeof window !== 'undefined' ? Math.max(0, window.innerWidth - 320) : 900);
+  return computeWindowSlice({
+    total: items.length,
+    viewMode: ui.viewMode,
+    scrollTop,
+    viewportHeight,
+    containerWidth,
+  });
+}
+
+function renderItemsSliceInner(items: readonly VaultItemSummary[], slice: WindowSlice): string {
+  const visible = slice.windowed ? items.slice(slice.startIndex, slice.endIndex) : items;
+  if (ui.viewMode === 'grid') {
+    const cards = visible.map(renderItemCard).join('');
+    if (!slice.windowed) return cards;
+    return `<div class="td-vspacer" data-spacer="top" aria-hidden="true"></div><div class="td-grid">${cards}</div><div class="td-vspacer" data-spacer="bottom" aria-hidden="true"></div>`;
+  }
+  const rows = visible.map(renderItemRow).join('');
+  if (!slice.windowed) return rows;
+  return `<div class="td-vspacer" data-spacer="top" aria-hidden="true"></div>${rows}<div class="td-vspacer" data-spacer="bottom" aria-hidden="true"></div>`;
+}
+
+function syncWindowSpacers(slice?: WindowSlice): void {
+  const st = ui.state;
+  if (!st || st.screen !== 'unlocked') {
+    ui.lastWindow = null;
+    return;
+  }
+  const bodyEl = rootEl.querySelector<HTMLElement>('.td-body');
+  const virtualEl = bodyEl?.querySelector<HTMLElement>('[data-virtual]') ?? null;
+  if (!bodyEl || !virtualEl) {
+    ui.lastWindow = null;
+    return;
+  }
+  const items = getFilteredWorkspaceItems(st);
+  const s = slice ?? computeCurrentWindow(items, bodyEl);
+  const top = virtualEl.querySelector<HTMLElement>('[data-spacer="top"]');
+  const bottom = virtualEl.querySelector<HTMLElement>('[data-spacer="bottom"]');
+  if (top) top.style.height = `${s.topHeight}px`;
+  if (bottom) bottom.style.height = `${s.bottomHeight}px`;
+  ui.lastWindow = {
+    total: items.length,
+    mode: ui.viewMode,
+    start: s.startIndex,
+    end: s.endIndex,
+    cols: s.columns,
+  };
+}
+
+function updateVirtualSlice(): void {
+  const st = ui.state;
+  if (!st || st.screen !== 'unlocked') return;
+  const bodyEl = rootEl.querySelector<HTMLElement>('.td-body');
+  const virtualEl = bodyEl?.querySelector<HTMLElement>('[data-virtual]') ?? null;
+  if (!bodyEl || !virtualEl) return;
+  const items = getFilteredWorkspaceItems(st);
+  const slice = computeCurrentWindow(items, bodyEl);
+  const prev = ui.lastWindow;
+  if (
+    prev &&
+    prev.total === items.length &&
+    prev.mode === ui.viewMode &&
+    prev.start === slice.startIndex &&
+    prev.end === slice.endIndex &&
+    prev.cols === slice.columns
+  ) {
+    return;
+  }
+  virtualEl.innerHTML = renderItemsSliceInner(items, slice);
+  syncWindowSpacers(slice);
+}
+
+function bindBodyScroll(): void {
+  const bodyEl = rootEl.querySelector<HTMLElement>('.td-body');
+  if (!bodyEl) return;
+  bodyEl.addEventListener(
+    'scroll',
+    () => {
+      if (!bodyEl.querySelector('[data-virtual]')) return;
+      if (ui.scrollRaf) return;
+      if (typeof requestAnimationFrame === 'function') {
+        ui.scrollRaf = requestAnimationFrame(() => {
+          ui.scrollRaf = 0;
+          updateVirtualSlice();
+        });
+      } else {
+        updateVirtualSlice();
+      }
+    },
+    { passive: true },
+  );
+}
+
+function renderItemWorkspace(st: PopupStateSnapshot): string {
+  const items = getFilteredWorkspaceItems(st);
+  const bodyEl = rootEl.querySelector<HTMLElement>('.td-body');
+  const slice = computeCurrentWindow(items, bodyEl);
 
   const heading =
     ui.section === 'start'
@@ -1059,59 +1456,12 @@ function renderItemWorkspace(st: PopupStateSnapshot): string {
     items.length === 0
       ? `<div class="td-empty"><h2>No items match</h2><p>Try a different search or create a new item.</p><button type="button" class="td-btn solid" data-act="newItem">${ic('plus', 15)}New Item</button></div>`
       : ui.viewMode === 'grid'
-        ? `<div class="td-grid">${items
-            .map((it) => {
-              const launch = safeLaunchUrl(it.host);
-              const selected = ui.selectedId === it.id;
-              const tags = [
-                it.hasTotp ? '<span class="td-pill good">2FA</span>' : '',
-                ui.authKinds[it.id] === 'passkey' ? '<span class="td-pill">Passkey</span>' : '',
-                it.shared && it.organisation
-                  ? `<span class="td-pill">${esc(it.organisation)}</span>`
-                  : '',
-              ].join('');
-              return `<article class="td-card${selected ? ' selected' : ''}">
-                <div class="td-card-head hue ${hueClass(it.host)}" data-open="${esc(it.id)}">
-                  ${itemTile(it, 30)}
-                  <span class="td-card-dom td-trunc">${esc(it.host || labelForItemType(it.type))}</span>
-                  ${launch ? `<a class="td-ib sm" href="${esc(launch)}" target="_blank" rel="noopener noreferrer" aria-label="Launch ${esc(it.name)}">${ic('external-link', 14)}</a>` : ''}
-                </div>
-                <div class="td-card-body" data-open="${esc(it.id)}">
-                  <div class="td-card-title td-trunc">${esc(it.name)}</div>
-                  <div class="td-card-user">${esc(it.username || labelForItemType(it.type))}</div>
-                  ${tags ? `<div class="td-card-tags">${tags}</div>` : ''}
-                </div>
-                <div class="td-card-acts">
-                  ${it.username ? `<button type="button" class="td-btn sm" data-act="copyUser" data-x="${esc(it.id)}">User</button>` : ''}
-                  ${it.type === 1 && it.viewPassword !== false && !it.noPassword ? `<button type="button" class="td-btn sm" data-act="copyPass" data-x="${esc(it.id)}">Pass</button>` : ''}
-                  <button type="button" class="td-btn sm" data-open="${esc(it.id)}">Open</button>
-                </div>
-              </article>`;
-            })
-            .join('')}</div>`
-        : `<div class="td-list">${items
-            .map((it) => {
-              const launch = safeLaunchUrl(it.host);
-              const selected = ui.selectedId === it.id;
-              return `<div class="td-list-row${selected ? ' selected' : ''}" data-open="${esc(it.id)}">
-                <div class="td-list-main">
-                  ${itemTile(it, 28)}
-                  <span class="td-list-title td-trunc">${esc(it.name)}</span>
-                </div>
-                <span class="td-list-user td-trunc"${it.username ? ` title="${esc(it.username)}"` : ''}>${esc(it.username || '')}</span>
-                <div class="td-list-meta">
-                  <span class="td-pill">${esc(labelForItemType(it.type))}</span>
-                  ${it.hasTotp ? '<span class="td-pill good">2FA</span>' : ''}
-                  ${ui.authKinds[it.id] === 'passkey' ? '<span class="td-pill">Passkey</span>' : ''}
-                </div>
-                <div class="td-list-acts">
-                  ${launch ? `<a class="td-ib sm" href="${esc(launch)}" target="_blank" rel="noopener noreferrer" aria-label="Launch ${esc(it.name)}">${ic('external-link', 14)}</a>` : ''}
-                  ${it.username ? `<button type="button" class="td-ib sm" data-act="copyUser" data-x="${esc(it.id)}" aria-label="Copy username">${ic('user', 14)}</button>` : ''}
-                  ${it.type === 1 && it.viewPassword !== false && !it.noPassword ? `<button type="button" class="td-ib sm" data-act="copyPass" data-x="${esc(it.id)}" aria-label="Copy password">${ic('copy', 14)}</button>` : ''}
-                </div>
-              </div>`;
-            })
-            .join('')}</div>`;
+        ? slice.windowed
+          ? `<div class="td-vwrap" data-virtual="grid">${renderItemsSliceInner(items, slice)}</div>`
+          : `<div class="td-grid">${renderItemsSliceInner(items, slice)}</div>`
+        : slice.windowed
+          ? `<div class="td-list" data-virtual="list">${renderItemsSliceInner(items, slice)}</div>`
+          : `<div class="td-list">${renderItemsSliceInner(items, slice)}</div>`;
 
   return `<div class="td-container">
     <div class="td-page-hd">
@@ -1277,9 +1627,17 @@ function renderGeneratorView(): string {
 }
 
 function renderSecurityView(st: PopupStateSnapshot): string {
-  const ov = computeDashboardOverview(st.items, secrets.health, ui.authKinds);
   const byId = new Map(st.items.map((x) => [x.id, x]));
-  const findings = secrets.health?.findings ?? [];
+  const allFindings = secrets.health?.findings ?? [];
+  const counts = computeHealthFilterCounts(allFindings);
+  const findings = filterHealthFindings(allFindings, ui.securityFilter);
+  const filterDefs: Array<{ key: SecurityFilter; label: string }> = [
+    { key: 'all', label: 'All' },
+    { key: 'weak', label: 'Weak' },
+    { key: 'reused', label: 'Reused' },
+    { key: 'old', label: 'Old' },
+    { key: 'noTotp', label: 'No 2FA' },
+  ];
   return `<div class="td-container">
     <div class="td-page-hd">
       <div><h1>Security Center</h1><p>Local password audit with optional opt-in breach lookup.</p></div>
@@ -1289,9 +1647,16 @@ function renderSecurityView(st: PopupStateSnapshot): string {
     <div class="td-panel-grid">
       <section class="td-panel">
         <h2>${ic('shield', 18)}Findings (${findings.length})</h2>
+        <div class="td-filter-pills" role="group" aria-label="Filter security findings">
+          ${filterDefs
+            .map(
+              (d) => `<button type="button" class="td-filter-pill" data-act="secFilter" data-x="${d.key}" aria-pressed="${ui.securityFilter === d.key}"><span>${d.label}</span><span class="td-pill-cnt">${counts[d.key]}</span></button>`,
+            )
+            .join('')}
+        </div>
         ${
           findings.length === 0
-            ? '<p class="td-sub">No issues flagged by the local audit.</p>'
+            ? `<p class="td-sub">${allFindings.length === 0 ? 'No issues flagged by the local audit.' : 'No findings match this filter.'}</p>`
             : findings
                 .slice(0, 40)
                 .map((f) => {
@@ -1433,8 +1798,15 @@ function renderSettingsView(st: PopupStateSnapshot): string {
               : `<div class="td-opt">
                   <span class="td-opt-tx"><b>${esc(f.name)}</b></span>
                   <div class="td-gen-acts">
-                    <button type="button" class="td-btn bare sm" data-act="renameFolderStart" data-x="${esc(f.id)}">Rename</button>
-                    <button type="button" class="td-btn bare sm" data-act="deleteFolder" data-x="${esc(f.id)}">Delete</button>
+                    ${
+                      ui.confirmDeleteFolderId === f.id
+                        ? `<span class="td-gen-acts" role="alert">
+                            <button type="button" class="td-btn danger-solid sm" data-act="confirmDeleteFolder" data-x="${esc(f.id)}" aria-label="Confirm delete folder ${esc(f.name)}"${ui.busy ? ' disabled' : ''}>Confirm delete</button>
+                            <button type="button" class="td-btn quiet sm" data-act="cancelDeleteFolder" aria-label="Cancel deleting folder ${esc(f.name)}"${ui.busy ? ' disabled' : ''}>Cancel</button>
+                          </span>`
+                        : `<button type="button" class="td-btn bare sm" data-act="renameFolderStart" data-x="${esc(f.id)}">Rename</button>
+                           <button type="button" class="td-btn bare sm" data-act="askDeleteFolder" data-x="${esc(f.id)}" aria-label="Delete folder ${esc(f.name)}"${ui.busy ? ' disabled' : ''}>Delete</button>`
+                    }
                   </div>
                 </div>`,
           )
@@ -1489,7 +1861,14 @@ function renderDrawer(): string {
             ${
               secrets.editKind === 'login'
                 ? `<div class="td-fld"><label for="td-ed-user">Username or email</label><input class="td-inp" id="td-ed-user" value="${esc(secrets.editUsername)}"></div>
-                   <div class="td-fld"><label for="td-ed-pw">Password${isNew ? '' : ' (leave blank to keep)'}</label><input class="td-inp td-mono" id="td-ed-pw" type="password" value="${esc(secrets.editPassword)}" autocomplete="new-password"></div>
+                   <div class="td-fld">
+                     <label for="td-ed-pw">Password${isNew ? '' : ' (leave blank to keep)'}</label>
+                     <div class="td-inp-row">
+                       <input class="td-inp td-mono" id="td-ed-pw" type="${ui.editPwVisible ? 'text' : 'password'}" value="${esc(secrets.editPassword)}" autocomplete="new-password">
+                       <button type="button" class="td-ib sm" data-act="toggleEditPw" aria-pressed="${ui.editPwVisible}" aria-label="${ui.editPwVisible ? 'Hide password' : 'Show password'}">${ic(ui.editPwVisible ? 'eye-off' : 'eye', 15)}</button>
+                       <button type="button" class="td-btn quiet sm" data-act="genEditPw" aria-label="Generate password">${ic('dice', 14)}Generate</button>
+                     </div>
+                   </div>
                    <div class="td-fld"><label for="td-ed-uri">Website URL</label><input class="td-inp" id="td-ed-uri" value="${esc(secrets.editUri)}" placeholder="https://example.com"></div>
                    <div class="td-fld"><label for="td-ed-totp">2FA key (optional)</label><input class="td-inp td-mono" id="td-ed-totp" type="password" value="${esc(secrets.editTotp)}" autocomplete="off"></div>`
                 : secrets.editKind === 'card'
@@ -1727,6 +2106,11 @@ function render(): void {
     return;
   }
 
+  const prevBodyScroll =
+    ui.renderedSection === ui.section
+      ? (rootEl.querySelector<HTMLElement>('.td-body')?.scrollTop ?? 0)
+      : 0;
+
   const content =
     ui.section === 'passkeys'
       ? renderPasskeysView(st)
@@ -1759,6 +2143,13 @@ function render(): void {
         ? { block: true }
         : { align: 'end' },
   );
+  ui.renderedSection = ui.section;
+  const nextBody = rootEl.querySelector<HTMLElement>('.td-body');
+  if (nextBody && prevBodyScroll > 0) {
+    nextBody.scrollTop = prevBodyScroll;
+  }
+  bindBodyScroll();
+  syncWindowSpacers();
 }
 
 rootEl.addEventListener('click', (ev) => {
@@ -1769,11 +2160,21 @@ rootEl.addEventListener('click', (ev) => {
     const nextSection = navBtn.dataset.nav as DashboardSection;
     if (nextSection !== ui.section) {
       ui.confirmPurgeId = null;
+      ui.confirmDeleteFolderId = null;
       ui.error = '';
+    }
+    if (navBtn.dataset.secFilter) {
+      const sf = navBtn.dataset.secFilter as SecurityFilter;
+      if (sf === 'all' || sf === 'weak' || sf === 'reused' || sf === 'old' || sf === 'noTotp') {
+        ui.securityFilter = sf;
+      }
     }
     ui.section = nextSection;
     ui.mobileNavOpen = false;
     render();
+    if (nextSection === 'generator' && !secrets.genValue) {
+      void generateValue();
+    }
     return;
   }
 
@@ -1811,6 +2212,31 @@ rootEl.addEventListener('click', (ev) => {
     void openNewItem('login');
   } else if (act === 'editItem') {
     void openEditCurrent();
+  } else if (act === 'clearSearch') {
+    ui.query = '';
+    const q = document.getElementById('td-q') as HTMLInputElement | null;
+    if (q) {
+      q.value = '';
+      q.focus();
+    }
+    document.getElementById('td-q-clear')?.classList.add('td-hidden');
+    document.getElementById('td-q-kbd')?.classList.remove('td-hidden');
+    const body = rootEl.querySelector<HTMLElement>('.td-body');
+    if (body && ui.state?.screen === 'unlocked') {
+      body.scrollTop = 0;
+      body.innerHTML = ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state);
+      syncWindowSpacers();
+    }
+  } else if (act === 'cardToggleFav' && x) {
+    const item = ui.state?.items.find((it) => it.id === x);
+    if (!item || item.organisation || item.shared) return;
+    void updateItemMeta(
+      item.id,
+      item.folderId ? item.folderId : null,
+      !item.favorite,
+      !item.favorite ? 'Added to favorites' : 'Removed from favorites',
+      'Could not update favorite.',
+    );
   } else if (act === 'toggleFavorite' && secrets.detail && !secrets.detail.organisation) {
     const item = ui.state?.items.find((x) => x.id === secrets.detail!.id);
     const currentFolderId = item?.folderId ? item.folderId : null;
@@ -1828,6 +2254,32 @@ rootEl.addEventListener('click', (ev) => {
     render();
   } else if (act === 'saveEditor') {
     void saveEditor();
+  } else if (act === 'toggleEditPw') {
+    ui.editPwVisible = !ui.editPwVisible;
+    const inp = document.getElementById('td-ed-pw') as HTMLInputElement | null;
+    if (inp) {
+      inp.type = ui.editPwVisible ? 'text' : 'password';
+      btn.setAttribute('aria-pressed', String(ui.editPwVisible));
+      btn.setAttribute('aria-label', ui.editPwVisible ? 'Hide password' : 'Show password');
+      btn.innerHTML = ic(ui.editPwVisible ? 'eye-off' : 'eye', 15);
+    } else {
+      render();
+    }
+  } else if (act === 'genEditPw') {
+    const seq = ++ui.genSeq;
+    void rpc<{ ok: true; value: string } | { ok: false; error: string }>({
+      type: 'generatePassword',
+      options: buildGeneratorOptions(),
+    }).then((res) => {
+      if (seq !== ui.genSeq || !secrets.editOpen || ui.state?.screen !== 'unlocked') return;
+      if (res?.ok) {
+        secrets.editPassword = res.value;
+        const inp = document.getElementById('td-ed-pw') as HTMLInputElement | null;
+        if (inp) inp.value = res.value;
+        else render();
+        showToast('Password generated');
+      }
+    });
   } else if (act === 'closeDrawer') {
     ui.selectedId = null;
     secrets.detail = null;
@@ -1836,6 +2288,7 @@ rootEl.addEventListener('click', (ev) => {
     secrets.totpCode = null;
     secrets.editOpen = false;
     secrets.editMasterPassword = '';
+    ui.editPwVisible = false;
     ui.editRepromptNeeded = false;
     secrets.editFolderId = null;
     secrets.editFavorite = false;
@@ -1847,6 +2300,7 @@ rootEl.addEventListener('click', (ev) => {
     if (ui.totpTimer) clearInterval(ui.totpTimer);
     if (ui.revealPwTimer) clearTimeout(ui.revealPwTimer);
     render();
+    if (ui.pendingRefresh) flushPendingRefresh();
   } else if (act === 'copyUser' && x) {
     void copyItemTarget(x, { kind: 'username' }, 'Username');
   } else if (act === 'copyPass' && x) {
@@ -1913,10 +2367,16 @@ rootEl.addEventListener('click', (ev) => {
   } else if (act === 'genMode') {
     ui.genMode = x === 'words' ? 'words' : 'random';
     render();
+    void generateValue();
   } else if (act === 'genRun') {
     void generateValue();
   } else if (act === 'genCopy' && secrets.genValue) {
     void copyText(secrets.genValue, 'Password');
+  } else if (act === 'secFilter') {
+    if (x === 'all' || x === 'weak' || x === 'reused' || x === 'old' || x === 'noTotp') {
+      ui.securityFilter = x;
+      render();
+    }
   } else if (act === 'runHealth') {
     ui.healthBusy = true;
     render();
@@ -1970,11 +2430,30 @@ rootEl.addEventListener('click', (ev) => {
         render();
       }
     });
+  } else if (act === 'sidebarFolderOpen') {
+    ui.sidebarFolderOpen = !ui.sidebarFolderOpen;
+    ui.sidebarFolderName = '';
+    render();
+    if (ui.sidebarFolderOpen) {
+      (document.getElementById('td-sidebar-folder-inp') as HTMLInputElement | null)?.focus();
+    }
+  } else if (act === 'sidebarFolderCancel') {
+    ui.sidebarFolderOpen = false;
+    ui.sidebarFolderName = '';
+    render();
+    rootEl.querySelector<HTMLButtonElement>('[data-act="sidebarFolderOpen"]')?.focus();
+  } else if (act === 'sidebarFolderSave') {
+    void createFolderByName(ui.sidebarFolderName).then((ok) => {
+      if (ok) {
+        ui.sidebarFolderOpen = false;
+        ui.sidebarFolderName = '';
+        void refreshState(true);
+        showToast('Folder created');
+      }
+    });
   } else if (act === 'createFolder') {
-    const name = ui.newFolderName.trim();
-    if (!name) return;
-    void rpc<BgVaultOpsResponse>({ type: 'vaultCreateFolder', name }).then((res) => {
-      if (res?.ok) {
+    void createFolderByName(ui.newFolderName).then((ok) => {
+      if (ok) {
         ui.newFolderName = '';
         void refreshState(true);
         showToast('Folder created');
@@ -1983,6 +2462,7 @@ rootEl.addEventListener('click', (ev) => {
   } else if (act === 'renameFolderStart' && x) {
     const folder = ui.folders.find((f) => f.id === x);
     if (!folder) return;
+    ui.confirmDeleteFolderId = null;
     ui.renamingFolderId = x;
     ui.renamingFolderName = folder.name;
     render();
@@ -1993,18 +2473,21 @@ rootEl.addEventListener('click', (ev) => {
     render();
   } else if (act === 'renameFolderSave') {
     void saveFolderRename();
-  } else if (act === 'deleteFolder' && x) {
-    void rpc<BgVaultOpsResponse>({ type: 'vaultDeleteFolder', folderId: x, confirmed: true }).then((res) => {
-      if (res?.ok) {
-        if (ui.section === `folder:${x}`) ui.section = 'all';
-        if (ui.renamingFolderId === x) {
-          ui.renamingFolderId = null;
-          ui.renamingFolderName = '';
-        }
-        void refreshState(true);
-        showToast('Folder deleted');
-      }
-    });
+  } else if (act === 'askDeleteFolder' && x) {
+    const folder = ui.folders.find((f) => f.id === x);
+    if (!folder) return;
+    ui.renamingFolderId = null;
+    ui.renamingFolderName = '';
+    ui.confirmDeleteFolderId = x;
+    render();
+    rootEl.querySelector<HTMLButtonElement>('[data-act="cancelDeleteFolder"]')?.focus();
+  } else if (act === 'cancelDeleteFolder') {
+    const restoreId = ui.confirmDeleteFolderId;
+    ui.confirmDeleteFolderId = null;
+    render();
+    if (restoreId) focusFolderDeleteTrigger(restoreId);
+  } else if (act === 'confirmDeleteFolder' && x && ui.confirmDeleteFolderId === x) {
+    void deleteFolderConfirmed(x);
   } else if (act === 'exportMode') {
     ui.exportMode = x === 'csv' ? 'csv' : 'json-enc';
     secrets.exportMasterPassword = '';
@@ -2099,9 +2582,28 @@ rootEl.addEventListener('input', (ev) => {
   if (!el) return;
   if (el.id === 'td-q') {
     ui.query = el.value;
-    const body = rootEl.querySelector('.td-body');
+    if (shouldSearchAutoSwitch(ui.section)) {
+      const selStart = el.selectionStart;
+      const selEnd = el.selectionEnd;
+      ui.section = 'all';
+      ui.confirmPurgeId = null;
+      ui.confirmDeleteFolderId = null;
+      ui.error = '';
+      render();
+      const nextQ = document.getElementById('td-q') as HTMLInputElement | null;
+      if (nextQ) {
+        nextQ.focus();
+        if (selStart !== null && selEnd !== null) nextQ.setSelectionRange(selStart, selEnd);
+      }
+      return;
+    }
+    document.getElementById('td-q-clear')?.classList.toggle('td-hidden', !ui.query);
+    document.getElementById('td-q-kbd')?.classList.toggle('td-hidden', Boolean(ui.query));
+    const body = rootEl.querySelector<HTMLElement>('.td-body');
     if (body && ui.state?.screen === 'unlocked') {
+      body.scrollTop = 0;
       body.innerHTML = ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state);
+      syncWindowSpacers();
     }
   } else if (el.id === 'td-srv') ui.authServerUrl = el.value;
   else if (el.id === 'td-email') ui.authEmail = el.value;
@@ -2126,16 +2628,21 @@ rootEl.addEventListener('input', (ev) => {
   else if (el.id === 'td-ed-notes') secrets.editNotes = el.value;
   else if (el.id === 'td-pk-ex') ui.passkeyExcludeInput = el.value;
   else if (el.id === 'td-new-folder') ui.newFolderName = el.value;
+  else if (el.id === 'td-sidebar-folder-inp') ui.sidebarFolderName = el.value;
   else if (el.id === 'td-rename-folder') ui.renamingFolderName = el.value;
   else if (el.id === 'td-exp-pw') secrets.exportPassword = el.value;
   else if (el.id === 'td-exp-mp') secrets.exportMasterPassword = el.value;
   else if (el.id === 'td-imp-raw') secrets.importRaw = el.value;
   else if (el.id === 'td-gen-len') {
     ui.genLen = Number.parseInt(el.value, 10) || 22;
-    render();
+    const lbl = rootEl.querySelector('label[for="td-gen-len"]');
+    if (lbl) lbl.textContent = `Length: ${ui.genLen}`;
+    void generateValue();
   } else if (el.id === 'td-gen-words') {
     ui.genWords = Number.parseInt(el.value, 10) || 4;
-    render();
+    const lbl = rootEl.querySelector('label[for="td-gen-words"]');
+    if (lbl) lbl.textContent = `Words: ${ui.genWords}`;
+    void generateValue();
   }
 });
 
@@ -2181,10 +2688,13 @@ rootEl.addEventListener('change', (ev) => {
     ui.passkeySelectedCredId = el.value;
   } else if (el.id === 'td-gen-caps') {
     ui.genCaps = (el as HTMLInputElement).checked;
+    void generateValue();
   } else if (el.id === 'td-gen-num') {
     ui.genNum = (el as HTMLInputElement).checked;
+    void generateValue();
   } else if (el.id === 'td-gen-sym') {
     ui.genSym = (el as HTMLInputElement).checked;
+    void generateValue();
   } else if (el.id === 'td-hibp-opt') {
     ui.hibpOptIn = (el as HTMLInputElement).checked;
     render();
@@ -2320,6 +2830,20 @@ rootEl.addEventListener('submit', (ev) => {
   );
 });
 
+rootEl.addEventListener('focusout', (ev) => {
+  if (!ui.pendingRefresh) return;
+  const nextTarget = ev.relatedTarget as HTMLElement | null;
+  if (!nextTarget || !rootEl.contains(nextTarget) || !isEditableElement(nextTarget)) {
+    flushPendingRefresh();
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (ui.viewMode === 'grid' && ui.lastWindow) {
+    updateVirtualSlice();
+  }
+});
+
 window.addEventListener('keydown', (ev) => {
   if (ev.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
     const q = document.getElementById('td-q') as HTMLInputElement | null;
@@ -2327,19 +2851,54 @@ window.addEventListener('keydown', (ev) => {
       ev.preventDefault();
       q.focus();
     }
+  } else if (ev.key === 'Escape' && (ev.target as HTMLElement | null)?.id === 'td-q' && ui.query) {
+    ev.preventDefault();
+    ui.query = '';
+    const q = ev.target as HTMLInputElement;
+    q.value = '';
+    document.getElementById('td-q-clear')?.classList.add('td-hidden');
+    document.getElementById('td-q-kbd')?.classList.remove('td-hidden');
+    const body = rootEl.querySelector<HTMLElement>('.td-body');
+    if (body && ui.state?.screen === 'unlocked') {
+      body.scrollTop = 0;
+      body.innerHTML = ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state);
+      syncWindowSpacers();
+    }
+  } else if (ev.key === 'Enter' && (ev.target as HTMLElement | null)?.id === 'td-sidebar-folder-inp') {
+    ev.preventDefault();
+    void createFolderByName(ui.sidebarFolderName).then((ok) => {
+      if (ok) {
+        ui.sidebarFolderOpen = false;
+        ui.sidebarFolderName = '';
+        void refreshState(true);
+        showToast('Folder created');
+      }
+    });
+  } else if (ev.key === 'Escape' && ui.sidebarFolderOpen) {
+    ui.sidebarFolderOpen = false;
+    ui.sidebarFolderName = '';
+    render();
+    rootEl.querySelector<HTMLButtonElement>('[data-act="sidebarFolderOpen"]')?.focus();
   } else if (ev.key === 'Escape' && ui.selectedId) {
     ui.selectedId = null;
     secrets.detail = null;
     secrets.revealedPassword = null;
     secrets.editOpen = false;
     secrets.editMasterPassword = '';
+    ui.editPwVisible = false;
     ui.editRepromptNeeded = false;
     secrets.editFolderId = null;
     secrets.editFavorite = false;
     render();
+    if (ui.pendingRefresh) flushPendingRefresh();
   } else if (ev.key === 'Enter' && (ev.target as HTMLElement | null)?.id === 'td-rename-folder') {
     ev.preventDefault();
     void saveFolderRename();
+  } else if (ev.key === 'Escape' && ui.confirmDeleteFolderId) {
+    const restoreId = ui.confirmDeleteFolderId;
+    ui.confirmDeleteFolderId = null;
+    render();
+    focusFolderDeleteTrigger(restoreId);
   } else if (ev.key === 'Escape' && ui.confirmPurgeId) {
     const restoreId = ui.confirmPurgeId;
     ui.confirmPurgeId = null;
@@ -2396,7 +2955,7 @@ ext.runtime.onMessage?.addListener((msg: unknown, sender: { id?: string; tab?: u
   const ev = msg as { type?: string; source?: string; originId?: string } | null;
   if (ev?.type !== 'stateChanged') return;
   if (ev.source === 'sync' && ev.originId === TAB_ORIGIN_ID) return;
-  void refreshState(true);
+  void refreshState(true, { fromStateChanged: true });
 });
 
 void registerWorkspaceTabId();

@@ -26,6 +26,7 @@ import {
   type PlannedFillAction,
   type SelectOptionDescriptor,
 } from '../fill/card-identity.js';
+import { parentElementCrossingOpenShadow, queryAllOpenShadow } from './shadow-dom.js';
 
 export const FILL_CARD_MSG = 'notchkey:fillCard' as const;
 export const FILL_IDENTITY_MSG = 'notchkey:fillIdentity' as const;
@@ -100,7 +101,7 @@ function hasAncestor(el: Element, predicate: (node: Element) => boolean): boolea
   let depth = 0;
   while (cur && depth < 16) {
     if (predicate(cur)) return true;
-    cur = cur.parentElement ?? null;
+    cur = parentElementCrossingOpenShadow(cur);
     depth += 1;
   }
   return false;
@@ -108,10 +109,13 @@ function hasAncestor(el: Element, predicate: (node: Element) => boolean): boolea
 
 function findLabelText(el: Element, doc: Document): string {
   const id = (el as { id?: string }).id || getAttr(el, 'id');
-  if (id && typeof doc.querySelector === 'function') {
+  const rootNode =
+    typeof el.getRootNode === 'function' ? (el.getRootNode() as { querySelector?: Document['querySelector'] }) : null;
+  const labelRoot = rootNode && typeof rootNode.querySelector === 'function' ? rootNode : doc;
+  if (id && typeof labelRoot.querySelector === 'function') {
     try {
       const escaped = id.replace(/["\\]/g, '\\$&');
-      const lbl = doc.querySelector(`label[for="${escaped}"]`);
+      const lbl = labelRoot.querySelector(`label[for="${escaped}"]`);
       if (lbl?.textContent?.trim()) return lbl.textContent.trim();
     } catch {
       // Ignore invalid selector edge cases cleanly.
@@ -254,7 +258,7 @@ export function collectFormFieldDescriptors(
   opts?: CollectOptions,
 ): CollectedField[] {
   if (!doc || typeof doc.querySelectorAll !== 'function') return [];
-  const nodes = doc.querySelectorAll('input, select');
+  const nodes = queryAllOpenShadow(doc, 'input, select');
   const out: CollectedField[] = [];
   for (let i = 0; i < nodes.length; i += 1) {
     const element = nodes[i];

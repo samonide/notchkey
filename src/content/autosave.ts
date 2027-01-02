@@ -23,6 +23,7 @@ import {
   type BgToAutoSaveMessage,
 } from '../types/autosave.js';
 import { classifyField, snapshotInputElement, type FieldSnapshot } from './field-policy.js';
+import { queryAllOpenShadow } from './shadow-dom.js';
 import {
   createDwellGuard,
   INLINE_DWELL_MS,
@@ -321,28 +322,44 @@ function getAttr(el: Element, name: string): string {
   return Element.prototype.getAttribute.call(el, name) ?? '';
 }
 
-function collectScopedInputs(root: Element): HTMLInputElement[] {
+export function collectScopedInputs(
+  root: Element,
+  skipElements?: ReadonlySet<Element>,
+): HTMLInputElement[] {
   const out: HTMLInputElement[] = [];
-  if (root instanceof HTMLFormElement) {
-    const getter = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')?.get;
-    const els: ArrayLike<Element> = getter
-      ? (getter.call(root) as ArrayLike<Element>)
-      : Element.prototype.querySelectorAll.call(root, 'input');
-    for (let i = 0; i < els.length && out.length < MAX_FORM_INPUTS; i++) {
-      const n = els[i];
-      if (n && n.tagName.toLowerCase() === 'input') out.push(n as HTMLInputElement);
+  const seen = new Set<Element>();
+  const pushInput = (n: Element | null | undefined): void => {
+    if (!n || out.length >= MAX_FORM_INPUTS || seen.has(n)) return;
+    if (skipElements?.has(n)) return;
+    if ((n.tagName || '').toLowerCase() === 'input') {
+      seen.add(n);
+      out.push(n as HTMLInputElement);
     }
-    return out;
+  };
+  const isForm = typeof HTMLFormElement !== 'undefined' && root instanceof HTMLFormElement;
+  if (isForm) {
+    const getter = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')?.get;
+    const els: ArrayLike<Element> = getter ? (getter.call(root) as ArrayLike<Element>) : [];
+    for (let i = 0; i < els.length && out.length < MAX_FORM_INPUTS; i++) {
+      pushInput(els[i]);
+    }
   }
-  const nodes = Element.prototype.querySelectorAll.call(root, 'input');
-  for (let i = 0; i < nodes.length && out.length < MAX_FORM_INPUTS; i++) {
-    const n = nodes[i];
-    if (n) out.push(n as HTMLInputElement);
+  if (out.length < MAX_FORM_INPUTS) {
+    const nodes = queryAllOpenShadow<HTMLInputElement>(root, 'input', {
+      maxResults: isForm ? MAX_FORM_INPUTS : MAX_FORM_INPUTS - out.length,
+      skipElements,
+    });
+    for (let i = 0; i < nodes.length && out.length < MAX_FORM_INPUTS; i++) {
+      pushInput(nodes[i]);
+    }
   }
   return out;
 }
 
-function findContainer(el: Element | null): Element | null {
+function findContainer(
+  el: Element | null,
+  skipElements?: ReadonlySet<Element>,
+): Element | null {
   if (!el) return null;
   if (el instanceof HTMLFormElement) return el;
   if (el instanceof HTMLInputElement && el.form) return el.form;
@@ -351,7 +368,11 @@ function findContainer(el: Element | null): Element | null {
   let cur: Element | null = el.parentElement;
   for (let i = 0; i < 3 && cur; i++) {
     if (cur.tagName === 'BODY' || cur.tagName === 'HTML') break;
-    if (Element.prototype.querySelector.call(cur, 'input[type="password"]')) return cur;
+    if (
+      queryAllOpenShadow(cur, 'input[type="password"]', { maxResults: 1, skipElements }).length > 0
+    ) {
+      return cur;
+    }
     cur = cur.parentElement;
   }
   return null;
@@ -365,23 +386,41 @@ function isInputVisible(el: HTMLInputElement): boolean {
   return r.width > 0 && r.height > 0;
 }
 
-function detectPageSignals(): { hasVisiblePassword: boolean; hasOtpChallenge: boolean } {
-  const pwNodes = document.querySelectorAll('input[type="password"]');
+export function detectPageSignals(
+  doc: Document = document,
+  skipElements?: ReadonlySet<Element>,
+): { hasVisiblePassword: boolean; hasOtpChallenge: boolean } {
+  const pwNodes = queryAllOpenShadow<HTMLInputElement>(doc, 'input[type="password"]', {
+    maxResults: MAX_FORM_INPUTS,
+    skipElements,
+  });
   let hasVisiblePassword = false;
-  for (let i = 0; i < pwNodes.length; i++) {
-    if (isInputVisible(pwNodes[i] as HTMLInputElement)) {
+  for (const pw of pwNodes) {
+    if (isInputVisible(pw)) {
       hasVisiblePassword = true;
       break;
     }
   }
   let hasOtpInput = false;
   let hasDigitCodeInput = false;
-  const otpNode = document.querySelector('input[autocomplete~="one-time-code"]');
-  if (otpNode && isInputVisible(otpNode as HTMLInputElement)) hasOtpInput = true;
+  const otpNodes = queryAllOpenShadow<HTMLInputElement>(
+    doc,
+    'input[autocomplete~="one-time-code"]',
+    { maxResults: 8, skipElements },
+  );
+  for (const otp of otpNodes) {
+    if (isInputVisible(otp)) {
+      hasOtpInput = true;
+      break;
+    }
+  }
   if (!hasOtpInput) {
-    const codeNodes = document.querySelectorAll('input[inputmode="numeric"], input[maxlength="6"], input[maxlength="8"]');
-    for (let i = 0; i < codeNodes.length && i < 8; i++) {
-      const inp = codeNodes[i] as HTMLInputElement;
+    const codeNodes = queryAllOpenShadow<HTMLInputElement>(
+      doc,
+      'input[inputmode="numeric"], input[maxlength="6"], input[maxlength="8"]',
+      { maxResults: 8, skipElements },
+    );
+    for (const inp of codeNodes) {
       if (!isInputVisible(inp)) continue;
       const meta = `${getAttr(inp, 'name')} ${getAttr(inp, 'id')} ${getAttr(inp, 'placeholder')} ${getAttr(inp, 'aria-label')}`;
       if (DIGIT_CODE_RE.test(meta)) {
@@ -393,17 +432,22 @@ function detectPageSignals(): { hasVisiblePassword: boolean; hasOtpChallenge: bo
   return {
     hasVisiblePassword,
     hasOtpChallenge: hasOtpChallengeInSnapshot({
-      url: window.location.href,
+      url: typeof window !== 'undefined' && window.location ? window.location.href : '',
       hasOtpInput,
       hasDigitCodeInput,
     }),
   };
 }
 
-function detectErrorIndicator(): boolean {
-  const nodes = document.querySelectorAll('[role="alert"], [aria-live="assertive"]');
-  for (let i = 0; i < nodes.length && i < 8; i++) {
-    const el = nodes[i] as HTMLElement;
+export function detectErrorIndicator(
+  doc: Document = document,
+  skipElements?: ReadonlySet<Element>,
+): boolean {
+  const nodes = queryAllOpenShadow<HTMLElement>(doc, '[role="alert"], [aria-live="assertive"]', {
+    maxResults: 8,
+    skipElements,
+  });
+  for (const el of nodes) {
     const text = (el.textContent ?? '').slice(0, 256);
     if (text && extractErrorIndicator(text)) return true;
   }
@@ -1075,7 +1119,7 @@ export function createPromptUi(onChoice: (attemptId: string, choice: AutoSaveCho
     entries.push(entry);
   };
 
-  return { showPrompt, showSaved, hide: destroy };
+  return { showPrompt, showSaved, hide: destroy, getHost: () => host };
 }
 
 function start(): void {
@@ -1155,6 +1199,11 @@ function start(): void {
     send({ t: 'choice', attemptId, choice });
   });
 
+  const ownHosts = (): ReadonlySet<Element> | undefined => {
+    const h = promptUi.getHost();
+    return h ? new Set([h]) : undefined;
+  };
+
   const formKeyFor = (container: Element): string => {
     let k = formKeys.get(container);
     if (!k) {
@@ -1211,11 +1260,11 @@ function start(): void {
     const passwordCleared =
       pendingPwInputs.length > 0 &&
       pendingPwInputs.every((inp) => inp.isConnected && isInputVisible(inp) && inp.value.length === 0);
-    const { hasOtpChallenge } = detectPageSignals();
+    const { hasOtpChallenge } = detectPageSignals(document, ownHosts());
     if (hasOtpChallenge && pendingDeadlineAt < pendingStartAt + OTP_DEFER_MS) {
       pendingDeadlineAt = pendingStartAt + OTP_DEFER_MS;
     }
-    const hasErrorIndicator = detectErrorIndicator();
+    const hasErrorIndicator = detectErrorIndicator(document, ownHosts());
     const urlChanged = window.location.href !== pendingStartUrl;
 
     send({
@@ -1260,7 +1309,7 @@ function start(): void {
     const key = formKeyFor(container);
     if (!deduper.shouldProcess(key)) return;
 
-    const inputs = collectScopedInputs(container);
+    const inputs = collectScopedInputs(container, ownHosts());
     if (inputs.length === 0) return;
     const fields: AutoSaveFieldInput[] = [];
     const pwInputs: HTMLInputElement[] = [];
@@ -1317,7 +1366,7 @@ function start(): void {
   const onSubmit = (ev: SubmitEvent): void => {
     if (!ev.isTrusted || (port && (!enabled || neverSave || locked))) return;
     const target = ev.target instanceof Element ? ev.target : null;
-    const container = findContainer(target);
+    const container = findContainer(target, ownHosts());
     if (!container) return;
     handleCandidateContainer(container, false);
   };
@@ -1331,7 +1380,7 @@ function start(): void {
       'button, input[type="submit"], input[type="image"], [role="button"]',
     );
     if (!btn) return;
-    const container = findContainer(btn);
+    const container = findContainer(btn, ownHosts());
     if (!container) return;
     const label =
       (btn instanceof HTMLInputElement ? btn.value : btn.textContent ?? '') +
@@ -1349,7 +1398,7 @@ function start(): void {
     if (port && (!enabled || neverSave || locked)) return;
     const target = ev.target instanceof HTMLInputElement ? ev.target : null;
     if (!target || target.type.toLowerCase() !== 'password') return;
-    const container = findContainer(target);
+    const container = findContainer(target, ownHosts());
     if (!container) return;
     handleCandidateContainer(container, true);
   };
@@ -1497,7 +1546,7 @@ function start(): void {
       if (port !== nextPort || destroyed) return;
       handleDisconnect();
     });
-    const signals = detectPageSignals();
+    const signals = detectPageSignals(document, ownHosts());
     send({
       t: 'hello',
       docId,

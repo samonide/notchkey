@@ -204,6 +204,10 @@ export function filterDashboardItems(
     if (opts.section === 'passkeys') {
       if (opts.authKinds?.[item.id] !== 'passkey') return false;
     }
+    if (opts.section.startsWith('folder:')) {
+      const targetFolderId = opts.section.slice('folder:'.length);
+      if (!targetFolderId || item.folderId !== targetFolderId) return false;
+    }
     if (q) {
       const hit =
         item.name.toLowerCase().includes(q) ||
@@ -231,6 +235,26 @@ export function filterDashboardItems(
     });
   }
   return out;
+}
+
+export function computeFolderCounts(items: readonly VaultItemSummary[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const item of items) {
+    const fid = item.folderId;
+    if (typeof fid !== 'string' || fid.length === 0) continue;
+    if (fid === '__proto__' || fid === 'constructor' || fid === 'prototype') continue;
+    counts[fid] = (Object.prototype.hasOwnProperty.call(counts, fid) ? counts[fid]! : 0) + 1;
+  }
+  return counts;
+}
+
+export function resolveDashboardSection(
+  section: DashboardSection,
+  folders: readonly { id: string }[],
+): DashboardSection {
+  if (!section.startsWith('folder:')) return section;
+  const id = section.slice('folder:'.length);
+  return folders.some((f) => f.id === id) ? section : 'all';
 }
 
 export interface DashboardOverview {

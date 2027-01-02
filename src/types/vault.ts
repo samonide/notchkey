@@ -45,6 +45,8 @@ export interface VaultItemSummary {
   name: string;
   username: string;
   host: string;
+  /** Folder ID this item belongs to, if assigned (non-secret). */
+  folderId?: string | null;
   favorite?: boolean;
   hasTotp?: boolean;
   noPassword?: boolean;

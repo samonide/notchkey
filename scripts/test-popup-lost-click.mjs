@@ -1,20 +1,21 @@
-import * as esbuild from 'esbuild';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import {
-  assert,
-  connectInPopup,
-  DIST_CHROME,
-  DIST_FIREFOX,
-  launchChrome,
-  launchFirefox,
-  makeTestExtCopy,
-  TARGET_BROWSER,
-  waitFor,
-} from './test-popup-2d2.mjs';
+
+let connectInPopup;
+let DIST_CHROME;
+let DIST_FIREFOX;
+let launchChrome;
+let launchFirefox;
+let makeTestExtCopy;
+let TARGET_BROWSER;
+let waitFor;
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+}
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const EMAIL = 'lostclick@example.test';
@@ -27,6 +28,7 @@ const SHARED_FIELD = 'LostClick-Hidden-Field!';
 const SHARED_NOTES = 'LostClick-Private-Notes!';
 
 async function loadCryptoHelper() {
+  const esbuild = await import('esbuild');
   const helperOut = path.join(ROOT, 'out', 'test-popup-lost-click-crypto.mjs');
   fs.mkdirSync(path.dirname(helperOut), { recursive: true });
   await esbuild.build({
@@ -837,15 +839,25 @@ async function runSuite(bname, server, fixture) {
 
 async function runHookSelfCheck() {
   const pending = [];
+  const timers = [];
+  const unhandled = [];
+  const onUnhandled = (err) => unhandled.push(err);
   const win = {
-    setTimeout,
+    setTimeout(fn, ms = 0, ...args) {
+      timers.push({ fn, ms, args });
+      return timers.length;
+    },
     addEventListener() {},
     performance: { now: () => Date.now() },
     chrome: {
       runtime: {
         sendMessage(msg) {
-          return new Promise((resolve) => {
-            pending.push({ msg, resolve: () => resolve({ ok: true }) });
+          return new Promise((resolve, reject) => {
+            pending.push({
+              msg,
+              resolve: () => resolve({ ok: true }),
+              reject: (err) => reject(err),
+            });
           });
         },
       },
@@ -855,42 +867,105 @@ async function runHookSelfCheck() {
   vm.runInNewContext(INSTALL_HOLD_HOOK, win);
   const send = win.chrome.runtime.sendMessage;
 
-  // Automatic sync-on-open must not steal __lcHold or increment __lcSyncDone.
-  win.__lcHold = { armed: true, held: false, released: false, msgType: 'sync', selector: '#x', release: null };
-  const autoP = send({ type: 'sync', ifStaleMs: 300000 });
-  assert(win.__lcSyncInFlight === 1, 'auto sync increments __lcSyncInFlight');
-  assert(win.__lcHold.held === false, 'auto sync must not be held by __lcHold');
-  const manualP = send({ type: 'sync' });
-  assert(win.__lcSyncInFlight === 2, 'manual sync increments __lcSyncInFlight');
-  assert(win.__lcHold.held === true, 'manual sync is held by __lcHold');
-  pending.shift().resolve();
-  await autoP;
-  await new Promise((r) => setTimeout(r, 10));
-  assert(win.__lcSyncInFlight === 1, 'auto sync decrements __lcSyncInFlight');
-  assert(win.__lcSyncDone === 0, 'auto sync must not increment __lcSyncDone');
-  pending.shift().resolve();
-  win.__lcHold.release();
-  await manualP;
-  await new Promise((r) => setTimeout(r, 10));
-  assert(win.__lcSyncInFlight === 0, 'manual sync decrements __lcSyncInFlight');
-  assert(win.__lcSyncDone === 1, 'manual sync increments __lcSyncDone');
+  const flushMicrotasks = async (turns = 6) => {
+    for (let i = 0; i < turns; i++) await Promise.resolve();
+  };
+  const drainZeroTimers = async () => {
+    await flushMicrotasks();
+    for (let i = 0; i < timers.length; i++) {
+      if (timers[i].ms !== 0) continue;
+      const [{ fn, args }] = timers.splice(i--, 1);
+      fn(...args);
+      await flushMicrotasks();
+    }
+  };
 
-  // queryCore tracks __lcQueryCoreInFlight across both unheld and held paths.
-  const q1 = send({ type: 'queryCore' });
-  assert(win.__lcQueryCoreInFlight === 1, 'unheld queryCore increments in-flight');
-  pending.shift().resolve();
-  await q1;
-  assert(win.__lcQueryCoreInFlight === 0 && win.__lcQueryCoreDone === 1, 'unheld queryCore settles cleanly');
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // Automatic sync-on-open must not steal __lcHold or increment __lcSyncDone.
+    win.__lcHold = { armed: true, held: false, released: false, msgType: 'sync', selector: '#x', release: null };
+    const autoP = send({ type: 'sync', ifStaleMs: 300000 });
+    assert(win.__lcSyncInFlight === 1, 'auto sync increments __lcSyncInFlight');
+    assert(win.__lcHold.held === false, 'auto sync must not be held by __lcHold');
+    const manualP = send({ type: 'sync' });
+    assert(win.__lcSyncInFlight === 2, 'manual sync increments __lcSyncInFlight');
+    assert(win.__lcHold.held === true, 'manual sync is held by __lcHold');
+    pending.shift().resolve();
+    await autoP;
+    await drainZeroTimers();
+    assert(win.__lcSyncInFlight === 1, 'auto sync decrements __lcSyncInFlight');
+    assert(win.__lcSyncDone === 0, 'auto sync must not increment __lcSyncDone');
+    pending.shift().resolve();
+    win.__lcHold.release();
+    await manualP;
+    await drainZeroTimers();
+    assert(win.__lcSyncInFlight === 0, 'manual sync decrements __lcSyncInFlight');
+    assert(win.__lcSyncDone === 1, 'manual sync increments __lcSyncDone');
 
-  win.__lcHoldQuery = { armed: true, held: false, release: null };
-  const q2 = send({ type: 'queryCore' });
-  assert(win.__lcHoldQuery.held === true && win.__lcQueryCoreInFlight === 1, 'held queryCore stays in-flight');
-  pending.shift().resolve();
-  await new Promise((r) => setTimeout(r, 10));
-  assert(win.__lcQueryCoreInFlight === 1 && win.__lcQueryCoreDone === 1, 'held queryCore waits for release');
-  win.__lcHoldQuery.release();
-  await q2;
-  assert(win.__lcQueryCoreInFlight === 0 && win.__lcQueryCoreDone === 2, 'released queryCore settles cleanly');
+    // queryCore tracks __lcQueryCoreInFlight across both unheld and held paths.
+    const q1 = send({ type: 'queryCore' });
+    assert(win.__lcQueryCoreInFlight === 1, 'unheld queryCore increments in-flight');
+    pending.shift().resolve();
+    await q1;
+    await drainZeroTimers();
+    assert(win.__lcQueryCoreInFlight === 0 && win.__lcQueryCoreDone === 1, 'unheld queryCore settles cleanly');
+
+    win.__lcHoldQuery = { armed: true, held: false, release: null };
+    const q2 = send({ type: 'queryCore' });
+    assert(win.__lcHoldQuery.held === true && win.__lcQueryCoreInFlight === 1, 'held queryCore stays in-flight');
+    pending.shift().resolve();
+    await drainZeroTimers();
+    assert(win.__lcQueryCoreInFlight === 1 && win.__lcQueryCoreDone === 1, 'held queryCore waits for release');
+    win.__lcHoldQuery.release();
+    await q2;
+    await drainZeroTimers();
+    assert(win.__lcQueryCoreInFlight === 0 && win.__lcQueryCoreDone === 2, 'released queryCore settles cleanly');
+
+    // Rejected sync and queryCore promises (unheld and held) return in-flight counters to 0 with no unhandled rejections.
+    win.__lcHold = null;
+    win.__lcHoldQuery = null;
+    const sErr1 = send({ type: 'sync' }).then(() => null, (err) => err);
+    assert(win.__lcSyncInFlight === 1, 'unheld rejected sync increments __lcSyncInFlight');
+    pending.shift().reject(new Error('sync boom 1'));
+    assert((await sErr1)?.message === 'sync boom 1', 'unheld rejected sync propagates error');
+    await drainZeroTimers();
+    assert(win.__lcSyncInFlight === 0, 'unheld rejected sync returns __lcSyncInFlight to 0');
+
+    win.__lcHold = { armed: true, held: false, released: false, msgType: 'sync', selector: '#x', release: null };
+    const sErr2 = send({ type: 'sync' }).then(() => null, (err) => err);
+    assert(win.__lcHold.held === true && win.__lcSyncInFlight === 1, 'held rejected sync increments __lcSyncInFlight');
+    pending.shift().reject(new Error('sync boom 2'));
+    await drainZeroTimers();
+    assert(win.__lcSyncInFlight === 1, 'held rejected sync waits for release');
+    win.__lcHold.release();
+    assert((await sErr2)?.message === 'sync boom 2', 'held rejected sync propagates error');
+    await drainZeroTimers();
+    assert(win.__lcSyncInFlight === 0, 'held rejected sync returns __lcSyncInFlight to 0');
+
+    const qErr1 = send({ type: 'queryCore' }).then(() => null, (err) => err);
+    assert(win.__lcQueryCoreInFlight === 1, 'unheld rejected queryCore increments __lcQueryCoreInFlight');
+    pending.shift().reject(new Error('query boom 1'));
+    assert((await qErr1)?.message === 'query boom 1', 'unheld rejected queryCore propagates error');
+    await drainZeroTimers();
+    assert(win.__lcQueryCoreInFlight === 0, 'unheld rejected queryCore returns __lcQueryCoreInFlight to 0');
+
+    win.__lcHoldQuery = { armed: true, held: false, release: null };
+    const qErr2 = send({ type: 'queryCore' }).then(() => null, (err) => err);
+    assert(win.__lcHoldQuery.held === true && win.__lcQueryCoreInFlight === 1, 'held rejected queryCore increments __lcQueryCoreInFlight');
+    pending.shift().reject(new Error('query boom 2'));
+    await drainZeroTimers();
+    assert(win.__lcQueryCoreInFlight === 1, 'held rejected queryCore waits for release');
+    win.__lcHoldQuery.release();
+    assert((await qErr2)?.message === 'query boom 2', 'held rejected queryCore propagates error');
+    await drainZeroTimers();
+    assert(win.__lcQueryCoreInFlight === 0, 'held rejected queryCore returns __lcQueryCoreInFlight to 0');
+
+    await flushMicrotasks();
+    assert(unhandled.length === 0, `unexpected unhandledRejection: ${unhandled.join('; ')}`);
+    assert(timers.every((t) => t.ms > 0), 'all ms===0 fake timers drained');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
   console.log('[ok] lost-click hook self-check');
 }
 
@@ -899,6 +974,16 @@ async function main() {
     await runHookSelfCheck();
     return;
   }
+  ({
+    connectInPopup,
+    DIST_CHROME,
+    DIST_FIREFOX,
+    launchChrome,
+    launchFirefox,
+    makeTestExtCopy,
+    TARGET_BROWSER,
+    waitFor,
+  } = await import('./test-popup-2d2.mjs'));
   const cryptoHelper = await loadCryptoHelper();
   const fixture = await makeFixture(cryptoHelper);
   const server = await startMockServer(fixture);

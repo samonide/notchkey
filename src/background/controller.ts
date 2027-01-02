@@ -230,6 +230,9 @@ import type {
 } from '../types/vault.js';
 
 export const ALARM_AUTOLOCK = 'notchkey-autolock';
+export const ALARM_AUTO_SYNC = 'nk_auto_sync';
+export const AUTO_SYNC_INTERVAL_MINUTES = 20;
+export const AUTO_SYNC_STALE_MS = 5 * 60 * 1000;
 
 const SESSION_KEY_B64 = 'userKeyB64';
 const SESSION_KEY_VER = 'userKeyVersion';
@@ -519,6 +522,7 @@ export function createBackgroundController(
 
   let syncInFlight = false;
   let activeSyncs = 0;
+  let activeSyncPromise: { epoch: number; quiet: boolean; promise: Promise<BgResponse> } | null = null;
   let saveSeq = 0;
   const recentSaves = new Map<string, { deviceId: string; seq: number; savedAt: number; item: RawCipher }>();
   let lastSyncOffline = false;
@@ -961,6 +965,14 @@ export function createBackgroundController(
     }
   }
 
+  async function scheduleAutoSync(): Promise<void> {
+    try {
+      await ext.alarms.create(ALARM_AUTO_SYNC, { periodInMinutes: AUTO_SYNC_INTERVAL_MINUTES });
+    } catch {
+      // Best-effort periodic poll; manual and open-time sync still work if alarms fail.
+    }
+  }
+
   async function hasIdlePermission(): Promise<boolean> {
     if (!ext.idle || typeof ext.permissions?.contains !== 'function') return false;
     try {
@@ -1125,6 +1137,7 @@ export function createBackgroundController(
       if (cleared) {
         stuckDisabledReason = null;
         await ext.alarms.clear(ALARM_AUTOLOCK).catch(() => {});
+        await ext.alarms.clear(ALARM_AUTO_SYNC).catch(() => {});
       }
       return cleared;
     } finally {
@@ -2100,6 +2113,7 @@ export function createBackgroundController(
     userKey: UnwrappedUserKey,
     initialAccessToken: string | null,
     startEpoch: number,
+    opts?: { quiet?: boolean },
   ): Promise<'ok' | 'offline' | 'session_ended' | 'aborted'> {
     // Decrypt refresh token in memory (never written plaintext to disk).
     let plainRefreshToken: string | null = null;
@@ -2319,6 +2333,7 @@ export function createBackgroundController(
         });
         return ended ? 'session_ended' : 'aborted';
       }
+      if (opts?.quiet) return 'offline';
       const note = noteFor(err);
       lastSyncOffline = note.kind === 'offline';
       await enqueueWrite(async () => {
@@ -2488,6 +2503,7 @@ export function createBackgroundController(
           lockAt,
           prefs.customLockMinutes,
         );
+        await scheduleAutoSync();
         coreIndex.markSessionUnlocked();
         return { ok: true, state: await buildSnapshotInQueue() };
       });
@@ -2758,6 +2774,7 @@ export function createBackgroundController(
         lockAt,
         cur.prefs.customLockMinutes,
       );
+      await scheduleAutoSync();
       coreIndex.markSessionUnlocked();
       return {
         aborted: false as const,
@@ -3718,10 +3735,19 @@ export function createBackgroundController(
     }
   }
 
-  async function handleSync(syncOriginId?: string): Promise<BgResponse> {
+  async function handleSync(
+    syncOriginId?: string,
+    opts?: { ifStaleMs?: number; quiet?: boolean },
+  ): Promise<BgResponse> {
+    const staleMs =
+      typeof opts?.ifStaleMs === 'number' && Number.isFinite(opts.ifStaleMs) && opts.ifStaleMs > 0
+        ? opts.ifStaleMs
+        : null;
+    const quiet = Boolean(opts?.quiet);
+    const activeSyncHolder: { release: ((res: BgResponse) => void) | null } = { release: null };
     const prep = await enqueueWrite(async () => {
       // Manual Sync / Try again and triggerInitialSync may retry Chrome's storage heal once disk space is freed.
-      if (healer.enabled && healer.isDamaged()) {
+      if (!quiet && healer.enabled && healer.isDamaged()) {
         await healer.healNow(await currentBackupMeta(), { force: true }).catch(() => false);
       }
       const session = await readSessionRaw();
@@ -3746,38 +3772,78 @@ export function createBackgroundController(
       if (!loc.account || resolved.state !== 'unlocked' || !session.userKey) {
         return { run: false as const, snapshot: await buildSnapshotInQueue() };
       }
+      if (staleMs !== null) {
+        const syncedAt = loc.syncCache?.syncedAt ?? null;
+        if (syncedAt !== null && nowFn() - syncedAt < staleMs) {
+          return { run: false as const, snapshot: await buildSnapshotInQueue() };
+        }
+      }
+      if (
+        activeSyncPromise &&
+        activeSyncPromise.epoch === loc.epoch &&
+        !(activeSyncPromise.quiet && !quiet)
+      ) {
+        return { run: false as const, join: activeSyncPromise.promise };
+      }
+      let ownPromise: Promise<BgResponse> | null = null;
+      if (!activeSyncPromise) {
+        ownPromise = new Promise<BgResponse>((resolve) => {
+          activeSyncHolder.release = resolve;
+        });
+        activeSyncPromise = { epoch: loc.epoch, quiet, promise: ownPromise };
+      }
       return {
         run: true as const,
         account: loc.account,
         userKey: session.userKey,
         accessToken: session.accessToken,
         epoch: loc.epoch,
+        ownPromise,
       };
     });
 
     if (!prep.run) {
+      if ('join' in prep && prep.join) return prep.join;
       if ('error' in prep && prep.error) return { ok: false, error: prep.error };
       return { ok: true, state: prep.snapshot! };
     }
 
-    const status = await performSync(prep.account, prep.userKey, prep.accessToken, prep.epoch);
-    const state = await enqueueWrite(() => buildSnapshotInQueue());
-    // Plain stateChanged when no longer unlocked (e.g. session_ended) so all open popups lock;
-    // 'sync' source when still unlocked so a second tab filling a setup form is never disrupted.
-    if (state.screen === 'unlocked') {
-      notifyStateChanged('sync', syncOriginId);
-    } else {
-      notifyStateChanged();
-    }
-    if (status === 'session_ended') {
-      return {
+    let result: BgResponse | undefined;
+    try {
+      const status = await performSync(prep.account, prep.userKey, prep.accessToken, prep.epoch, { quiet });
+      const state = await enqueueWrite(() => buildSnapshotInQueue());
+      // Plain stateChanged when no longer unlocked (e.g. session_ended) so all open popups lock;
+      // 'sync' source when still unlocked so a second tab filling a setup form is never disrupted.
+      if (state.screen !== 'unlocked') {
+        notifyStateChanged();
+      } else if (!quiet || status === 'ok') {
+        notifyStateChanged('sync', syncOriginId);
+      }
+      if (status === 'session_ended') {
+        result = {
+          ok: false,
+          error: 'Your server ended the session.',
+          errorCode: 'session_ended',
+          state,
+        };
+      } else {
+        result = { ok: true, state };
+      }
+      return result;
+    } catch (err) {
+      result = {
         ok: false,
-        error: 'Your server ended the session.',
-        errorCode: 'session_ended',
-        state,
+        error: err instanceof Error ? err.message : 'Sync failed.',
       };
+      throw err;
+    } finally {
+      if (prep.ownPromise) {
+        if (activeSyncPromise?.promise === prep.ownPromise) {
+          activeSyncPromise = null;
+        }
+        activeSyncHolder.release?.(result ?? { ok: false, error: 'Sync failed.' });
+      }
     }
-    return { ok: true, state };
   }
 
   // Null when saved. If not, the reply holds what is really in force. Only inside enqueueWrite!
@@ -4012,7 +4078,7 @@ export function createBackgroundController(
       }
 
       case 'sync':
-        return handleSync(req.syncOriginId);
+        return handleSync(req.syncOriginId, { ifStaleMs: req.ifStaleMs });
 
       case 'setStayDuration':
         if (!isStayDuration(req.stayDuration)) {
@@ -4250,6 +4316,41 @@ export function createBackgroundController(
     }
     if (alarmName === ALARM_AUTOSAVE_SWEEP) {
       await autoSave.sweepExpired();
+      return;
+    }
+    if (alarmName === ALARM_AUTO_SYNC) {
+      const canRun = await enqueueWrite(async () => {
+        if (coreIndex.isClearBlocked()) return false;
+        const session = await readSessionRaw().catch(() => null);
+        if (!session?.userKey) {
+          await ext.alarms.clear(ALARM_AUTO_SYNC).catch(() => {});
+          return false;
+        }
+        let loc;
+        try { loc = await readLocalOrLockExpired(session); } catch {
+          return false;
+        }
+        const resolved = resolveSessionStatus({
+          hasAccount: Boolean(loc.account),
+          hasSessionKey: Boolean(session.userKey),
+          lockAt: session.lockAt,
+          stayDuration: session.stayDuration ?? loc.prefs.stayDuration,
+          customLockMinutes: session.customLockMinutes ?? loc.prefs.customLockMinutes,
+          storedLockReason: loc.lockReason,
+          now: nowFn(),
+        });
+        if (resolved.expiredNow && resolved.lockReason) {
+          await lockWithReasonInQueue(resolved.lockReason);
+          return false;
+        }
+        if (!loc.account || resolved.state !== 'unlocked') {
+          await ext.alarms.clear(ALARM_AUTO_SYNC).catch(() => {});
+          return false;
+        }
+        return true;
+      });
+      if (!canRun) return;
+      await handleSync(undefined, { quiet: true });
       return;
     }
     if (alarmName !== ALARM_AUTOLOCK) return;

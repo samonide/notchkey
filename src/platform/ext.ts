@@ -9,7 +9,10 @@ interface StorageArea {
 }
 
 interface AlarmsApi {
-  create(name: string, info: { when?: number; delayInMinutes?: number }): Promise<void> | void;
+  create(
+    name: string,
+    info: { when?: number; delayInMinutes?: number; periodInMinutes?: number },
+  ): Promise<void> | void;
   clear(name: string): Promise<boolean>;
   onAlarm: {
     addListener(cb: (alarm: { name: string }) => void): void;

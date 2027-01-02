@@ -10,6 +10,167 @@ import {
   unwrapBiDiValue,
 } from '../test-browsers.mjs';
 
+export const CHROME_READY_RE = /DevTools listening on (ws:\/\/[^\s]+)(?=\s)/;
+export const FIREFOX_READY_RE = /WebDriver BiDi listening on (ws:\/\/[^\s]+)(?=\s)/;
+
+const LAUNCH_TIMEOUT_MS = 30000;
+const LAUNCH_MAX_ATTEMPTS = 2;
+const STDERR_BUF_MAX = 4096;
+const STDERR_TAIL_MAX = 600;
+const EXIT_CLOSE_GRACE_MS = 100;
+const KILL_WAIT_MS = 3000;
+const RETRY_DELAY_MS = 200;
+const NON_RETRYABLE_SPAWN_CODES = new Set(['ENOENT', 'EACCES', 'ENOEXEC', 'EINVAL', 'EPERM']);
+
+export function sanitizeStderrTail(raw, maxLen = STDERR_TAIL_MAX) {
+  if (!raw) return '';
+  let text = String(raw)
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/\b(bearer\s+)[^\s"']+/gi, '$1[REDACTED]')
+    .replace(/\b(authorization|cookie|password|passwd|secret|token|api[-_]?key)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1$2[REDACTED]')
+    .trim()
+    .replace(/\r?\n/g, ' | ');
+  if (text.length > maxLen) {
+    text = '...' + text.slice(-(maxLen - 3));
+  }
+  return text;
+}
+
+function appendBounded(buf, chunk, maxLen = STDERR_BUF_MAX) {
+  const next = buf + chunk;
+  return next.length > maxLen ? next.slice(-maxLen) : next;
+}
+
+function waitForExit(proc, timeoutMs) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      proc.removeListener?.('exit', done);
+      proc.removeListener?.('close', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    proc.once('exit', done);
+    proc.once('close', done);
+  });
+}
+
+async function killAndWait(proc, timeoutMs = KILL_WAIT_MS) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    proc.kill('SIGKILL');
+  } catch {}
+  await waitForExit(proc, timeoutMs);
+}
+
+export async function launchWithReadyUrl({
+  label,
+  command,
+  args,
+  env,
+  readyRe,
+  timeoutMs = LAUNCH_TIMEOUT_MS,
+  maxAttempts = LAUNCH_MAX_ATTEMPTS,
+  killTimeoutMs = KILL_WAIT_MS,
+  retryDelayMs = RETRY_DELAY_MS,
+  spawnFn = spawn,
+}) {
+  const attempts = Math.max(1, maxAttempts);
+  let lastError = null;
+  let firstReason = '';
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const spawnOpts = env ? { stdio: ['ignore', 'pipe', 'pipe'], env } : { stdio: ['ignore', 'pipe', 'pipe'] };
+    const proc = spawnFn(command, args, spawnOpts);
+    proc.stdout?.resume?.();
+
+    let stderrBuf = '';
+    let exited = false;
+    let exitCode = null;
+    let exitSignal = null;
+    let spawnError = null;
+
+    const outcome = await new Promise((resolve) => {
+      let settled = false;
+      let closeGraceTimer = null;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (closeGraceTimer) clearTimeout(closeGraceTimer);
+        proc.stderr?.removeListener?.('data', onStderr);
+        proc.removeListener?.('error', onError);
+        proc.removeListener?.('exit', onExit);
+        proc.removeListener?.('close', onClose);
+        resolve(result);
+      };
+      const onStderr = (chunk) => {
+        stderrBuf = appendBounded(stderrBuf, chunk.toString());
+        const m = stderrBuf.match(readyRe);
+        if (m) finish({ kind: 'ready', wsUrl: m[1] });
+      };
+      const onError = (err) => {
+        spawnError = err;
+        finish({ kind: 'error', err });
+      };
+      const onExit = (code, signal) => {
+        exited = true;
+        exitCode = code;
+        exitSignal = signal;
+        // Brief grace window so a final stderr chunk arriving before 'close' is captured.
+        if (!closeGraceTimer) {
+          closeGraceTimer = setTimeout(() => finish({ kind: 'exit', code, signal }), EXIT_CLOSE_GRACE_MS);
+        }
+      };
+      const onClose = (code, signal) => {
+        exited = true;
+        if (exitCode === null && code !== undefined) exitCode = code;
+        if (exitSignal === null && signal !== undefined) exitSignal = signal;
+        finish({ kind: 'exit', code: exitCode, signal: exitSignal });
+      };
+      const timeoutTimer = setTimeout(() => finish({ kind: 'timeout' }), timeoutMs);
+
+      proc.stderr?.on?.('data', onStderr);
+      proc.once('error', onError);
+      proc.once('exit', onExit);
+      proc.once('close', onClose);
+    });
+
+    if (outcome.kind === 'ready') {
+      proc.stderr?.resume?.();
+      return { proc, wsUrl: outcome.wsUrl };
+    }
+
+    if (!exited && !spawnError) {
+      await killAndWait(proc, killTimeoutMs);
+    }
+
+    let reason;
+    if (outcome.kind === 'error') {
+      const code = outcome.err?.code ? `${outcome.err.code}: ` : '';
+      reason = `spawn error ${code}${outcome.err?.message || String(outcome.err)}`;
+    } else if (outcome.kind === 'exit') {
+      reason = `exited early (code=${outcome.code ?? 'null'}, signal=${outcome.signal ?? 'null'})`;
+    } else {
+      reason = `timed out after ${timeoutMs}ms`;
+    }
+
+    if (!firstReason) firstReason = reason;
+    const tail = sanitizeStderrTail(stderrBuf) || '<empty>';
+    const prev = attempt > 1 ? `; prior attempt ${firstReason}` : '';
+    lastError = new Error(`${label} did not start (attempt ${attempt}/${attempts}, ${reason}${prev}; stderr: ${tail})`);
+
+    const nonRetryable = Boolean(spawnError && NON_RETRYABLE_SPAWN_CODES.has(spawnError.code));
+    if (nonRetryable || attempt === attempts) {
+      throw lastError;
+    }
+    if (retryDelayMs > 0) await sleep(retryDelayMs);
+  }
+
+  throw lastError || new Error(`${label} did not start`);
+}
+
 function makePage({ evalJs, fillImpl, clickImpl }) {
   const page = {
     eval: evalJs,
@@ -50,9 +211,10 @@ class ChromeSession {
 
   async launch() {
     if (!CHROME_BIN) throw new Error('Chromium binary not found');
-    const proc = spawn(
-      CHROME_BIN,
-      [
+    const { proc, wsUrl } = await launchWithReadyUrl({
+      label: 'Chromium',
+      command: CHROME_BIN,
+      args: [
         '--headless=new',
         '--no-sandbox',
         '--disable-gpu',
@@ -65,22 +227,9 @@ class ChromeSession {
         '--window-size=400,600',
         'about:blank',
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    this.proc = proc;
-    let wsUrl = '';
-    let stderrBuf = '';
-    const deadline = Date.now() + 20000;
-    proc.stderr.on('data', (d) => {
-      stderrBuf += d.toString();
-      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) wsUrl = m[1];
+      readyRe: CHROME_READY_RE,
     });
-    while (!wsUrl && Date.now() < deadline) await sleep(50);
-    if (!wsUrl) {
-      proc.kill('SIGKILL');
-      throw new Error('Chromium did not start');
-    }
+    this.proc = proc;
     const cdp = new CDP(wsUrl);
     await cdp.open();
     this.cdp = cdp;
@@ -228,28 +377,14 @@ class FirefoxSession {
         ].join('\n') + '\n',
       );
     }
-    const proc = spawn(
-      FIREFOX_BIN,
-      ['--headless', '--no-remote', '--profile', this.profileDir, '--remote-debugging-port=0', 'about:blank'],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' },
-      },
-    );
-    this.proc = proc;
-    let wsUrl = '';
-    let stderrBuf = '';
-    proc.stderr.on('data', (d) => {
-      stderrBuf += d.toString();
-      const m = stderrBuf.match(/WebDriver BiDi listening on (ws:\/\/[^\s]+)/);
-      if (m) wsUrl = m[1];
+    const { proc, wsUrl } = await launchWithReadyUrl({
+      label: 'Firefox BiDi',
+      command: FIREFOX_BIN,
+      args: ['--headless', '--no-remote', '--profile', this.profileDir, '--remote-debugging-port=0', 'about:blank'],
+      env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' },
+      readyRe: FIREFOX_READY_RE,
     });
-    const deadline = Date.now() + 25000;
-    while (!wsUrl && Date.now() < deadline) await sleep(100);
-    if (!wsUrl) {
-      proc.kill('SIGKILL');
-      throw new Error('Firefox BiDi did not start');
-    }
+    this.proc = proc;
     const bidi = new BiDi(wsUrl + '/session');
     await bidi.open();
     this.bidi = bidi;

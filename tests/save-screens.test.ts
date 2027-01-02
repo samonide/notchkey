@@ -1,6 +1,8 @@
 // What the screens for saving need to know, and what must not be told without the master password.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { base64ToBytes, randomBytes, bytesToBase64 } from '../src/crypto/bytes.js';
 import { encryptV1 } from '../src/crypto/enc-v1.js';
 import { encWith, itemKeyOf, json, KEYS, type App, type Json, makeItem, PASSWORD, readItem, setup, type Version } from './save-server.js';
@@ -198,6 +200,18 @@ describe('save screens: one fact while locked', () => {
     assert.deepEqual([res.ok, res.reason, res.hasDraft], [false, 'locked', true]);
     await app.controller.handleMessage({ type: 'signOut' });
     assert.equal((await status(app)).hasDraft, false);
+  });
+
+  it('browser locked-draft check waits for persisted draft and lock response', () => {
+    const src = fs.readFileSync(path.join(process.cwd(), 'scripts/test-save-screens-browser.mjs'), 'utf8');
+    const start = src.indexOf('// 3. Unsaved draft + lock/unlock + double-Enter guard');
+    const end = src.indexOf('// 4. Dropped connection');
+    assert.ok(start > 0 && end > start, 'test #3 section exists');
+    const section = src.slice(start, end);
+    assert.ok(!section.includes('sleep(300)'), 'must not rely on arbitrary sleep(300) before locking');
+    assert.ok(section.includes("type: 'openForm', itemId: null"), 'waits for draft fields to persist');
+    assert.ok(!section.includes("void ${API}.sendMessage({ type: 'lock' })"), 'awaits background lock response');
+    assert.ok(!section.includes("'locked draft warning', 3000"), 'uses default waitFor timeout for locked draft warning');
   });
 });
 

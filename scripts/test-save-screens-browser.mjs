@@ -197,21 +197,44 @@ try {
   await setVal('#e-user', 'draft-user');
   await setVal('#e-pw', 'DraftPass!123');
   await setVal('#e-uri0', 'https://draft.example.test');
-  await sleep(300); // let debounced putDraft land
+  // Wait for the debounced putDraft to persist all fields before leaving or locking.
+  const draftEnd = Date.now() + 20_000;
+  let draftPersisted = false;
+  while (Date.now() < draftEnd) {
+    draftPersisted = await js(`(async () => {
+      const r = await ${API}.sendMessage({ type: 'openForm', itemId: null });
+      const c = r?.ok ? r.draft?.changes : null;
+      return Boolean(
+        c &&
+          c.name === 'DraftSecretName' &&
+          c.username === 'draft-user' &&
+          c.password === 'DraftPass!123' &&
+          Array.isArray(c.uris) &&
+          c.uris.some((u) => u.uri === 'https://draft.example.test'),
+      );
+    })()`);
+    if (draftPersisted) break;
+    await sleep(100);
+  }
+  assert.ok(draftPersisted, `Timed out waiting for draft to persist in ${browser}`);
 
   const writesBeforeLock = proxy.writes;
   await click('[data-act="saveLeave"]');
   await waitFor(`document.querySelector('[data-act="saveStay"]')`, 'leave confirmation');
   await pressEsc(); // Esc keeps editing
   await waitFor(`!document.querySelector('[data-act="saveStay"]')`, 'Esc kept editing');
-  // Lock directly via background
-  await js(`void ${API}.sendMessage({ type: 'lock' })`);
+  // Lock directly via background and wait for lock to finish.
+  const lockedOk = await js(`(async () => {
+    const r = await ${API}.sendMessage({ type: 'lock' });
+    return Boolean(r?.ok);
+  })()`);
+  assert.equal(lockedOk, true, 'background lock succeeded');
   await waitFor(`document.querySelector('#uf')`, 'locked screen');
 
   // Locked sign-out confirmation must NEVER leak the draft name
   await click('[data-act="switchAccount"]');
   await waitFor(`document.querySelector('.ask')`, 'locked sign-out prompt');
-  await waitFor(`document.querySelector('.ask')?.innerText.includes('An unsaved login is lost too.')`, 'locked draft warning', 3000);
+  await waitFor(`document.querySelector('.ask')?.innerText.includes('An unsaved login is lost too.')`, 'locked draft warning');
   const lockedAskText = await js(`document.querySelector('.ask').innerText`);
   assert.ok(lockedAskText.includes('An unsaved login is lost too.'), `missing locked draft warning: ${lockedAskText}`);
   assert.ok(!lockedAskText.includes('DraftSecretName'), 'locked screen leaked draft name!');

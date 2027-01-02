@@ -36,8 +36,10 @@ import {
   computeFolderCounts,
   createEmptyTransientSecrets,
   cutEdge,
+  defaultFolderForSection,
   esc,
   filterDashboardItems,
+  finalizeLoginSaveMeta,
   formatSyncLabel,
   glyphForItemType,
   hueClass,
@@ -78,6 +80,8 @@ const ui = {
   toastTimer: null as ReturnType<typeof setTimeout> | null,
   folders: [] as Array<{ id: string; name: string }>,
   newFolderName: '',
+  renamingFolderId: null as string | null,
+  renamingFolderName: '',
   authKinds: {} as Record<string, LoginAuthKind>,
   hibpOptIn: false,
   hibpResult: null as HibpCheckSummary | null,
@@ -135,6 +139,8 @@ function wipeAllSecrets(): void {
   ui.authTotp = '';
   ui.authNeeds2fa = false;
   ui.folders = [];
+  ui.renamingFolderId = null;
+  ui.renamingFolderName = '';
   if (ui.section.startsWith('folder:')) ui.section = 'start';
   ui.authKinds = {};
   ui.hibpResult = null;
@@ -220,6 +226,10 @@ async function loadAuxiliaryData(): Promise<void> {
   if (foldersRes?.ok && 'folders' in foldersRes) {
     ui.folders = foldersRes.folders;
     ui.section = resolveDashboardSection(ui.section, ui.folders);
+    if (ui.renamingFolderId && !ui.folders.some((f) => f.id === ui.renamingFolderId)) {
+      ui.renamingFolderId = null;
+      ui.renamingFolderName = '';
+    }
   }
   if (healthRes?.ok && 'audit' in healthRes) {
     secrets.health = healthRes.audit;
@@ -388,6 +398,8 @@ async function openNewItem(kind: 'login' | 'note' | 'card' | 'identity'): Promis
   secrets.editIdentityPhone = '';
   secrets.editIdentityFirst = '';
   secrets.editIdentityLast = '';
+  secrets.editFolderId = defaultFolderForSection(ui.section, ui.folders);
+  secrets.editFavorite = false;
   ui.error = '';
 
   if (kind === 'login') {
@@ -424,6 +436,8 @@ async function openEditCurrent(): Promise<void> {
   secrets.editIdentityPhone = '';
   secrets.editIdentityFirst = '';
   secrets.editIdentityLast = '';
+  secrets.editFolderId = item?.folderId ? item.folderId : null;
+  secrets.editFavorite = Boolean(d.favorite ?? item?.favorite);
   ui.error = '';
 
   if (kind === 'login') {
@@ -451,6 +465,14 @@ async function saveEditor(): Promise<void> {
 
   try {
     if (secrets.editKind === 'login') {
+      const isEdit = Boolean(secrets.detail && ui.selectedId !== '__new__');
+      const prevItem =
+        isEdit && secrets.detail ? ui.state?.items.find((x) => x.id === secrets.detail!.id) : undefined;
+      const prevFolderId = prevItem?.folderId ? prevItem.folderId : null;
+      const prevFavorite =
+        isEdit && secrets.detail ? Boolean(secrets.detail.favorite ?? prevItem?.favorite) : false;
+      const nextFolderId = secrets.editFolderId;
+      const nextFavorite = secrets.editFavorite;
       const formId = secrets.editFormId ?? 'new';
       const changes: LoginChanges = {
         name,
@@ -467,27 +489,51 @@ async function saveEditor(): Promise<void> {
         base: secrets.editBase,
         changes,
       });
-      if (!res || res.kind !== 'saved') {
-        ui.error = 'Could not save login.';
+      const outcome = await finalizeLoginSaveMeta(
+        {
+          isEdit,
+          editItemId: isEdit && secrets.detail ? secrets.detail.id : null,
+          prevFolderId,
+          prevFavorite,
+          nextFolderId,
+          nextFavorite,
+          saveRes: res,
+        },
+        (itemId, patch) =>
+          rpc<BgVaultOpsResponse>({
+            type: 'vaultSetCipherMeta',
+            itemId,
+            patch,
+          }),
+      );
+      if (!outcome.saved) {
+        ui.error = outcome.error ?? 'Could not save login.';
         return;
+      }
+      if (isEdit && secrets.detail && outcome.updatedFavorite !== null) {
+        secrets.detail = { ...secrets.detail, favorite: outcome.updatedFavorite };
       }
       secrets.editOpen = false;
       secrets.editPassword = '';
       secrets.editTotp = '';
+      secrets.editFolderId = null;
+      secrets.editFavorite = false;
       await refreshState(true);
-      showToast('Login saved');
+      showToast(outcome.toast ?? 'Login saved');
       if (ui.selectedId === '__new__') ui.selectedId = null;
       return;
     }
 
     const isEdit = Boolean(secrets.detail && ui.selectedId !== '__new__');
+    const metaFields = { folderId: secrets.editFolderId, favorite: secrets.editFavorite };
     const draft =
       secrets.editKind === 'note'
-        ? { name, notes: secrets.editNotes }
+        ? { name, notes: secrets.editNotes, ...metaFields }
         : secrets.editKind === 'card'
           ? {
               name,
               notes: secrets.editNotes,
+              ...metaFields,
               ...(secrets.editCardHolder.trim() ? { cardholderName: secrets.editCardHolder.trim() } : {}),
               ...(secrets.editCardNumber.trim() ? { number: secrets.editCardNumber.replace(/\s+/g, '') } : {}),
               ...(secrets.editCardExpMonth.trim() ? { expMonth: secrets.editCardExpMonth.trim() } : {}),
@@ -497,6 +543,7 @@ async function saveEditor(): Promise<void> {
           : {
               name,
               notes: secrets.editNotes,
+              ...metaFields,
               ...(secrets.editIdentityFirst.trim() ? { firstName: secrets.editIdentityFirst.trim() } : {}),
               ...(secrets.editIdentityLast.trim() ? { lastName: secrets.editIdentityLast.trim() } : {}),
               ...(secrets.editIdentityEmail.trim() ? { email: secrets.editIdentityEmail.trim() } : {}),
@@ -511,9 +558,14 @@ async function saveEditor(): Promise<void> {
       ui.error = res?.error || 'Could not save item.';
       return;
     }
+    if (isEdit && secrets.detail) {
+      secrets.detail = { ...secrets.detail, favorite: secrets.editFavorite };
+    }
     secrets.editOpen = false;
     secrets.editCardNumber = '';
     secrets.editCardCode = '';
+    secrets.editFolderId = null;
+    secrets.editFavorite = false;
     await refreshState(true);
     showToast('Item saved');
     if (ui.selectedId === '__new__') ui.selectedId = null;
@@ -521,6 +573,77 @@ async function saveEditor(): Promise<void> {
     ui.busy = false;
     render();
   }
+}
+
+async function updateItemMeta(
+  itemId: string,
+  folderId: string | null,
+  favorite: boolean,
+  okMsg: string,
+  errMsg: string,
+): Promise<void> {
+  if (ui.busy) return;
+  ui.busy = true;
+  ui.error = '';
+  render();
+  try {
+    const res = await rpc<BgVaultOpsResponse>({
+      type: 'vaultSetCipherMeta',
+      itemId,
+      patch: { folderId, favorite },
+    });
+    if (!res?.ok) {
+      ui.error = res?.error || errMsg;
+      return;
+    }
+    if (secrets.detail?.id === itemId) {
+      secrets.detail = { ...secrets.detail, favorite };
+    }
+    await refreshState(true);
+    showToast(okMsg);
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+async function saveFolderRename(): Promise<void> {
+  if (ui.busy || !ui.renamingFolderId) return;
+  const folderId = ui.renamingFolderId;
+  const name = ui.renamingFolderName.trim();
+  if (!name) {
+    showToast('Folder name is required');
+    return;
+  }
+  ui.busy = true;
+  render();
+  try {
+    const res = await rpc<BgVaultOpsResponse>({ type: 'vaultRenameFolder', folderId, name });
+    if (!res?.ok) {
+      showToast(res?.error || 'Could not rename folder');
+      return;
+    }
+    ui.renamingFolderId = null;
+    ui.renamingFolderName = '';
+    await refreshState(true);
+    showToast('Folder renamed');
+  } finally {
+    ui.busy = false;
+    render();
+  }
+}
+
+function renderFolderOptions(selectedFolderId: string | null): string {
+  const known = selectedFolderId ? ui.folders.some((f) => f.id === selectedFolderId) : true;
+  return [
+    `<option value=""${selectedFolderId === null ? ' selected' : ''}>No folder</option>`,
+    ...(!known && selectedFolderId
+      ? [`<option value="${esc(selectedFolderId)}" selected>Current folder</option>`]
+      : []),
+    ...ui.folders.map(
+      (f) => `<option value="${esc(f.id)}"${selectedFolderId === f.id ? ' selected' : ''}>${esc(f.name)}</option>`,
+    ),
+  ].join('');
 }
 
 async function trashItem(itemId: string): Promise<void> {
@@ -1019,8 +1142,22 @@ function renderSettingsView(st: PopupStateSnapshot): string {
           <button type="button" class="td-btn quiet" data-act="createFolder">Add</button>
         </div>
         ${ui.folders
-          .map(
-            (f) => `<div class="td-opt"><span class="td-opt-tx"><b>${esc(f.name)}</b></span><button type="button" class="td-btn bare sm" data-act="deleteFolder" data-x="${esc(f.id)}">Delete</button></div>`,
+          .map((f) =>
+            ui.renamingFolderId === f.id
+              ? `<div class="td-opt">
+                  <div class="td-inp-row td-opt-tx">
+                    <input class="td-inp" id="td-rename-folder" type="text" value="${esc(ui.renamingFolderName)}" placeholder="Folder name" aria-label="Rename folder">
+                    <button type="button" class="td-btn solid" data-act="renameFolderSave"${ui.busy ? ' disabled' : ''}>Save</button>
+                    <button type="button" class="td-btn quiet" data-act="renameFolderCancel">Cancel</button>
+                  </div>
+                </div>`
+              : `<div class="td-opt">
+                  <span class="td-opt-tx"><b>${esc(f.name)}</b></span>
+                  <div class="td-gen-acts">
+                    <button type="button" class="td-btn bare sm" data-act="renameFolderStart" data-x="${esc(f.id)}">Rename</button>
+                    <button type="button" class="td-btn bare sm" data-act="deleteFolder" data-x="${esc(f.id)}">Delete</button>
+                  </div>
+                </div>`,
           )
           .join('')}
       </section>
@@ -1094,6 +1231,12 @@ function renderDrawer(): string {
                     : ''
             }
             <div class="td-fld"><label for="td-ed-notes">Notes</label><textarea class="td-textarea" id="td-ed-notes">${esc(secrets.editNotes)}</textarea></div>
+            ${
+              isNew || !secrets.detail?.organisation
+                ? `<div class="td-fld"><label for="td-ed-folder">Folder</label><select class="td-select" id="td-ed-folder">${renderFolderOptions(secrets.editFolderId)}</select></div>
+                   <label class="td-opt"><span class="td-opt-tx"><b>Favorite</b><small>Pin this item to Favorites</small></span><input type="checkbox" class="td-switch" id="td-ed-fav"${secrets.editFavorite ? ' checked' : ''}></label>`
+                : ''
+            }
           </div>
         </div>
         <div class="td-drawer-foot">
@@ -1106,6 +1249,8 @@ function renderDrawer(): string {
 
   const d = secrets.detail;
   const item = ui.state?.items.find((x) => x.id === ui.selectedId);
+  const currentFolderId = item?.folderId ? item.folderId : null;
+  const isFav = Boolean(d?.favorite ?? item?.favorite);
   const title = d?.name || item?.name || 'Loading...';
   const host = d?.host || item?.host || '';
   const launch = safeLaunchUrl(d?.uris[0]?.uri ?? host);
@@ -1115,7 +1260,7 @@ function renderDrawer(): string {
     <aside class="td-drawer" role="dialog" aria-label="${esc(title)}">
       <div class="td-drawer-plate hue ${hueClass(host)}">
         <div class="td-drawer-top">
-          ${d && !d.organisation ? `<button type="button" class="td-btn sm" data-act="editItem">${ic('pencil', 14)}Edit</button>` : ''}
+          ${d && !d.organisation ? `<button type="button" class="td-btn sm" data-act="editItem">${ic('pencil', 14)}Edit</button><button type="button" class="td-btn sm td-fav-btn" data-act="toggleFavorite" aria-pressed="${isFav}"${ui.busy ? ' disabled' : ''}>${ic('star', 14)}Favorite</button>` : ''}
           <span class="td-sp"></span>
           <button type="button" class="td-ib" data-act="closeDrawer" aria-label="Close">${ic('x', 18)}</button>
         </div>
@@ -1197,6 +1342,16 @@ function renderDrawer(): string {
                 )
                 .join('')}
               ${d.notes ? `<div class="td-field-row"><div class="td-field-body"><span class="td-field-k">Notes</span><span class="td-field-v">${esc(d.notes)}</span></div><button type="button" class="td-ib sm" data-act="copyNotes" data-x="${esc(d.id)}" aria-label="Copy notes">${ic('copy', 15)}</button></div>` : ''}
+              ${
+                !d.organisation
+                  ? `<div class="td-field-row">
+                      <div class="td-field-body">
+                        <label class="td-field-k" for="td-det-folder">Folder</label>
+                        <select class="td-select" id="td-det-folder" aria-label="Folder"${ui.busy ? ' disabled' : ''}>${renderFolderOptions(currentFolderId)}</select>
+                      </div>
+                    </div>`
+                  : ''
+              }
               ${
                 secrets.repromptOpen
                   ? `<div class="td-field-row"><div class="td-field-body"><label class="td-field-k" for="td-rep-mp">Master password required</label><input class="td-inp" id="td-rep-mp" type="password" autocomplete="current-password"></div><button type="button" class="td-btn solid sm" data-act="submitReprompt">Unlock</button></div>`
@@ -1303,8 +1458,11 @@ function render(): void {
   </div>`;
   enhanceCustomSelects(
     rootEl,
-    '#td-sort, #td-imp-fmt, #td-set-theme, #td-set-lock, #td-set-inline-mode',
-    (sel) => (sel.id === 'td-imp-fmt' ? { block: true } : { align: 'end' }),
+    '#td-sort, #td-imp-fmt, #td-set-theme, #td-set-lock, #td-set-inline-mode, #td-det-folder, #td-ed-folder',
+    (sel) =>
+      sel.id === 'td-imp-fmt' || sel.id === 'td-det-folder' || sel.id === 'td-ed-folder'
+        ? { block: true }
+        : { align: 'end' },
   );
 }
 
@@ -1353,6 +1511,17 @@ rootEl.addEventListener('click', (ev) => {
     void openNewItem('login');
   } else if (act === 'editItem') {
     void openEditCurrent();
+  } else if (act === 'toggleFavorite' && secrets.detail && !secrets.detail.organisation) {
+    const item = ui.state?.items.find((x) => x.id === secrets.detail!.id);
+    const currentFolderId = item?.folderId ? item.folderId : null;
+    const currentFav = Boolean(secrets.detail.favorite ?? item?.favorite);
+    void updateItemMeta(
+      secrets.detail.id,
+      currentFolderId,
+      !currentFav,
+      !currentFav ? 'Added to favorites' : 'Removed from favorites',
+      'Could not update favorite.',
+    );
   } else if (act === 'editKind') {
     secrets.editKind =
       x === 'card' || x === 'identity' || x === 'note' ? x : 'login';
@@ -1366,6 +1535,8 @@ rootEl.addEventListener('click', (ev) => {
     secrets.revealedFields = {};
     secrets.totpCode = null;
     secrets.editOpen = false;
+    secrets.editFolderId = null;
+    secrets.editFavorite = false;
     secrets.confirmDeleteId = null;
     ui.error = '';
     if (ui.totpTimer) clearInterval(ui.totpTimer);
@@ -1497,10 +1668,27 @@ rootEl.addEventListener('click', (ev) => {
         showToast('Folder created');
       }
     });
+  } else if (act === 'renameFolderStart' && x) {
+    const folder = ui.folders.find((f) => f.id === x);
+    if (!folder) return;
+    ui.renamingFolderId = x;
+    ui.renamingFolderName = folder.name;
+    render();
+    (document.getElementById('td-rename-folder') as HTMLInputElement | null)?.focus();
+  } else if (act === 'renameFolderCancel') {
+    ui.renamingFolderId = null;
+    ui.renamingFolderName = '';
+    render();
+  } else if (act === 'renameFolderSave') {
+    void saveFolderRename();
   } else if (act === 'deleteFolder' && x) {
     void rpc<BgVaultOpsResponse>({ type: 'vaultDeleteFolder', folderId: x, confirmed: true }).then((res) => {
       if (res?.ok) {
         if (ui.section === `folder:${x}`) ui.section = 'all';
+        if (ui.renamingFolderId === x) {
+          ui.renamingFolderId = null;
+          ui.renamingFolderName = '';
+        }
         void refreshState(true);
         showToast('Folder deleted');
       }
@@ -1615,6 +1803,7 @@ rootEl.addEventListener('input', (ev) => {
   else if (el.id === 'td-ed-notes') secrets.editNotes = el.value;
   else if (el.id === 'td-pk-ex') ui.passkeyExcludeInput = el.value;
   else if (el.id === 'td-new-folder') ui.newFolderName = el.value;
+  else if (el.id === 'td-rename-folder') ui.renamingFolderName = el.value;
   else if (el.id === 'td-exp-pw') secrets.exportPassword = el.value;
   else if (el.id === 'td-imp-raw') secrets.importRaw = el.value;
   else if (el.id === 'td-gen-len') {
@@ -1679,6 +1868,21 @@ rootEl.addEventListener('change', (ev) => {
     ui.csvAck = (el as HTMLInputElement).checked;
   } else if (el.id === 'td-imp-fmt') {
     ui.importFormat = el.value as ImportFormat;
+  } else if (el.id === 'td-ed-folder') {
+    secrets.editFolderId = el.value ? el.value : null;
+  } else if (el.id === 'td-ed-fav') {
+    secrets.editFavorite = (el as HTMLInputElement).checked;
+  } else if (el.id === 'td-det-folder' && secrets.detail && !secrets.detail.organisation) {
+    const item = ui.state?.items.find((x) => x.id === secrets.detail!.id);
+    const nextFolderId = el.value ? el.value : null;
+    const currentFav = Boolean(secrets.detail.favorite ?? item?.favorite);
+    void updateItemMeta(
+      secrets.detail.id,
+      nextFolderId,
+      currentFav,
+      nextFolderId ? 'Moved to folder' : 'Removed from folder',
+      'Could not move item to folder.',
+    );
   }
 });
 
@@ -1737,6 +1941,15 @@ window.addEventListener('keydown', (ev) => {
     secrets.detail = null;
     secrets.revealedPassword = null;
     secrets.editOpen = false;
+    secrets.editFolderId = null;
+    secrets.editFavorite = false;
+    render();
+  } else if (ev.key === 'Enter' && (ev.target as HTMLElement | null)?.id === 'td-rename-folder') {
+    ev.preventDefault();
+    void saveFolderRename();
+  } else if (ev.key === 'Escape' && ui.renamingFolderId) {
+    ui.renamingFolderId = null;
+    ui.renamingFolderName = '';
     render();
   } else if (ev.key === 'Escape' && ui.mobileNavOpen) {
     ui.mobileNavOpen = false;

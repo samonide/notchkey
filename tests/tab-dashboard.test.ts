@@ -12,8 +12,10 @@ import {
   computeFolderCounts,
   createEmptyTransientSecrets,
   cutEdge,
+  defaultFolderForSection,
   esc,
   filterDashboardItems,
+  finalizeLoginSaveMeta,
   hueClass,
   keyTile,
   resolveDashboardSection,
@@ -153,6 +155,8 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     s.unlockPassword = 'master-password';
     s.pinValue = '987654';
     s.confirmDeleteId = '1';
+    s.editFolderId = 'fld-work';
+    s.editFavorite = true;
 
     wipeDashboardState(s);
     assert.equal(s.revealedPassword, null);
@@ -167,6 +171,8 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.equal(s.unlockPassword, '');
     assert.equal(s.pinValue, '');
     assert.equal(s.confirmDeleteId, null);
+    assert.equal(s.editFolderId, null);
+    assert.equal(s.editFavorite, false);
   });
 
   it('propagates non-secret folderId from decryptVaultItems and omits unassigned values', async () => {
@@ -265,5 +271,196 @@ describe('full-tab dashboard helpers and secret wipe', () => {
       index.match(/void refreshState\(true\);/g)?.length && index.match(/void refreshState\(true\);/g)!.length >= 4,
       true,
     );
+  });
+
+  it('wires detail favorite toggle, folder move, editor pre-selection, and folder rename with lock wipe', () => {
+    const folders = [{ id: 'fld-work' }, { id: 'fld-fin' }];
+    assert.equal(defaultFolderForSection('folder:fld-work', folders), 'fld-work');
+    assert.equal(defaultFolderForSection('folder:fld-missing', folders), null);
+    assert.equal(defaultFolderForSection('folder:', folders), null);
+    assert.equal(defaultFolderForSection('all', folders), null);
+    assert.equal(defaultFolderForSection('fav', folders), null);
+
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    const css = fs.readFileSync(path.join(process.cwd(), 'design/css/tab-dashboard.css'), 'utf8');
+
+    // Detail drawer favorite toggle + folder move (personal items only, themed select)
+    assert.ok(index.includes('data-act="toggleFavorite"'));
+    assert.ok(index.includes("act === 'toggleFavorite' && secrets.detail && !secrets.detail.organisation"));
+    assert.ok(index.includes('id="td-det-folder"'));
+    assert.ok(index.includes("el.id === 'td-det-folder' && secrets.detail && !secrets.detail.organisation"));
+    assert.ok(index.includes("type: 'vaultSetCipherMeta'"));
+    assert.ok(index.includes('patch: { folderId, favorite }'));
+    assert.ok(index.includes('#td-det-folder, #td-ed-folder'));
+    assert.ok(css.includes('.td-fav-btn[aria-pressed="true"] .td-icon{fill:currentColor}'));
+    assert.ok(css.includes('.td-form-grid>.td-opt{border-top:1px solid var(--line);padding-top:10px;padding-bottom:0}'));
+    assert.ok(css.includes('.td-field-body:has(>.nk-sel){gap:5px}'));
+    assert.ok(index.includes('aria-pressed="${isFav}"${ui.busy ? \' disabled\' : \'\'}>${ic(\'star\', 14)}Favorite</button>'));
+    assert.ok(index.includes('class="td-btn solid" data-act="renameFolderSave"'));
+    assert.ok(index.includes('class="td-btn quiet" data-act="renameFolderCancel"'));
+
+    // New / edit drawer folder + favorite fields, pre-selection, and persistence
+    assert.ok(index.includes('secrets.editFolderId = defaultFolderForSection(ui.section, ui.folders);'));
+    assert.ok(index.includes('id="td-ed-folder"'));
+    assert.ok(index.includes('id="td-ed-fav"'));
+    assert.ok(index.includes('isNew || !secrets.detail?.organisation'));
+    assert.ok(index.includes('const metaFields = { folderId: secrets.editFolderId, favorite: secrets.editFavorite };'));
+    assert.ok(index.includes('await finalizeLoginSaveMeta('));
+
+    // Settings inline folder rename + lock wipe + disappearing folder cleanup
+    assert.ok(index.includes('data-act="renameFolderStart"'));
+    assert.ok(index.includes('data-act="renameFolderSave"'));
+    assert.ok(index.includes('data-act="renameFolderCancel"'));
+    assert.ok(index.includes('id="td-rename-folder"'));
+    assert.ok(index.includes("type: 'vaultRenameFolder'"));
+    assert.ok(index.includes('const name = ui.renamingFolderName.trim();'));
+    const wipeBlock = index.slice(index.indexOf('function wipeAllSecrets()'), index.indexOf('function applyTheme('));
+    assert.ok(wipeBlock.includes('ui.renamingFolderId = null;'));
+    assert.ok(wipeBlock.includes("ui.renamingFolderName = '';"));
+    assert.ok(index.includes('if (ui.renamingFolderId && !ui.folders.some((f) => f.id === ui.renamingFolderId))'));
+  });
+
+  it('handles login post-save metadata updates, nothing_changed edits, and partial failures', async () => {
+    // 1. saved + needsMeta -> applies metadata and reports updatedFavorite
+    const calls: Array<{ itemId: string; patch: { folderId: string | null; favorite: boolean } }> = [];
+    const savedMeta = await finalizeLoginSaveMeta(
+      {
+        isEdit: false,
+        editItemId: null,
+        prevFolderId: null,
+        prevFavorite: false,
+        nextFolderId: 'fld-work',
+        nextFavorite: true,
+        saveRes: { kind: 'saved', id: 'new-1', copy: 'ok' },
+      },
+      async (itemId, patch) => {
+        calls.push({ itemId, patch });
+        return { ok: true };
+      },
+    );
+    assert.deepEqual(savedMeta, { saved: true, error: null, toast: 'Login saved', updatedFavorite: true });
+    assert.deepEqual(calls, [{ itemId: 'new-1', patch: { folderId: 'fld-work', favorite: true } }]);
+
+    // 2. saved + needsMeta partial failure -> preserves "Login saved, but ..." prefix
+    const partialWithMsg = await finalizeLoginSaveMeta(
+      {
+        isEdit: true,
+        editItemId: 'id-1',
+        prevFolderId: null,
+        prevFavorite: false,
+        nextFolderId: 'fld-work',
+        nextFavorite: false,
+        saveRes: { kind: 'saved', id: 'id-1', copy: 'ok' },
+      },
+      async () => ({ ok: false, error: 'Folder not found.' }),
+    );
+    assert.deepEqual(partialWithMsg, {
+      saved: true,
+      error: null,
+      toast: 'Login saved, but Folder not found.',
+      updatedFavorite: null,
+    });
+
+    const partialDefault = await finalizeLoginSaveMeta(
+      {
+        isEdit: true,
+        editItemId: 'id-1',
+        prevFolderId: null,
+        prevFavorite: false,
+        nextFolderId: null,
+        nextFavorite: true,
+        saveRes: { kind: 'saved', id: 'id-1', copy: 'ok' },
+      },
+      async () => null,
+    );
+    assert.deepEqual(partialDefault, {
+      saved: true,
+      error: null,
+      toast: 'Login saved, but could not update folder or favorite.',
+      updatedFavorite: null,
+    });
+
+    // 3. Edit with only folder/favorite changed (save returns notSaved + nothing_changed) -> succeeds
+    const metaOnlyCalls: Array<{ itemId: string; patch: { folderId: string | null; favorite: boolean } }> = [];
+    const metaOnlyOk = await finalizeLoginSaveMeta(
+      {
+        isEdit: true,
+        editItemId: 'id-2',
+        prevFolderId: 'fld-old',
+        prevFavorite: false,
+        nextFolderId: 'fld-new',
+        nextFavorite: true,
+        saveRes: { kind: 'notSaved', reason: 'nothing_changed', error: 'Nothing was changed.' },
+      },
+      async (itemId, patch) => {
+        metaOnlyCalls.push({ itemId, patch });
+        return { ok: true };
+      },
+    );
+    assert.deepEqual(metaOnlyOk, { saved: true, error: null, toast: 'Login saved', updatedFavorite: true });
+    assert.deepEqual(metaOnlyCalls, [{ itemId: 'id-2', patch: { folderId: 'fld-new', favorite: true } }]);
+
+    // 4. Metadata-only edit failure -> saved=false with error so drawer stays open
+    const metaOnlyFail = await finalizeLoginSaveMeta(
+      {
+        isEdit: true,
+        editItemId: 'id-2',
+        prevFolderId: 'fld-old',
+        prevFavorite: false,
+        nextFolderId: 'fld-new',
+        nextFavorite: false,
+        saveRes: { kind: 'notSaved', reason: 'nothing_changed', error: 'Nothing was changed.' },
+      },
+      async () => ({ ok: false, error: 'Network error.' }),
+    );
+    assert.deepEqual(metaOnlyFail, {
+      saved: false,
+      error: 'Network error.',
+      toast: null,
+      updatedFavorite: null,
+    });
+
+    // 5. Untouched metadata -> does not call applyMeta
+    let called = false;
+    const untouched = await finalizeLoginSaveMeta(
+      {
+        isEdit: true,
+        editItemId: 'id-3',
+        prevFolderId: 'fld-a',
+        prevFavorite: true,
+        nextFolderId: 'fld-a',
+        nextFavorite: true,
+        saveRes: { kind: 'saved', id: 'id-3', copy: 'ok' },
+      },
+      async () => {
+        called = true;
+        return { ok: true };
+      },
+    );
+    assert.equal(called, false);
+    assert.deepEqual(untouched, { saved: true, error: null, toast: 'Login saved', updatedFavorite: null });
+
+    const untouchedNothingChanged = await finalizeLoginSaveMeta(
+      {
+        isEdit: true,
+        editItemId: 'id-3',
+        prevFolderId: 'fld-a',
+        prevFavorite: true,
+        nextFolderId: 'fld-a',
+        nextFavorite: true,
+        saveRes: { kind: 'notSaved', reason: 'nothing_changed', error: 'Nothing was changed.' },
+      },
+      async () => {
+        called = true;
+        return { ok: true };
+      },
+    );
+    assert.equal(called, false);
+    assert.deepEqual(untouchedNothingChanged, {
+      saved: false,
+      error: 'Could not save login.',
+      toast: null,
+      updatedFavorite: null,
+    });
   });
 });

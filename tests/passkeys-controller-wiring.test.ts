@@ -3,9 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { createBackgroundController } from '../src/background/controller.js';
-import { bytesToBase64, randomBytes } from '../src/crypto/bytes.js';
-import { encryptV1 } from '../src/crypto/enc-v1.js';
+import { bytesToBase64, randomBytes, utf8ToBytes } from '../src/crypto/bytes.js';
+import { decryptV1, decryptV1String, encryptV1 } from '../src/crypto/enc-v1.js';
 import { bytesToBase64Url } from '../src/passkeys/cbor-webauthn.js';
+import {
+  createPasskeyCredentialRecord,
+  type Fido2CredentialRecord,
+} from '../src/passkeys/fido2-record.js';
 import {
   PASSKEY_PORT,
   PASSKEY_SCRIPT_ISOLATED_ID,
@@ -1226,5 +1230,493 @@ describe('Wave 2B passkeys controller wiring and bridge guards', () => {
     rejectOpenPopup(new Error('popup failed after settle'));
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.deepEqual(mock.badgeCalls, []);
+  });
+
+  async function encryptPasskeyCipher(
+    id: string,
+    userKey: Uint8Array,
+    record: Fido2CredentialRecord,
+    revisionDate: string,
+  ): Promise<Record<string, unknown>> {
+    const itemKey = randomBytes(64);
+    const encOpt = async (v: string | null) => (v === null ? null : encryptV1(utf8ToBytes(v), itemKey));
+    const entry = {
+      credentialId: await encryptV1(utf8ToBytes(record.credentialId), itemKey),
+      keyType: await encryptV1(utf8ToBytes(record.keyType), itemKey),
+      keyAlgorithm: await encryptV1(utf8ToBytes(record.keyAlgorithm), itemKey),
+      keyCurve: await encryptV1(utf8ToBytes(record.keyCurve), itemKey),
+      keyValue: await encryptV1(utf8ToBytes(record.keyValue), itemKey),
+      rpId: await encryptV1(utf8ToBytes(record.rpId), itemKey),
+      userHandle: await encOpt(record.userHandle),
+      userName: await encOpt(record.userName),
+      counter: await encryptV1(utf8ToBytes(record.counter), itemKey),
+      rpName: await encOpt(record.rpName),
+      userDisplayName: await encOpt(record.userDisplayName),
+      discoverable: await encryptV1(utf8ToBytes(record.discoverable), itemKey),
+      creationDate: record.creationDate,
+    };
+    return {
+      id,
+      type: 1,
+      revisionDate,
+      key: await encryptV1(itemKey, userKey),
+      name: await encryptV1(utf8ToBytes('Example App'), itemKey),
+      login: {
+        username: await encOpt(record.userName),
+        password: null,
+        uris: [{ uri: await encryptV1(utf8ToBytes(PAGE_ORIGIN), itemKey), match: null }],
+        fido2Credentials: [entry],
+      },
+    };
+  }
+
+  async function decryptCipherCounter(
+    cipher: Record<string, unknown>,
+    userKey: Uint8Array,
+  ): Promise<string> {
+    const itemKey = await decryptV1(String(cipher.key), userKey);
+    const login = cipher.login as { fido2Credentials: Array<Record<string, unknown>> };
+    return decryptV1String(String(login.fido2Credentials[0]!.counter), itemKey);
+  }
+
+  function makeDeferred<T = void>() {
+    let resolve!: (v: T | PromiseLike<T>) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  it('updates passkey assertion counter from PUT response and minimal reply without calling /api/sync', async () => {
+    const created = await createPasskeyCredentialRecord({
+      rpId: 'example.test',
+      rpName: 'Example App',
+      origin: PAGE_ORIGIN,
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      userHandle: new Uint8Array([1, 2, 3, 4]),
+      userName: 'ada@example.test',
+      userDisplayName: 'Ada',
+      now: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    const mock = makeMockExt();
+    const userKey = await seedUnlocked(mock, []);
+    const initialCipher = await encryptPasskeyCipher(
+      'cipher-1',
+      userKey,
+      created.record,
+      '2026-01-01T00:00:00.000Z',
+    );
+    const serverCiphers = new Map<string, Record<string, unknown>>([
+      ['cipher-1', structuredClone(initialCipher)],
+    ]);
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: { syncedAt: FIXED_NOW, ciphers: [structuredClone(initialCipher)] },
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+
+    let syncCalls = 0;
+    let getCalls = 0;
+    let putCalls = 0;
+    let minimalPut = false;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/sync')) {
+        syncCalls++;
+        return new Response(
+          JSON.stringify({ ciphers: [...serverCiphers.values()], folders: [], collections: [] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/ciphers/cipher-1') && method === 'GET') {
+        getCalls++;
+        return new Response(JSON.stringify(serverCiphers.get('cipher-1')), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/ciphers/cipher-1') && method === 'PUT') {
+        putCalls++;
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        const stored = {
+          ...body,
+          id: 'cipher-1',
+          revisionDate: minimalPut ? body.revisionDate : '2026-01-01T00:00:05.000Z',
+        };
+        serverCiphers.set('cipher-1', stored);
+        return new Response(
+          JSON.stringify(minimalPut ? { id: 'cipher-1' } : stored),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+    };
+
+    const ctrl = createBackgroundController(mock.ext, fakeFetch, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const p = makePasskeyPort();
+    ctrl.handlePasskeyPort(p.port);
+
+    // 1) Full PUT response updates both counter and revisionDate locally without /api/sync.
+    const prompt1Shown = mock.waitForStateChanged();
+    p.emit({
+      t: 'get',
+      requestId: 'req-cnt-1',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rpId: 'example.test',
+      },
+    });
+    await prompt1Shown;
+    const p1 = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(p1.ok && 'prompt' in p1 && p1.prompt);
+    await ctrl.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: p1.prompt.promptId,
+      action: 'approve',
+      credentialId: created.record.credentialId,
+    });
+    const reply1 = await p.waitForReply('req-cnt-1');
+    assert.equal((reply1.reply as { kind: string }).kind, 'credential');
+    assert.equal(syncCalls, 0);
+    assert.equal(getCalls, 1);
+    assert.equal(putCalls, 1);
+    assert.equal(await decryptCipherCounter(serverCiphers.get('cipher-1')!, userKey), '1');
+    const cache1 = (await mock.ext.storage.local.get(LOCAL_SYNC_CACHE))[LOCAL_SYNC_CACHE] as {
+      ciphers: Array<Record<string, unknown>>;
+    };
+    assert.equal(cache1.ciphers[0]!.revisionDate, '2026-01-01T00:00:05.000Z');
+    assert.equal(await decryptCipherCounter(cache1.ciphers[0]!, userKey), '1');
+
+    // 2) Minimal `{ id }` PUT response still updates cached counter without /api/sync.
+    minimalPut = true;
+    const prompt2Shown = mock.waitForStateChanged();
+    p.emit({
+      t: 'get',
+      requestId: 'req-cnt-2',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rpId: 'example.test',
+      },
+    });
+    await prompt2Shown;
+    const p2 = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(p2.ok && 'prompt' in p2 && p2.prompt);
+    await ctrl.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: p2.prompt.promptId,
+      action: 'approve',
+      credentialId: created.record.credentialId,
+    });
+    const reply2 = await p.waitForReply('req-cnt-2');
+    assert.equal((reply2.reply as { kind: string }).kind, 'credential');
+    assert.equal(syncCalls, 0);
+    assert.equal(getCalls, 2);
+    assert.equal(putCalls, 2);
+    assert.equal(await decryptCipherCounter(serverCiphers.get('cipher-1')!, userKey), '2');
+    const cache2 = (await mock.ext.storage.local.get(LOCAL_SYNC_CACHE))[LOCAL_SYNC_CACHE] as {
+      ciphers: Array<Record<string, unknown>>;
+    };
+    assert.equal(await decryptCipherCounter(cache2.ciphers[0]!, userKey), '2');
+  });
+
+  it('skips PUT when server counter is already >= nextCounter and skips GET/PUT when cached counter is ahead', async () => {
+    const created = await createPasskeyCredentialRecord({
+      rpId: 'example.test',
+      rpName: 'Example App',
+      origin: PAGE_ORIGIN,
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      userHandle: new Uint8Array([5, 6, 7, 8]),
+      userName: 'grace@example.test',
+      now: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    const mock = makeMockExt();
+    const userKey = await seedUnlocked(mock, []);
+    const cachedCounter0 = await encryptPasskeyCipher(
+      'cipher-1',
+      userKey,
+      { ...created.record, counter: '0' },
+      '2026-01-01T00:00:00.000Z',
+    );
+    const serverCounter5 = await encryptPasskeyCipher(
+      'cipher-1',
+      userKey,
+      { ...created.record, counter: '5' },
+      '2026-01-01T00:00:10.000Z',
+    );
+    const serverCiphers = new Map<string, Record<string, unknown>>([
+      ['cipher-1', structuredClone(serverCounter5)],
+    ]);
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: { syncedAt: FIXED_NOW, ciphers: [structuredClone(cachedCounter0)] },
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+
+    let syncCalls = 0;
+    let getCalls = 0;
+    let putCalls = 0;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/sync')) {
+        syncCalls++;
+        return new Response(JSON.stringify({ ciphers: [] }), { status: 200 });
+      }
+      if (url.includes('/api/ciphers/cipher-1') && method === 'GET') {
+        getCalls++;
+        return new Response(JSON.stringify(serverCiphers.get('cipher-1')), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/ciphers/cipher-1') && method === 'PUT') {
+        putCalls++;
+        return new Response(JSON.stringify({ id: 'cipher-1' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const ctrl = createBackgroundController(mock.ext, fakeFetch, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const p = makePasskeyPort();
+    ctrl.handlePasskeyPort(p.port);
+
+    // 1) Server already has counter 5 while local cache has 0 -> skip PUT, keep server at 5, refresh local cache.
+    const prompt1Shown = mock.waitForStateChanged();
+    p.emit({
+      t: 'get',
+      requestId: 'req-srv-ahead',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rpId: 'example.test',
+      },
+    });
+    await prompt1Shown;
+    const p1 = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(p1.ok && 'prompt' in p1 && p1.prompt);
+    await ctrl.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: p1.prompt.promptId,
+      action: 'approve',
+      credentialId: created.record.credentialId,
+    });
+    const reply1 = await p.waitForReply('req-srv-ahead');
+    assert.equal((reply1.reply as { kind: string }).kind, 'credential');
+    assert.equal(getCalls, 1);
+    assert.equal(putCalls, 0);
+    assert.equal(syncCalls, 0);
+    assert.equal(await decryptCipherCounter(serverCiphers.get('cipher-1')!, userKey), '5');
+    const refreshed = (await mock.ext.storage.local.get(LOCAL_SYNC_CACHE))[LOCAL_SYNC_CACHE] as {
+      ciphers: Array<Record<string, unknown>>;
+    };
+    assert.equal(await decryptCipherCounter(refreshed.ciphers[0]!, userKey), '5');
+
+    // 2) Concurrent local cache bump ahead of snapshot counter -> skip both GET and PUT.
+    const prompt2Shown = mock.waitForStateChanged();
+    p.emit({
+      t: 'get',
+      requestId: 'req-cache-ahead',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rpId: 'example.test',
+      },
+    });
+    await prompt2Shown;
+    const p2 = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(p2.ok && 'prompt' in p2 && p2.prompt);
+    const cachedCounter9 = await encryptPasskeyCipher(
+      'cipher-1',
+      userKey,
+      { ...created.record, counter: '9' },
+      '2026-01-01T00:00:20.000Z',
+    );
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: { syncedAt: FIXED_NOW, ciphers: [cachedCounter9] },
+    });
+    await ctrl.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: p2.prompt.promptId,
+      action: 'approve',
+      credentialId: created.record.credentialId,
+    });
+    const reply2 = await p.waitForReply('req-cache-ahead');
+    assert.equal((reply2.reply as { kind: string }).kind, 'credential');
+    assert.equal(getCalls, 1);
+    assert.equal(putCalls, 0);
+    assert.equal(syncCalls, 0);
+  });
+
+  it('never PUTs passkey counter when vault locks while GET is in flight', async () => {
+    const created = await createPasskeyCredentialRecord({
+      rpId: 'example.test',
+      rpName: 'Example App',
+      origin: PAGE_ORIGIN,
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      userHandle: new Uint8Array([9, 10]),
+      userName: 'lin@example.test',
+      now: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    const mock = makeMockExt();
+    const userKey = await seedUnlocked(mock, []);
+    const initialCipher = await encryptPasskeyCipher(
+      'cipher-1',
+      userKey,
+      created.record,
+      '2026-01-01T00:00:00.000Z',
+    );
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: { syncedAt: FIXED_NOW, ciphers: [structuredClone(initialCipher)] },
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+
+    const getStarted = makeDeferred();
+    const getGate = makeDeferred<Response>();
+    let putCalls = 0;
+    let syncCalls = 0;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/sync')) {
+        syncCalls++;
+        return new Response('{}', { status: 200 });
+      }
+      if (url.includes('/api/ciphers/cipher-1') && method === 'GET') {
+        getStarted.resolve();
+        return getGate.promise;
+      }
+      if (url.includes('/api/ciphers/cipher-1') && method === 'PUT') {
+        putCalls++;
+        return new Response(JSON.stringify({ id: 'cipher-1' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const ctrl = createBackgroundController(mock.ext, fakeFetch, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const p = makePasskeyPort();
+    ctrl.handlePasskeyPort(p.port);
+
+    const promptShown = mock.waitForStateChanged();
+    p.emit({
+      t: 'get',
+      requestId: 'req-lock-race',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rpId: 'example.test',
+      },
+    });
+    await promptShown;
+    const pending = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(pending.ok && 'prompt' in pending && pending.prompt);
+    await ctrl.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: pending.prompt.promptId,
+      action: 'approve',
+      credentialId: created.record.credentialId,
+    });
+
+    await getStarted.promise;
+    await ctrl.handleMessage({ type: 'lock' });
+    getGate.resolve(
+      new Response(JSON.stringify(initialCipher), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    const reply = await p.waitForReply('req-lock-race');
+    assert.equal((reply.reply as { kind: string }).kind, 'credential');
+    assert.equal(putCalls, 0);
+    assert.equal(syncCalls, 0);
+  });
+
+  it('fails softly on offline PUT without breaking the assertion reply or corrupting cached state', async () => {
+    const created = await createPasskeyCredentialRecord({
+      rpId: 'example.test',
+      rpName: 'Example App',
+      origin: PAGE_ORIGIN,
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      userHandle: new Uint8Array([11, 12]),
+      userName: 'offline@example.test',
+      now: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    const mock = makeMockExt();
+    const userKey = await seedUnlocked(mock, []);
+    const initialCipher = await encryptPasskeyCipher(
+      'cipher-1',
+      userKey,
+      created.record,
+      '2026-01-01T00:00:00.000Z',
+    );
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: { syncedAt: FIXED_NOW, ciphers: [structuredClone(initialCipher)] },
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+
+    let syncCalls = 0;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/sync')) {
+        syncCalls++;
+        return new Response('{}', { status: 200 });
+      }
+      if (url.includes('/api/ciphers/cipher-1') && method === 'GET') {
+        return new Response(JSON.stringify(initialCipher), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/ciphers/cipher-1') && method === 'PUT') {
+        throw new TypeError('Failed to fetch');
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    const ctrl = createBackgroundController(mock.ext, fakeFetch, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+    const p = makePasskeyPort();
+    ctrl.handlePasskeyPort(p.port);
+
+    const promptShown = mock.waitForStateChanged();
+    p.emit({
+      t: 'get',
+      requestId: 'req-offline',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rpId: 'example.test',
+      },
+    });
+    await promptShown;
+    const pending = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(pending.ok && 'prompt' in pending && pending.prompt);
+    await ctrl.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: pending.prompt.promptId,
+      action: 'approve',
+      credentialId: created.record.credentialId,
+    });
+
+    const reply = await p.waitForReply('req-offline');
+    assert.equal((reply.reply as { kind: string }).kind, 'credential');
+    assert.equal(syncCalls, 0);
+    const cacheAfter = (await mock.ext.storage.local.get(LOCAL_SYNC_CACHE))[LOCAL_SYNC_CACHE] as {
+      ciphers: Array<Record<string, unknown>>;
+    };
+    assert.equal(await decryptCipherCounter(cacheAfter.ciphers[0]!, userKey), '0');
   });
 });

@@ -1198,32 +1198,20 @@ async function runSuite(browser, mock) {
   await waitFor(() => popup.evalJs('Boolean(document.getElementById("q"))'), `${bname} back from damaged`);
 
   // 10. Reprompt flow on Cloud Root:
-  // (a) Item 1: prompt opened from hidden field under long notes -> sits directly under that row, scrolled into view, survives sync + 1.8s flashStatus
+  // (a) Item 1: opening a reprompt item immediately shows the master-password gate without leaking fields,
+  //     and typed text & focus survive sync + 1.8s flashStatus.
   await waitFor(() => popup.evalJs('Boolean(document.querySelector(\'[data-x="reprompt-1"]\'))'), `${bname} reprompt-1 row`);
   await popup.evalJs('document.querySelector(\'[data-x="reprompt-1"]\').click()');
   await waitFor(
     () =>
       popup.evalJs(
-        'document.querySelector("h1")?.textContent === "Cloud Root" && Boolean(document.querySelector("[data-act=togglePassword]"))',
+        'document.querySelector("h1")?.textContent === "Cloud Root" && Boolean(document.getElementById("rmp")) && !document.querySelector("[data-act=togglePassword]")',
       ),
-    `${bname} reprompt item loaded`,
+    `${bname} reprompt item gate loaded`,
   );
-  await popup.evalJs('(() => { const s = document.getElementById("detail-scroll"); s.scrollTop = s.scrollHeight; })()');
-  await popup.evalJs('document.querySelector(\'[data-act="toggleField"][data-x="0"]\').click()');
-  await waitFor(() => popup.evalJs('Boolean(document.getElementById("rmp"))'), `${bname} reprompt under hidden field opened`);
-  const fieldPromptPos = await popup.evalJs(`(() => {
-    const rf = document.getElementById('rf');
-    const prev = rf?.previousElementSibling;
-    const rect = rf?.getBoundingClientRect();
-    return {
-      afterField: Boolean(prev?.querySelector('[data-act="toggleField"][data-x="0"]')),
-      visible: Boolean(rect && rect.top >= 0 && rect.bottom <= 600),
-    };
-  })()`);
-  assert(fieldPromptPos.afterField && fieldPromptPos.visible, `${bname} Item 1 failed: prompt not under/visible below hidden field (${JSON.stringify(fieldPromptPos)})`);
-  await shotBothThemes(popup, `${bname}-detail-reprompt-field`);
+  await shotBothThemes(popup, `${bname}-detail-reprompt`);
 
-  // Typed text & focus in new place survive sync + 1.8 s flashStatus
+  // Typed text & focus survive sync + 1.8 s flashStatus
   await popup.evalJs(`(() => {
     const el = document.getElementById('rmp');
     el.focus();
@@ -1241,14 +1229,7 @@ async function runSuite(browser, mock) {
     fix1Check.val === 'still-typing-master' && fix1Check.activeId === 'rmp',
     `${bname} Fix 1 failed: #rmp wiped or focus moved (${JSON.stringify(fix1Check)})`,
   );
-  console.log(`  [ok] ${bname}: Item 1 + Fix 1 verified (prompt under hidden field, typed #rmp & focus survived sync + 1.8 s flashStatus)`);
-
-  // Close field prompt, open password prompt for standard reprompt screenshots
-  await popup.evalJs('document.querySelector("[data-act=cancelReprompt]").click()');
-  await popup.evalJs('(() => { const s = document.getElementById("detail-scroll"); s.scrollTop = 0; })()');
-  await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
-  await waitFor(() => popup.evalJs('Boolean(document.getElementById("rmp"))'), `${bname} reprompt opened under password`);
-  await shotBothThemes(popup, `${bname}-detail-reprompt`);
+  console.log(`  [ok] ${bname}: Item 1 + Fix 1 verified (reprompt gate shown on open, typed #rmp & focus survived sync + 1.8 s flashStatus)`);
 
   // Wrong password clears #rmp, keeps focus on #rmp, and shows error
   await popup.evalJs(`(() => {
@@ -1296,7 +1277,7 @@ async function runSuite(browser, mock) {
   );
   await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origVerifyFail; })()');
 
-  // Silent-reload Bug 2 + Item 2: hold verifyReprompt across sync, release -> password AND 2FA code BOTH open!
+  // Silent-reload Bug 2 + Item 2: hold verifyReprompt across sync, release -> detail + 2FA code unlock!
   await popup.evalJs(`(() => {
     const api = globalThis.browser || globalThis.chrome;
     const orig = api.runtime.sendMessage.bind(api.runtime);
@@ -1320,14 +1301,17 @@ async function runSuite(browser, mock) {
   await waitFor(
     () =>
       popup.evalJs(
-        'document.getElementById("detail-pw-val")?.textContent === ' +
-          JSON.stringify(SECRETS.repromptPass) +
-          ' && Boolean(document.getElementById("detail-totp-code"))',
+        'Boolean(document.querySelector("[data-act=togglePassword]")) && Boolean(document.getElementById("detail-totp-code"))',
       ),
-    `${bname} verifyReprompt survived sync and opened BOTH password and 2FA code`,
+    `${bname} verifyReprompt survived sync and unlocked detail + 2FA code`,
+  );
+  await popup.evalJs('document.querySelector("[data-act=togglePassword]").click()');
+  await waitFor(
+    () => popup.evalJs('document.getElementById("detail-pw-val")?.textContent === ' + JSON.stringify(SECRETS.repromptPass)),
+    `${bname} password revealed after reprompt unlock`,
   );
   await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origVerifyHold; })()');
-  console.log(`  [ok] ${bname}: Silent Bug 2 + Item 2 verified (verify survived sync and opened both password + 2FA)`);
+  console.log(`  [ok] ${bname}: Silent Bug 2 + Item 2 verified (verify survived sync and unlocked detail + 2FA + password)`);
 
   // 11. Lock while decrypting (hold revealItemSecret reply, lock from second popup, release)
   const popup2 = await browser.openPopup();

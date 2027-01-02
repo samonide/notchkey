@@ -202,6 +202,17 @@ async function copyItemTarget(itemId: string, target: CopyTarget, label: string)
     return;
   }
   if (!res.ok) {
+    if (res.reason === 'reprompt_required') {
+      if (ui.selectedId !== itemId) {
+        void loadDetail(itemId);
+        return;
+      }
+      secrets.repromptGranted = false;
+      secrets.repromptOpen = true;
+      secrets.repromptError = '';
+      render();
+      return;
+    }
     showToast(res.error || `Could not copy ${label.toLowerCase()}`);
     return;
   }
@@ -316,6 +327,7 @@ async function loadDetail(itemId: string): Promise<void> {
   secrets.confirmDeleteId = null;
   secrets.repromptOpen = false;
   secrets.repromptGranted = false;
+  secrets.repromptError = '';
   ui.error = '';
   render();
 
@@ -328,6 +340,9 @@ async function loadDetail(itemId: string): Promise<void> {
   }
   secrets.detail = res.detail;
   secrets.repromptGranted = res.repromptGranted;
+  if (res.detail.reprompt && !res.repromptGranted) {
+    secrets.repromptOpen = true;
+  }
   if (res.detail.hasTotp && (!res.detail.reprompt || res.repromptGranted)) {
     void loadTotp(itemId);
   }
@@ -376,7 +391,9 @@ async function revealPassword(): Promise<void> {
   });
   if (!res?.ok) {
     if (res?.reason === 'reprompt_required') {
+      secrets.repromptGranted = false;
       secrets.repromptOpen = true;
+      secrets.repromptError = '';
       render();
       return;
     }
@@ -1466,11 +1483,13 @@ function renderDrawer(): string {
   const launch = safeLaunchUrl(d?.uris[0]?.uri ?? host);
   const totpLeft = Math.max(0, Math.ceil((secrets.totpValidUntil - Date.now()) / 1000));
 
+  const gated = Boolean(d && d.reprompt && !secrets.repromptGranted);
+
   return `<div class="td-drawer-scrim" data-act="closeDrawer"></div>
     <aside class="td-drawer" role="dialog" aria-label="${esc(title)}">
       <div class="td-drawer-plate hue ${hueClass(host)}">
         <div class="td-drawer-top">
-          ${d && !d.organisation ? `<button type="button" class="td-btn sm" data-act="editItem">${ic('pencil', 14)}Edit</button><button type="button" class="td-btn sm td-fav-btn" data-act="toggleFavorite" aria-pressed="${isFav}"${ui.busy ? ' disabled' : ''}>${ic('star', 14)}Favorite</button>` : ''}
+          ${d && !d.organisation && !gated ? `<button type="button" class="td-btn sm" data-act="editItem">${ic('pencil', 14)}Edit</button><button type="button" class="td-btn sm td-fav-btn" data-act="toggleFavorite" aria-pressed="${isFav}"${ui.busy ? ' disabled' : ''}>${ic('star', 14)}Favorite</button>` : ''}
           <span class="td-sp"></span>
           <button type="button" class="td-ib" data-act="closeDrawer" aria-label="Close">${ic('x', 18)}</button>
         </div>
@@ -1488,7 +1507,19 @@ function renderDrawer(): string {
         ${
           !d
             ? '<p class="td-sub">Loading item...</p>'
-            : `${
+            : gated
+              ? `<form class="td-form-grid" id="td-rep-form">
+                  <div class="td-notice"><div>Master password required to view or copy this item.</div></div>
+                  <div class="td-fld">
+                    <label for="td-rep-mp">Master password</label>
+                    <input class="td-inp" id="td-rep-mp" type="password" autocomplete="current-password">
+                  </div>
+                  ${secrets.repromptError ? `<div class="td-notice bad" role="alert"><div>${esc(secrets.repromptError)}</div></div>` : ''}
+                  <div>
+                    <button type="submit" class="td-btn solid sm">Unlock</button>
+                  </div>
+                </form>`
+              : `${
                 d.username
                   ? `<div class="td-field-row">
                       <div class="td-field-body"><span class="td-field-k">Username</span><span class="td-field-v">${esc(d.username)}</span></div>
@@ -1561,16 +1592,11 @@ function renderDrawer(): string {
                       </div>
                     </div>`
                   : ''
-              }
-              ${
-                secrets.repromptOpen
-                  ? `<div class="td-field-row"><div class="td-field-body"><label class="td-field-k" for="td-rep-mp">Master password required</label><input class="td-inp" id="td-rep-mp" type="password" autocomplete="current-password"></div><button type="button" class="td-btn solid sm" data-act="submitReprompt">Unlock</button></div>`
-                  : ''
               }`
         }
       </div>
       ${
-        d && !d.organisation
+        d && !d.organisation && !gated
           ? `<div class="td-drawer-foot">
               ${
                 secrets.confirmDeleteId === d.id
@@ -1757,6 +1783,9 @@ rootEl.addEventListener('click', (ev) => {
     secrets.editFolderId = null;
     secrets.editFavorite = false;
     secrets.confirmDeleteId = null;
+    secrets.repromptOpen = false;
+    secrets.repromptGranted = false;
+    secrets.repromptError = '';
     ui.error = '';
     if (ui.totpTimer) clearInterval(ui.totpTimer);
     if (ui.revealPwTimer) clearTimeout(ui.revealPwTimer);
@@ -1790,25 +1819,16 @@ rootEl.addEventListener('click', (ev) => {
         if (res?.ok) {
           secrets.revealedFields[idx] = res.value;
           render();
+        } else if (res?.reason === 'reprompt_required') {
+          secrets.repromptGranted = false;
+          secrets.repromptOpen = true;
+          secrets.repromptError = '';
+          render();
         }
       });
     }
   } else if (act === 'submitReprompt' && secrets.detail) {
-    const mp = (document.getElementById('td-rep-mp') as HTMLInputElement | null)?.value ?? '';
-    void rpc<BgVerifyRepromptResponse>({
-      type: 'verifyReprompt',
-      itemId: secrets.detail.id,
-      masterPassword: mp,
-    }).then((res) => {
-      if (res?.ok) {
-        secrets.repromptOpen = false;
-        secrets.repromptGranted = true;
-        void loadTotp(secrets.detail!.id);
-        void revealPassword();
-      } else {
-        showToast(res?.error || 'Incorrect master password');
-      }
-    });
+    void submitReprompt();
   } else if (act === 'askTrash' && x) {
     secrets.confirmDeleteId = x;
     render();
@@ -2133,9 +2153,76 @@ rootEl.addEventListener('change', (ev) => {
   }
 });
 
+async function submitReprompt(): Promise<void> {
+  const itemId = secrets.detail?.id;
+  if (!itemId) return;
+  const input = document.getElementById('td-rep-mp') as HTMLInputElement | null;
+  const mp = input?.value ?? '';
+  if (!mp) {
+    secrets.repromptError = 'Enter your master password.';
+    render();
+    document.getElementById('td-rep-mp')?.focus();
+    return;
+  }
+  secrets.repromptError = '';
+  const res = await rpc<BgVerifyRepromptResponse>({
+    type: 'verifyReprompt',
+    itemId,
+    masterPassword: mp,
+  });
+  if (ui.selectedId !== itemId) return;
+  if (!res?.ok) {
+    if (res?.reason === 'locked') {
+      void refreshState(true);
+      return;
+    }
+    secrets.repromptError = res?.error || 'Incorrect master password.';
+    render();
+    const nextInput = document.getElementById('td-rep-mp') as HTMLInputElement | null;
+    if (nextInput) {
+      if (res?.reason === 'wrong_password') nextInput.value = '';
+      nextInput.focus();
+    }
+    return;
+  }
+  secrets.repromptOpen = false;
+  secrets.repromptGranted = true;
+  secrets.repromptError = '';
+  const detRes = await rpc<BgItemDetailResponse>({ type: 'getItemDetail', itemId });
+  if (ui.selectedId !== itemId) return;
+  if (!detRes?.ok) {
+    if (detRes?.reason === 'locked') {
+      void refreshState(true);
+      return;
+    }
+    secrets.repromptGranted = false;
+    secrets.repromptOpen = true;
+    secrets.repromptError = detRes?.error || 'Could not load item details.';
+    render();
+    return;
+  }
+  secrets.detail = detRes.detail;
+  secrets.repromptGranted = detRes.repromptGranted;
+  if (!detRes.repromptGranted) {
+    secrets.repromptOpen = true;
+    render();
+    return;
+  }
+  if (detRes.detail.hasTotp) {
+    void loadTotp(itemId);
+  }
+  render();
+}
+
 rootEl.addEventListener('submit', (ev) => {
   const form = ev.target as HTMLFormElement | null;
-  if (!form || form.id !== 'td-auth-form' || !ui.state) return;
+  if (!form) return;
+  if (form.id === 'td-rep-form') {
+    ev.preventDefault();
+    void submitReprompt();
+    return;
+  }
+  if (form.id !== 'td-auth-form' || !ui.state) return;
   ev.preventDefault();
   ui.busy = true;
   ui.error = '';

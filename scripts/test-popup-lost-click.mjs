@@ -596,7 +596,7 @@ async function runSuite(bname, server, fixture) {
         await syncAndWait(p, 'locked reprompt');
         await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (locked reprompt)`);
         await p.realClick('#site-accts .more');
-        await waitFor(() => pjs('Boolean(document.querySelector("[data-act=unlockTotp]"))'), `${bname}: locked reprompt item shown`);
+        await waitFor(() => pjs('Boolean(document.getElementById("rmp")) && !document.querySelector("[data-act=unlockTotp]")'), `${bname}: locked reprompt item shown`);
         await pjs('window.__lcHold = { armed: true, held: false, released: false, msgType: "getItemDetail", selector: "[data-act=back]", release: null };');
         await pjs('document.querySelector(".foot [data-act=sync]").click()');
         await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: getItemDetail held for locked reprompt benign sync`);

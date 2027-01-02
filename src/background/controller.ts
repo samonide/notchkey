@@ -4674,6 +4674,17 @@ export function createBackgroundController(
           !snap.protection.reprompt ||
           hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen);
         const domain = coreIndex.registrableDomain(detail.host);
+        if (!repromptGranted) {
+          detail = {
+            ...detail,
+            username: '',
+            notes: '',
+            uris: [],
+            omittedUriCount: 0,
+            fields: [],
+            passwordRevisionDate: null,
+          };
+        }
         return { ok: true, detail, domain, repromptGranted } satisfies BgItemDetailResponse;
       }
 
@@ -4782,10 +4793,6 @@ export function createBackgroundController(
         if (lookup.status !== 'ok') return itemLookupError(lookup);
         const { snap } = lookup;
         const needsViewPassword = req.target.kind === 'password' || req.target.kind === 'field';
-        const needsReprompt =
-          req.target.kind === 'password' ||
-          req.target.kind === 'totp' ||
-          req.target.kind === 'field';
 
         if (needsViewPassword && !snap.protection.viewPassword) {
           return {
@@ -4795,7 +4802,6 @@ export function createBackgroundController(
           };
         }
         if (
-          needsReprompt &&
           snap.protection.reprompt &&
           !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
         ) {
@@ -4923,7 +4929,6 @@ export function createBackgroundController(
         }
         const bad = staleOrLocked(snap); if (bad) return bad;
         if (
-          needsReprompt &&
           snap.protection.reprompt &&
           !hasValidRepromptAllowance(req.itemId, snap.sessionGen, snap.lockWipeGen)
         ) {

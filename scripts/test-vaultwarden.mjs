@@ -957,7 +957,12 @@ for (const v2 of [false, true]) {
   assert(!detJson.includes(itemHidden), `${label} detail leaked hidden field`);
   assert(!detJson.includes(itemTotpKey), `${label} detail leaked TOTP key`);
   assert(det.detail.reprompt === true, `${label} expected reprompt=true`);
-  assert(det.detail.notes === itemNotes, `${label} notes mismatch`);
+  assert(det.repromptGranted === false, `${label} expected repromptGranted=false before verify`);
+  assert(det.detail.username === '', `${label} username must be omitted before reprompt`);
+  assert(det.detail.notes === '', `${label} notes must be omitted before reprompt`);
+  assert(det.detail.uris.length === 0, `${label} uris must be omitted before reprompt`);
+  assert(det.detail.fields.length === 0, `${label} fields must be omitted before reprompt`);
+  assert(!detJson.includes(itemNotes), `${label} detail leaked notes before reprompt`);
   assert(det.detail.hasPassword && det.detail.hasTotp, `${label} missing password/totp flags`);
 
   const prePw = await ctrl.handleItemMessage({
@@ -970,6 +975,11 @@ for (const v2 of [false, true]) {
   const preTotp = await ctrl.handleItemMessage({ type: 'getItemTotp', itemId });
   assert(!preTotp.ok && preTotp.reason === 'reprompt_required', `${label} totp must require reprompt`);
 
+  for (const kind of ['username', 'notes', 'password', 'totp']) {
+    const preCopy = await ctrl.handleItemMessage({ type: 'copyItemValue', itemId, target: { kind } });
+    assert(!preCopy.ok && preCopy.reason === 'reprompt_required', `${label} copy ${kind} must require reprompt`);
+  }
+
   const netBeforeVerify = netCalls;
   const ver = await ctrl.handleItemMessage({
     type: 'verifyReprompt',
@@ -978,6 +988,10 @@ for (const v2 of [false, true]) {
   });
   assert(ver.ok, `${label} verifyReprompt failed: ${JSON.stringify(ver)}`);
   assert(netCalls === netBeforeVerify, `${label} verifyReprompt must not call server`);
+
+  const detOpen = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId });
+  assert(detOpen.ok && detOpen.repromptGranted === true, `${label} unlocked detail failed`);
+  assert(detOpen.detail.notes === itemNotes, `${label} notes mismatch after verify`);
 
   const pwRes = await ctrl.handleItemMessage({
     type: 'revealItemSecret',

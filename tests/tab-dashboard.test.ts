@@ -615,4 +615,37 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     );
     assert.equal(wrong.error, 'That master password didn’t match.');
   });
+
+  it('gates reprompt items in dashboard drawer and wipes repromptError on lock/reset', () => {
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    assert.ok(index.includes('const gated = Boolean(d && d.reprompt && !secrets.repromptGranted);'));
+    assert.ok(index.includes('Master password required to view or copy this item.'));
+    assert.ok(index.includes("if (form.id === 'td-rep-form')"));
+    assert.ok(index.includes("rpc<BgItemDetailResponse>({ type: 'getItemDetail', itemId })"));
+    assert.ok(index.includes("if (res.reason === 'reprompt_required')"));
+
+    const copyMatch = index.match(/async function copyItemTarget[\s\S]*?\n\}/);
+    assert.ok(copyMatch, 'copyItemTarget function not found');
+    const copyBlock = copyMatch[0];
+    const routeIdx = copyBlock.indexOf('if (ui.selectedId !== itemId) {\n        void loadDetail(itemId);\n        return;\n      }');
+    const mutateIdx = copyBlock.indexOf('secrets.repromptGranted = false;');
+    assert.ok(routeIdx !== -1, 'copyItemTarget must route reprompt_required to loadDetail(itemId) when ui.selectedId !== itemId');
+    assert.ok(mutateIdx !== -1 && routeIdx < mutateIdx, 'copyItemTarget must route before mutating reprompt state');
+
+    const closeMatch = index.match(/else if \(act === 'closeDrawer'\) \{[\s\S]*?\n  \}/);
+    assert.ok(closeMatch, 'closeDrawer handler not found');
+    const closeBlock = closeMatch[0];
+    assert.ok(closeBlock.includes('secrets.repromptOpen = false;'), 'closeDrawer must reset repromptOpen');
+    assert.ok(closeBlock.includes('secrets.repromptGranted = false;'), 'closeDrawer must reset repromptGranted');
+    assert.ok(closeBlock.includes("secrets.repromptError = '';"), 'closeDrawer must reset repromptError');
+
+    const secrets = createEmptyTransientSecrets();
+    secrets.repromptOpen = true;
+    secrets.repromptGranted = true;
+    secrets.repromptError = 'Wrong password';
+    wipeDashboardState(secrets);
+    assert.equal(secrets.repromptOpen, false);
+    assert.equal(secrets.repromptGranted, false);
+    assert.equal(secrets.repromptError, '');
+  });
 });

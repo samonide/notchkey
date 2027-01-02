@@ -305,15 +305,18 @@ describe('PIN setup, mode toggle, lock preservation, and sign-out cleanup', () =
       });
       await connectUnlocked(ctrl, '4h');
 
-      // Reject <6 chars and whitespace-only
+      // Reject <5 chars and whitespace-only
       const shortRes = await ctrl.handleMessage({
         type: 'setPin',
         masterPassword: TEST_PW,
-        pin: '12345',
+        pin: '1234',
         lockOnRestart: true,
       });
       assert.equal(shortRes.ok, false);
-      if (!shortRes.ok) assert.equal(shortRes.errorCode, 'pin_too_short');
+      if (!shortRes.ok) {
+        assert.equal(shortRes.errorCode, 'pin_too_short');
+        assert.equal(shortRes.error, 'Use a PIN with at least 5 characters.');
+      }
 
       const wsRes = await ctrl.handleMessage({
         type: 'setPin',

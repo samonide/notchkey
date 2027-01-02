@@ -4204,8 +4204,8 @@ function renderPinSettings(st: PopupStateSnapshot): string {
         : 'On (stays across restart)';
   const disabledAttr = pinUi.busy ? ' disabled' : '';
   const warnText = pinUi.lockOnRestart
-    ? 'A PIN weakens local protection. If this device is stolen, a weak PIN can be guessed offline. Use 6 or more characters. Five wrong tries disable it.'
-    : 'With this off, your PIN-wrapped key stays saved on this computer across browser restarts. Anyone with access to this computer could try guessing your PIN offline. Use 6 or more characters. Five wrong tries disable it.';
+    ? 'A PIN weakens local protection. If this device is stolen, a weak PIN can be guessed offline. Use 5 or more characters. Five wrong tries disable it.'
+    : 'With this off, your PIN-wrapped key stays saved on this computer across browser restarts. Anyone with access to this computer could try guessing your PIN offline. Use 5 or more characters. Five wrong tries disable it.';
 
   const actions = configured
     ? `<button type="button" class="btn bare" data-act="openPinSet"${disabledAttr}>Change</button><button type="button" class="btn bare danger" data-act="openPinRemove"${disabledAttr}>Remove</button>`
@@ -4228,7 +4228,7 @@ function renderPinSettings(st: PopupStateSnapshot): string {
         ${
           pinUi.mode === 'set'
             ? `<div>
-          <label class="lab" for="pin-new">New PIN (6–64 characters)</label>
+          <label class="lab" for="pin-new">New PIN (5–64 characters)</label>
           <div class="box"><input id="pin-new" type="password" autocomplete="off"${disabledAttr}></div>
         </div>
         <label class="opt compact">

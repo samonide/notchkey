@@ -15,7 +15,9 @@ import {
   defaultFolderForSection,
   esc,
   filterDashboardItems,
+  filterTrashedItems,
   finalizeLoginSaveMeta,
+  formatDeletedDate,
   hueClass,
   keyTile,
   resolveDashboardSection,
@@ -462,5 +464,60 @@ describe('full-tab dashboard helpers and secret wipe', () => {
       toast: null,
       updatedFavorite: null,
     });
+  });
+
+  it('filters trashed items, formats deleted dates, wipes on lock, and wires 2-step permanent delete', () => {
+    const trashed = [
+      {
+        id: 't-1',
+        type: 1,
+        name: 'Old GitHub',
+        username: 'ada@example.test',
+        host: 'github.com',
+        deletedDate: '2026-12-20T09:00:00.000Z',
+      },
+      {
+        id: 't-2',
+        type: 1,
+        name: 'Team Console',
+        username: 'ops@acme.test',
+        host: 'console.acme.test',
+        deletedDate: '2026-12-10T09:00:00.000Z',
+        shared: true,
+        organisation: 'Acme',
+      },
+    ];
+
+    assert.deepEqual(filterTrashedItems(trashed, '').map((i) => i.id), ['t-1', 't-2']);
+    assert.deepEqual(filterTrashedItems(trashed, 'github').map((i) => i.id), ['t-1']);
+    assert.deepEqual(filterTrashedItems(trashed, 'ops@acme').map((i) => i.id), ['t-2']);
+    assert.deepEqual(filterTrashedItems(trashed, 'acme').map((i) => i.id), ['t-2']);
+    assert.deepEqual(filterTrashedItems(trashed, 'missing'), []);
+
+    assert.notEqual(formatDeletedDate('2026-12-20T09:00:00.000Z'), 'Unknown date');
+    assert.equal(formatDeletedDate('not-a-date'), 'Unknown date');
+
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    // Auxiliary load + sidebar nav badge
+    assert.ok(index.includes("rpc<BgVaultOpsResponse>({ type: 'vaultListTrash' })"));
+    assert.ok(index.includes("navBtn('trash', 'trash', 'Trash', ui.trashedItems.length)"));
+    assert.ok(index.includes("if (ui.confirmPurgeId && !ui.trashedItems.some((it) => it.id === ui.confirmPurgeId))"));
+
+    // Lock wipe resets trashedItems, confirmPurgeId, and trash section
+    const wipeBlock = index.slice(index.indexOf('function wipeAllSecrets()'), index.indexOf('function applyTheme('));
+    assert.ok(wipeBlock.includes('ui.trashedItems = [];'));
+    assert.ok(wipeBlock.includes('ui.confirmPurgeId = null;'));
+    assert.ok(wipeBlock.includes("ui.section === 'trash'"));
+
+    // Notice + search + Restore + 2-step Permanent Delete strictly requiring confirmed: true
+    assert.ok(index.includes('Items in Trash are removed by Vaultwarden after 30 days. Permanent deletion cannot be undone.'));
+    assert.ok(index.includes("ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state)"));
+    assert.ok(index.includes("type: 'vaultRestoreCipher', itemId"));
+    assert.ok(index.includes("act === 'askPurge' && x"));
+    assert.ok(index.includes("act === 'cancelPurge'"));
+    assert.ok(index.includes("act === 'confirmPurge' && x && ui.confirmPurgeId === x"));
+    assert.ok(index.includes('if (ui.confirmPurgeId !== itemId) return;'));
+    assert.ok(index.includes("type: 'vaultPermanentDeleteCipher'"));
+    assert.ok(index.includes('confirmed: true'));
   });
 });

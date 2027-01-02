@@ -82,6 +82,7 @@ const VAULT_OPS_REQUEST_TYPES = new Set([
   'vaultTrashCipher',
   'vaultRestoreCipher',
   'vaultPermanentDeleteCipher',
+  'vaultListTrash',
   'vaultListFolders',
   'vaultCreateFolder',
   'vaultRenameFolder',

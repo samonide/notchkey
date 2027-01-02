@@ -29,7 +29,7 @@ import type {
   PopupStateSnapshot,
   SaveResult,
 } from '../types/messages.js';
-import type { StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.js';
+import type { StayDuration, ThemeMode, TrashedItemSummary, VaultItemSummary } from '../types/vault.js';
 import {
   colorPw,
   computeDashboardOverview,
@@ -39,7 +39,9 @@ import {
   defaultFolderForSection,
   esc,
   filterDashboardItems,
+  filterTrashedItems,
   finalizeLoginSaveMeta,
+  formatDeletedDate,
   formatSyncLabel,
   glyphForItemType,
   hueClass,
@@ -79,6 +81,8 @@ const ui = {
   totpTimer: null as ReturnType<typeof setInterval> | null,
   toastTimer: null as ReturnType<typeof setTimeout> | null,
   folders: [] as Array<{ id: string; name: string }>,
+  trashedItems: [] as TrashedItemSummary[],
+  confirmPurgeId: null as string | null,
   newFolderName: '',
   renamingFolderId: null as string | null,
   renamingFolderName: '',
@@ -139,9 +143,12 @@ function wipeAllSecrets(): void {
   ui.authTotp = '';
   ui.authNeeds2fa = false;
   ui.folders = [];
+  ui.trashedItems = [];
+  ui.confirmPurgeId = null;
   ui.renamingFolderId = null;
   ui.renamingFolderName = '';
   if (ui.section.startsWith('folder:')) ui.section = 'start';
+  if (ui.section === 'trash') ui.section = 'start';
   ui.authKinds = {};
   ui.hibpResult = null;
   ui.importPreview = null;
@@ -196,7 +203,7 @@ async function copyItemTarget(itemId: string, target: CopyTarget, label: string)
   await copyText(res.value, label);
 }
 
-function itemTile(item: VaultItemSummary, size = 32): string {
+function itemTile(item: { type: number; name: string; host: string }, size = 32): string {
   const g = glyphForItemType(item.type);
   if (g) return keyTile('', '', { blank: true, glyph: g, size });
   const initial = (item.name.trim()[0] || 'N').toUpperCase();
@@ -213,9 +220,10 @@ function formatTotpDisplay(code: string): string {
 async function loadAuxiliaryData(): Promise<void> {
   if (!ui.state || ui.state.screen !== 'unlocked') return;
   const seq = ui.loadSeq;
-  const [foldersRes, healthRes, hygieneRes, inlineRes, pkSettingsRes, pkPromptRes] =
+  const [foldersRes, trashRes, healthRes, hygieneRes, inlineRes, pkSettingsRes, pkPromptRes] =
     await Promise.all([
       rpc<BgVaultOpsResponse>({ type: 'vaultListFolders' }),
+      rpc<BgVaultOpsResponse>({ type: 'vaultListTrash' }),
       rpc<BgToolResponse>({ type: 'healthAudit' }),
       rpc<BgToolResponse>({ type: 'hygieneClassifyLogins' }),
       rpc<BgInlineResponse>({ type: 'getInlineState' }),
@@ -229,6 +237,12 @@ async function loadAuxiliaryData(): Promise<void> {
     if (ui.renamingFolderId && !ui.folders.some((f) => f.id === ui.renamingFolderId)) {
       ui.renamingFolderId = null;
       ui.renamingFolderName = '';
+    }
+  }
+  if (trashRes?.ok && 'items' in trashRes) {
+    ui.trashedItems = trashRes.items;
+    if (ui.confirmPurgeId && !ui.trashedItems.some((it) => it.id === ui.confirmPurgeId)) {
+      ui.confirmPurgeId = null;
     }
   }
   if (healthRes?.ok && 'audit' in healthRes) {
@@ -660,6 +674,43 @@ async function trashItem(itemId: string): Promise<void> {
   showToast('Moved to Trash');
 }
 
+async function restoreTrashItem(itemId: string): Promise<void> {
+  ui.busy = true;
+  ui.error = '';
+  render();
+  const res = await rpc<BgVaultOpsResponse>({ type: 'vaultRestoreCipher', itemId });
+  ui.busy = false;
+  if (!res?.ok) {
+    ui.error = res?.error || 'Could not restore item.';
+    render();
+    return;
+  }
+  if (ui.confirmPurgeId === itemId) ui.confirmPurgeId = null;
+  await refreshState(true);
+  showToast('Item restored');
+}
+
+async function purgeTrashItem(itemId: string): Promise<void> {
+  if (ui.confirmPurgeId !== itemId) return;
+  ui.busy = true;
+  ui.error = '';
+  render();
+  const res = await rpc<BgVaultOpsResponse>({
+    type: 'vaultPermanentDeleteCipher',
+    itemId,
+    confirmed: true,
+  });
+  ui.busy = false;
+  if (!res?.ok) {
+    ui.error = res?.error || 'Could not permanently delete item.';
+    render();
+    return;
+  }
+  ui.confirmPurgeId = null;
+  await refreshState(true);
+  showToast('Permanently deleted');
+}
+
 async function generateValue(): Promise<void> {
   const res = await rpc<{ ok: true; value: string } | { ok: false; error: string }>({
     type: 'generatePassword',
@@ -722,6 +773,7 @@ function renderSidebar(st: PopupStateSnapshot): string {
         ${navBtn('note', 'note', 'Notes', ov.notes)}
         ${navBtn('passkeys', 'fingerprint', 'Passkeys', ov.passkeys)}
         ${navBtn('fav', 'star', 'Favorites', ov.favs)}
+        ${navBtn('trash', 'trash', 'Trash', ui.trashedItems.length)}
       </div>
       <div class="td-nav-group">
         <div class="td-nav-label">Folders</div>
@@ -744,6 +796,7 @@ function renderSidebar(st: PopupStateSnapshot): string {
 function renderTopbar(st: PopupStateSnapshot): string {
   const isDark = document.documentElement.dataset.theme === 'dark';
   const showItemControls =
+    ui.section !== 'trash' &&
     ui.section !== 'generator' &&
     ui.section !== 'security' &&
     ui.section !== 'import' &&
@@ -899,6 +952,54 @@ function renderItemWorkspace(st: PopupStateSnapshot): string {
       <div><h1>${esc(heading)}</h1><p>${items.length} item${items.length === 1 ? '' : 's'}</p></div>
     </div>
     ${ui.section === 'start' ? renderOverviewStrip(st) : ''}
+    ${body}
+  </div>`;
+}
+
+function renderTrashView(): string {
+  const items = filterTrashedItems(ui.trashedItems, ui.query);
+  const body =
+    ui.trashedItems.length === 0
+      ? `<div class="td-empty">${ic('trash', 24)}<h2>Trash is empty</h2><p>Deleted items stay here for 30 days before Vaultwarden removes them.</p></div>`
+      : items.length === 0
+        ? `<div class="td-empty"><h2>No trashed items match</h2><p>Try a different search query.</p></div>`
+        : `<section class="td-panel">${items
+            .map((it) => {
+              const parts = [it.username || labelForItemType(it.type)];
+              if (it.username) parts.push(labelForItemType(it.type));
+              if (it.shared && it.organisation) parts.push(it.organisation);
+              parts.push(`Deleted ${formatDeletedDate(it.deletedDate)}`);
+              const meta = parts.join(' · ');
+              return `<div class="td-opt">
+                <div class="td-list-main">
+                  ${itemTile(it, 30)}
+                  <span class="td-opt-tx">
+                    <b class="td-trunc">${esc(it.name)}</b>
+                    <small class="td-trunc">${esc(meta)}</small>
+                  </span>
+                </div>
+                <div class="td-list-acts">
+                  ${
+                    ui.confirmPurgeId === it.id
+                      ? `<button type="button" class="td-btn danger-solid sm" data-act="confirmPurge" data-x="${esc(it.id)}"${ui.busy ? ' disabled' : ''}>Confirm delete</button>
+                         <button type="button" class="td-btn quiet sm" data-act="cancelPurge"${ui.busy ? ' disabled' : ''}>Cancel</button>`
+                      : `<button type="button" class="td-btn quiet sm" data-act="restoreTrash" data-x="${esc(it.id)}"${ui.busy ? ' disabled' : ''}>Restore</button>
+                         <button type="button" class="td-btn danger sm" data-act="askPurge" data-x="${esc(it.id)}"${ui.busy ? ' disabled' : ''}>Delete permanently</button>`
+                  }
+                </div>
+              </div>`;
+            })
+            .join('')}</section>`;
+
+  return `<div class="td-container">
+    <div class="td-page-hd">
+      <div><h1>Trash</h1><p>${ui.trashedItems.length} deleted item${ui.trashedItems.length === 1 ? '' : 's'}</p></div>
+    </div>
+    <div class="td-notice">
+      ${ic('alert-triangle', 16)}
+      <div><b>Trash retention</b>Items in Trash are removed by Vaultwarden after 30 days. Permanent deletion cannot be undone.</div>
+    </div>
+    ${ui.error ? `<div class="td-notice bad"><div>${esc(ui.error)}</div></div>` : ''}
     ${body}
   </div>`;
 }
@@ -1445,7 +1546,9 @@ function render(): void {
             ? renderImportExportView()
             : ui.section === 'settings'
               ? renderSettingsView(st)
-              : renderItemWorkspace(st);
+              : ui.section === 'trash'
+                ? renderTrashView()
+                : renderItemWorkspace(st);
 
   rootEl.innerHTML = `<div class="td-shell">
     ${renderSidebar(st)}
@@ -1471,7 +1574,12 @@ rootEl.addEventListener('click', (ev) => {
   if (!target) return;
   const navBtn = target.closest<HTMLElement>('[data-nav]');
   if (navBtn?.dataset.nav) {
-    ui.section = navBtn.dataset.nav as DashboardSection;
+    const nextSection = navBtn.dataset.nav as DashboardSection;
+    if (nextSection !== ui.section) {
+      ui.confirmPurgeId = null;
+      ui.error = '';
+    }
+    ui.section = nextSection;
     ui.mobileNavOpen = false;
     render();
     return;
@@ -1598,6 +1706,17 @@ rootEl.addEventListener('click', (ev) => {
     render();
   } else if (act === 'confirmTrash' && x) {
     void trashItem(x);
+  } else if (act === 'restoreTrash' && x) {
+    void restoreTrashItem(x);
+  } else if (act === 'askPurge' && x) {
+    ui.confirmPurgeId = x;
+    ui.error = '';
+    render();
+  } else if (act === 'cancelPurge') {
+    ui.confirmPurgeId = null;
+    render();
+  } else if (act === 'confirmPurge' && x && ui.confirmPurgeId === x) {
+    void purgeTrashItem(x);
   } else if (act === 'genMode') {
     ui.genMode = x === 'words' ? 'words' : 'random';
     render();
@@ -1779,7 +1898,7 @@ rootEl.addEventListener('input', (ev) => {
     ui.query = el.value;
     const body = rootEl.querySelector('.td-body');
     if (body && ui.state?.screen === 'unlocked') {
-      body.innerHTML = renderItemWorkspace(ui.state);
+      body.innerHTML = ui.section === 'trash' ? renderTrashView() : renderItemWorkspace(ui.state);
     }
   } else if (el.id === 'td-srv') ui.authServerUrl = el.value;
   else if (el.id === 'td-email') ui.authEmail = el.value;
@@ -1947,6 +2066,9 @@ window.addEventListener('keydown', (ev) => {
   } else if (ev.key === 'Enter' && (ev.target as HTMLElement | null)?.id === 'td-rename-folder') {
     ev.preventDefault();
     void saveFolderRename();
+  } else if (ev.key === 'Escape' && ui.confirmPurgeId) {
+    ui.confirmPurgeId = null;
+    render();
   } else if (ev.key === 'Escape' && ui.renamingFolderId) {
     ui.renamingFolderId = null;
     ui.renamingFolderName = '';

@@ -637,4 +637,180 @@ describe('Wave 3 vault-ops background controller wiring', () => {
     const lockedFolders = await ctrl.handleVaultOpsMessage({ type: 'vaultListFolders' });
     assert.equal(lockedFolders.ok, false);
   });
+
+  it('vaultListTrash returns decrypted non-secret trashed items only, fails closed when locked, and tracks trash -> restore -> permanent delete', async () => {
+    const mock = createMockExt();
+    const now = 1_700_000_000_000;
+    const { userKey } = await seedUnlockedVault(mock, now);
+    const { orgKey, wrappedPrivateKey, wrappedOrgKey } = await createWrappedOrgFixture(userKey);
+
+    const encU = (s: string) => encryptV1(utf8ToBytes(s), userKey);
+    const encO = (s: string) => encryptV1(utf8ToBytes(s), orgKey);
+
+    let ciphers: Array<Record<string, unknown>> = [
+      {
+        id: 'active-1',
+        type: 1,
+        name: await encU('Active Site'),
+        notes: await encU('SUPER_SECRET_NOTE_ACTIVE'),
+        deletedDate: null,
+        login: {
+          username: await encU('active@example.test'),
+          password: await encU('SUPER_SECRET_PASS_ACTIVE'),
+          totp: await encU('JBSWY3DPEHPK3PXP'),
+          uris: [{ uri: await encU('https://active.example.test/login') }],
+        },
+      },
+      {
+        id: 'trash-old',
+        type: 1,
+        name: await encU('Old Deleted Login'),
+        notes: await encU('SUPER_SECRET_NOTE_OLD'),
+        deletedDate: '2026-12-01T10:00:00.000Z',
+        login: {
+          username: await encU('old@example.test'),
+          password: await encU('SUPER_SECRET_PASS_OLD'),
+          totp: await encU('JBSWY3DPEHPK3PXP'),
+          uris: [{ uri: await encU('https://old.example.test/signin') }],
+        },
+      },
+      {
+        id: 'trash-shared-open',
+        type: 1,
+        organizationId: 'org-1',
+        name: await encO('Shared Trashed Login'),
+        notes: await encO('SUPER_SECRET_NOTE_SHARED'),
+        deletedDate: '2026-12-15T12:00:00.000Z',
+        login: {
+          username: await encO('team@acme.test'),
+          password: await encO('SUPER_SECRET_PASS_SHARED'),
+          uris: [{ uri: await encO('https://team.acme.test/') }],
+        },
+      },
+      {
+        id: 'trash-shared-locked',
+        type: 1,
+        organizationId: 'org-missing',
+        name: '2.invalid|ciphertext|blob',
+        deletedDate: '2026-12-20T08:00:00.000Z',
+        login: { username: '2.bad|u', password: '2.bad|p' },
+      },
+    ];
+
+    const profile = {
+      privateKey: wrappedPrivateKey,
+      organizations: [{ id: 'org-1', name: 'Acme', status: 2, enabled: true, key: wrappedOrgKey }],
+    };
+
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: { syncedAt: now, profile, folders: [], ciphers },
+    });
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      (async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'PUT' && url.endsWith('/api/ciphers/active-1/delete')) {
+          ciphers = ciphers.map((c) =>
+            c.id === 'active-1' ? { ...c, deletedDate: '2026-12-28T09:00:00.000Z' } : c,
+          );
+          return jsonRes({});
+        }
+        if (method === 'PUT' && url.endsWith('/api/ciphers/active-1/restore')) {
+          const updated = { ...ciphers.find((c) => c.id === 'active-1')!, deletedDate: null };
+          ciphers = ciphers.map((c) => (c.id === 'active-1' ? updated : c));
+          return jsonRes(updated);
+        }
+        if (method === 'DELETE' && url.endsWith('/api/ciphers/trash-old')) {
+          ciphers = ciphers.filter((c) => c.id !== 'trash-old');
+          return jsonRes({});
+        }
+        if (method === 'GET' && url.includes('/api/sync')) {
+          return jsonRes({ profile, folders: [], ciphers });
+        }
+        return jsonRes({});
+      }) as typeof fetch,
+      { now: () => now },
+    );
+
+    // Initial list: trashed items only, newest-deleted first, safe placeholder for locked org item.
+    const initial = await ctrl.handleVaultOpsMessage({ type: 'vaultListTrash' });
+    assert.equal(initial.ok, true);
+    if (!initial.ok || !('items' in initial)) return;
+    assert.deepEqual(
+      initial.items.map((i) => i.id),
+      ['trash-shared-locked', 'trash-shared-open', 'trash-old'],
+    );
+    assert.equal(initial.items[0]!.name, 'Shared item');
+    assert.equal(initial.items[0]!.shared, true);
+    assert.equal(initial.items[1]!.name, 'Shared Trashed Login');
+    assert.equal(initial.items[1]!.username, 'team@acme.test');
+    assert.equal(initial.items[1]!.host, 'team.acme.test');
+    assert.equal(initial.items[1]!.organisation, 'Acme');
+    assert.equal(initial.items[2]!.name, 'Old Deleted Login');
+    assert.equal(initial.items[2]!.username, 'old@example.test');
+    assert.equal(initial.items[2]!.host, 'old.example.test');
+
+    // Never expose passwords, notes, TOTP, or raw cipher fields.
+    const serialized = JSON.stringify(initial.items);
+    for (const secret of [
+      'SUPER_SECRET_PASS_OLD',
+      'SUPER_SECRET_NOTE_OLD',
+      'SUPER_SECRET_PASS_SHARED',
+      'SUPER_SECRET_NOTE_SHARED',
+      'JBSWY3DPEHPK3PXP',
+      'password',
+      'notes',
+      'totp',
+    ]) {
+      assert.equal(serialized.includes(secret), false, `Must not leak ${secret}`);
+    }
+
+    // Trash active-1 -> appears at top immediately via syncAfterWrite.
+    const trashed = await ctrl.handleVaultOpsMessage({ type: 'vaultTrashCipher', itemId: 'active-1' });
+    assert.equal(trashed.ok, true);
+    const afterTrash = await ctrl.handleVaultOpsMessage({ type: 'vaultListTrash' });
+    assert.equal(afterTrash.ok, true);
+    if (afterTrash.ok && 'items' in afterTrash) {
+      assert.equal(afterTrash.items[0]!.id, 'active-1');
+    }
+
+    // Restore active-1 -> removed from trash immediately.
+    const restored = await ctrl.handleVaultOpsMessage({ type: 'vaultRestoreCipher', itemId: 'active-1' });
+    assert.equal(restored.ok, true);
+    const afterRestore = await ctrl.handleVaultOpsMessage({ type: 'vaultListTrash' });
+    assert.equal(afterRestore.ok, true);
+    if (afterRestore.ok && 'items' in afterRestore) {
+      assert.equal(afterRestore.items.some((i) => i.id === 'active-1'), false);
+    }
+
+    // Permanent delete without confirmation must fail closed.
+    const unconfirmed = await ctrl.handleVaultOpsMessage({
+      type: 'vaultPermanentDeleteCipher',
+      itemId: 'trash-old',
+      confirmed: false,
+    });
+    assert.equal(unconfirmed.ok, false);
+    if (!unconfirmed.ok) assert.equal(unconfirmed.code, 'confirmation_required');
+
+    // Permanent delete with confirmed: true removes item from trash cache immediately.
+    const purged = await ctrl.handleVaultOpsMessage({
+      type: 'vaultPermanentDeleteCipher',
+      itemId: 'trash-old',
+      confirmed: true,
+    });
+    assert.equal(purged.ok, true);
+    const afterPurge = await ctrl.handleVaultOpsMessage({ type: 'vaultListTrash' });
+    assert.equal(afterPurge.ok, true);
+    if (afterPurge.ok && 'items' in afterPurge) {
+      assert.equal(afterPurge.items.some((i) => i.id === 'trash-old'), false);
+    }
+
+    // Locked vault fails closed.
+    await ctrl.handleMessage({ type: 'lock' });
+    const lockedTrash = await ctrl.handleVaultOpsMessage({ type: 'vaultListTrash' });
+    assert.equal(lockedTrash.ok, false);
+    if (!lockedTrash.ok) assert.equal(lockedTrash.code, 'locked');
+  });
 });

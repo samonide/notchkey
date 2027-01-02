@@ -60,6 +60,18 @@ export interface VaultItemSummary {
   error?: string;
 }
 
+/** Strictly non-secret metadata for an item in Trash. */
+export interface TrashedItemSummary {
+  id: string;
+  type: number;
+  name: string;
+  username: string;
+  host: string;
+  deletedDate: string;
+  shared?: boolean;
+  organisation?: string;
+}
+
 export interface StoredAccount {
   serverUrl: string;
   email: string;

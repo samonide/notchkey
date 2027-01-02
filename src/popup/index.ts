@@ -92,6 +92,7 @@ import {
   computeTotpRemaining,
   formatRevisionDate,
   formatTotpCode,
+  passkeyDetailText,
   renderPasswordHtml,
 } from './detail-helpers.js';
 import { EarlyTyping } from './early-typing.js';
@@ -3474,7 +3475,7 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
 
   if (detail.hasPasskey) {
     parts.push(
-      `<div class="f"><div class="b"><div class="k">Passkey</div><div class="detail-totp-err">Saved here, but notchkey can’t use passkeys yet.</div></div></div>`,
+      `<div class="f"><div class="b"><div class="k">Passkey</div><div class="detail-totp-err" id="detail-passkey-note">${esc(passkeyDetailText(passkeyUi.enabled))}</div></div></div>`,
     );
   }
 
@@ -4019,6 +4020,9 @@ async function loadPasskeyState(): Promise<void> {
     if (!whenPointerUp('settings-render', () => render())) render();
   } else if (ui.view === 'unlocked' && ui.homeMounted) {
     updateHomeNotes();
+  } else if (ui.view === 'item') {
+    const el = document.getElementById('detail-passkey-note');
+    if (el) el.textContent = passkeyDetailText(passkeyUi.enabled);
   }
 }
 

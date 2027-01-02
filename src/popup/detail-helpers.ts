@@ -74,3 +74,10 @@ export function computeTotpRemaining(
   const ratio = Math.max(0, Math.min(1, remMs / periodMs));
   return { secondsLeft, ratio };
 }
+
+/** Detail-screen status note for logins that carry a saved passkey. */
+export function passkeyDetailText(enabled: boolean): string {
+  return enabled
+    ? 'Saved in vault. Passkey sign-in is on.'
+    : 'Saved in vault. Turn on Passkeys in Settings to use it.';
+}

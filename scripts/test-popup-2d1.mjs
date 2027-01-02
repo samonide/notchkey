@@ -953,7 +953,7 @@ async function runSuite(browser, mock) {
     hasPlainUri: document.body.textContent.includes('atlas.example'),
     hasAppUri: document.body.textContent.includes('androidapp://com.atlas.bank'),
     hasChecksumNote: document.body.textContent.includes('An address was left out because it may have been changed.'),
-    hasPasskey: document.body.textContent.includes('Saved here, but notchkey can’t use passkeys yet.'),
+    hasPasskey: document.body.textContent.includes('Saved in vault. Turn on Passkeys in Settings to use it.'),
     hasOldPasskeyBox: Boolean(document.querySelector('.detail-passkey')),
     hasRevDate: document.body.textContent.includes('11 November 2025'),
     hasImgTag: Boolean(document.querySelector('img')),

@@ -59,7 +59,7 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 ## Popup home, search, and basic item view (Step 2c)
 
-- **Current site with `activeTab` (plus install-time `host_permissions`):** `permissions` contains only `['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']` (no `tabs`, no clipboard permissions, no `nativeMessaging`, no persistent content scripts); `host_permissions` contains `['https://*/*', 'http://*/*']` for server connections, which shows the browser's standard site-access warning at install. The popup reads the active tab's URL via `tabs.query({ active: true, currentWindow: true })` and listens to `tabs.onActivated`, `tabs.onUpdated`, and `tabs.onRemoved` so logins from a previous site never stay on screen if the tab navigates while the popup is open (including when cross-origin navigation omits `changeInfo.url`). Shipped builds contain no test hook, URL parameter, or message that can set the current site (only `?onboarding=1` toggles the centered tab layout).
+- **Current site with `activeTab` (plus install-time `host_permissions`):** Core `permissions` are `['storage', 'unlimitedStorage', 'alarms', 'activeTab', 'scripting']` (plus `offscreen` on Chrome only for optional clipboard writes/clears). `optional_permissions` are `['idle', 'contextMenus', 'clipboardWrite']`, requested only when enabled in Settings. There is no `tabs`, no `clipboardRead`, no `nativeMessaging`, and no persistent manifest content scripts (dynamic content scripts are registered only for opt-in features such as inline autofill, autosave, and passkeys). `host_permissions` contains `['https://*/*', 'http://*/*']` for server connections, which shows the browser's standard site-access warning at install. The popup reads the active tab's URL via `tabs.query({ active: true, currentWindow: true })` and listens to `tabs.onActivated`, `tabs.onUpdated`, and `tabs.onRemoved` so logins from a previous site never stay on screen if the tab navigates while the popup is open (including when cross-origin navigation omits `changeInfo.url`). Shipped builds contain no test hook, URL parameter, or message that can set the current site (only `?onboarding=1` toggles the centered tab layout).
 - **Site plate states:** Websites show their key colour, `hostEnd` (so long hosts keep their ending visible), and logins ordered strictly by the Blood core. Sites with more than 3 logins scroll inside a capped list (`max-height: 126px`) so the vault tabs remain visible. When an `https` login matches an `http` page (`httpDowngrade`), a plain not-secure warning is shown. Non-websites show no site plate and no "no login" message. While the first query after unlock builds the index, the site plate shows a quiet loading state in a fixed-height slot (never a false "no login").
 - **Tabs and other item types:** Logins (default, with sticky letter headings), Favourites (read-only from the server's `favorite` flag, the only field added to `VaultItemSummary`), Cards, and Notes, with counts. Identity, SSH key, and unknown item types appear in an `Other` tab whenever present and are always searchable.
 - **Live search and failure isolation:** Search queries go through `queryCore` with monotonic request numbering so older responses never overwrite newer ones. The search input stays mounted across typing, clearing, IME composition, and background sync updates. Multi-word Unicode highlighting escapes all text and emits only `<mark>` tags. Background interruption and `stale` each retry once; `locked` wipes popup search memory and returns to the unlock screen; `stale` and `failed` show clear messages and never appear as "nothing matches" or "no login for this site".
@@ -76,10 +76,10 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 
 ## Copy buttons and Recent tab (Step 2d2)
 
-- **One-press copy without extra permissions:** Home (username, password, 2FA code for the chosen current-site login) and item pages (username, password, 2FA code, hidden custom fields, addresses, notes) fetch one value per user press via `copyItemValue` and write it with `navigator.clipboard.writeText`. No `clipboardWrite`, `clipboardRead`, or `offscreen` permission is requested. Copied values stay on the clipboard (no clearing timer, never reads the clipboard). If the browser refuses a write (such as after transient user activation expires), the popup says "Not copied. Press copy again." and never claims it was copied.
+- **One-press copy and optional timed clipboard clear:** Home (username, password, 2FA code for the chosen current-site login) and item pages (username, password, 2FA code, hidden custom fields, addresses, notes) fetch one value per user press via `copyItemValue` and write it with `navigator.clipboard.writeText`. Timed clipboard auto-clear is optional (`off`, `30s`, `60s`, or `120s`; off by default) and uses the optional `clipboardWrite` permission (`offscreen` on Chrome, `navigator.clipboard` on Firefox; zero `clipboardRead`). After copying a secret (`password`, `totp`, or `field`) in the popup when auto-clear is enabled, the popup asks the background to arm the timer; firing it writes an empty string without reading the clipboard first. If the browser refuses a write (such as after transient user activation expires), the popup says "Not copied. Press copy again." and never claims it was copied.
 - **Same security rules as Show:** `copyItemValue` runs inside the background queue, checks session/lock/expiry before and after decrypting, enforces `reprompt` and `viewPassword: false` (still allowing 2FA codes), computes the 2FA code valid at the moment of the press without the middle space, and drops late replies.
 - **Encrypted device-local Recent tab:** Copying any value from a login or showing its password records `{ id, at }` (newest first, up to 20, excluding current-site logins and deleted items). The list is encrypted with the vault key (`HKDF-SHA256` + `AES-256-GCM`, bound to the account) under `recentUsed` in `storage.local`, never sent to the server, cleared on sign-out and Reset, and falls back to empty if unreadable. Saves run through the existing write queue and full-disk rules and never block a copy.
-- **Shared organisation items:** Items with an `organizationId` are unwrapped in background memory via `SharedLogins` (`src/crypto/org-keys.ts`) and can be opened, viewed, filled, and copied (respecting `viewPassword: false`, while keeping 2FA codes available). Items whose organisation key cannot be opened show "Shared item" with a clear message rather than a damage warning. Editing shared logins is not built yet.
+- **Shared organisation items:** Items with an `organizationId` are unwrapped in background memory via `SharedLogins` (`src/crypto/org-keys.ts`) and can be opened, viewed, filled, copied, created, and edited when permitted (`createOrgLogin` / `editOrgLogin` in `src/background/vault-ops.ts`), respecting `viewPassword: false` while keeping 2FA codes available. Items whose organisation key cannot be opened show "Shared item" with a clear message rather than a damage warning.
 
 ## Password and word-phrase generator core (Step 2e1)
 
@@ -97,15 +97,20 @@ notchkey is a Manifest V3 browser extension for Chrome and Firefox built in Type
 - **One source of results:** The popup only asks the background's `generatePassword`. It has no random code of its own, so when the generator fails the screen shows a message and Try again, never an older or weaker result.
 - **Only the newest request counts:** Every changed option drops the shown result at once and turns Copy off until the answer to the newest request arrives. Older answers are ignored.
 - **Popup memory only:** The result is never written to storage, logs, Recent, the page address, or the title. It is dropped on Back, lock, sign-out, and close. The chosen options stay until the popup closes.
-- **Clipboard:** Copy writes exactly the text on screen with `navigator.clipboard.writeText`. The clipboard is never read or cleared.
+- **Clipboard:** Copy on the generator screen writes exactly the text on screen with `navigator.clipboard.writeText` (without arming auto-clear). The background `generate-password` command writes via the clipboard manager (Chrome `offscreen` or Firefox fallback) and arms optional timed auto-clear when enabled. The clipboard is never read.
+
+## Additional shipped modules
+
+- **Full-tab desktop dashboard (`tab.html`):** `src/tab/index.ts` provides a desktop workspace opened from the popup for browsing, search, item editing, trash, folders, tools, and settings.
+- **Custom PIN unlock:** `src/crypto/pin.ts` enforces a 5-character minimum, PBKDF2-SHA256 at 600,000 iterations, and wipes the PIN after 5 wrong tries.
+- **Opt-in WebAuthn passkeys:** `src/background/passkeys.ts` registers dynamic content scripts only when enabled, supports ES256 (P-256, COSE alg `-7`), supports per-site exclusions, and falls back to device/browser passkeys when locked or declined.
+- **Inline autofill, autosave, and vault ops:** Dynamic content scripts handle inline autofill (`src/background/inline.ts`), autosave prompts (`src/background/autosave.ts`), and click-only card/identity fill. `src/background/vault-ops.ts` handles trash, folders, custom fields, URI match modes (regex disabled), and shared organisation login create/edit.
 
 ## What is not built yet
 
-- Suggestions on the page itself (Step 3). Filling starts only in the popup.
-- Automatic save and update prompts on web form submit (Step 4)
-- Deleting items, and changing shared logins, cards, notes, custom fields or address match settings
-- Non-authenticator two-step methods (WebAuthn/passkeys, email, Duo, YubiKey)
+- Non-authenticator sign-in 2FA methods (WebAuthn/passkeys, email, Duo, YubiKey)
 - Legacy `EncType 0` (unauthenticated AES-CBC without HMAC)
+- Regular-expression URI matching (disabled intentionally)
 
 ## Data storage and security boundary
 
@@ -178,7 +183,7 @@ Fills one login into the current page after a press in the popup.
 
 ## Save engine
 
-Saves a new or changed personal login from the popup add/edit screens. Automatic save/update prompts on web form submit and editing shared logins are not built yet.
+Saves a new or changed personal login from the popup add/edit screens. Automatic save/update prompts live in `src/background/autosave.ts`, and shared organisation login create/edit lives in `src/background/vault-ops.ts`.
 
 - **Parts:** `src/crypto/save.ts` builds the request and checks it. `src/background/save.ts` decides, sends and keeps the drafts. `src/api/client.ts` has the three requests. The messages are in `src/types/messages.ts` (`BgSaveRequest`).
 - **One fixed order:** check the account’s keys on the server, load the login again, stop if it isn’t the version that the user saw, build the request, read it back, write a note to session memory, look that the vault is still open, send once, look at the server, update the local copy, delete the note and the draft.

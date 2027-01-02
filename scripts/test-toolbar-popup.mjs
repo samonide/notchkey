@@ -833,31 +833,33 @@ async function escRun(server) {
     if (!popupHeight()) await openReal();
     await waitFor(() => ask('has', '#list .row'), 'home list');
     await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
-    await waitFor(() => ask('has', '[data-act=togglePassword]'), 'Atlas Protected detail');
+    await waitFor(
+      async () => (await ask('has', '#rmp')) && !(await ask('has', '[data-act=togglePassword]')),
+      'Atlas Protected reprompt gate',
+    );
     checkBackLabel('item', await ask('attr', { sel: '[data-act=back]', name: 'aria-label' }), await ask('attr', { sel: '[data-act=back]', name: 'title' }));
-    await ask('click', '[data-act=togglePassword]');
-    await waitFor(() => ask('has', '#rmp'), 'item reprompt #rmp');
     await ask('setVal', { sel: '#rmp', val: 'partial-esc-secret' });
-    await checkEsc('item-reprompt', async () => !(await ask('has', '#rmp')) && (await ask('has', '#detail-scroll')));
+    await checkEsc('item-reprompt', async () => !(await ask('has', '#rmp')) && (await ask('has', '#list .row')));
 
-    // 5. Item page (and verify reprompt prompt + typed text did NOT survive reopen in Firefox)
+    // 5. Item page (and verify typed reprompt text did NOT survive reopen in Firefox)
     if (!popupHeight()) {
       await checkReopen('item-reprompt', async () => (await ask('has', '#list .row')) && !(await ask('has', '#rmp')));
       await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
-      await waitFor(() => ask('has', '[data-act=togglePassword]'), 'item page reopened');
-      const rmpAbsentOnItem = !(await ask('has', '#rmp'));
-      await ask('click', '[data-act=togglePassword]');
-      await waitFor(() => ask('has', '#rmp'), 'item reprompt reopened');
+      await waitFor(() => ask('has', '#rmp'), 'item reprompt gate reopened');
       const rmpCleared = (await ask('val', '#rmp')) === '';
-      const ok = rmpAbsentOnItem && rmpCleared;
-      escResults.push({ screen: 'item-reprompt-cleared', closedPopup: false, stayed: ok, ok, note: `absent=${rmpAbsentOnItem} cleared=${rmpCleared}` });
+      const rmpGated = !(await ask('has', '[data-act=togglePassword]'));
+      const ok = rmpCleared && rmpGated;
+      escResults.push({ screen: 'item-reprompt-cleared', closedPopup: false, stayed: ok, ok, note: `cleared=${rmpCleared} gated=${rmpGated}` });
       console.log(`${NAME} esc:item-reprompt-cleared: ${JSON.stringify(escResults.at(-1))}`);
-      // Close reprompt via Esc or reopen cleanly so item page Esc is tested without prompt open
       await openReal();
       await waitFor(() => ask('has', '#list .row'), 'home list for item Esc');
-      await ask('clickText', { sel: '#list .row .open', text: 'Atlas Protected' });
-      await waitFor(() => ask('has', '#detail-scroll'), 'item page for Esc');
     }
+    await waitFor(() => ask('has', '#list .row'), 'home list before non-reprompt item Esc');
+    await ask('clickText', { sel: '#list .row .open', text: 'Long Username Portal' });
+    await waitFor(
+      async () => (await ask('has', '#detail-scroll')) && (await ask('has', '[data-act=togglePassword]')),
+      'item page for Esc',
+    );
     await checkEsc('item', () => ask('has', '#list .row'));
     if (escIsFirefox) await checkReopen('item', () => ask('has', '#list .row'));
 

@@ -209,7 +209,6 @@ h1,h2,h3,p{margin:0}
 
 /* Forms (Inspector Edit, Generator, Settings, Import/Export, Unlock) */
 .td-form-grid{display:grid;gap:12px}
-.td-form-grid>.td-opt{border-top:1px solid var(--line);padding-top:10px;padding-bottom:0}
 .td-fld{display:grid;gap:5px}
 .td-fld label,.td-fld .td-lab{font-size:var(--t-xs);font-weight:600;color:var(--ink-2)}
 .td-inp,.td-textarea{width:100%;border-radius:var(--r-md);border:1px solid var(--line-strong);background:var(--bg);color:var(--ink);padding:0 11px;font-size:var(--t-md)}
@@ -232,6 +231,7 @@ h1,h2,h3,p{margin:0}
 
 .td-opt{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 0;border-top:1px solid var(--line)}
 .td-opt:first-of-type{border-top:0;padding-top:0}
+.td-form-grid>.td-opt{border-top:1px solid var(--line);padding-top:10px;padding-bottom:0}
 .td-opt-tx{flex:1;min-width:0}
 .td-opt-tx b{display:block;font-size:var(--t-md);font-weight:600;color:var(--ink)}
 .td-opt-tx small{display:block;font-size:var(--t-xs);color:var(--ink-2);margin-top:2px}

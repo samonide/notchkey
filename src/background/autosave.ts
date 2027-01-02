@@ -13,7 +13,7 @@ import type { LoginChanges } from '../crypto/save.js';
 import { openForDevice, sealForDevice, type TokenBinding } from '../crypto/token.js';
 import type { UnwrappedUserKey } from '../crypto/vault.js';
 import type { ExtPort, TabChangeInfo, TabInfo, WebExtApi } from '../platform/ext.js';
-import { LOCAL_INLINE_SETTINGS, LOCAL_SAVE_NEVER } from '../platform/storage-keys.js';
+import { LOCAL_INLINE_SETTINGS, LOCAL_SAVE_NEVER, SESSION_AUTOSAVE_HANDOFF } from '../platform/storage-keys.js';
 import {
   ALARM_AUTOSAVE_SWEEP,
   AUTOSAVE_DOC_COOLDOWN_MS,
@@ -514,7 +514,11 @@ interface PortSession {
   docId: string | null;
 }
 
-interface PromptEntry {
+type PersistedAutoSaveTarget =
+  | { kind: 'save' }
+  | { kind: 'update'; itemId: string; baseRevision: string; hasExistingUsername: boolean };
+
+interface PersistedPromptEntry {
   attemptId: string;
   tabId: number;
   docId: string | null;
@@ -522,10 +526,13 @@ interface PromptEntry {
   host: string;
   siteKey: string;
   actionHint: AutoSaveActionHint;
-  target: Exclude<AutoSaveTargetDecision, { kind: 'skip' }>;
+  target: PersistedAutoSaveTarget;
   folderName?: string;
-  credDigest?: string;
   delivered: boolean;
+}
+
+interface PromptEntry extends PersistedPromptEntry {
+  credDigest?: string;
 }
 
 interface PendingEditPointer {
@@ -534,8 +541,113 @@ interface PendingEditPointer {
   origin: string;
   host: string;
   actionHint: AutoSaveActionHint;
-  target: Exclude<AutoSaveTargetDecision, { kind: 'skip' }>;
+  target: PersistedAutoSaveTarget;
   expiresAt: number;
+}
+
+interface PersistedHandoffState {
+  prompted?: Record<string, PersistedPromptEntry>;
+  pendingEdit?: PendingEditPointer | null;
+}
+
+function normalizePersistedTarget(raw: unknown): PersistedAutoSaveTarget | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const t = raw as Record<string, unknown>;
+  if (t.kind === 'save') return { kind: 'save' };
+  if (
+    t.kind === 'update' &&
+    isBoundedNonEmpty(t.itemId, MAX_ID_LEN) &&
+    isBoundedNonEmpty(t.baseRevision, MAX_ID_LEN) &&
+    typeof t.hasExistingUsername === 'boolean'
+  ) {
+    return {
+      kind: 'update',
+      itemId: t.itemId,
+      baseRevision: t.baseRevision,
+      hasExistingUsername: t.hasExistingUsername,
+    };
+  }
+  return null;
+}
+
+function normalizePersistedPrompt(raw: unknown): PersistedPromptEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const p = raw as Record<string, unknown>;
+  const target = normalizePersistedTarget(p.target);
+  if (
+    !target ||
+    !isBoundedNonEmpty(p.attemptId, MAX_ID_LEN) ||
+    typeof p.tabId !== 'number' ||
+    !Number.isInteger(p.tabId) ||
+    p.tabId < 0 ||
+    (p.docId !== null && !isBoundedNonEmpty(p.docId, MAX_ID_LEN)) ||
+    !isBoundedNonEmpty(p.origin, MAX_ORIGIN_LEN) ||
+    !isBoundedNonEmpty(p.host, MAX_SITE_KEY_LEN) ||
+    !isBoundedNonEmpty(p.siteKey, MAX_SITE_KEY_LEN) ||
+    typeof p.actionHint !== 'string' ||
+    !ACTION_HINTS.has(p.actionHint as AutoSaveActionHint) ||
+    (p.folderName !== undefined && typeof p.folderName !== 'string') ||
+    typeof p.delivered !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    attemptId: p.attemptId,
+    tabId: p.tabId,
+    docId: p.docId,
+    origin: p.origin,
+    host: p.host,
+    siteKey: p.siteKey,
+    actionHint: p.actionHint as AutoSaveActionHint,
+    target,
+    ...(p.folderName ? { folderName: p.folderName } : {}),
+    delivered: p.delivered,
+  };
+}
+
+function normalizePendingEdit(raw: unknown): PendingEditPointer | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const pe = raw as Record<string, unknown>;
+  const target = normalizePersistedTarget(pe.target);
+  if (
+    !target ||
+    !isBoundedNonEmpty(pe.attemptId, MAX_ID_LEN) ||
+    typeof pe.tabId !== 'number' ||
+    !Number.isInteger(pe.tabId) ||
+    pe.tabId < 0 ||
+    !isBoundedNonEmpty(pe.origin, MAX_ORIGIN_LEN) ||
+    !isBoundedNonEmpty(pe.host, MAX_SITE_KEY_LEN) ||
+    typeof pe.actionHint !== 'string' ||
+    !ACTION_HINTS.has(pe.actionHint as AutoSaveActionHint) ||
+    typeof pe.expiresAt !== 'number' ||
+    !Number.isFinite(pe.expiresAt)
+  ) {
+    return null;
+  }
+  return {
+    attemptId: pe.attemptId,
+    tabId: pe.tabId,
+    origin: pe.origin,
+    host: pe.host,
+    actionHint: pe.actionHint as AutoSaveActionHint,
+    target,
+    expiresAt: pe.expiresAt,
+  };
+}
+
+function toPersistedPrompt(p: PromptEntry): PersistedPromptEntry {
+  return {
+    attemptId: p.attemptId,
+    tabId: p.tabId,
+    docId: p.docId,
+    origin: p.origin,
+    host: p.host,
+    siteKey: p.siteKey,
+    actionHint: p.actionHint,
+    target: p.target,
+    ...(p.folderName ? { folderName: p.folderName } : {}),
+    delivered: p.delivered,
+  };
 }
 
 export function createAutoSaveHandler(deps: AutoSaveDeps) {
@@ -546,6 +658,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   const lastFills = new Map<number, { origin: string; digest: string }>();
   const prompted = new Map<string, PromptEntry>();
   let pendingEdit: PendingEditPointer | null = null;
+  let hydrated = false;
   let pendingQueue: Promise<void> = Promise.resolve();
   // Bumped synchronously by wipeAll() / wipeTab() so in-flight writes started before lock or tab close fail closed.
   let wipeEpoch = 0;
@@ -624,10 +737,15 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     }
   }
 
-  function clearPromptedForTab(tabId: number): void {
+  function clearPromptedForTab(tabId: number): boolean {
+    let removed = false;
     for (const [id, p] of prompted) {
-      if (p.tabId === tabId) prompted.delete(id);
+      if (p.tabId === tabId) {
+        prompted.delete(id);
+        removed = true;
+      }
     }
+    return removed;
   }
 
   const post = (port: ExtPort, msg: BgToAutoSaveMessage): void => {
@@ -665,6 +783,95 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     }
   }
 
+  async function readRawHandoff(): Promise<{
+    prompted: Record<string, PersistedPromptEntry>;
+    pendingEdit: PendingEditPointer | null;
+    invalid: boolean;
+  }> {
+    try {
+      const raw = await ext.storage.session.get(SESSION_AUTOSAVE_HANDOFF);
+      const val = raw[SESSION_AUTOSAVE_HANDOFF];
+      if (val === undefined) return { prompted: {}, pendingEdit: null, invalid: false };
+      if (!val || typeof val !== 'object' || Array.isArray(val)) {
+        return { prompted: {}, pendingEdit: null, invalid: true };
+      }
+      const obj = val as PersistedHandoffState;
+      const outPrompted: Record<string, PersistedPromptEntry> = {};
+      let invalid = false;
+      if (obj.prompted !== undefined) {
+        if (!obj.prompted || typeof obj.prompted !== 'object' || Array.isArray(obj.prompted)) {
+          invalid = true;
+        } else {
+          for (const [id, entry] of Object.entries(obj.prompted)) {
+            const norm = normalizePersistedPrompt(entry);
+            if (norm && norm.attemptId === id) outPrompted[id] = norm;
+            else invalid = true;
+          }
+        }
+      }
+      let outEdit: PendingEditPointer | null = null;
+      if (obj.pendingEdit !== undefined && obj.pendingEdit !== null) {
+        const norm = normalizePendingEdit(obj.pendingEdit);
+        if (norm) outEdit = norm;
+        else invalid = true;
+      }
+      return { prompted: outPrompted, pendingEdit: outEdit, invalid };
+    } catch {
+      return { prompted: {}, pendingEdit: null, invalid: false };
+    }
+  }
+
+  async function hydrateHandoffLocked(
+    pendingMap: Record<string, AutoSavePendingEntry>,
+    opts?: { keepExpiredEdit?: boolean },
+  ): Promise<boolean> {
+    if (hydrated) return false;
+    const raw = await readRawHandoff();
+    hydrated = true;
+    const now = nowFn();
+    let dirty = raw.invalid;
+    for (const [id, entry] of Object.entries(raw.prompted)) {
+      const pending = pendingMap[id];
+      if (pending && now < pending.expiresAt) {
+        prompted.set(id, entry);
+      } else {
+        dirty = true;
+      }
+    }
+    if (raw.pendingEdit) {
+      const pe = raw.pendingEdit;
+      const pending = pendingMap[pe.attemptId];
+      if (!pending) {
+        dirty = true;
+      } else if (!opts?.keepExpiredEdit && (now >= pe.expiresAt || now >= pending.expiresAt)) {
+        dirty = true;
+      } else {
+        pendingEdit = pe;
+      }
+    }
+    return dirty;
+  }
+
+  async function writeHandoffLocked(): Promise<boolean> {
+    try {
+      const promptedObj: Record<string, PersistedPromptEntry> = {};
+      for (const [id, p] of prompted) {
+        promptedObj[id] = toPersistedPrompt(p);
+      }
+      if (Object.keys(promptedObj).length === 0 && !pendingEdit) {
+        await ext.storage.session.remove(SESSION_AUTOSAVE_HANDOFF);
+      } else {
+        const payload: PersistedHandoffState = {};
+        if (Object.keys(promptedObj).length > 0) payload.prompted = promptedObj;
+        if (pendingEdit) payload.pendingEdit = pendingEdit;
+        await ext.storage.session.set({ [SESSION_AUTOSAVE_HANDOFF]: payload });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function scheduleSweepAlarm(map: Record<string, AutoSavePendingEntry>): Promise<void> {
     const entries = Object.values(map);
     if (entries.length === 0) {
@@ -697,8 +904,18 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   async function sweepExpired(): Promise<number> {
     const drops = await withPendingMapLock(async () => {
       const map = await readPendingMap();
+      let handoffDirty = await hydrateHandoffLocked(map);
       const keys = Object.keys(map);
       if (keys.length === 0) {
+        for (const id of [...prompted.keys()]) {
+          prompted.delete(id);
+          handoffDirty = true;
+        }
+        if (pendingEdit) {
+          pendingEdit = null;
+          handoffDirty = true;
+        }
+        if (handoffDirty) await writeHandoffLocked();
         await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
         return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
       }
@@ -708,17 +925,32 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       for (const k of keys) {
         const entry = map[k]!;
         if (now >= entry.expiresAt) {
-          prompted.delete(k);
+          if (prompted.delete(k)) handoffDirty = true;
+          if (pendingEdit?.attemptId === k) {
+            pendingEdit = null;
+            handoffDirty = true;
+          }
           expired.push({ id: k, entry });
         } else {
           next[k] = entry;
         }
+      }
+      for (const id of [...prompted.keys()]) {
+        if (!(id in next)) {
+          prompted.delete(id);
+          handoffDirty = true;
+        }
+      }
+      if (pendingEdit && (!(pendingEdit.attemptId in next) || now >= pendingEdit.expiresAt)) {
+        pendingEdit = null;
+        handoffDirty = true;
       }
       if (expired.length > 0) {
         await writePendingMap(next);
       } else {
         await scheduleSweepAlarm(next);
       }
+      if (handoffDirty) await writeHandoffLocked();
       return expired;
     });
     for (const { id, entry } of drops) {
@@ -752,39 +984,87 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     prompted.clear();
     lastFills.clear();
     pendingEdit = null;
+    hydrated = true;
     await withPendingMapLock(async () => {
-      if (onlyIfPresent && Object.keys(await readPendingMap()).length === 0) return;
-      await ext.storage.session.remove(SESSION_AUTOSAVE_PENDING).catch(() => {});
+      if (onlyIfPresent) {
+        const raw = await ext.storage.session
+          .get([SESSION_AUTOSAVE_PENDING, SESSION_AUTOSAVE_HANDOFF])
+          .catch(() => ({} as Record<string, unknown>));
+        const pendingVal = raw[SESSION_AUTOSAVE_PENDING];
+        const hasPending =
+          pendingVal &&
+          typeof pendingVal === 'object' &&
+          !Array.isArray(pendingVal) &&
+          Object.keys(pendingVal as Record<string, unknown>).length > 0;
+        const hasHandoff = raw[SESSION_AUTOSAVE_HANDOFF] !== undefined;
+        if (!hasPending && !hasHandoff) return;
+      }
+      await ext.storage.session
+        .remove([SESSION_AUTOSAVE_PENDING, SESSION_AUTOSAVE_HANDOFF])
+        .catch(() => {});
       await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
     });
   }
 
   async function wipeTab(tabId: number): Promise<void> {
+    const epoch = wipeEpoch;
     tabWipeEpochs.set(tabId, (tabWipeEpochs.get(tabId) ?? 0) + 1);
     limiter.clearTab(tabId);
     lastFills.delete(tabId);
-    clearPromptedForTab(tabId);
-    if (pendingEdit?.tabId === tabId) pendingEdit = null;
+    let inMemDirty = clearPromptedForTab(tabId);
+    if (pendingEdit?.tabId === tabId) {
+      pendingEdit = null;
+      inMemDirty = true;
+    }
     await withPendingMapLock(async () => {
+      if (epoch !== wipeEpoch) return;
       const map = await readPendingMap();
+      let handoffDirty = (await hydrateHandoffLocked(map)) || inMemDirty;
+      if (clearPromptedForTab(tabId)) handoffDirty = true;
+      if (pendingEdit?.tabId === tabId) {
+        pendingEdit = null;
+        handoffDirty = true;
+      }
       let changed = false;
       const next: Record<string, AutoSavePendingEntry> = {};
       for (const [id, entry] of Object.entries(map)) {
-        if (entry.tabId === tabId) changed = true;
-        else next[id] = entry;
+        if (entry.tabId === tabId) {
+          changed = true;
+          if (prompted.delete(id)) handoffDirty = true;
+          if (pendingEdit?.attemptId === id) {
+            pendingEdit = null;
+            handoffDirty = true;
+          }
+        } else {
+          next[id] = entry;
+        }
       }
       if (changed) await writePendingMap(next);
+      if (handoffDirty) await writeHandoffLocked();
     });
   }
 
   async function deletePendingEntry(attemptId: string): Promise<void> {
-    prompted.delete(attemptId);
+    const epoch = wipeEpoch;
+    let inMemDirty = prompted.delete(attemptId);
+    if (pendingEdit?.attemptId === attemptId) {
+      pendingEdit = null;
+      inMemDirty = true;
+    }
     await withPendingMapLock(async () => {
+      if (epoch !== wipeEpoch) return;
       const map = await readPendingMap();
+      let handoffDirty = (await hydrateHandoffLocked(map)) || inMemDirty;
+      if (prompted.delete(attemptId)) handoffDirty = true;
+      if (pendingEdit?.attemptId === attemptId) {
+        pendingEdit = null;
+        handoffDirty = true;
+      }
       if (attemptId in map) {
         delete map[attemptId];
         await writePendingMap(map);
       }
+      if (handoffDirty) await writeHandoffLocked();
     });
   }
 
@@ -919,6 +1199,16 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
         ? candidates.find((c) => c.id === target.itemId)?.folderName?.trim() || undefined
         : undefined;
 
+    const persistedTarget: PersistedAutoSaveTarget =
+      target.kind === 'save'
+        ? { kind: 'save' }
+        : {
+            kind: 'update',
+            itemId: target.itemId,
+            baseRevision: target.baseRevision,
+            hasExistingUsername: Boolean(target.existingUsername),
+          };
+
     const pEntry: PromptEntry = {
       attemptId,
       tabId: entry.tabId,
@@ -927,24 +1217,41 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       host,
       siteKey,
       actionHint: entry.actionHint,
-      target,
+      target: persistedTarget,
       ...(matchedFolder ? { folderName: matchedFolder } : {}),
       ...(credDigest ? { credDigest } : {}),
       delivered: false,
     };
 
-    // Deliver immediately if a matching live port is already open on this tab.
-    for (const [port, s] of sessions) {
-      if (s.tabId === entry.tabId && s.docId && s.origin === entry.origin) {
-        pEntry.docId = s.docId;
-        pEntry.delivered = true;
-        prompted.set(attemptId, pEntry);
-        post(port, promptMsgFor(pEntry));
-        return;
+    let deliveredPort: ExtPort | null = null;
+    const committed = await withPendingMapLock(async () => {
+      if (isStale()) return false;
+      const map = await readPendingMap();
+      const cur = map[attemptId];
+      if (!cur || nowFn() >= cur.expiresAt) return false;
+      await hydrateHandoffLocked(map);
+      // Deliver immediately if a matching live port is already open on this tab.
+      for (const [port, s] of sessions) {
+        if (s.tabId === entry.tabId && s.docId && s.origin === entry.origin) {
+          pEntry.docId = s.docId;
+          pEntry.delivered = true;
+          deliveredPort = port;
+          break;
+        }
       }
+      // Classic navigation in flight: hold until the destination document sends hello.
+      prompted.set(attemptId, pEntry);
+      const ok = await writeHandoffLocked();
+      if (!ok) {
+        prompted.delete(attemptId);
+        return false;
+      }
+      return true;
+    });
+    if (!committed || isStale()) return;
+    if (deliveredPort) {
+      post(deliveredPort, promptMsgFor(pEntry));
     }
-    // Classic navigation in flight: hold until the destination document sends hello.
-    prompted.set(attemptId, pEntry);
   }
 
   async function applyPendingEvaluations(
@@ -961,6 +1268,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     await withPendingMapLock(async () => {
       if (epoch !== wipeEpoch) return;
       const map = await readPendingMap();
+      let handoffDirty = await hydrateHandoffLocked(map);
       const now = nowFn();
       let changed = false;
       for (const [attemptId, entry] of Object.entries(map)) {
@@ -977,12 +1285,17 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
           effects.push({ kind: 'prompt', attemptId, entry, tabEpoch: tabWipeEpochs.get(entry.tabId) ?? 0 });
         } else {
           delete map[attemptId];
-          prompted.delete(attemptId);
+          if (prompted.delete(attemptId)) handoffDirty = true;
+          if (pendingEdit?.attemptId === attemptId) {
+            pendingEdit = null;
+            handoffDirty = true;
+          }
           changed = true;
           effects.push({ kind: 'decision', attemptId, entry, outcome: ev.action, reason: ev.reason });
         }
       }
       if (changed) await writePendingMap(map);
+      if (handoffDirty) await writeHandoffLocked();
     });
 
     for (const eff of effects) {
@@ -1266,18 +1579,48 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
             // Deliver any confirmed classic-navigation prompt waiting for this tab's new document.
             if (enabled && auth && !neverSave) {
               const docSiteKey = inlineSiteKeyFromUrl(freshUrl, regDomain) ?? '';
-              for (const p of prompted.values()) {
+              const helloEpoch = wipeEpoch;
+              const helloTabEpoch = tabWipeEpochs.get(session.tabId) ?? 0;
+              const helloOrigin = session.origin;
+              const toDeliver = await withPendingMapLock(async () => {
                 if (
-                  !p.delivered &&
-                  p.tabId === session.tabId &&
-                  (p.origin === session.origin || (docSiteKey && docSiteKey === p.siteKey))
+                  helloEpoch !== wipeEpoch ||
+                  helloTabEpoch !== (tabWipeEpochs.get(helloTabId) ?? 0)
                 ) {
-                  p.docId = msg.docId;
-                  p.origin = session.origin;
-                  p.delivered = true;
-                  post(port, promptMsgFor(p));
+                  return [] as BgToAutoSaveMessage[];
                 }
-              }
+                const map = await readPendingMap();
+                let handoffDirty = await hydrateHandoffLocked(map);
+                const msgs: BgToAutoSaveMessage[] = [];
+                const updated: Array<{ p: PromptEntry; prevDocId: string | null; prevOrigin: string }> = [];
+                for (const p of prompted.values()) {
+                  if (
+                    !p.delivered &&
+                    p.tabId === helloTabId &&
+                    (p.origin === helloOrigin || (docSiteKey && docSiteKey === p.siteKey))
+                  ) {
+                    updated.push({ p, prevDocId: p.docId, prevOrigin: p.origin });
+                    p.docId = helloDocId;
+                    p.origin = helloOrigin;
+                    p.delivered = true;
+                    handoffDirty = true;
+                    msgs.push(promptMsgFor(p));
+                  }
+                }
+                if (handoffDirty) {
+                  const ok = await writeHandoffLocked();
+                  if (!ok) {
+                    for (const { p, prevDocId, prevOrigin } of updated) {
+                      p.docId = prevDocId;
+                      p.origin = prevOrigin;
+                      p.delivered = false;
+                    }
+                    return [] as BgToAutoSaveMessage[];
+                  }
+                }
+                return msgs;
+              });
+              for (const m of toDeliver) post(port, m);
             }
             return;
           }
@@ -1285,10 +1628,27 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
           if (!session.docId) return;
 
           if (msg.t === 'choice') {
-            const p = prompted.get(msg.attemptId);
-            // Single-use consume immediately.
-            prompted.delete(msg.attemptId);
-            if (!p || p.tabId !== session.tabId || p.docId !== session.docId || p.origin !== session.origin) {
+            const choiceEpoch = wipeEpoch;
+            const choiceTabId = session.tabId;
+            const choiceTabEpoch = tabWipeEpochs.get(choiceTabId) ?? 0;
+            const choiceDocId = session.docId;
+            const choiceOrigin = session.origin;
+            // Single-use consume immediately under lock so concurrent clicks or SW restarts cannot replay it.
+            const p = await withPendingMapLock(async () => {
+              if (
+                choiceEpoch !== wipeEpoch ||
+                choiceTabEpoch !== (tabWipeEpochs.get(choiceTabId) ?? 0)
+              ) {
+                return null;
+              }
+              const map = await readPendingMap();
+              let handoffDirty = await hydrateHandoffLocked(map);
+              const found = prompted.get(msg.attemptId);
+              if (prompted.delete(msg.attemptId)) handoffDirty = true;
+              if (handoffDirty) await writeHandoffLocked();
+              return found ?? null;
+            });
+            if (!p || p.tabId !== choiceTabId || p.docId !== choiceDocId || p.origin !== choiceOrigin) {
               return;
             }
             if (msg.choice === 'dismiss') {
@@ -1307,9 +1667,10 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
                 await deletePendingEntry(msg.attemptId);
                 return;
               }
-              const expiresAt = await withPendingMapLock(async () => {
-                if (epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(editTabId) ?? 0)) return null;
+              const savedEdit = await withPendingMapLock(async () => {
+                if (epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(editTabId) ?? 0)) return false;
                 const map = await readPendingMap();
+                let handoffDirty = await hydrateHandoffLocked(map);
                 const entry = map[msg.attemptId];
                 const now = nowFn();
                 if (!entry || entry.stamp !== auth.stamp || now >= entry.expiresAt) {
@@ -1317,28 +1678,40 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
                     delete map[msg.attemptId];
                     await writePendingMap(map);
                   }
-                  prompted.delete(msg.attemptId);
-                  return null;
+                  if (prompted.delete(msg.attemptId)) handoffDirty = true;
+                  if (pendingEdit?.attemptId === msg.attemptId) {
+                    pendingEdit = null;
+                    handoffDirty = true;
+                  }
+                  if (handoffDirty) await writeHandoffLocked();
+                  return false;
                 }
                 const nextExpiresAt = Math.max(entry.expiresAt, now + AUTOSAVE_EDIT_TTL_MS);
                 if (nextExpiresAt !== entry.expiresAt) {
                   map[msg.attemptId] = { ...entry, expiresAt: nextExpiresAt };
-                  await writePendingMap(map);
+                  const wroteMap = await writePendingMap(map);
+                  if (!wroteMap) return false;
                 }
-                return nextExpiresAt;
+                const prevEdit = pendingEdit;
+                pendingEdit = {
+                  attemptId: msg.attemptId,
+                  tabId: p.tabId,
+                  origin: p.origin,
+                  host: p.host,
+                  actionHint: p.actionHint,
+                  target: p.target,
+                  expiresAt: nextExpiresAt,
+                };
+                const wroteHandoff = await writeHandoffLocked();
+                if (!wroteHandoff) {
+                  pendingEdit = prevEdit;
+                  return false;
+                }
+                return true;
               });
-              if (expiresAt === null || epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(editTabId) ?? 0)) {
+              if (!savedEdit || epoch !== wipeEpoch || tabEpoch !== (tabWipeEpochs.get(editTabId) ?? 0)) {
                 return;
               }
-              pendingEdit = {
-                attemptId: msg.attemptId,
-                tabId: p.tabId,
-                origin: p.origin,
-                host: p.host,
-                actionHint: p.actionHint,
-                target: p.target,
-                expiresAt,
-              };
               await openTrustedPopup();
               return;
             }
@@ -1367,7 +1740,11 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
                 : await deps.saveUpdate(
                     p.target.itemId,
                     p.target.baseRevision,
-                    buildAutoSaveUpdateChanges(p.actionHint, p.target.existingUsername, candidate),
+                    buildAutoSaveUpdateChanges(
+                      p.actionHint,
+                      p.target.hasExistingUsername ? 'present' : '',
+                      candidate,
+                    ),
                   );
             post(port, {
               t: 'saved',
@@ -1486,8 +1863,19 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
       return { ok: true, neverList: next, neverCount: next.length, siteKey: null, neverSave: false };
     }
     if (req.type === 'consumeAutoSaveEdit') {
-      const pe = pendingEdit;
-      pendingEdit = null;
+      const epoch = wipeEpoch;
+      const pe = await withPendingMapLock(async () => {
+        if (epoch !== wipeEpoch) return null;
+        const map = await readPendingMap();
+        let handoffDirty = await hydrateHandoffLocked(map, { keepExpiredEdit: true });
+        const cur = pendingEdit;
+        if (cur) {
+          pendingEdit = null;
+          handoffDirty = true;
+        }
+        if (handoffDirty) await writeHandoffLocked();
+        return cur;
+      });
       if (!pe) return { ok: true, edit: null };
       if (nowFn() >= pe.expiresAt) {
         await deletePendingEntry(pe.attemptId);

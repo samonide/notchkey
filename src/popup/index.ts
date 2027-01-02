@@ -2940,6 +2940,8 @@ async function handleFillSubmit(): Promise<void> {
   document.getElementById('hrmp')?.focus({ preventScroll: true });
 }
 
+const lastHomeNotesHtml = new WeakMap<HTMLElement, string>();
+
 function updateHomeNotes(): void {
   if (whenPointerUp('home-notes', updateHomeNotes)) return;
   const notesSlot = document.getElementById('notes-slot');
@@ -3004,7 +3006,10 @@ function updateHomeNotes(): void {
       `<div class="note" role="status">${icon('alert-triangle')}<p>${notice.title ? `<b>${esc(notice.title)}</b>` : ''}${esc(notice.body)}</p>${notice.showSync && !st.needsSignIn ? '<button type="button" class="btn" data-act="sync">Sync</button>' : ''}</div>`,
     );
   }
-  notesSlot.innerHTML = parts.join('');
+  const nextHtml = parts.join('');
+  if (lastHomeNotesHtml.get(notesSlot) === nextHtml) return;
+  lastHomeNotesHtml.set(notesSlot, nextHtml);
+  notesSlot.innerHTML = nextHtml;
   enhanceCustomSelects(notesSlot, '#pk-target-cipher', { compact: true, block: true });
 }
 
@@ -4008,23 +4013,59 @@ async function loadPasskeyState(): Promise<void> {
   if (seq !== passkeyUi.seq) return;
   let changed = false;
   if (settingsRes?.ok && 'enabled' in settingsRes) {
-    passkeyUi.enabled = settingsRes.enabled;
-    passkeyUi.excludedSites = normalizeExcludedSites(settingsRes.excludedSites);
-    changed = true;
+    const nextExcluded = normalizeExcludedSites(settingsRes.excludedSites);
+    if (
+      passkeyUi.enabled !== settingsRes.enabled ||
+      JSON.stringify(passkeyUi.excludedSites) !== JSON.stringify(nextExcluded)
+    ) {
+      passkeyUi.enabled = settingsRes.enabled;
+      passkeyUi.excludedSites = nextExcluded;
+      changed = true;
+    }
   }
   if (promptRes?.ok && 'prompt' in promptRes) {
     const nextPrompt = promptRes.prompt;
     const prevId = passkeyUi.prompt?.promptId ?? null;
-    passkeyUi.prompt = nextPrompt;
-    if (!nextPrompt) {
-      passkeyUi.selectedCredentialId = null;
-      passkeyUi.selectedTargetCipherId = '';
-    } else if (nextPrompt.promptId !== prevId) {
-      passkeyUi.selectedCredentialId = nextPrompt.candidates?.[0]?.summary.credentialId ?? null;
-      passkeyUi.selectedTargetCipherId = '';
-      passkeyUi.error = '';
+    if (JSON.stringify(passkeyUi.prompt) !== JSON.stringify(nextPrompt)) {
+      passkeyUi.prompt = nextPrompt;
+      changed = true;
     }
-    changed = true;
+    if (!nextPrompt) {
+      if (passkeyUi.selectedCredentialId !== null || passkeyUi.selectedTargetCipherId !== '') {
+        passkeyUi.selectedCredentialId = null;
+        passkeyUi.selectedTargetCipherId = '';
+        changed = true;
+      }
+    } else if (nextPrompt.promptId !== prevId) {
+      const nextSelected =
+        nextPrompt.op === 'get'
+          ? (nextPrompt.candidates?.[0]?.summary.credentialId ?? null)
+          : null;
+      if (
+        passkeyUi.selectedCredentialId !== nextSelected ||
+        passkeyUi.selectedTargetCipherId !== '' ||
+        passkeyUi.error !== ''
+      ) {
+        passkeyUi.selectedCredentialId = nextSelected;
+        passkeyUi.selectedTargetCipherId = '';
+        passkeyUi.error = '';
+        changed = true;
+      }
+    } else if (nextPrompt.op === 'get') {
+      const stillValid = Boolean(
+        passkeyUi.selectedCredentialId &&
+          nextPrompt.candidates?.some(
+            (c) => c.summary.credentialId === passkeyUi.selectedCredentialId,
+          ),
+      );
+      if (!stillValid) {
+        const fallbackCredId = nextPrompt.candidates?.[0]?.summary.credentialId ?? null;
+        if (passkeyUi.selectedCredentialId !== fallbackCredId) {
+          passkeyUi.selectedCredentialId = fallbackCredId;
+          changed = true;
+        }
+      }
+    }
   }
   if (!changed) return;
   if (ui.view === 'settings') {

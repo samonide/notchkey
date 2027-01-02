@@ -1178,4 +1178,53 @@ describe('Wave 2B passkeys controller wiring and bridge guards', () => {
     assert.equal(mock.stateChangedCount, countBeforeTick);
     assert.equal(mock.badgeCalls.length, badgesBeforeTick);
   });
+
+  it('ignores a late-rejecting deferred openPopup() after the passkey prompt already settled', async () => {
+    let rejectOpenPopup!: (err: Error) => void;
+    const mock = makeMockExt({
+      openPopup: () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectOpenPopup = reject;
+        }),
+    });
+    await seedUnlocked(mock, []);
+    await mock.ext.storage.local.set({
+      [LOCAL_PASSKEY_SETTINGS]: { enabled: true, excludedSites: [] },
+    });
+    const ctrl = createBackgroundController(mock.ext, undefined, {
+      coreAssetLoader: async () => assets,
+      now: () => FIXED_NOW,
+    });
+
+    const p = makePasskeyPort({ tab: { id: 19, url: PAGE_URL, active: true } });
+    ctrl.handlePasskeyPort(p.port);
+    const shown = mock.waitForStateChanged();
+    p.emit({
+      t: 'create',
+      requestId: 'req-late-reject',
+      origin: PAGE_ORIGIN,
+      options: {
+        challenge: bytesToBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        rp: { id: 'example.test', name: 'Example' },
+        user: { id: bytesToBase64Url(new Uint8Array([13, 14])), name: 'late@example.test' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    });
+    await shown;
+    assert.equal(mock.openPopupCalls, 1);
+
+    const pending = await ctrl.handlePasskeyMessage({ type: 'getPendingPasskeyPrompt' });
+    assert.ok(pending.ok && 'prompt' in pending && pending.prompt);
+    const resolved = await ctrl.handlePasskeyMessage({
+      type: 'resolvePasskeyPrompt',
+      promptId: pending.prompt.promptId,
+      action: 'cancel',
+    });
+    assert.deepEqual(resolved, { ok: true, resolved: true });
+    await p.waitForReply('req-late-reject');
+
+    rejectOpenPopup(new Error('popup failed after settle'));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(mock.badgeCalls, []);
+  });
 });

@@ -533,12 +533,17 @@ export type BgVaultOpsRequest =
   | { type: 'vaultCreateFolder'; name: string }
   | { type: 'vaultRenameFolder'; folderId: string; name: string }
   | { type: 'vaultDeleteFolder'; folderId: string; confirmed: boolean }
-  | { type: 'vaultSetCipherMeta'; itemId: string; patch: CipherOrgMetaPatch }
+  | {
+      type: 'vaultSetCipherMeta';
+      itemId: string;
+      patch: CipherOrgMetaPatch;
+      expectedRevisionDate?: string | null;
+    }
   | {
       type: 'vaultSaveCustomFields';
       itemId: string;
       fields: readonly PlainCustomField[];
-      options?: { allowNullName?: boolean };
+      options?: { allowNullName?: boolean; expectedRevisionDate?: string | null };
     }
   | {
       type: 'vaultMatchItemUris';
@@ -547,7 +552,12 @@ export type BgVaultOpsRequest =
       equivDomains?: unknown;
     }
   | { type: 'vaultCreateOrgLogin'; draft: OrgCreateCipherDraft }
-  | { type: 'vaultEditOrgLogin'; itemId: string; changes: OrgEditCipherChanges };
+  | {
+      type: 'vaultEditOrgLogin';
+      itemId: string;
+      changes: OrgEditCipherChanges;
+      expectedRevisionDate?: string | null;
+    };
 
 export type BgVaultOpsErrorResponse = { ok: false; code: VaultOpsErrorCode; error: string };
 
@@ -566,7 +576,13 @@ export type BgVaultOpsResponse =
 /** Typed requests for Secure Note/Card/Identity CRUD and click-only Card/Identity fill. */
 export type BgSaveItemsRequest =
   | { type: 'vaultCreateItem'; kind: SaveItemKind; draft: SaveItemDraft }
-  | { type: 'vaultEditItem'; itemId: string; kind: SaveItemKind; draft: SaveItemDraft }
+  | {
+      type: 'vaultEditItem';
+      itemId: string;
+      kind: SaveItemKind;
+      draft: SaveItemDraft;
+      expectedRevisionDate?: string | null;
+    }
   | { type: 'fillCardItem'; itemId: string; tabId?: number; expectedOrigin?: string }
   | { type: 'fillIdentityItem'; itemId: string; tabId?: number; expectedOrigin?: string };
 

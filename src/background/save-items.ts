@@ -57,6 +57,7 @@ export type SaveItemsErrorCode =
   | 'save_refused'
   | 'decrypt_failed'
   | 'reprompt_required'
+  | 'conflict'
   | ItemValidationErrorReason;
 
 export interface CardFillData {
@@ -174,6 +175,7 @@ const ERROR_MESSAGES: Record<SaveItemsErrorCode, string> = {
   save_refused: 'The server refused this change.',
   decrypt_failed: 'Could not decrypt item.',
   reprompt_required: 'Enter your master password.',
+  conflict: 'This item was changed on another device. Synced the latest version — review and try again.',
   wrong_type: 'Item type does not match.',
   no_name: 'Name is required.',
   invalid_input: 'Invalid item request.',
@@ -188,6 +190,12 @@ const ERROR_MESSAGES: Record<SaveItemsErrorCode, string> = {
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const normalizeRevision = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+};
 
 export const saveItemsErrorMessage = (code: SaveItemsErrorCode): string =>
   ERROR_MESSAGES[code] ?? 'Operation failed.';
@@ -380,10 +388,27 @@ export function createSaveItemsController(deps: SaveItemsControllerDeps) {
     return null;
   }
 
+  async function hasRevisionConflict(
+    itemId: string,
+    serverRevision: unknown,
+    expectedRevisionDate?: string | null,
+  ): Promise<boolean> {
+    const serverRev = normalizeRevision(serverRevision);
+    if (!serverRev) return false;
+    let expected = normalizeRevision(expectedRevisionDate);
+    if (!expected) {
+      const read = await deps.getReadSession().catch(() => null);
+      const cached = read?.ciphers.find((c) => c && c.id === itemId);
+      expected = normalizeRevision(cached?.revisionDate);
+    }
+    return expected !== null && expected !== serverRev;
+  }
+
   async function editItem(
     itemId: string,
     kind: SaveItemKind,
     draft: SaveItemDraft,
+    options?: { expectedRevisionDate?: string | null },
   ): Promise<
     | { ok: true; id: string; warnings?: CardWarning[] }
     | { ok: false; code: SaveItemsErrorCode; error: string }
@@ -412,6 +437,10 @@ export function createSaveItemsController(deps: SaveItemsControllerDeps) {
       if (raw.type !== KIND_TO_TYPE[kind]) return fail('wrong_type');
       const repErr = checkRepromptGate(raw, itemId);
       if (repErr) return fail(repErr);
+      if (await hasRevisionConflict(itemId, raw.revisionDate, options?.expectedRevisionDate)) {
+        await notifySync();
+        return fail('conflict');
+      }
 
       const draftRecord = draft as Record<string, unknown>;
       const hasExistingName = typeof raw.name === 'string' && raw.name.trim().length > 0;

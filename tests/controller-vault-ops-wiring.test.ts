@@ -1067,4 +1067,223 @@ describe('Wave 3 vault-ops background controller wiring', () => {
     );
     assert.deepEqual(puts, ['p-rep', 'p-rep', 'org-rep']);
   });
+
+  it('enforces revisionDate conflict checks on setCipherMeta, saveCustomFields, and editOrgLogin', async () => {
+    const now = Date.now();
+    const rev1 = '2027-01-01T12:00:00.000000Z';
+    const rev2 = '2027-01-01T12:05:00.000000Z';
+    const mock = createMockExt();
+    const userKey = randomBytes(64);
+    const { orgKey, wrappedPrivateKey, wrappedOrgKey } = await createWrappedOrgFixture(userKey);
+    const encName = await encryptV1(utf8ToBytes('Shared Login'), orgKey);
+    const orgProfile = {
+      privateKey: wrappedPrivateKey,
+      organizations: [{ id: 'org-1', name: 'Acme', status: 2, enabled: true, key: wrappedOrgKey }],
+    };
+    const orgCollections = [
+      { id: 'col-w', organizationId: 'org-1', readOnly: false, hidePasswords: false },
+    ];
+
+    const personal: Record<string, unknown> = {
+      id: 'p-1',
+      type: 1,
+      favorite: false,
+      folderId: null,
+      fields: [],
+      revisionDate: rev1,
+    };
+    const repItem: Record<string, unknown> = {
+      id: 'p-rep',
+      type: 1,
+      favorite: false,
+      folderId: null,
+      reprompt: 1,
+      fields: [],
+      revisionDate: rev1,
+    };
+    const legacyItem: Record<string, unknown> = {
+      id: 'p-legacy',
+      type: 1,
+      favorite: false,
+      folderId: null,
+      fields: [],
+    };
+    const orgItem: Record<string, unknown> = {
+      id: 'org-1-item',
+      type: 1,
+      organizationId: 'org-1',
+      collectionIds: ['col-w'],
+      viewPassword: true,
+      edit: true,
+      name: encName,
+      login: {},
+      fields: [],
+      revisionDate: rev1,
+    };
+
+    await mock.ext.storage.local.set({
+      [LOCAL_ACCOUNT]: {
+        serverUrl: BASE,
+        email: 'owner@example.test',
+        kdf: { kdf: 0, iterations: 600_000 },
+        wrappedUserKey: 'mock-wrapped',
+        deviceId: 'dev-1',
+        encryptedRefreshToken: null,
+      },
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: now,
+        ciphers: [personal, repItem, legacyItem, orgItem],
+        profile: orgProfile,
+        collections: orgCollections,
+      },
+    });
+    await mock.ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey),
+      userKeyVersion: 1,
+      accessToken: TOKEN,
+      lockAt: now + 60_000,
+      stayDuration: '12h',
+    });
+
+    const serverById = new Map<string, Record<string, unknown>>([
+      ['p-1', { ...personal }],
+      ['p-rep', { ...repItem, revisionDate: rev2 }],
+      ['p-legacy', { ...legacyItem }],
+      ['org-1-item', { ...orgItem }],
+    ]);
+    const puts: string[] = [];
+    let syncs = 0;
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      (async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/sync')) {
+          syncs += 1;
+          return jsonRes({
+            ciphers: [...serverById.values()],
+            profile: orgProfile,
+            collections: orgCollections,
+          });
+        }
+        const m = /\/api\/ciphers\/([^/]+)$/.exec(url);
+        if (m && method === 'GET') {
+          const found = serverById.get(decodeURIComponent(m[1]!));
+          return found ? jsonRes(found) : jsonRes({}, 404);
+        }
+        if (m && method === 'PUT') {
+          const id = decodeURIComponent(m[1]!);
+          puts.push(id);
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          serverById.set(id, { ...body, revisionDate: rev2 });
+          return jsonRes({ id });
+        }
+        return jsonRes({}, 404);
+      }) as typeof fetch,
+      { now: () => now },
+    );
+
+    // Matching revisionDate succeeds across all three routes.
+    assert.deepEqual(
+      await ctrl.handleVaultOpsMessage({
+        type: 'vaultSetCipherMeta',
+        itemId: 'p-1',
+        patch: { favorite: true },
+        expectedRevisionDate: rev1,
+      }),
+      { ok: true, id: 'p-1' },
+    );
+    assert.deepEqual(
+      await ctrl.handleVaultOpsMessage({
+        type: 'vaultSaveCustomFields',
+        itemId: 'p-1',
+        fields: [{ name: 'Tag', value: 'ops', type: FIELD_TYPE_TEXT }],
+        options: { expectedRevisionDate: rev2 },
+      }),
+      { ok: true, id: 'p-1', fieldCount: 1 },
+    );
+    assert.deepEqual(
+      await ctrl.handleVaultOpsMessage({
+        type: 'vaultEditOrgLogin',
+        itemId: 'org-1-item',
+        changes: { name: 'Shared Login v2' },
+        expectedRevisionDate: rev1,
+      }),
+      { ok: true, id: 'org-1-item' },
+    );
+    assert.deepEqual(puts, ['p-1', 'p-1', 'org-1-item']);
+
+    // Reprompt gate runs before conflict check (zero PUT, zero sync).
+    const syncsBeforeRep = syncs;
+    const repMeta = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSetCipherMeta',
+      itemId: 'p-rep',
+      patch: { favorite: true },
+      expectedRevisionDate: rev1,
+    });
+    assert.equal(repMeta.ok, false);
+    if (!repMeta.ok) assert.equal(repMeta.code, 'reprompt_required');
+    assert.equal(puts.length, 3);
+    assert.equal(syncs, syncsBeforeRep);
+
+    // Server changed elsewhere -> all three routes abort PUT, sync, and return conflict.
+    const rev3 = '2027-01-01T12:10:00.000000Z';
+    serverById.set('p-1', { ...serverById.get('p-1')!, revisionDate: rev3 });
+    serverById.set('org-1-item', { ...serverById.get('org-1-item')!, revisionDate: rev3 });
+
+    const pSnap = structuredClone(serverById.get('p-1'));
+    const orgSnap = structuredClone(serverById.get('org-1-item'));
+
+    const metaConflict = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSetCipherMeta',
+      itemId: 'p-1',
+      patch: { favorite: false },
+    });
+    assert.equal(metaConflict.ok, false);
+    if (!metaConflict.ok) {
+      assert.equal(metaConflict.code, 'conflict');
+      assert.match(metaConflict.error, /changed on another device/i);
+    }
+
+    const fieldsConflict = await ctrl.handleVaultOpsMessage({
+      type: 'vaultSaveCustomFields',
+      itemId: 'p-1',
+      fields: [{ name: 'Tag', value: 'stale', type: FIELD_TYPE_TEXT }],
+      options: { expectedRevisionDate: rev1 },
+    });
+    assert.equal(fieldsConflict.ok, false);
+    if (!fieldsConflict.ok) {
+      assert.equal(fieldsConflict.code, 'conflict');
+      assert.match(fieldsConflict.error, /changed on another device/i);
+    }
+
+    const orgConflict = await ctrl.handleVaultOpsMessage({
+      type: 'vaultEditOrgLogin',
+      itemId: 'org-1-item',
+      changes: { name: 'Stale Shared Name' },
+      expectedRevisionDate: rev2,
+    });
+    assert.equal(orgConflict.ok, false);
+    if (!orgConflict.ok) {
+      assert.equal(orgConflict.code, 'conflict');
+      assert.match(orgConflict.error, /changed on another device/i);
+    }
+
+    assert.equal(puts.length, 3);
+    assert.ok(syncs >= syncsBeforeRep + 3);
+    assert.deepEqual(serverById.get('p-1'), pSnap);
+    assert.deepEqual(serverById.get('org-1-item'), orgSnap);
+
+    // Missing revisionDate degrades safely on legacy fixtures.
+    assert.deepEqual(
+      await ctrl.handleVaultOpsMessage({
+        type: 'vaultSetCipherMeta',
+        itemId: 'p-legacy',
+        patch: { favorite: true },
+      }),
+      { ok: true, id: 'p-legacy' },
+    );
+    assert.deepEqual(puts, ['p-1', 'p-1', 'org-1-item', 'p-legacy']);
+  });
 });

@@ -6609,6 +6609,7 @@ export function createBackgroundController(
     server_error: 'Server error. Please try again.',
     save_refused: 'The server refused this change.',
     reprompt_required: 'Enter your master password.',
+    conflict: 'This item was changed on another device. Synced the latest version — review and try again.',
     invalid_input: 'Invalid request.',
     invalid_folder_id: 'Invalid folder ID.',
     empty_name: 'Name is required.',
@@ -6768,6 +6769,14 @@ export function createBackgroundController(
     listOrgCollections: listOrgCollectionsFromCache,
     registrableDomain: (host) => coreIndex.registrableDomain(host),
     hasRepromptAllowance: hasItemRepromptAllowance,
+    getCachedRevisionDate: async (itemId) => {
+      const live = await openToolSession();
+      const found = live?.ciphers.find((c) => c && c.id === itemId) as
+        | { revisionDate?: unknown }
+        | undefined;
+      const rev = typeof found?.revisionDate === 'string' ? found.revisionDate.trim() : '';
+      return rev.length > 0 ? rev : null;
+    },
     syncAfterWrite: async () => {
       if (await openToolSession()) {
         await handleSync();
@@ -7010,7 +7019,15 @@ export function createBackgroundController(
         );
       case 'vaultSetCipherMeta':
         if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
-        return mapOpsResult(await vaultOpsController.setCipherMeta(req.itemId, req.patch));
+        return mapOpsResult(
+          await vaultOpsController.setCipherMeta(
+            req.itemId,
+            req.patch,
+            req.expectedRevisionDate !== undefined
+              ? { expectedRevisionDate: req.expectedRevisionDate }
+              : undefined,
+          ),
+        );
       case 'vaultSaveCustomFields':
         if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
         return mapOpsResult(
@@ -7026,7 +7043,15 @@ export function createBackgroundController(
         return mapOpsResult(await vaultOpsController.createOrgLogin(req.draft));
       case 'vaultEditOrgLogin':
         if (typeof req.itemId !== 'string' || !req.itemId.trim()) return vaultOpsFail('invalid_input');
-        return mapOpsResult(await vaultOpsController.editOrgLogin(req.itemId, req.changes));
+        return mapOpsResult(
+          await vaultOpsController.editOrgLogin(
+            req.itemId,
+            req.changes,
+            req.expectedRevisionDate !== undefined
+              ? { expectedRevisionDate: req.expectedRevisionDate }
+              : undefined,
+          ),
+        );
     }
   }
 
@@ -7071,7 +7096,16 @@ export function createBackgroundController(
       case 'vaultCreateItem':
         return checkPost(await saveItemsController.createItem(req.kind, req.draft));
       case 'vaultEditItem':
-        return checkPost(await saveItemsController.editItem(req.itemId, req.kind, req.draft));
+        return checkPost(
+          await saveItemsController.editItem(
+            req.itemId,
+            req.kind,
+            req.draft,
+            req.expectedRevisionDate !== undefined
+              ? { expectedRevisionDate: req.expectedRevisionDate }
+              : undefined,
+          ),
+        );
       case 'fillCardItem':
         return checkPost(
           await saveItemsController.fillCardItem({

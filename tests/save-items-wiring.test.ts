@@ -717,4 +717,150 @@ describe('save-items CRUD and click-only card/identity fill wiring', () => {
     assert.equal(idOk.ok, true);
     assert.equal(dispatched.length, 2);
   });
+
+  it('enforces revisionDate conflict checks on vaultEditItem before PUT and degrades safely when missing', async () => {
+    const now = Date.now();
+    const rev1 = '2027-01-01T10:00:00.000000Z';
+    const rev2 = '2027-01-01T10:05:00.000000Z';
+    const mock = createMockExt();
+    const { userKey } = await seedUnlockedVault(mock, now);
+    const encName = await encryptV1(utf8ToBytes('Cached Note'), userKey.rawKey);
+    const encRepName = await encryptV1(utf8ToBytes('Protected Note'), userKey.rawKey);
+
+    const cachedNote: Record<string, unknown> = {
+      id: 'n-rev',
+      type: 2,
+      name: encName,
+      secureNote: { type: 0 },
+      reprompt: 0,
+      revisionDate: rev1,
+    };
+    const cachedRep: Record<string, unknown> = {
+      id: 'n-rep',
+      type: 2,
+      name: encRepName,
+      secureNote: { type: 0 },
+      reprompt: 1,
+      revisionDate: rev1,
+    };
+    const cachedLegacy: Record<string, unknown> = {
+      id: 'n-legacy',
+      type: 2,
+      name: encName,
+      secureNote: { type: 0 },
+      reprompt: 0,
+    };
+
+    await mock.ext.storage.local.set({
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: now,
+        ciphers: [cachedNote, cachedRep, cachedLegacy],
+      },
+    });
+
+    const serverById = new Map<string, Record<string, unknown>>([
+      ['n-rev', { ...cachedNote }],
+      ['n-rep', { ...cachedRep, revisionDate: rev2 }],
+      ['n-legacy', { ...cachedLegacy }],
+    ]);
+    let puts = 0;
+    let syncs = 0;
+
+    const ctrl = createBackgroundController(
+      mock.ext,
+      (async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/sync')) {
+          syncs += 1;
+          return jsonRes({ ciphers: [...serverById.values()], profile: {} });
+        }
+        const m = /\/api\/ciphers\/([^/]+)$/.exec(url);
+        if (m && method === 'GET') {
+          const found = serverById.get(decodeURIComponent(m[1]!));
+          return found ? jsonRes(found) : jsonRes({}, 404);
+        }
+        if (m && method === 'PUT') {
+          const id = decodeURIComponent(m[1]!);
+          puts += 1;
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          serverById.set(id, { ...body, revisionDate: rev2 });
+          return jsonRes({ id });
+        }
+        return jsonRes({}, 404);
+      }) as typeof fetch,
+      { now: () => now },
+    );
+
+    // Matching revisionDate succeeds and PUTs cleanly.
+    const matchRes = await ctrl.handleSaveItemsMessage({
+      type: 'vaultEditItem',
+      itemId: 'n-rev',
+      kind: 'note',
+      draft: { name: 'Updated Once' },
+    });
+    assert.deepEqual(matchRes, { ok: true, id: 'n-rev' });
+    assert.equal(puts, 1);
+
+    // Reprompt gate still runs before conflict check (zero PUT, zero sync).
+    const syncsBeforeRep = syncs;
+    const repRes = await ctrl.handleSaveItemsMessage({
+      type: 'vaultEditItem',
+      itemId: 'n-rep',
+      kind: 'note',
+      draft: { name: 'Should Fail Reprompt' },
+      expectedRevisionDate: rev1,
+    });
+    assert.equal(repRes.ok, false);
+    if (!repRes.ok) assert.equal(repRes.code, 'reprompt_required');
+    assert.equal(puts, 1);
+    assert.equal(syncs, syncsBeforeRep);
+
+    // Explicit stale expectedRevisionDate conflicts even if cache has rev2.
+    const serverSnapshot = structuredClone(serverById.get('n-rev'));
+    const explicitConflict = await ctrl.handleSaveItemsMessage({
+      type: 'vaultEditItem',
+      itemId: 'n-rev',
+      kind: 'note',
+      draft: { name: 'Stale Write' },
+      expectedRevisionDate: rev1,
+    });
+    assert.equal(explicitConflict.ok, false);
+    if (!explicitConflict.ok) {
+      assert.equal(explicitConflict.code, 'conflict');
+      assert.match(explicitConflict.error, /changed on another device/i);
+    }
+    assert.equal(puts, 1);
+    assert.ok(syncs > syncsBeforeRep);
+    assert.deepEqual(serverById.get('n-rev'), serverSnapshot);
+
+    // Cached stale revisionDate (changed on another device) conflicts with zero PUT.
+    const rev3 = '2027-01-01T10:10:00.000000Z';
+    serverById.set('n-rev', { ...serverById.get('n-rev')!, revisionDate: rev3 });
+    const syncsBeforeCachedConflict = syncs;
+    const cachedConflict = await ctrl.handleSaveItemsMessage({
+      type: 'vaultEditItem',
+      itemId: 'n-rev',
+      kind: 'note',
+      draft: { name: 'Stale Cached Write' },
+    });
+    assert.equal(cachedConflict.ok, false);
+    if (!cachedConflict.ok) {
+      assert.equal(cachedConflict.code, 'conflict');
+      assert.match(cachedConflict.error, /changed on another device/i);
+    }
+    assert.equal(puts, 1);
+    assert.ok(syncs > syncsBeforeCachedConflict);
+    assert.equal(serverById.get('n-rev')!.revisionDate, rev3);
+
+    // Missing revisionDate degrades safely without blocking legacy fixtures.
+    const legacyRes = await ctrl.handleSaveItemsMessage({
+      type: 'vaultEditItem',
+      itemId: 'n-legacy',
+      kind: 'note',
+      draft: { name: 'Legacy Updated' },
+    });
+    assert.deepEqual(legacyRes, { ok: true, id: 'n-legacy' });
+    assert.equal(puts, 2);
+  });
 });

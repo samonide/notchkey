@@ -135,6 +135,7 @@ function wipeAllSecrets(): void {
   ui.authTotp = '';
   ui.authNeeds2fa = false;
   ui.folders = [];
+  if (ui.section.startsWith('folder:')) ui.section = 'start';
   ui.authKinds = {};
   ui.hibpResult = null;
   ui.importPreview = null;

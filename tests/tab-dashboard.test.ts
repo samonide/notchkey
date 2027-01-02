@@ -258,6 +258,7 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
     assert.ok(index.includes('const folderCounts = computeFolderCounts(st.items);'));
     assert.ok(index.includes('ui.section = resolveDashboardSection(ui.section, ui.folders);'));
+    assert.ok(index.includes("if (ui.section.startsWith('folder:')) ui.section = 'start';"));
     assert.ok(index.includes("act === 'createFolder'"));
     assert.ok(index.includes("act === 'deleteFolder'"));
     assert.equal(

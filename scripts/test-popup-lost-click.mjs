@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import {
   assert,
   connectInPopup,
@@ -209,7 +210,9 @@ const INSTALL_HOLD_HOOK = `(() => {
   window.__lcFillMode = 'pass'; // 'pass' | 'warn'
   window.__lcQueryCoreDone = 0;
   window.__lcQueryCoreDoneAt = 0;
+  window.__lcQueryCoreInFlight = 0;
   window.__lcSyncDone = 0;
+  window.__lcSyncInFlight = 0;
   window.__lcPointerUpAt = 0;
 
   const origSetTimeout = window.setTimeout.bind(window);
@@ -290,6 +293,7 @@ const INSTALL_HOLD_HOOK = `(() => {
     const hq = window.__lcHoldQuery;
     if (hq && hq.armed && !hq.held && msg?.type === 'queryCore') {
       hq.held = true;
+      window.__lcQueryCoreInFlight++;
       return new Promise((resolve, reject) => {
         const p = origSend(msg);
         let done = false;
@@ -298,6 +302,7 @@ const INSTALL_HOLD_HOOK = `(() => {
         let released = false;
         const tryFinish = () => {
           if (done && released) {
+            window.__lcQueryCoreInFlight = Math.max(0, window.__lcQueryCoreInFlight - 1);
             window.__lcQueryCoreDone++;
             window.__lcQueryCoreDoneAt = performance.now();
             if (isErr) reject(result);
@@ -309,15 +314,24 @@ const INSTALL_HOLD_HOOK = `(() => {
         origSetTimeout(() => { if (!released) { released = true; tryFinish(); } }, 3000);
       });
     }
+    const isAutoSync = msg?.type === 'sync' && typeof msg?.ifStaleMs === 'number';
     const ov = window.__lcOverride;
     const h = window.__lcHold;
     const sendRealOrOverride = () => {
       if (ov && ov.msgType === msg?.type) return Promise.resolve(ov.response);
       return origSend(msg);
     };
-    if (h && h.armed && !h.held && h.msgType === msg?.type) {
+    const trackSync = (prom) => {
+      window.__lcSyncInFlight++;
+      prom.finally(() => {
+        window.__lcSyncInFlight = Math.max(0, window.__lcSyncInFlight - 1);
+        if (!isAutoSync) origSetTimeout(() => { window.__lcSyncDone++; }, 0);
+      }).catch(() => {});
+      return prom;
+    };
+    if (h && h.armed && !h.held && h.msgType === msg?.type && !isAutoSync) {
       h.held = true;
-      return new Promise((resolve, reject) => {
+      const heldProm = new Promise((resolve, reject) => {
         const p = sendRealOrOverride();
         let done = false;
         let result = null;
@@ -333,18 +347,17 @@ const INSTALL_HOLD_HOOK = `(() => {
         p.then((v) => { done = true; result = v; tryFinish(); }, (err) => { done = true; isErr = true; result = err; tryFinish(); });
         origSetTimeout(() => { if (!released) { released = true; tryFinish(); } }, 3000);
       });
+      return msg?.type === 'sync' ? trackSync(heldProm) : heldProm;
     }
     const p = sendRealOrOverride();
-    if (msg?.type === 'sync') {
-      p.finally(() => {
-        origSetTimeout(() => { window.__lcSyncDone++; }, 0);
-      });
-    }
+    if (msg?.type === 'sync') return trackSync(p);
     if (msg?.type === 'queryCore') {
+      window.__lcQueryCoreInFlight++;
       p.finally(() => {
+        window.__lcQueryCoreInFlight = Math.max(0, window.__lcQueryCoreInFlight - 1);
         window.__lcQueryCoreDone++;
         window.__lcQueryCoreDoneAt = performance.now();
-      });
+      }).catch(() => {});
     }
     return p;
   };
@@ -487,12 +500,19 @@ async function runSuite(bname, server, fixture) {
         console.log(`  [FAIL] ${bname}: safety redraw clears secrets before release: ${label} (leaked: ${leaked.join(', ')})`);
       }
     };
+    const waitIdle = (p, label) =>
+      waitFor(
+        () => p.evalJs('(window.__lcSyncInFlight || 0) === 0 && (window.__lcQueryCoreInFlight || 0) === 0'),
+        `${bname}: sync + queryCore idle (${label})`,
+      );
     const syncAndWait = async (p, label) => {
       const pjs = (e) => p.evalJs(e);
       await waitFor(() => pjs('Boolean(document.querySelector(".foot [data-act=sync]:not(:disabled)"))'), `${bname}: footer sync ready (${label})`);
+      await waitIdle(p, `before ${label}`);
       const before = await pjs('window.__lcSyncDone || 0');
       await p.realClick('.foot [data-act="sync"]');
       await waitFor(() => pjs(`(window.__lcSyncDone || 0) > ${before}`), `${bname}: sync finished (${label})`);
+      await waitIdle(p, `after ${label}`);
     };
     const openFullGhDetail = async (p, fastAutohide = false) => {
       const pjs = (e) => p.evalJs(e);
@@ -523,94 +543,118 @@ async function runSuite(bname, server, fixture) {
       ['syncRepromptOn', fixture.syncRepromptOn, (t) => [SHARED_PASS, SHARED_FIELD, ...totpList(t)]],
     ]) {
       const p = await browser.openPopup();
-      const totp = await openFullGhDetail(p);
-      server.setSync(payload);
-      const syncBefore = await p.evalJs('window.__lcSyncDone || 0');
-      const box = await p.realPointerDown('[data-act="back"]');
-      await p.evalJs('document.querySelector(".foot [data-act=sync]").click()');
-      await checkGone(p, label, forbiddenFn(totp));
-      await p.realPointerUp(box);
-      await waitFor(() => p.evalJs(`(window.__lcSyncDone || 0) > ${syncBefore}`), `${bname}: sync finished (${label})`);
-      await p.evalJs('window.__lcHold = null; window.__lcOverride = null;');
-      server.setSync(fixture.syncOpen);
+      try {
+        const totp = await openFullGhDetail(p);
+        server.setSync(payload);
+        const syncBefore = await p.evalJs('window.__lcSyncDone || 0');
+        const box = await p.realPointerDown('[data-act="back"]');
+        await p.evalJs('document.querySelector(".foot [data-act=sync]").click()');
+        await checkGone(p, label, forbiddenFn(totp));
+        await p.realPointerUp(box);
+        await waitFor(() => p.evalJs(`(window.__lcSyncDone || 0) > ${syncBefore}`), `${bname}: sync finished (${label})`);
+        await p.evalJs('window.__lcHold = null; window.__lcOverride = null;');
+        server.setSync(fixture.syncOpen);
+      } finally {
+        await p.close();
+      }
     }
 
     // 7d2. syncRepromptOn with no revealed password/field (only live TOTP visible)
     {
       const p = await browser.openPopup();
-      const pjs = (e) => p.evalJs(e);
-      server.setSync(fixture.syncOpen);
-      await pjs('window.__lcOverride = null; window.__lcFastAutohide = false; window.__lcHold = null;');
-      await syncAndWait(p, 'reprompt TOTP');
-      await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (reprompt TOTP)`);
-      await p.realClick('#site-accts .more');
-      await waitFor(() => pjs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: totp ready (reprompt TOTP)`);
-      const totp = await pjs('document.getElementById("detail-totp-code")?.textContent?.trim() || ""');
-      server.setSync(fixture.syncRepromptOn);
-      const syncBefore = await pjs('window.__lcSyncDone || 0');
-      const box = await p.realPointerDown('[data-act="back"]');
-      await pjs('document.querySelector(".foot [data-act=sync]").click()');
-      await checkGone(p, 'syncRepromptOn (TOTP only)', totpList(totp));
-      await p.realPointerUp(box);
-      await waitFor(() => pjs(`(window.__lcSyncDone || 0) > ${syncBefore}`), `${bname}: sync finished (reprompt TOTP)`);
-      server.setSync(fixture.syncOpen);
+      try {
+        const pjs = (e) => p.evalJs(e);
+        server.setSync(fixture.syncOpen);
+        await pjs('window.__lcOverride = null; window.__lcFastAutohide = false; window.__lcHold = null;');
+        await syncAndWait(p, 'reprompt TOTP');
+        await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (reprompt TOTP)`);
+        await p.realClick('#site-accts .more');
+        await waitFor(() => pjs('Boolean(document.getElementById("detail-totp-code"))'), `${bname}: totp ready (reprompt TOTP)`);
+        const totp = await pjs('document.getElementById("detail-totp-code")?.textContent?.trim() || ""');
+        server.setSync(fixture.syncRepromptOn);
+        const syncBefore = await pjs('window.__lcSyncDone || 0');
+        const box = await p.realPointerDown('[data-act="back"]');
+        await pjs('document.querySelector(".foot [data-act=sync]").click()');
+        await checkGone(p, 'syncRepromptOn (TOTP only)', totpList(totp));
+        await p.realPointerUp(box);
+        await waitFor(() => pjs(`(window.__lcSyncDone || 0) > ${syncBefore}`), `${bname}: sync finished (reprompt TOTP)`);
+        server.setSync(fixture.syncOpen);
+      } finally {
+        await p.close();
+      }
     }
 
     // 7d3. Benign sync on already-locked reprompt: 1 item must preserve a held click on Back
     {
       const p = await browser.openPopup();
-      const pjs = (e) => p.evalJs(e);
-      server.setSync(fixture.syncRepromptOn);
-      await pjs('window.__lcOverride = null; window.__lcFastAutohide = false; window.__lcHold = null; window.__lcClicks = 0; window.__lcSameBtn = false;');
-      await syncAndWait(p, 'locked reprompt');
-      await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (locked reprompt)`);
-      await p.realClick('#site-accts .more');
-      await waitFor(() => pjs('Boolean(document.querySelector("[data-act=unlockTotp]"))'), `${bname}: locked reprompt item shown`);
-      await pjs('window.__lcHold = { armed: true, held: false, released: false, msgType: "getItemDetail", selector: "[data-act=back]", release: null };');
-      await pjs('document.querySelector(".foot [data-act=sync]").click()');
-      await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: getItemDetail held for locked reprompt benign sync`);
-      await p.realClickHold('[data-act="back"]', 250);
-      await waitFor(() => pjs('Boolean(document.getElementById("q"))'), `${bname}: back to home after benign sync on locked reprompt item`);
-      assert((await pjs('window.__lcClicks')) >= 1 && (await pjs('window.__lcSameBtn')), 'Back click must fire on the same button during benign sync on locked reprompt item');
-      await pjs('window.__lcHold = null;');
-      server.setSync(fixture.syncOpen);
-      ok('benign sync on already-locked reprompt item keeps held Back click');
+      try {
+        const pjs = (e) => p.evalJs(e);
+        server.setSync(fixture.syncRepromptOn);
+        await pjs('window.__lcOverride = null; window.__lcFastAutohide = false; window.__lcHold = null; window.__lcClicks = 0; window.__lcSameBtn = false;');
+        await syncAndWait(p, 'locked reprompt');
+        await waitFor(() => pjs('Boolean(document.querySelector("#site-accts .more"))'), `${bname}: site more ready (locked reprompt)`);
+        await p.realClick('#site-accts .more');
+        await waitFor(() => pjs('Boolean(document.querySelector("[data-act=unlockTotp]"))'), `${bname}: locked reprompt item shown`);
+        await pjs('window.__lcHold = { armed: true, held: false, released: false, msgType: "getItemDetail", selector: "[data-act=back]", release: null };');
+        await pjs('document.querySelector(".foot [data-act=sync]").click()');
+        await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: getItemDetail held for locked reprompt benign sync`);
+        await p.realClickHold('[data-act="back"]', 250);
+        await waitFor(() => pjs('Boolean(document.getElementById("q"))'), `${bname}: back to home after benign sync on locked reprompt item`);
+        assert((await pjs('window.__lcClicks')) >= 1 && (await pjs('window.__lcSameBtn')), 'Back click must fire on the same button during benign sync on locked reprompt item');
+        await pjs('window.__lcHold = null;');
+        server.setSync(fixture.syncOpen);
+        ok('benign sync on already-locked reprompt item keeps held Back click');
+      } finally {
+        await p.close();
+      }
     }
 
     // 7e. Timed hide (PASSWORD_AUTOHIDE_MS accelerated to 120 ms)
     {
       const p = await browser.openPopup();
-      await openFullGhDetail(p, true);
-      const box = await p.realPointerDown('[data-act="back"]');
-      await checkGone(p, 'timed hide', [SHARED_PASS, SHARED_FIELD]);
-      await p.realPointerUp(box);
-      await p.evalJs('window.__lcFastAutohide = false;');
+      try {
+        await openFullGhDetail(p, true);
+        const box = await p.realPointerDown('[data-act="back"]');
+        await checkGone(p, 'timed hide', [SHARED_PASS, SHARED_FIELD]);
+        await p.realPointerUp(box);
+        await p.evalJs('window.__lcFastAutohide = false;');
+      } finally {
+        await p.close();
+      }
     }
 
     // 7f. getItemTotp refused (reprompt_required) arriving while Back is held
     {
       const p = await browser.openPopup();
-      const totp = await openFullGhDetail(p);
-      await p.evalJs('window.__lcOverride = { msgType: "getItemTotp", response: { ok: false, reason: "reprompt_required", error: "Master password required." } }; window.__lcHold = { armed: true, held: false, released: false, msgType: "getItemTotp", selector: "[data-act=back]", release: null };');
-      await p.evalJs('document.querySelector(".foot [data-act=sync]").click()');
-      await waitFor(() => p.evalJs('window.__lcHold.held === true'), `${bname}: getItemTotp held for reprompt test`);
-      const box = await p.realPointerDown('[data-act="back"]');
-      await checkGone(p, 'getItemTotp reprompt_required', totpList(totp));
-      await p.realPointerUp(box);
-      await p.evalJs('window.__lcOverride = null; window.__lcHold = null;');
+      try {
+        const totp = await openFullGhDetail(p);
+        await p.evalJs('window.__lcOverride = { msgType: "getItemTotp", response: { ok: false, reason: "reprompt_required", error: "Master password required." } }; window.__lcHold = { armed: true, held: false, released: false, msgType: "getItemTotp", selector: "[data-act=back]", release: null };');
+        await p.evalJs('document.querySelector(".foot [data-act=sync]").click()');
+        await waitFor(() => p.evalJs('window.__lcHold.held === true'), `${bname}: getItemTotp held for reprompt test`);
+        const box = await p.realPointerDown('[data-act="back"]');
+        await checkGone(p, 'getItemTotp reprompt_required', totpList(totp));
+        await p.realPointerUp(box);
+        await p.evalJs('window.__lcOverride = null; window.__lcHold = null;');
+      } finally {
+        await p.close();
+      }
     }
 
     // 7g. getItemDetail refused (not_found) arriving while Back is held
     {
       const p = await browser.openPopup();
-      const totp = await openFullGhDetail(p);
-      await p.evalJs('window.__lcOverride = { msgType: "getItemDetail", response: { ok: false, reason: "not_found", error: "Item not available." } }; window.__lcHold = { armed: true, held: false, released: false, msgType: "getItemDetail", selector: "[data-act=back]", release: null };');
-      await p.evalJs('document.querySelector(".foot [data-act=sync]").click()');
-      await waitFor(() => p.evalJs('window.__lcHold.held === true'), `${bname}: getItemDetail held for refusal test`);
-      const box = await p.realPointerDown('[data-act="back"]');
-      await checkGone(p, 'getItemDetail refused', [SHARED_NOTES, ...totpList(totp)]);
-      await p.realPointerUp(box);
-      await p.evalJs('window.__lcOverride = null; window.__lcHold = null;');
+      try {
+        const totp = await openFullGhDetail(p);
+        await p.evalJs('window.__lcOverride = { msgType: "getItemDetail", response: { ok: false, reason: "not_found", error: "Item not available." } }; window.__lcHold = { armed: true, held: false, released: false, msgType: "getItemDetail", selector: "[data-act=back]", release: null };');
+        await p.evalJs('document.querySelector(".foot [data-act=sync]").click()');
+        await waitFor(() => p.evalJs('window.__lcHold.held === true'), `${bname}: getItemDetail held for refusal test`);
+        const box = await p.realPointerDown('[data-act="back"]');
+        await checkGone(p, 'getItemDetail refused', [SHARED_NOTES, ...totpList(totp)]);
+        await p.realPointerUp(box);
+        await p.evalJs('window.__lcOverride = null; window.__lcHold = null;');
+      } finally {
+        await p.close();
+      }
     }
 
     // Return main popup to home with syncOpen
@@ -639,10 +683,14 @@ async function runSuite(bname, server, fixture) {
       assert(stuckAfterSwallow, `${label}: footer should still be held after swallowed pointerup`);
       await js(evtJs);
       await until('document.querySelector("footer.foot") !== window.__oldFoot', `footer flushed after ${label}`, 3000);
+      await until('Boolean(document.querySelector(".foot [data-act=sync]:not(:disabled)"))', `footer sync enabled after ${label}`, 5000);
+      await waitIdle(popup, `after ${label}`);
       ok(`swallowed pointerup unsticks on ${label}`);
     }
 
     // 9a. Held press on Fill while site's logins change (sync adds a second login) -> click must do nothing
+    await until('Boolean(document.querySelector("#site-accts [data-act=fill]"))', 'fill ready before 9a');
+    await waitIdle(popup, 'before 9a');
     await js('window.__lcFillPresses = []; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }');
     server.setSync(fixture.syncAddedSite);
     await popup.realClick('.foot [data-act="sync"]');
@@ -656,45 +704,51 @@ async function runSuite(bname, server, fixture) {
     await until('document.querySelectorAll("#site-accts [data-item-id]").length === 2', 'site logins updated after release');
     assert((await js('window.__lcFillPresses.length')) === 0, 'Fill must not fire when site logins changed during held press');
     await js('window.__lcHold = null');
+    await popup.close();
     ok('held press on Fill does nothing when site logins change during press');
 
     // 9b. Held press on "Fill anyway" while warning clears on sync -> never counts as second press
     const popup2 = await browser.openPopup();
-    await waitFor(() => popup2.evalJs('Boolean(document.querySelector("#site-accts [data-act=fill]"))'), `${bname}: popup2 fill ready`);
-    await popup2.evalJs('window.__lcFillMode = "warn"; window.__lcFillPresses = [];');
-    await popup2.realClick('#site-accts [data-act="fill"]');
-    await waitFor(() => popup2.evalJs('document.querySelector("[data-act=fill]")?.textContent.includes("Fill anyway")'), `${bname}: Fill anyway warning shown`);
-    assert((await popup2.evalJs('window.__lcFillPresses.length')) === 1, 'initial Fill press recorded');
-    await popup2.evalJs('window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }');
-    server.setSync(fixture.syncOpen);
-    await popup2.realClick('.foot [data-act="sync"]');
-    await waitFor(() => popup2.evalJs('window.__lcHold.held === true'), `${bname}: sync held for warning check`);
-    await popup2.evalJs('window.__lcQueryCoreDoneBefore = window.__lcQueryCoreDone;');
-    {
-      const box = await popup2.realPointerDown('#site-accts [data-act="fill"]');
-      await waitFor(() => popup2.evalJs('window.__lcQueryCoreDone > window.__lcQueryCoreDoneBefore'), `${bname}: sync + queryCore finished during warning press`);
-      await popup2.realPointerUp(box);
-    }
-    await waitFor(() => popup2.evalJs('!document.querySelector("[data-act=fill]")?.textContent.includes("Fill anyway")'), `${bname}: warning cleared after release`);
-    assert((await popup2.evalJs('window.__lcFillPresses.length')) === 1, 'held click on stale Fill anyway must not send a second press');
-    await popup2.evalJs('window.__lcHold = null');
-    ok('held press on Fill anyway never counts as a second press after sync clears warning');
+    try {
+      await waitFor(() => popup2.evalJs('Boolean(document.querySelector("#site-accts [data-act=fill]"))'), `${bname}: popup2 fill ready`);
+      await waitIdle(popup2, 'before 9b');
+      await popup2.evalJs('window.__lcFillMode = "warn"; window.__lcFillPresses = [];');
+      await popup2.realClick('#site-accts [data-act="fill"]');
+      await waitFor(() => popup2.evalJs('document.querySelector("[data-act=fill]")?.textContent.includes("Fill anyway")'), `${bname}: Fill anyway warning shown`);
+      assert((await popup2.evalJs('window.__lcFillPresses.length')) === 1, 'initial Fill press recorded');
+      await popup2.evalJs('window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }');
+      server.setSync(fixture.syncOpen);
+      await popup2.realClick('.foot [data-act="sync"]');
+      await waitFor(() => popup2.evalJs('window.__lcHold.held === true'), `${bname}: sync held for warning check`);
+      await popup2.evalJs('window.__lcQueryCoreDoneBefore = window.__lcQueryCoreDone;');
+      {
+        const box = await popup2.realPointerDown('#site-accts [data-act="fill"]');
+        await waitFor(() => popup2.evalJs('window.__lcQueryCoreDone > window.__lcQueryCoreDoneBefore'), `${bname}: sync + queryCore finished during warning press`);
+        await popup2.realPointerUp(box);
+      }
+      await waitFor(() => popup2.evalJs('!document.querySelector("[data-act=fill]")?.textContent.includes("Fill anyway")'), `${bname}: warning cleared after release`);
+      assert((await popup2.evalJs('window.__lcFillPresses.length')) === 1, 'held click on stale Fill anyway must not send a second press');
+      await popup2.evalJs('window.__lcHold = null');
+      ok('held press on Fill anyway never counts as a second press after sync clears warning');
 
-    // 9c. Held press on Fill while active tab URL changes to another site -> must do nothing
-    await popup2.evalJs('window.__lcFillMode = "pass"; window.__lcFillPresses = [];');
-    await popup2.evalJs(`(() => {
-      window.__lcTabSwitch = false;
-      window.addEventListener('pointerdown', (e) => {
-        if (!window.__lcTabSwitch && e.target?.closest?.('[data-act=fill]')) {
-          window.__lcTabSwitch = true;
-          setTimeout(() => window.__nkSetTabUrl('https://grafana.holt.internal/login'), 15);
-        }
-      }, true);
-    })()`);
-    await popup2.realClickHold('#site-accts [data-act="fill"]', 300);
-    await waitFor(() => popup2.evalJs('document.querySelector("#home-plate h1")?.textContent.includes("grafana.holt.internal")'), `${bname}: switched to grafana after release`);
-    assert((await popup2.evalJs('window.__lcFillPresses.length')) === 0, 'held click on Fill must not fire after active tab URL changed');
-    ok('held press on Fill does nothing when active tab URL changes during press');
+      // 9c. Held press on Fill while active tab URL changes to another site -> must do nothing
+      await popup2.evalJs('window.__lcFillMode = "pass"; window.__lcFillPresses = [];');
+      await popup2.evalJs(`(() => {
+        window.__lcTabSwitch = false;
+        window.addEventListener('pointerdown', (e) => {
+          if (!window.__lcTabSwitch && e.target?.closest?.('[data-act=fill]')) {
+            window.__lcTabSwitch = true;
+            setTimeout(() => window.__nkSetTabUrl('https://grafana.holt.internal/login'), 15);
+          }
+        }, true);
+      })()`);
+      await popup2.realClickHold('#site-accts [data-act="fill"]', 300);
+      await waitFor(() => popup2.evalJs('document.querySelector("#home-plate h1")?.textContent.includes("grafana.holt.internal")'), `${bname}: switched to grafana after release`);
+      assert((await popup2.evalJs('window.__lcFillPresses.length')) === 0, 'held click on Fill must not fire after active tab URL changed');
+      ok('held press on Fill does nothing when active tab URL changes during press');
+    } finally {
+      await popup2.close();
+    }
 
     // 9d-f. Held press on Fill while a sync changes nothing here, only another login, or this login's password -> fills once
     const fillSyncFailures = [];
@@ -705,56 +759,72 @@ async function runSuite(bname, server, fixture) {
     ]) {
       server.setSync(syncPayload);
       const p = await browser.openPopup();
-      const pjs = (e) => p.evalJs(e);
-      await waitFor(() => pjs('Boolean(document.querySelector("#site-accts [data-act=fill]"))'), `${bname}: popup ready (${label})`);
-      await pjs('window.__lcFillMode = "pass"; window.__lcFillPresses = []; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }');
-      await p.realClick('.foot [data-act="sync"]');
-      await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: sync held (${label})`);
-      await pjs('window.__lcQueryCoreDoneBefore = window.__lcQueryCoreDone; window.__lcQueryCoreDoneAt = 0; window.__lcPointerUpAt = 0;');
-      await p.realClickHold('#site-accts [data-act="fill"]', 300);
-      await waitFor(() => pjs('window.__lcQueryCoreDone > window.__lcQueryCoreDoneBefore'), `${bname}: queryCore finished (${label})`);
-      const presses = await pjs('window.__lcFillPresses');
-      const qAt = await pjs('Math.round(window.__lcQueryCoreDoneAt)');
-      const upAt = await pjs('Math.round(window.__lcPointerUpAt)');
-      await pjs('window.__lcHold = null');
-      if (presses.length === 1 && presses[0].itemId === 's-gh') {
-        ok(`held press on Fill fires once when sync ${label} (qDoneAt=${qAt}, upAt=${upAt})`);
-      } else {
-        const msg = `${label}: got ${JSON.stringify(presses)} (qDoneAt=${qAt}, upAt=${upAt})`;
-        fillSyncFailures.push(msg);
-        console.log(`  [FAIL] ${bname}: held press on Fill fires once when sync ${msg}`);
+      try {
+        const pjs = (e) => p.evalJs(e);
+        await waitFor(() => pjs('Boolean(document.querySelector("#site-accts [data-act=fill]"))'), `${bname}: popup ready (${label})`);
+        await waitIdle(p, `before ${label}`);
+        await pjs('window.__lcFillMode = "pass"; window.__lcFillPresses = []; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }');
+        await p.realClick('.foot [data-act="sync"]');
+        await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: sync held (${label})`);
+        await pjs('window.__lcQueryCoreDoneBefore = window.__lcQueryCoreDone; window.__lcQueryCoreDoneAt = 0; window.__lcPointerUpAt = 0;');
+        await p.realClickHold('#site-accts [data-act="fill"]', 300);
+        await waitFor(() => pjs('window.__lcQueryCoreDone > window.__lcQueryCoreDoneBefore'), `${bname}: queryCore finished (${label})`);
+        const presses = await pjs('window.__lcFillPresses');
+        const qAt = await pjs('Math.round(window.__lcQueryCoreDoneAt)');
+        const upAt = await pjs('Math.round(window.__lcPointerUpAt)');
+        await pjs('window.__lcHold = null');
+        if (presses.length === 1 && presses[0].itemId === 's-gh') {
+          ok(`held press on Fill fires once when sync ${label} (qDoneAt=${qAt}, upAt=${upAt})`);
+        } else {
+          const msg = `${label}: got ${JSON.stringify(presses)} (qDoneAt=${qAt}, upAt=${upAt})`;
+          fillSyncFailures.push(msg);
+          console.log(`  [FAIL] ${bname}: held press on Fill fires once when sync ${msg}`);
+        }
+      } finally {
+        await p.close();
       }
     }
     // 9g. Held press on Fill released while queryCore is still held (siteCoreStatus === 'loading') -> fills once
     {
       server.setSync(fixture.syncOpen);
       const p = await browser.openPopup();
-      const pjs = (e) => p.evalJs(e);
-      await waitFor(() => pjs('Boolean(document.querySelector("#site-accts [data-act=fill]"))'), `${bname}: popup ready (queryCore loading)`);
-      await pjs('window.__lcFillMode = "pass"; window.__lcFillPresses = []; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }; window.__lcHoldQuery = { armed: true, held: false, release: null };');
-      await p.realClick('.foot [data-act="sync"]');
-      await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: sync held (queryCore loading)`);
-      const box = await p.realPointerDown('#site-accts [data-act="fill"]');
-      await waitFor(() => pjs('window.__lcHoldQuery.held === true'), `${bname}: queryCore held (siteCoreStatus=loading)`);
-      await p.realPointerUp(box);
-      const presses = await pjs('window.__lcFillPresses');
-      await pjs('window.__lcHoldQuery.release?.(); window.__lcHoldQuery = null; window.__lcHold = null;');
-      if (presses.length === 1 && presses[0].itemId === 's-gh') {
-        ok('held press on Fill fires once when released while queryCore is loading');
-      } else {
-        const msg = `released while queryCore loading: got ${JSON.stringify(presses)}`;
-        fillSyncFailures.push(msg);
-        console.log(`  [FAIL] ${bname}: ${msg}`);
+      try {
+        const pjs = (e) => p.evalJs(e);
+        await waitFor(() => pjs('Boolean(document.querySelector("#site-accts [data-act=fill]"))'), `${bname}: popup ready (queryCore loading)`);
+        await waitIdle(p, 'before queryCore loading');
+        await pjs('window.__lcFillMode = "pass"; window.__lcFillPresses = []; window.__lcHold = { armed: true, held: false, released: false, msgType: "sync", selector: "[data-act=fill]", release: null }; window.__lcHoldQuery = { armed: true, held: false, release: null };');
+        await p.realClick('.foot [data-act="sync"]');
+        await waitFor(() => pjs('window.__lcHold.held === true'), `${bname}: sync held (queryCore loading)`);
+        const box = await p.realPointerDown('#site-accts [data-act="fill"]');
+        await waitFor(() => pjs('window.__lcHoldQuery.held === true'), `${bname}: queryCore held (siteCoreStatus=loading)`);
+        await p.realPointerUp(box);
+        const presses = await pjs('window.__lcFillPresses');
+        await pjs('window.__lcHoldQuery.release?.(); window.__lcHoldQuery = null; window.__lcHold = null;');
+        await waitIdle(p, 'after queryCore loading');
+        if (presses.length === 1 && presses[0].itemId === 's-gh') {
+          ok('held press on Fill fires once when released while queryCore is loading');
+        } else {
+          const msg = `released while queryCore loading: got ${JSON.stringify(presses)}`;
+          fillSyncFailures.push(msg);
+          console.log(`  [FAIL] ${bname}: ${msg}`);
+        }
+      } finally {
+        await p.evalJs('window.__lcHoldQuery?.release?.(); window.__lcHoldQuery = null; window.__lcHold = null;').catch(() => {});
+        await p.close();
       }
     }
     // 7h. Lock while Back is held (run last so earlier tests stay unlocked)
     {
       const p = await browser.openPopup();
-      const totp = await openFullGhDetail(p);
-      const box = await p.realPointerDown('[data-act="back"]');
-      await p.evalJs('(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: "lock" })');
-      await checkGone(p, 'lock', [SHARED_PASS, SHARED_FIELD, SHARED_NOTES, ...totpList(totp)]);
-      await p.realPointerUp(box);
+      try {
+        const totp = await openFullGhDetail(p);
+        const box = await p.realPointerDown('[data-act="back"]');
+        await p.evalJs('(globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: "lock" })');
+        await checkGone(p, 'lock', [SHARED_PASS, SHARED_FIELD, SHARED_NOTES, ...totpList(totp)]);
+        await p.realPointerUp(box);
+      } finally {
+        await p.close();
+      }
     }
     assert(safetyFailures.length === 0, `Safety redraw leaked secrets before release: ${safetyFailures.join('; ')}`);
     assert(fillSyncFailures.length === 0, `Fill dropped during held sync: ${fillSyncFailures.join('; ')}`);
@@ -765,7 +835,70 @@ async function runSuite(bname, server, fixture) {
   }
 }
 
+async function runHookSelfCheck() {
+  const pending = [];
+  const win = {
+    setTimeout,
+    addEventListener() {},
+    performance: { now: () => Date.now() },
+    chrome: {
+      runtime: {
+        sendMessage(msg) {
+          return new Promise((resolve) => {
+            pending.push({ msg, resolve: () => resolve({ ok: true }) });
+          });
+        },
+      },
+    },
+  };
+  win.window = win;
+  vm.runInNewContext(INSTALL_HOLD_HOOK, win);
+  const send = win.chrome.runtime.sendMessage;
+
+  // Automatic sync-on-open must not steal __lcHold or increment __lcSyncDone.
+  win.__lcHold = { armed: true, held: false, released: false, msgType: 'sync', selector: '#x', release: null };
+  const autoP = send({ type: 'sync', ifStaleMs: 300000 });
+  assert(win.__lcSyncInFlight === 1, 'auto sync increments __lcSyncInFlight');
+  assert(win.__lcHold.held === false, 'auto sync must not be held by __lcHold');
+  const manualP = send({ type: 'sync' });
+  assert(win.__lcSyncInFlight === 2, 'manual sync increments __lcSyncInFlight');
+  assert(win.__lcHold.held === true, 'manual sync is held by __lcHold');
+  pending.shift().resolve();
+  await autoP;
+  await new Promise((r) => setTimeout(r, 10));
+  assert(win.__lcSyncInFlight === 1, 'auto sync decrements __lcSyncInFlight');
+  assert(win.__lcSyncDone === 0, 'auto sync must not increment __lcSyncDone');
+  pending.shift().resolve();
+  win.__lcHold.release();
+  await manualP;
+  await new Promise((r) => setTimeout(r, 10));
+  assert(win.__lcSyncInFlight === 0, 'manual sync decrements __lcSyncInFlight');
+  assert(win.__lcSyncDone === 1, 'manual sync increments __lcSyncDone');
+
+  // queryCore tracks __lcQueryCoreInFlight across both unheld and held paths.
+  const q1 = send({ type: 'queryCore' });
+  assert(win.__lcQueryCoreInFlight === 1, 'unheld queryCore increments in-flight');
+  pending.shift().resolve();
+  await q1;
+  assert(win.__lcQueryCoreInFlight === 0 && win.__lcQueryCoreDone === 1, 'unheld queryCore settles cleanly');
+
+  win.__lcHoldQuery = { armed: true, held: false, release: null };
+  const q2 = send({ type: 'queryCore' });
+  assert(win.__lcHoldQuery.held === true && win.__lcQueryCoreInFlight === 1, 'held queryCore stays in-flight');
+  pending.shift().resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  assert(win.__lcQueryCoreInFlight === 1 && win.__lcQueryCoreDone === 1, 'held queryCore waits for release');
+  win.__lcHoldQuery.release();
+  await q2;
+  assert(win.__lcQueryCoreInFlight === 0 && win.__lcQueryCoreDone === 2, 'released queryCore settles cleanly');
+  console.log('[ok] lost-click hook self-check');
+}
+
 async function main() {
+  if (process.argv.includes('--self-check')) {
+    await runHookSelfCheck();
+    return;
+  }
   const cryptoHelper = await loadCryptoHelper();
   const fixture = await makeFixture(cryptoHelper);
   const server = await startMockServer(fixture);

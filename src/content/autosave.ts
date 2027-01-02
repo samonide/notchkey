@@ -1106,6 +1106,16 @@ function start(): void {
     newPassword?: string;
     pwInputs: HTMLInputElement[];
   } | null = null;
+  let pendingReconnectTimer: number | null = null;
+  const PENDING_RECONNECT_TTL_MS = 5000;
+
+  const clearPendingReconnect = (): void => {
+    if (pendingReconnectTimer !== null) {
+      window.clearTimeout(pendingReconnectTimer);
+      pendingReconnectTimer = null;
+    }
+    pendingReconnectAttempt = null;
+  };
 
   // Bounded observer state (active ONLY while an attempt is pending).
   let pendingAttemptId: string | null = null;
@@ -1269,6 +1279,7 @@ function start(): void {
 
     const attemptId = randomId();
     if (!port) {
+      clearPendingReconnect();
       pendingReconnectAttempt = {
         attemptId,
         origin: window.location.origin,
@@ -1280,6 +1291,9 @@ function start(): void {
         ...(result.newPassword !== undefined ? { newPassword: result.newPassword } : {}),
         pwInputs,
       };
+      pendingReconnectTimer = window.setTimeout(() => {
+        clearPendingReconnect();
+      }, PENDING_RECONNECT_TTL_MS);
       connectPort();
       return;
     }
@@ -1368,7 +1382,7 @@ function start(): void {
     stopObserving();
     promptUi.hide();
     deduper.clear();
-    pendingReconnectAttempt = null;
+    clearPendingReconnect();
     enabled = false;
     neverSave = false;
     locked = true;
@@ -1389,7 +1403,7 @@ function start(): void {
     stopObserving();
     promptUi.hide();
     deduper.clear();
-    pendingReconnectAttempt = null;
+    clearPendingReconnect();
     enabled = false;
     neverSave = false;
     locked = true;
@@ -1416,7 +1430,7 @@ function start(): void {
       neverSave = Boolean(msg.neverSave);
       locked = Boolean(msg.locked);
       const queued = pendingReconnectAttempt;
-      pendingReconnectAttempt = null;
+      clearPendingReconnect();
       if (enabled && !neverSave && !locked) {
         installListeners();
         if (queued && queued.origin === window.location.origin) {
@@ -1472,7 +1486,10 @@ function start(): void {
       return false;
     }
     port = nextPort;
-    nextPort.onMessage.addListener(handlePortMessage);
+    nextPort.onMessage.addListener((raw) => {
+      if (port !== nextPort || destroyed) return;
+      handlePortMessage(raw);
+    });
     nextPort.onDisconnect.addListener(() => {
       consumeLastError();
       if (port !== nextPort || destroyed) return;

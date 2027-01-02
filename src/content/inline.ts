@@ -516,6 +516,8 @@ function start(): void {
   const onVisibilityChange = (): void => {
     if (document.hidden) {
       clearActiveUi();
+      lastTarget = null;
+      reconnectAutoOpen = false;
     } else if (enabled && !paused && !locked && document.activeElement instanceof HTMLInputElement) {
       autoOpenPending = false;
       lastTarget = document.activeElement;
@@ -526,6 +528,8 @@ function start(): void {
   const onRouteChange = (): void => {
     formNonce = '';
     lastForm = null;
+    lastTarget = null;
+    reconnectAutoOpen = false;
     autoOpen.clear();
     clearActiveUi();
   };
@@ -719,7 +723,10 @@ function start(): void {
       return false;
     }
     port = nextPort;
-    nextPort.onMessage.addListener(handlePortMessage);
+    nextPort.onMessage.addListener((raw) => {
+      if (port !== nextPort || destroyed) return;
+      handlePortMessage(raw);
+    });
     nextPort.onDisconnect.addListener(() => {
       consumeLastError();
       if (port !== nextPort || destroyed) return;

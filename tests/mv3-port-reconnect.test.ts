@@ -438,7 +438,7 @@ function createHarness(opts: { url?: string; origin?: string } = {}) {
     },
   };
 
-  const timers = new Map<number, () => void>();
+  const timers = new Map<number, { cb: () => void; delayMs: number }>();
   const globalObj: Record<string, unknown> = {
     chrome: { runtime },
     document: doc,
@@ -488,17 +488,17 @@ function createHarness(opts: { url?: string; origin?: string } = {}) {
       pendingIdle.push(cb);
       return pendingIdle.length;
     },
-    setTimeout: (cb: () => void) => {
+    setTimeout: (cb: () => void, delayMs = 0) => {
       const id = nextTimerId++;
-      timers.set(id, cb);
+      timers.set(id, { cb, delayMs });
       return id;
     },
     clearTimeout: (id: number) => {
       timers.delete(id);
     },
-    setInterval: (cb: () => void) => {
+    setInterval: (cb: () => void, delayMs = 0) => {
       const id = nextTimerId++;
-      timers.set(id, cb);
+      timers.set(id, { cb, delayMs });
       return id;
     },
     clearInterval: (id: number) => {
@@ -543,6 +543,16 @@ function createHarness(opts: { url?: string; origin?: string } = {}) {
     }
   };
 
+  const fireTimeouts = (delayMs?: number): number => {
+    const due = [...timers.entries()].filter(([, entry]) => delayMs === undefined || entry.delayMs === delayMs);
+    for (const [id, entry] of due) {
+      if (!timers.has(id)) continue;
+      timers.delete(id);
+      entry.cb();
+    }
+    return due.length;
+  };
+
   const getOverlayHosts = (): FakeElement[] =>
     docEl.children.filter((c) => c !== body && c.shadowMode === 'closed');
 
@@ -564,6 +574,7 @@ function createHarness(opts: { url?: string; origin?: string } = {}) {
     },
     inject,
     flushIdle,
+    fireTimeouts,
     getOverlayHosts,
     docListenerCount,
     focusInput: (el: FakeInputElement, opts?: { trustedClick?: boolean }) => {
@@ -824,5 +835,75 @@ describe('MV3 port disconnect & reconnect replay', () => {
     ha.firePageHide(false);
     assert.equal(ha.getGuard(AUTOSAVE_GUARD), undefined);
     assert.equal(ha.docListenerCount('submit'), 0);
+  });
+
+  it('ignores stale state messages emitted on disconnected or torn-down ports', () => {
+    // Inline: torn-down port stays dead even if a stale state arrives afterward.
+    const hi = createHarness();
+    hi.inject(INLINE_BUNDLE);
+    const ip1 = hi.ports[0]!;
+    hi.firePageHide(false);
+    assert.equal(hi.docListenerCount('focusin'), 0);
+    ip1.emitMessage({ t: 'state', enabled: true, paused: false, locked: false, openMode: 'auto' });
+    hi.flushIdle();
+    assert.equal(hi.docListenerCount('focusin'), 0, 'stale inline state must not reinstall listeners after teardown');
+    assert.equal(ip1.sent.some((m) => m.t === 'field'), false, 'stale inline state must not trigger field evaluation');
+
+    // Inline: stale port state cannot mutate active state after reconnect onto port 2.
+    const hi2 = createHarness();
+    hi2.inject(INLINE_BUNDLE);
+    const oldInline = hi2.ports[0]!;
+    oldInline.emitMessage({ t: 'state', enabled: true, paused: false, locked: false, openMode: 'auto' });
+    oldInline.fireDisconnect();
+    hi2.focusInput(hi2.userInput, { trustedClick: true });
+    const newInline = hi2.ports[1]!;
+    newInline.emitMessage({ t: 'state', enabled: true, paused: false, locked: false, openMode: 'auto' });
+    oldInline.emitMessage({ t: 'state', enabled: false, paused: true, locked: true, openMode: 'off' });
+    hi2.flushIdle();
+    assert.ok(hi2.docListenerCount('focusin') > 0, 'stale port state must not tear down active reconnected listeners');
+    assert.ok(newInline.sent.some((m) => m.t === 'field'), 'active reconnected inline port must remain operational');
+
+    // Autosave: torn-down port stays dead even if a stale state arrives afterward.
+    const ha = createHarness();
+    ha.inject(AUTOSAVE_BUNDLE);
+    const ap1 = ha.ports[0]!;
+    ha.firePageHide(false);
+    assert.equal(ha.docListenerCount('submit'), 0);
+    ap1.emitMessage({ t: 'state', enabled: true, neverSave: false, locked: false });
+    assert.equal(ha.docListenerCount('submit'), 0, 'stale autosave state must not reinstall listeners after teardown');
+
+    // Autosave: stale port state cannot mutate active state after reconnect onto port 2.
+    const ha2 = createHarness();
+    ha2.inject(AUTOSAVE_BUNDLE);
+    const oldAuto = ha2.ports[0]!;
+    oldAuto.emitMessage({ t: 'state', enabled: true, neverSave: false, locked: false });
+    oldAuto.fireDisconnect();
+    ha2.submitForm(ha2.form, true);
+    const newAuto = ha2.ports[1]!;
+    oldAuto.emitMessage({ t: 'state', enabled: false, neverSave: true, locked: true });
+    newAuto.emitMessage({ t: 'state', enabled: true, neverSave: false, locked: false });
+    assert.ok(ha2.docListenerCount('submit') > 0, 'stale autosave port state must not remove active listeners');
+    assert.ok(newAuto.sent.some((m) => m.t === 'attempt'), 'stale autosave port state must not drop queued attempt on active port');
+  });
+
+  it('autosave: expires pendingReconnectAttempt after 5s TTL so a late state sends zero attempts', () => {
+    const h = createHarness();
+    h.inject(AUTOSAVE_BUNDLE);
+    const p1 = h.ports[0]!;
+    p1.emitMessage({ t: 'state', enabled: true, neverSave: false, locked: false });
+
+    p1.fireDisconnect();
+    h.submitForm(h.form, true);
+    assert.equal(h.ports.length, 2);
+
+    const p2 = h.ports[1]!;
+    assert.equal(p2.sent[0]?.t, 'hello');
+
+    // Simulate SW stalling for 5s without sending state.
+    assert.equal(h.fireTimeouts(5000), 1, 'expected 5s pendingReconnectAttempt TTL timer');
+
+    // Late state reply arrives after TTL expired: must send zero attempt messages.
+    p2.emitMessage({ t: 'state', enabled: true, neverSave: false, locked: false });
+    assert.equal(p2.sent.some((m) => m.t === 'attempt'), false, 'expired reconnect attempt must not be sent on late state');
   });
 });

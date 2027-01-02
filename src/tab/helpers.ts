@@ -5,7 +5,7 @@ import type { LocalHealthAuditResult } from '../background/health-controller.js'
 import type { LoginAuthKind } from '../core/hygiene.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import type { BgPendingPasskeyPrompt, PopupStateSnapshot, SaveResult } from '../types/messages.js';
-import type { VaultItemSummary, VaultSortMode } from '../types/vault.js';
+import type { TrashedItemSummary, VaultItemSummary, VaultSortMode } from '../types/vault.js';
 import { ICONS } from '../popup/icons.js';
 
 export const DASHBOARD_ICONS: Record<string, string> = {
@@ -173,6 +173,7 @@ export type DashboardSection =
   | 'note'
   | 'passkeys'
   | 'fav'
+  | 'trash'
   | `folder:${string}`
   | 'generator'
   | 'security'
@@ -235,6 +236,31 @@ export function filterDashboardItems(
     });
   }
   return out;
+}
+
+export function filterTrashedItems(
+  items: readonly TrashedItemSummary[],
+  query: string,
+): TrashedItemSummary[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...items];
+  return items.filter(
+    (item) =>
+      item.name.toLowerCase().includes(q) ||
+      item.username.toLowerCase().includes(q) ||
+      item.host.toLowerCase().includes(q) ||
+      (item.organisation ?? '').toLowerCase().includes(q),
+  );
+}
+
+export function formatDeletedDate(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'Unknown date';
+  return new Date(ts).toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
 }
 
 export function computeFolderCounts(items: readonly VaultItemSummary[]): Record<string, number> {

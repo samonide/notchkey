@@ -25,6 +25,7 @@ import type {
   SharedOrganisationSummary,
   StayDuration,
   ThemeMode,
+  TrashedItemSummary,
   UsageInfo,
   VaultItemSummary,
   VaultSortMode,
@@ -527,6 +528,7 @@ export type BgVaultOpsRequest =
   | { type: 'vaultTrashCipher'; itemId: string }
   | { type: 'vaultRestoreCipher'; itemId: string }
   | { type: 'vaultPermanentDeleteCipher'; itemId: string; confirmed: boolean }
+  | { type: 'vaultListTrash' }
   | { type: 'vaultListFolders' }
   | { type: 'vaultCreateFolder'; name: string }
   | { type: 'vaultRenameFolder'; folderId: string; name: string }
@@ -553,6 +555,7 @@ export type BgVaultOpsResponse =
   | BgVaultOpsErrorResponse
   | { ok: true }
   | { ok: true; cipher: Record<string, unknown> | null }
+  | { ok: true; items: TrashedItemSummary[] }
   | { ok: true; folders: Array<{ id: string; name: string }> }
   | { ok: true; folder: { id: string; name: string; revisionDate?: string | null } }
   | { ok: true; id: string }

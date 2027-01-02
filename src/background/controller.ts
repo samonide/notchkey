@@ -26,7 +26,7 @@ import {
 } from '../crypto/bytes.js';
 import { cborDecode, decryptV2, wrapV1KeyWithV2 } from '../crypto/cose.js';
 import { decryptV1, decryptV1String, encryptV1 } from '../crypto/enc-v1.js';
-import { decryptFolderName } from '../crypto/folders.js';
+import { decryptFolderName, isTrashedCipher } from '../crypto/folders.js';
 import {
   assertKdfNotWeakened,
   deriveMasterKey,
@@ -225,6 +225,7 @@ import type {
   StoredPrefs,
   StoredSyncCache,
   StoredSyncProfile,
+  TrashedItemSummary,
   VaultItemSummary,
 } from '../types/vault.js';
 
@@ -6565,6 +6566,161 @@ export function createBackgroundController(
             confirmed: req.confirmed === true,
           }),
         );
+      case 'vaultListTrash': {
+        try {
+          const s = await readSessionRaw();
+          const loc = await readLocalOrLockExpired(s);
+          if (!s.userKey || !loc.account || loc.signingOut || lockedSinceStart()) {
+            return vaultOpsFail('locked');
+          }
+          const rawCiphers = Array.isArray(loc.syncCache?.ciphers)
+            ? (loc.syncCache!.ciphers as RawCipher[])
+            : [];
+          const trashed = rawCiphers.filter(
+            (c) =>
+              c &&
+              typeof c === 'object' &&
+              typeof c.id === 'string' &&
+              c.id.length > 0 &&
+              isTrashedCipher(c),
+          );
+          if (trashed.length === 0) return { ok: true, items: [] };
+
+          const deletedById = new Map<string, string>();
+          const personal: RawCipher[] = [];
+          const sharedCiphers: RawCipher[] = [];
+          for (const c of trashed) {
+            deletedById.set(c.id!, c.deletedDate!.trim());
+            const withoutDeleted = { ...c, deletedDate: null };
+            if (isSharedCipher(c)) sharedCiphers.push(withoutDeleted);
+            else personal.push(withoutDeleted);
+          }
+
+          const items: TrashedItemSummary[] = [];
+          if (personal.length > 0) {
+            const summaries = await decryptVaultItems(personal, s.userKey, s.userKey.version);
+            for (const it of summaries) {
+              const deletedDate = deletedById.get(it.id);
+              if (!deletedDate) continue;
+              items.push({
+                id: it.id,
+                type: it.type,
+                name: it.name,
+                username: it.username,
+                host: it.host,
+                deletedDate,
+              });
+            }
+          }
+
+          if (sharedCiphers.length > 0) {
+            const expectedSyncSeq = syncStampSeq;
+            const cacheKey = `${startSessionGen}:${startLockWipeGen}:${loc.syncCache?.syncedAt ?? 0}:${expectedSyncSeq}`;
+            const shared = await getOrOpenShared(
+              loc.syncCache?.profile,
+              s.userKey,
+              cacheKey,
+              expectedSyncSeq,
+              startSessionGen,
+              startLockWipeGen,
+            );
+            if (lockedSinceStart()) return vaultOpsFail('locked');
+            const orgNameById = new Map<string, string>();
+            for (const org of loc.syncCache?.profile?.organizations ?? []) {
+              if (org && typeof org.id === 'string' && typeof org.name === 'string') {
+                orgNameById.set(org.id, org.name);
+              }
+            }
+            const pushSharedFallback = (c: RawCipher) => {
+              const deletedDate = deletedById.get(c.id!);
+              if (!deletedDate) return;
+              const orgName = c.organizationId ? (orgNameById.get(c.organizationId) ?? '') : '';
+              items.push({
+                id: c.id!,
+                type: c.type ?? 1,
+                name: 'Shared item',
+                username: '',
+                host: '',
+                deletedDate,
+                shared: true,
+                locked: true,
+                ...(orgName ? { organisation: orgName } : {}),
+              });
+            };
+            if (shared && shared !== 'stale') {
+              let sharedRows: VaultCoreItem[] | null = null;
+              try {
+                sharedRows = await shared.listForCore(sharedCiphers);
+              } catch {
+                sharedRows = null;
+              }
+              if (lockedSinceStart()) return vaultOpsFail('locked');
+              if (!sharedRows) {
+                for (const c of sharedCiphers) pushSharedFallback(c);
+              } else {
+                const sharedById = new Map<string, RawCipher>();
+                for (const c of sharedCiphers) sharedById.set(c.id!, c);
+                for (const row of sharedRows) {
+                  const deletedDate = deletedById.get(row.id);
+                  if (!deletedDate) continue;
+                  const rawCipher = sharedById.get(row.id);
+                  const orgInfo = rawCipher ? shared.organisationFor(rawCipher) : null;
+                  const orgName = orgInfo?.name ?? '';
+                  if (row.failed) {
+                    const closedProblem = orgInfo !== null && orgInfo.problem !== null;
+                    items.push({
+                      id: row.id,
+                      type: row.type,
+                      name: closedProblem || !orgInfo ? 'Shared item' : row.name,
+                      username: '',
+                      host: '',
+                      deletedDate,
+                      shared: true,
+                      ...(closedProblem || !orgInfo ? { locked: true } : {}),
+                      ...(orgName ? { organisation: orgName } : {}),
+                    });
+                  } else {
+                    let host = '';
+                    for (const u of row.uris) {
+                      const h = extractHostFromUri(u.uri);
+                      if (h) {
+                        host = h;
+                        break;
+                      }
+                    }
+                    items.push({
+                      id: row.id,
+                      type: row.type,
+                      name: row.name,
+                      username: row.username,
+                      host,
+                      deletedDate,
+                      shared: true,
+                      ...(orgName ? { organisation: orgName } : {}),
+                    });
+                  }
+                }
+              }
+            } else {
+              for (const c of sharedCiphers) pushSharedFallback(c);
+            }
+          }
+
+          if (lockedSinceStart()) return vaultOpsFail('locked');
+          items.sort((a, b) => {
+            const ta = Date.parse(a.deletedDate);
+            const tb = Date.parse(b.deletedDate);
+            const va = Number.isFinite(ta) ? ta : 0;
+            const vb = Number.isFinite(tb) ? tb : 0;
+            if (vb !== va) return vb - va;
+            const byName = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+            return byName !== 0 ? byName : a.id.localeCompare(b.id);
+          });
+          return { ok: true, items };
+        } catch {
+          return vaultOpsFail(lockedSinceStart() ? 'locked' : 'decrypt_failed');
+        }
+      }
       case 'vaultListFolders': {
         try {
           const s = await readSessionRaw();

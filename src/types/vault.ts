@@ -60,6 +60,20 @@ export interface VaultItemSummary {
   error?: string;
 }
 
+/** Strictly non-secret metadata for an item in Trash. */
+export interface TrashedItemSummary {
+  id: string;
+  type: number;
+  name: string;
+  username: string;
+  host: string;
+  deletedDate: string;
+  shared?: boolean;
+  organisation?: string;
+  /** True when a shared org item cannot be decrypted because its org key is unavailable/locked. */
+  locked?: boolean;
+}
+
 export interface StoredAccount {
   serverUrl: string;
   email: string;

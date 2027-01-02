@@ -63,6 +63,17 @@ export function createClipboardManager(
   const offscreenPath = deps.offscreenPath ?? OFFSCREEN_PATH_DEFAULT;
   let clearTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingInMemoryAt: number | null = null;
+  // Serialize offscreen/clipboard operations so one call cannot close the offscreen doc mid-write.
+  let opQueue: Promise<void> = Promise.resolve();
+
+  function enqueue<T>(op: () => Promise<T>): Promise<T> {
+    const run = opQueue.then(op, op);
+    opQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   async function hasPermission(): Promise<boolean> {
     if (typeof ext.permissions?.contains !== 'function') return false;
@@ -105,7 +116,7 @@ export function createClipboardManager(
     }
   }
 
-  async function write(text: string): Promise<boolean> {
+  async function writeImpl(text: string): Promise<boolean> {
     if (deps.writeDirect) {
       try {
         return await deps.writeDirect(text);
@@ -156,6 +167,10 @@ export function createClipboardManager(
     return false;
   }
 
+  function write(text: string): Promise<boolean> {
+    return enqueue(() => writeImpl(text));
+  }
+
   function clearMemoryTimer(): void {
     if (clearTimer !== null) {
       clearTimeout(clearTimer);
@@ -193,22 +208,26 @@ export function createClipboardManager(
     }
   }
 
-  async function runArmedClear(): Promise<boolean> {
-    const armed = await hasPendingClear();
-    clearMemoryTimer();
-    await removeMarker();
-    try {
-      await ext.alarms.clear(ALARM_CLIPBOARD_CLEAR);
-    } catch {
-      // Best-effort alarm clear.
-    }
-    if (!armed) return false;
-    return write('');
+  function runArmedClear(): Promise<boolean> {
+    return enqueue(async () => {
+      const armed = await hasPendingClear();
+      clearMemoryTimer();
+      await removeMarker();
+      try {
+        await ext.alarms.clear(ALARM_CLIPBOARD_CLEAR);
+      } catch {
+        // Best-effort alarm clear.
+      }
+      if (!armed) return false;
+      if (!(await hasPermission())) return false;
+      return writeImpl('');
+    });
   }
 
   async function scheduleClear(seconds: number): Promise<void> {
     await cancelClear();
     if (!Number.isFinite(seconds) || seconds <= 0) return;
+    if (!(await hasPermission())) return;
     const ms = Math.round(seconds * 1000);
     const when = nowFn() + ms;
     pendingInMemoryAt = when;

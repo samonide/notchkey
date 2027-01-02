@@ -378,7 +378,7 @@ describe('T1 #5 clipboard helper and opt-in auto-clear', () => {
 
   it('arms alarm + numeric-only session marker, clears on alarm, and respects cancelClear / off', async () => {
     const writes: string[] = [];
-    const mock = createMockExt();
+    const mock = createMockExt({ clipboardPerm: true });
     const clip = createClipboardManager(mock.ext, {
       now: () => 5000,
       writeDirect: async (text) => {
@@ -412,6 +412,189 @@ describe('T1 #5 clipboard helper and opt-in auto-clear', () => {
     assert.equal(await clip.handleAlarm(ALARM_CLIPBOARD_CLEAR), false);
     assert.deepEqual(writes, ['']);
   });
+
+  it('serializes concurrent offscreen writes and clears without closing the document mid-flight', async () => {
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    const runRace = async (triggerSecond: (clip: ReturnType<typeof createClipboardManager>) => Promise<boolean>) => {
+      const mock = createMockExt({ withOffscreen: true, clipboardPerm: true });
+      const ops: string[] = [];
+      let offscreenOpen = false;
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let closedWhileInFlight = false;
+      let sendCount = 0;
+      let lastText: string | null = null;
+
+      const firstEntered = deferred();
+      const releaseFirst = deferred();
+      const releaseSecond = deferred();
+
+      mock.ext.runtime.getContexts = async () =>
+        offscreenOpen ? [{ contextType: 'OFFSCREEN_DOCUMENT' }] : [];
+      mock.ext.offscreen = {
+        async createDocument() {
+          offscreenOpen = true;
+          ops.push('create');
+        },
+        async closeDocument() {
+          if (inFlight > 0) closedWhileInFlight = true;
+          offscreenOpen = false;
+          ops.push('close');
+        },
+      };
+      mock.ext.runtime.sendMessage = async <T = unknown>(msg: unknown): Promise<T> => {
+        const m = msg as { target?: string; type?: string; text?: string };
+        if (m?.target === 'offscreen' && m.type === 'clipboardWrite') {
+          const id = ++sendCount;
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          ops.push(`write:start:${id}:${m.text === '' ? 'EMPTY' : 'NONEMPTY'}`);
+          if (id === 1) {
+            firstEntered.resolve();
+            await releaseFirst.promise;
+          } else {
+            await releaseSecond.promise;
+          }
+          lastText = m.text ?? null;
+          inFlight -= 1;
+          ops.push(`write:end:${id}:${m.text === '' ? 'EMPTY' : 'NONEMPTY'}`);
+          return { ok: true } as T;
+        }
+        return undefined as T;
+      };
+
+      const clip = createClipboardManager(mock.ext, { now: () => 1000 });
+      await clip.scheduleClear(30);
+
+      const p1 = clip.write('first-sample');
+      await firstEntered.promise;
+      const p2 = triggerSecond(clip);
+      // Let queued or concurrent microtasks advance without timers.
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+
+      releaseFirst.resolve();
+      const r1 = await p1;
+      releaseSecond.resolve();
+      const r2 = await p2;
+
+      return { r1, r2, ops, maxInFlight, closedWhileInFlight, lastText, mock };
+    };
+
+    const twoWrites = await runRace((clip) => clip.write('second-sample'));
+    assert.equal(twoWrites.r1, true);
+    assert.equal(twoWrites.r2, true);
+    assert.equal(twoWrites.closedWhileInFlight, false, 'closeDocument must never run while another write is in flight');
+    assert.equal(twoWrites.maxInFlight, 1, 'offscreen clipboard writes must be serialized');
+    assert.equal(twoWrites.lastText, 'second-sample');
+    assert.deepEqual(twoWrites.ops, [
+      'create',
+      'write:start:1:NONEMPTY',
+      'write:end:1:NONEMPTY',
+      'close',
+      'create',
+      'write:start:2:NONEMPTY',
+      'write:end:2:NONEMPTY',
+      'close',
+    ]);
+
+    const writeAndClear = await runRace((clip) => clip.handleAlarm(ALARM_CLIPBOARD_CLEAR));
+    assert.equal(writeAndClear.r1, true);
+    assert.equal(writeAndClear.r2, true);
+    assert.equal(writeAndClear.closedWhileInFlight, false, 'closeDocument must never run while clear is in flight');
+    assert.equal(writeAndClear.maxInFlight, 1, 'offscreen write and armed clear must be serialized');
+    assert.equal(writeAndClear.lastText, '');
+    assert.equal(writeAndClear.mock.session.has(SESSION_CLIPBOARD_CLEAR_AT), false);
+    assert.deepEqual(writeAndClear.ops, [
+      'create',
+      'write:start:1:NONEMPTY',
+      'write:end:1:NONEMPTY',
+      'close',
+      'create',
+      'write:start:2:EMPTY',
+      'write:end:2:EMPTY',
+      'close',
+    ]);
+  });
+
+  it('keeps the clipboard queue usable after a failed offscreen write', async () => {
+    const mock = createMockExt({ withOffscreen: true, clipboardPerm: true });
+    let calls = 0;
+    const origSend = mock.ext.runtime.sendMessage.bind(mock.ext.runtime);
+    mock.ext.runtime.sendMessage = async <T = unknown>(msg: unknown): Promise<T> => {
+      calls += 1;
+      if (calls === 1) throw new Error('simulated offscreen failure');
+      return origSend<T>(msg);
+    };
+    const clip = createClipboardManager(mock.ext, { now: () => 1000 });
+    const [firstOk, secondOk] = await Promise.all([
+      clip.write('fail-sample'),
+      clip.write('recover-sample'),
+    ]);
+    assert.equal(firstOk, false);
+    assert.equal(secondOk, true);
+    assert.equal(mock.getLastOffscreenCopy(), 'recover-sample');
+    assert.deepEqual(mock.offscreenOps, ['create', 'close', 'create', 'write:NONEMPTY', 'close']);
+  });
+
+  it('checks clipboardWrite permission before arming or running clear and cleans up when revoked', async () => {
+    const writes: string[] = [];
+    const mock = createMockExt({ clipboardPerm: false });
+    const clip = createClipboardManager(mock.ext, {
+      now: () => 5000,
+      writeDirect: async (text) => {
+        writes.push(text);
+        return true;
+      },
+    });
+
+    // Never granted: scheduleClear must not arm alarm or session marker.
+    await clip.scheduleClear(30);
+    assert.equal(mock.alarms.has(ALARM_CLIPBOARD_CLEAR), false);
+    assert.equal(mock.session.has(SESSION_CLIPBOARD_CLEAR_AT), false);
+    assert.equal(await clip.hasPendingClear(), false);
+
+    // Granted then revoked before alarm fires: alarm cleans up without writing.
+    mock.setClipboardPerm(true);
+    await clip.scheduleClear(30);
+    assert.equal(mock.alarms.has(ALARM_CLIPBOARD_CLEAR), true);
+    mock.setClipboardPerm(false);
+    assert.equal(await clip.handleAlarm(ALARM_CLIPBOARD_CLEAR), false);
+    assert.deepEqual(writes, []);
+    assert.equal(mock.alarms.has(ALARM_CLIPBOARD_CLEAR), false);
+    assert.equal(mock.session.has(SESSION_CLIPBOARD_CLEAR_AT), false);
+
+    // Granted then revoked before clearIfArmed: cleans up without writing.
+    mock.setClipboardPerm(true);
+    await clip.scheduleClear(30);
+    mock.setClipboardPerm(false);
+    assert.equal(await clip.clearIfArmed(), false);
+    assert.deepEqual(writes, []);
+    assert.equal(mock.alarms.has(ALARM_CLIPBOARD_CLEAR), false);
+    assert.equal(mock.session.has(SESSION_CLIPBOARD_CLEAR_AT), false);
+
+    // Missing permissions.contains fails closed cleanly without throwing.
+    const noPermWrites: string[] = [];
+    const noPermExt = { ...mock.ext, permissions: {} as WebExtApi['permissions'] };
+    const noPermClip = createClipboardManager(noPermExt, {
+      now: () => 5000,
+      writeDirect: async (text) => {
+        noPermWrites.push(text);
+        return true;
+      },
+    });
+    assert.equal(await noPermClip.hasPermission(), false);
+    await noPermClip.scheduleClear(30);
+    assert.equal(mock.alarms.has(ALARM_CLIPBOARD_CLEAR), false);
+    assert.equal(mock.session.has(SESSION_CLIPBOARD_CLEAR_AT), false);
+    assert.deepEqual(noPermWrites, []);
+  });
 });
 
 describe('controller integration for Wave 2A', () => {
@@ -419,6 +602,7 @@ describe('controller integration for Wave 2A', () => {
     const now = Date.now();
     const mock = createMockExt({
       contextMenusPerm: false,
+      clipboardPerm: true,
       withOffscreen: true,
       activeTab: { id: 7, url: 'https://login.example.test/' },
     });
@@ -505,7 +689,7 @@ describe('controller integration for Wave 2A', () => {
 
   it('clears armed clipboard on sign-out after SW restart before session.clear() wipes marker', async () => {
     const now = Date.now();
-    const mock = createMockExt({ withOffscreen: true });
+    const mock = createMockExt({ withOffscreen: true, clipboardPerm: true });
     await seedUnlockedAccount(mock, now);
     // Simulate a previous SW arming clipboard clear before restarting.
     mock.session.set(SESSION_CLIPBOARD_CLEAR_AT, now + 30_000);

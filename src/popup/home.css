@@ -381,7 +381,7 @@ html[data-mode="tab"] .foot,html[data-mode="tab"] .bar{padding-left:18px;padding
 .inline-site-pill:hover{color:var(--plate-ink)}
 .inline-site-pill:disabled{opacity:.55;cursor:default}
 .inline-plate-seg{display:inline-flex;align-items:center;gap:3px;padding:3px;border-radius:var(--r-sm);background:color-mix(in oklch,var(--plate-ink) 12%,transparent);flex:none}
-.inline-plate-btn{height:20px;padding:0 7px;border-radius:calc(var(--r-sm) - 1px);font:600 var(--t-xs)/1 var(--sans);color:var(--plate-ink);background:transparent;cursor:pointer;text-align:center;transition:background var(--fast),color var(--fast)}
+.inline-plate-btn{height:24px;flex:none;padding:0 7px;border-radius:calc(var(--r-sm) - 1px);font:600 var(--t-xs)/1 var(--sans);color:var(--plate-ink);background:transparent;cursor:pointer;text-align:center;transition:background var(--fast),color var(--fast)}
 .inline-plate-btn:hover{background:color-mix(in oklch,var(--plate-ink) 16%,transparent)}
 .inline-plate-btn.on{background:var(--plate-ink);color:var(--on-plate-ink)}
 .inline-plate-btn:disabled{opacity:.55;cursor:default}
@@ -436,10 +436,12 @@ html[data-mode="tab"] .pk-prompt{max-width:640px;margin:22px 22px -10px}
 .sel .nk-sel-native{width:1px;height:1px;padding:0;border:0}
 
 /* Popup UX polish: row favorites, detail quick actions, clickable health findings */
+.row .nm{display:flex;align-items:center;gap:3px;min-width:0}
+.row .nm>.trunc{min-width:0}
 .row:has(.acts):hover .org,.row:has(.acts).cur .org,.row:has(.acts):focus-within .org{display:none}
 .fav-btn[aria-pressed="true"]{color:var(--ink)}
 .fav-btn[aria-pressed="true"] .i{fill:currentColor}
-.fav-ind{display:inline-flex;align-items:center;margin-left:3px;vertical-align:-1px;color:var(--ink-2)}
+.fav-ind{display:inline-flex;align-items:center;flex:none;color:var(--ink-2)}
 .fav-ind .i{fill:currentColor}
 .detail-uri-acts{display:flex;align-items:center;gap:2px;flex:none}
 .detail-launch-link{display:inline-flex;align-items:center;justify-content:center;color:var(--ink-2);text-decoration:none}
@@ -449,5 +451,10 @@ html[data-mode="tab"] .pk-prompt{max-width:640px;margin:22px 22px -10px}
 .detail-trash-msg{font-size:var(--t-sm);font-weight:600;color:var(--ink)}
 .detail-trash-acts{display:flex;align-items:center;gap:8px}
 .detail-trash-acts .btn{height:32px;padding:0 12px!important;font-size:var(--t-sm)}
+.detail-trash-confirm .btn.danger{background:var(--bad-bg);color:var(--bad)}
+.detail-trash-confirm .btn.danger:hover{background:color-mix(in oklch,var(--bad) 18%,var(--bg))}
+.detail-trash-acts .btn.quiet{background:var(--bg);box-shadow:inset 0 0 0 1px var(--line)}
+.detail-trash-acts .btn.quiet:hover{background:var(--hover)}
 .detail-trash-err{padding:0 16px 12px}
-.tools-item-open{height:28px;padding:0 10px!important;font-size:var(--t-xs);flex:none}
+.tools-item-open{height:28px;padding:0 10px!important;font-size:var(--t-xs);flex:none;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line)}
+.tools-item-open:hover{background:var(--hover)}

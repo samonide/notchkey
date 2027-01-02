@@ -95,3 +95,92 @@ export function safeLaunchUrl(raw: string | null | undefined): string | null {
     return null;
   }
 }
+
+export interface DetailRepromptFields<P> {
+  repromptOpen: boolean;
+  repromptBusy: boolean;
+  repromptPending: P | null;
+  repromptError: string;
+}
+
+/**
+ * Computes next reprompt prompt state when getItemDetail resolves.
+ * Preserves an active pending reprompt action (e.g. rowToggleFav) while locked.
+ */
+export function resolveDetailLoadRepromptState<P>(
+  cur: DetailRepromptFields<P>,
+  opts: {
+    unchanged: boolean;
+    resRepromptGranted: boolean;
+    currentItemId: string | null;
+    loadedItemId: string;
+  },
+): DetailRepromptFields<P> {
+  const keepPending =
+    !opts.resRepromptGranted &&
+    cur.repromptOpen &&
+    opts.currentItemId === opts.loadedItemId &&
+    cur.repromptPending !== null;
+  if (!opts.unchanged) {
+    if (keepPending) {
+      return {
+        repromptOpen: true,
+        repromptBusy: cur.repromptBusy,
+        repromptPending: cur.repromptPending,
+        repromptError: cur.repromptError,
+      };
+    }
+    return {
+      repromptOpen: !opts.resRepromptGranted,
+      repromptBusy: false,
+      repromptPending: null,
+      repromptError: '',
+    };
+  }
+  if (!opts.resRepromptGranted && !cur.repromptOpen) {
+    return {
+      repromptOpen: true,
+      repromptBusy: cur.repromptBusy,
+      repromptPending: null,
+      repromptError: cur.repromptError,
+    };
+  }
+  return { ...cur };
+}
+
+/** Returns true when cancelling #rf should return straight to Home in one click. */
+export function shouldReturnHomeOnRepromptCancel(opts: {
+  hasRepromptDetail: boolean;
+  repromptGranted: boolean;
+  repromptPending: { kind: string; fromHome?: boolean } | null;
+}): boolean {
+  return Boolean(
+    (opts.repromptPending?.kind === 'fav' && opts.repromptPending.fromHome) ||
+      (opts.hasRepromptDetail && !opts.repromptGranted),
+  );
+}
+
+/**
+ * Gates detail-screen personal actions.
+ * Trash is restricted to ready logins so non-login reprompt status is never bypassed.
+ */
+export function computeDetailActionAccess(opts: {
+  itemType: number;
+  hasError: boolean;
+  isClosed: boolean;
+  shared: boolean;
+  organisation: boolean;
+  isRepromptLocked: boolean;
+  detailStatus: string;
+}): { canFavorite: boolean; canTrash: boolean } {
+  const base =
+    !opts.hasError &&
+    !opts.isClosed &&
+    !opts.shared &&
+    !opts.organisation &&
+    !opts.isRepromptLocked;
+  return {
+    canFavorite: base && (opts.itemType !== 1 || opts.detailStatus === 'ready'),
+    canTrash: base && opts.itemType === 1 && opts.detailStatus === 'ready',
+  };
+}

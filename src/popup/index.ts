@@ -90,12 +90,15 @@ import {
   updateExcludedSiteList,
 } from './passkeys-ui.js';
 import {
+  computeDetailActionAccess,
   computeTotpRemaining,
   formatRevisionDate,
   formatTotpCode,
   passkeyDetailText,
   renderPasswordHtml,
+  resolveDetailLoadRepromptState,
   safeLaunchUrl,
+  shouldReturnHomeOnRepromptCancel,
 } from './detail-helpers.js';
 import { EarlyTyping } from './early-typing.js';
 import { FillSession } from './fill-session.js';
@@ -3120,7 +3123,7 @@ function renderListRow(item: VaultItemSummary, navIndex: number, query: string):
     }
   }
   if (btns.length > 0) acts = `<div class="acts">${btns.join('')}</div>`;
-  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}${ariaLabel}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}${favInd}</span><span class="us trunc" style="display:block">${subHtml}</span></span>${orgTag(item)}</button>${acts}</div>`;
+  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}${ariaLabel}>${renderItemTile(item)}<span class="tx"><span class="nm"><span class="trunc">${nameHtml}</span>${favInd}</span><span class="us trunc" style="display:block">${subHtml}</span></span>${orgTag(item)}</button>${acts}</div>`;
 }
 
 function renderVirtualSlice(force: boolean): void {
@@ -3706,26 +3709,28 @@ function renderItemPage(): string {
             Boolean(detail?.reprompt && !detailState.repromptGranted))
         ? ''
         : bodyHtml;
-  const canPersonalAction =
-    !item.error &&
-    !isClosed &&
-    !item.shared &&
-    !item.organisation &&
-    !isRepromptLocked &&
-    (item.type !== 1 || detailState.status === 'ready');
+  const { canFavorite, canTrash } = computeDetailActionAccess({
+    itemType: item.type,
+    hasError: Boolean(item.error),
+    isClosed,
+    shared: Boolean(item.shared),
+    organisation: Boolean(item.organisation),
+    isRepromptLocked,
+    detailStatus: detailState.status,
+  });
   const favBtnLabel = item.favorite
     ? `Remove ${item.name} from favourites`
     : `Add ${item.name} to favourites`;
-  const favBtnHtml = canPersonalAction
+  const favBtnHtml = canFavorite
     ? `<button type="button" class="ib fav-btn" data-act="detailToggleFav" aria-pressed="${item.favorite ? 'true' : 'false'}" aria-label="${esc(favBtnLabel)}" title="${esc(favBtnLabel)}">${icon('star')}</button>`
     : '';
   const rightDhHtml = favBtnHtml || editBtnHtml ? `<span class="sp"></span>${favBtnHtml}${editBtnHtml}` : '';
   const trashErrHtml = detailState.trashError
     ? `<p class="hint bad detail-trash-err" role="alert">${icon('alert-triangle', 15)}${esc(detailState.trashError)}</p>`
     : '';
-  const trashHtml = canPersonalAction
+  const trashHtml = canTrash
     ? detailState.trashConfirm
-      ? `<div class="detail-trash-confirm" role="group" aria-label="Confirm move to Trash"><p class="detail-trash-msg">Move this item to Trash?</p><div class="detail-trash-acts"><button type="button" class="btn danger solid" data-act="detailTrashConfirm"${detailState.trashBusy ? ' disabled' : ''}>${detailState.trashBusy ? 'Moving…' : 'Move to Trash'}</button><button type="button" class="btn quiet" data-act="detailTrashCancel"${detailState.trashBusy ? ' disabled' : ''}>Cancel</button></div></div>${trashErrHtml}`
+      ? `<div class="detail-trash-confirm" role="alert" aria-label="Confirm move to Trash"><p class="detail-trash-msg">Move this item to Trash?</p><div class="detail-trash-acts"><button type="button" class="btn danger" data-act="detailTrashConfirm"${detailState.trashBusy ? ' disabled' : ''}>${detailState.trashBusy ? 'Moving…' : 'Move to Trash'}</button><button type="button" class="btn quiet" data-act="detailTrashCancel"${detailState.trashBusy ? ' disabled' : ''}>Cancel</button></div></div>${trashErrHtml}`
       : `<div class="detail-trash-row"><button type="button" class="btn bare danger" data-act="detailTrashAsk">${icon('trash', 16)}Move to Trash</button></div>${trashErrHtml}`
     : '';
 
@@ -6697,15 +6702,24 @@ async function loadLoginDetail(
   detailState.detail = res.detail;
   detailState.domain = res.domain;
   detailState.repromptGranted = res.repromptGranted;
-  if (!unchanged) {
-    detailState.repromptOpen = !res.repromptGranted;
-    detailState.repromptBusy = false;
-    detailState.repromptPending = null;
-    detailState.repromptError = '';
-  } else if (!res.repromptGranted && !detailState.repromptOpen) {
-    detailState.repromptOpen = true;
-    detailState.repromptPending = null;
-  }
+  const nextReprompt = resolveDetailLoadRepromptState(
+    {
+      repromptOpen: detailState.repromptOpen,
+      repromptBusy: detailState.repromptBusy,
+      repromptPending: detailState.repromptPending,
+      repromptError: detailState.repromptError,
+    },
+    {
+      unchanged,
+      resRepromptGranted: res.repromptGranted,
+      currentItemId: detailState.itemId,
+      loadedItemId: itemId,
+    },
+  );
+  detailState.repromptOpen = nextReprompt.repromptOpen;
+  detailState.repromptBusy = nextReprompt.repromptBusy;
+  detailState.repromptPending = nextReprompt.repromptPending;
+  detailState.repromptError = nextReprompt.repromptError;
   if (!res.repromptGranted) {
     hideRevealedSecretsOnly();
     stopTotpTimers();
@@ -6758,9 +6772,11 @@ function closeRepromptPrompt(): void {
   const focusBack = detailState.repromptReturnFocus || '[data-act=back]';
   const input = document.getElementById('rmp') as HTMLInputElement | null;
   if (input) input.value = '';
-  const gateOnly = Boolean(
-    detailState.detail?.reprompt && !detailState.repromptGranted && !detailState.repromptPending,
-  );
+  const gateOnly = shouldReturnHomeOnRepromptCancel({
+    hasRepromptDetail: Boolean(detailState.detail?.reprompt),
+    repromptGranted: detailState.repromptGranted,
+    repromptPending: detailState.repromptPending,
+  });
   detailState.repromptOpen = false;
   detailState.repromptReveal = false;
   detailState.repromptBusy = false;
@@ -7339,6 +7355,7 @@ function refreshOpenItemAfterSync(): void {
     void loadLoginDetail(item.id, { preserveScroll: true, focusSelector: null, silent: true });
   } else {
     clearDetailMemory({ notifyBackground: true });
+    detailState.itemId = item.id;
     endPointer(false);
     renderItemPreservingScroll(null);
   }
@@ -7363,6 +7380,7 @@ function openItem(itemId: string, source: 'q' | 'site' | 'row'): void {
   ui.returnFocusTarget = source;
   ui.returnFocusItemId = itemId;
   ui.selectedItemId = itemId;
+  detailState.itemId = itemId;
   clearStatusBanner();
   ui.view = 'item';
   if (item.type === 1 && !item.error && !isClosedSharedItem(item)) {
@@ -7947,6 +7965,7 @@ function openItemForRepromptAction(
   if (ui.view !== 'item' || detailState.itemId !== itemId) {
     openItem(itemId, 'row');
   }
+  detailState.itemId = itemId;
   detailState.repromptGranted = false;
   detailState.repromptOpen = true;
   detailState.repromptReveal = false;
@@ -8033,7 +8052,8 @@ async function toggleItemFavorite(
 async function confirmDetailTrash(itemId: string): Promise<void> {
   if (detailState.trashBusy || detailState.itemId !== itemId) return;
   const item = ui.itemsById.get(itemId);
-  if (!item || item.error || item.shared || item.organisation) return;
+  if (!item || item.type !== 1 || detailState.status !== 'ready' || item.error || item.shared || item.organisation) return;
+  if (detailState.detail?.reprompt && !detailState.repromptGranted) return;
   const started = visit;
   const visitSeq = detailState.visitSeq;
   detailState.trashBusy = true;
@@ -8095,7 +8115,7 @@ app.addEventListener('click', (e) => {
     if (!itemId) return;
     const item = ui.itemsById.get(itemId);
     if (!item || item.error || item.shared || item.organisation) return;
-    if (detailState.detail?.reprompt && !detailState.repromptGranted) return;
+    if ((detailState.detail?.reprompt || (item.type !== 1 && detailState.repromptOpen)) && !detailState.repromptGranted) return;
     void toggleItemFavorite(itemId, !item.favorite, {
       fromHome: false,
       focusSelector: '[data-act=detailToggleFav]',
@@ -8106,7 +8126,7 @@ app.addEventListener('click', (e) => {
     const itemId = detailState.itemId;
     if (!itemId) return;
     const item = ui.itemsById.get(itemId);
-    if (!item || item.error || item.shared || item.organisation) return;
+    if (!item || item.type !== 1 || detailState.status !== 'ready' || item.error || item.shared || item.organisation) return;
     if (detailState.detail?.reprompt && !detailState.repromptGranted) return;
     detailState.trashConfirm = true;
     detailState.trashError = '';
@@ -8122,6 +8142,8 @@ app.addEventListener('click', (e) => {
   if (act === 'detailTrashConfirm') {
     const itemId = detailState.itemId;
     if (!itemId) return;
+    const item = ui.itemsById.get(itemId);
+    if (!item || item.type !== 1 || detailState.status !== 'ready' || item.error || item.shared || item.organisation) return;
     if (detailState.detail?.reprompt && !detailState.repromptGranted) return;
     void confirmDetailTrash(itemId);
     return;
@@ -9428,6 +9450,12 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       e.preventDefault();
       if (detailState.repromptOpen) {
         closeRepromptPrompt();
+      } else if (detailState.trashConfirm) {
+        if (!detailState.trashBusy) {
+          detailState.trashConfirm = false;
+          detailState.trashError = '';
+          renderItemPreservingScroll('[data-act=detailTrashAsk]');
+        }
       } else {
         returnToHome();
       }

@@ -1016,4 +1016,237 @@ describe('autosave MV3 service-worker restart handoff', () => {
     assert.equal(p.sent.some((m) => m.t === 'prompt'), false, 'unpersisted prompt must not be sent');
     assert.equal(mock.session.has(SESSION_AUTOSAVE_HANDOFF), false);
   });
+
+  it('Case E: sweepExpired paused on handoff get cannot resurrect state after wipeAll/lock on a fresh SW', async () => {
+    const nowMs = 1_000;
+    let unlocked = true;
+    const userKey = makeFakeUserKey();
+    const binding = { serverUrl: 'https://vault.example.test', email: 'm@example.test', deviceId: 'dev-1' };
+    const mock = makeMockExt(
+      { 10: 'https://sweep-race.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true } },
+    );
+
+    const makeHandler = () =>
+      createAutoSaveHandler({
+        ext: mock.ext,
+        now: () => nowMs,
+        isUnlocked: async () => unlocked,
+        getSession: async () => (unlocked ? { userKey, binding, stamp: '1:1' } : null),
+        listTargetCandidates: async () => [],
+        hasNewLoginDraft: async () => false,
+        saveCreate: async () => ({ kind: 'saved', id: 's1', copy: 'ok' }),
+        saveUpdate: async () => ({ kind: 'saved', id: 's1', copy: 'ok' }),
+      });
+
+    const h1 = makeHandler();
+    const p1 = await submitAndPromptSpa(mock, h1, {
+      tabId: 10,
+      docId: 'd10',
+      attemptId: 'att-sweep-race',
+      origin: 'https://sweep-race.example.test',
+      username: 'mira@sweep-race.example.test',
+      password: 'SweepRacePassword!1',
+    });
+    p1.emit({ t: 'choice', attemptId: 'att-sweep-race', choice: 'edit' });
+    await mock.waitForOpenPopup(1);
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), true);
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_HANDOFF), true);
+
+    const origGet = mock.ext.storage.session.get.bind(mock.ext.storage.session);
+    const handoffGetEntered = createDeferred<void>();
+    const releaseHandoffGet = createDeferred<void>();
+    let paused = false;
+    mock.ext.storage.session.get = async (keys) => {
+      const requested = Array.isArray(keys) ? keys : keys ? [keys] : [];
+      const res = await origGet(keys);
+      if (!paused && requested.includes(SESSION_AUTOSAVE_HANDOFF)) {
+        paused = true;
+        handoffGetEntered.resolve();
+        await releaseHandoffGet.promise;
+      }
+      return res;
+    };
+
+    // Fresh SW hydrates during sweepExpired() while handoff get is paused.
+    const h2 = makeHandler();
+    const sweepPromise = h2.sweepExpired();
+    await handoffGetEntered.promise;
+
+    // Lock triggers wipeAll(true) while sweepExpired() is suspended on storage.session.get.
+    unlocked = false;
+    const notifyPromise = h2.notifyStateChanged();
+    await drainMicrotasks();
+    releaseHandoffGet.resolve();
+
+    assert.equal(await sweepPromise, 0);
+    await notifyPromise;
+    mock.ext.storage.session.get = origGet;
+
+    assert.equal(mock.session.size, 0, 'session storage must be empty after lock/wipeAll');
+    unlocked = true;
+    assert.deepEqual(await h2.handleMessage({ type: 'consumeAutoSaveEdit' }), {
+      ok: true,
+      edit: null,
+    });
+  });
+
+  it('Case F: mismatch-origin choice does not drop a valid pending prompt', async () => {
+    const nowMs = 1_000;
+    const userKey = makeFakeUserKey();
+    const binding = { serverUrl: 'https://vault.example.test', email: 'm@example.test', deviceId: 'dev-1' };
+    const mock = makeMockExt(
+      {
+        11: 'https://victim.example.test/login',
+        12: 'https://attacker.example.test/login',
+      },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true } },
+    );
+    const created: LoginChanges[] = [];
+
+    const handler = createAutoSaveHandler({
+      ext: mock.ext,
+      now: () => nowMs,
+      isUnlocked: async () => true,
+      getSession: async () => ({ userKey, binding, stamp: '1:1' }),
+      listTargetCandidates: async () => [],
+      hasNewLoginDraft: async () => false,
+      saveCreate: async (changes) => {
+        created.push(changes);
+        return { kind: 'saved', id: 'v1', copy: 'ok' };
+      },
+      saveUpdate: async () => ({ kind: 'saved', id: 'v1', copy: 'ok' }),
+    });
+
+    const pVictim = await submitAndPromptSpa(mock, handler, {
+      tabId: 11,
+      docId: 'd-victim',
+      attemptId: 'att-victim',
+      origin: 'https://victim.example.test',
+      username: 'mira@victim.example.test',
+      password: 'VictimPassword!1',
+    });
+
+    const pAttacker = connectPort(handler, 12, 'https://attacker.example.test');
+    pAttacker.emit({
+      t: 'hello',
+      docId: 'd-attacker',
+      origin: 'https://attacker.example.test',
+      url: 'https://attacker.example.test/login',
+      hasVisiblePassword: false,
+      hasOtpChallenge: false,
+    });
+    await pAttacker.nextMessage((m) => m.t === 'state');
+
+    pAttacker.emit({ t: 'choice', attemptId: 'att-victim', choice: 'dismiss' });
+    await drainMicrotasks();
+
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_HANDOFF), true, 'victim prompt must remain persisted');
+    assert.equal(mock.session.has(SESSION_AUTOSAVE_PENDING), true, 'victim pending entry must remain');
+
+    // Legitimate tab can still consume the prompt.
+    pVictim.emit({ t: 'choice', attemptId: 'att-victim', choice: 'save' });
+    await pVictim.nextMessage((m) => m.t === 'saved' && m.attemptId === 'att-victim');
+    assert.equal(created.length, 1);
+    assert.equal(mock.session.size, 0);
+  });
+
+  it('Case G: hello classic-nav prompt delivery is suppressed if wipeAll happens before post', async () => {
+    const nowMs = 1_000;
+    const userKey = makeFakeUserKey();
+    const binding = { serverUrl: 'https://vault.example.test', email: 'm@example.test', deviceId: 'dev-1' };
+    const mock = makeMockExt(
+      { 13: 'https://hello-race.example.test/login' },
+      { [LOCAL_INLINE_SETTINGS]: { enabled: true } },
+    );
+    const readyDeferred = createDeferred<void>();
+
+    const makeHandler = () =>
+      createAutoSaveHandler({
+        ext: mock.ext,
+        now: () => nowMs,
+        isUnlocked: async () => true,
+        getSession: async () => ({ userKey, binding, stamp: '1:1' }),
+        listTargetCandidates: async () => [],
+        hasNewLoginDraft: async () => false,
+        saveCreate: async () => ({ kind: 'saved', id: 'h1', copy: 'ok' }),
+        saveUpdate: async () => ({ kind: 'saved', id: 'h1', copy: 'ok' }),
+        onDecision: (d) => {
+          if (d.attemptId === 'att-hello-race' && d.outcome === 'confirm') {
+            readyDeferred.resolve();
+          }
+        },
+      });
+
+    const h1 = makeHandler();
+    const pOld = connectPort(h1, 13, 'https://hello-race.example.test');
+    pOld.emit({
+      t: 'hello',
+      docId: 'doc-old',
+      origin: 'https://hello-race.example.test',
+      url: 'https://hello-race.example.test/login',
+      hasVisiblePassword: true,
+      hasOtpChallenge: false,
+    });
+    await pOld.nextMessage((m) => m.t === 'state');
+    pOld.emit({
+      t: 'attempt',
+      attemptId: 'att-hello-race',
+      docId: 'doc-old',
+      origin: 'https://hello-race.example.test',
+      url: 'https://hello-race.example.test/login',
+      actionHint: 'login',
+      isSpa: false,
+      username: 'mira@hello-race.example.test',
+      password: 'HelloRacePassword!1',
+    });
+    await mock.waitForSession(() => hasPendingEntry(mock.session, 'att-hello-race'));
+    pOld.port.disconnect();
+
+    mock.tabUrls.set(13, 'https://hello-race.example.test/dashboard');
+    for (const cb of mock.updatedListeners) {
+      cb(
+        13,
+        { url: 'https://hello-race.example.test/dashboard' },
+        { id: 13, url: 'https://hello-race.example.test/dashboard' },
+      );
+    }
+    await readyDeferred.promise;
+    await mock.waitForSession(() => mock.session.has(SESSION_AUTOSAVE_HANDOFF));
+
+    const origSet = mock.ext.storage.session.set.bind(mock.ext.storage.session);
+    const handoffSetEntered = createDeferred<void>();
+    const releaseHandoffSet = createDeferred<void>();
+    let paused = false;
+    mock.ext.storage.session.set = async (items) => {
+      if (!paused && SESSION_AUTOSAVE_HANDOFF in items) {
+        paused = true;
+        handoffSetEntered.resolve();
+        await releaseHandoffSet.promise;
+      }
+      await origSet(items);
+    };
+
+    const h2 = makeHandler();
+    const pNew = connectPort(h2, 13, 'https://hello-race.example.test');
+    pNew.emit({
+      t: 'hello',
+      docId: 'doc-new',
+      origin: 'https://hello-race.example.test',
+      url: 'https://hello-race.example.test/dashboard',
+      hasVisiblePassword: false,
+      hasOtpChallenge: false,
+    });
+    await handoffSetEntered.promise;
+
+    const wipePromise = h2.wipeAll();
+    releaseHandoffSet.resolve();
+    await wipePromise;
+    await drainMicrotasks();
+    await drainMicrotasks();
+    mock.ext.storage.session.set = origSet;
+
+    assert.equal(pNew.sent.some((m) => m.t === 'prompt'), false, 'wiped classic-nav prompt must not be delivered');
+    assert.equal(mock.session.size, 0);
+  });
 });

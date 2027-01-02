@@ -826,7 +826,9 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     opts?: { keepExpiredEdit?: boolean },
   ): Promise<boolean> {
     if (hydrated) return false;
+    const epoch = wipeEpoch;
     const raw = await readRawHandoff();
+    if (epoch !== wipeEpoch) return false;
     hydrated = true;
     const now = nowFn();
     let dirty = raw.invalid;
@@ -902,9 +904,13 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
   }
 
   async function sweepExpired(): Promise<number> {
+    const epoch = wipeEpoch;
     const drops = await withPendingMapLock(async () => {
+      if (epoch !== wipeEpoch) return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
       const map = await readPendingMap();
+      if (epoch !== wipeEpoch) return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
       let handoffDirty = await hydrateHandoffLocked(map);
+      if (epoch !== wipeEpoch) return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
       const keys = Object.keys(map);
       if (keys.length === 0) {
         for (const id of [...prompted.keys()]) {
@@ -916,6 +922,7 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
           handoffDirty = true;
         }
         if (handoffDirty) await writeHandoffLocked();
+        if (epoch !== wipeEpoch) return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
         await ext.alarms.clear(ALARM_AUTOSAVE_SWEEP).catch(() => {});
         return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
       }
@@ -945,14 +952,17 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
         pendingEdit = null;
         handoffDirty = true;
       }
+      if (epoch !== wipeEpoch) return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
       if (expired.length > 0) {
         await writePendingMap(next);
       } else {
         await scheduleSweepAlarm(next);
       }
+      if (epoch !== wipeEpoch) return [] as Array<{ id: string; entry: AutoSavePendingEntry }>;
       if (handoffDirty) await writeHandoffLocked();
       return expired;
     });
+    if (epoch !== wipeEpoch) return 0;
     for (const { id, entry } of drops) {
       emitDecision(id, entry, 'drop', 'ttl_expired');
     }
@@ -986,6 +996,8 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
     pendingEdit = null;
     hydrated = true;
     await withPendingMapLock(async () => {
+      prompted.clear();
+      pendingEdit = null;
       if (onlyIfPresent) {
         const raw = await ext.storage.session
           .get([SESSION_AUTOSAVE_PENDING, SESSION_AUTOSAVE_HANDOFF])
@@ -1620,7 +1632,12 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
                 }
                 return msgs;
               });
-              for (const m of toDeliver) post(port, m);
+              if (
+                helloEpoch === wipeEpoch &&
+                helloTabEpoch === (tabWipeEpochs.get(helloTabId) ?? 0)
+              ) {
+                for (const m of toDeliver) post(port, m);
+              }
             }
             return;
           }
@@ -1644,11 +1661,18 @@ export function createAutoSaveHandler(deps: AutoSaveDeps) {
               const map = await readPendingMap();
               let handoffDirty = await hydrateHandoffLocked(map);
               const found = prompted.get(msg.attemptId);
-              if (prompted.delete(msg.attemptId)) handoffDirty = true;
+              const matched =
+                found &&
+                found.tabId === choiceTabId &&
+                found.docId === choiceDocId &&
+                found.origin === choiceOrigin
+                  ? found
+                  : null;
+              if (matched && prompted.delete(msg.attemptId)) handoffDirty = true;
               if (handoffDirty) await writeHandoffLocked();
-              return found ?? null;
+              return matched;
             });
-            if (!p || p.tabId !== choiceTabId || p.docId !== choiceDocId || p.origin !== choiceOrigin) {
+            if (!p) {
               return;
             }
             if (msg.choice === 'dismiss') {

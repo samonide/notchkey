@@ -8,6 +8,7 @@ import type { LoginAuthKind } from '../core/hygiene.js';
 import type { ImportFormat } from '../core/import-parsers.js';
 import type { LoginChanges } from '../crypto/save.js';
 import { ext } from '../platform/ext.js';
+import { clearWorkspaceTabId, registerWorkspaceTabId } from '../popup/workspace.js';
 import { enhanceCustomSelects } from '../shared/custom-select.js';
 import type {
   BgInlineResponse,
@@ -1961,6 +1962,10 @@ window.addEventListener('beforeunload', () => {
   wipeAllSecrets();
 });
 
+window.addEventListener('pagehide', (ev) => {
+  if (!ev.persisted) void clearWorkspaceTabId();
+});
+
 ext.runtime.onMessage?.addListener((msg: unknown, sender: { id?: string; tab?: unknown }) => {
   if (sender.id !== ext.runtime.id || sender.tab) return;
   const ev = msg as { type?: string; source?: string; originId?: string } | null;
@@ -1969,4 +1974,5 @@ ext.runtime.onMessage?.addListener((msg: unknown, sender: { id?: string; tab?: u
   void refreshState(true);
 });
 
+void registerWorkspaceTabId();
 void refreshState(true);

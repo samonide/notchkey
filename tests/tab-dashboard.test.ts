@@ -12,6 +12,7 @@ import {
   computeFolderCounts,
   createEmptyTransientSecrets,
   cutEdge,
+  defaultFolderForSection,
   esc,
   filterDashboardItems,
   hueClass,
@@ -153,6 +154,8 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     s.unlockPassword = 'master-password';
     s.pinValue = '987654';
     s.confirmDeleteId = '1';
+    s.editFolderId = 'fld-work';
+    s.editFavorite = true;
 
     wipeDashboardState(s);
     assert.equal(s.revealedPassword, null);
@@ -167,6 +170,8 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.equal(s.unlockPassword, '');
     assert.equal(s.pinValue, '');
     assert.equal(s.confirmDeleteId, null);
+    assert.equal(s.editFolderId, null);
+    assert.equal(s.editFavorite, false);
   });
 
   it('propagates non-secret folderId from decryptVaultItems and omits unassigned values', async () => {
@@ -265,5 +270,47 @@ describe('full-tab dashboard helpers and secret wipe', () => {
       index.match(/void refreshState\(true\);/g)?.length && index.match(/void refreshState\(true\);/g)!.length >= 4,
       true,
     );
+  });
+
+  it('wires detail favorite toggle, folder move, editor pre-selection, and folder rename with lock wipe', () => {
+    const folders = [{ id: 'fld-work' }, { id: 'fld-fin' }];
+    assert.equal(defaultFolderForSection('folder:fld-work', folders), 'fld-work');
+    assert.equal(defaultFolderForSection('folder:fld-missing', folders), null);
+    assert.equal(defaultFolderForSection('folder:', folders), null);
+    assert.equal(defaultFolderForSection('all', folders), null);
+    assert.equal(defaultFolderForSection('fav', folders), null);
+
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    const css = fs.readFileSync(path.join(process.cwd(), 'design/css/tab-dashboard.css'), 'utf8');
+
+    // Detail drawer favorite toggle + folder move (personal items only, themed select)
+    assert.ok(index.includes('data-act="toggleFavorite"'));
+    assert.ok(index.includes("act === 'toggleFavorite' && secrets.detail && !secrets.detail.organisation"));
+    assert.ok(index.includes('id="td-det-folder"'));
+    assert.ok(index.includes("el.id === 'td-det-folder' && secrets.detail && !secrets.detail.organisation"));
+    assert.ok(index.includes("type: 'vaultSetCipherMeta'"));
+    assert.ok(index.includes('patch: { folderId, favorite }'));
+    assert.ok(index.includes('#td-det-folder, #td-ed-folder'));
+    assert.ok(css.includes('.td-fav-btn[aria-pressed="true"] .td-icon{fill:currentColor}'));
+
+    // New / edit drawer folder + favorite fields, pre-selection, and persistence
+    assert.ok(index.includes('secrets.editFolderId = defaultFolderForSection(ui.section, ui.folders);'));
+    assert.ok(index.includes('id="td-ed-folder"'));
+    assert.ok(index.includes('id="td-ed-fav"'));
+    assert.ok(index.includes('isNew || !secrets.detail?.organisation'));
+    assert.ok(index.includes('const metaFields = { folderId: secrets.editFolderId, favorite: secrets.editFavorite };'));
+    assert.ok(index.includes('patch: { folderId: nextFolderId, favorite: nextFavorite }'));
+
+    // Settings inline folder rename + lock wipe + disappearing folder cleanup
+    assert.ok(index.includes('data-act="renameFolderStart"'));
+    assert.ok(index.includes('data-act="renameFolderSave"'));
+    assert.ok(index.includes('data-act="renameFolderCancel"'));
+    assert.ok(index.includes('id="td-rename-folder"'));
+    assert.ok(index.includes("type: 'vaultRenameFolder'"));
+    assert.ok(index.includes('const name = ui.renamingFolderName.trim();'));
+    const wipeBlock = index.slice(index.indexOf('function wipeAllSecrets()'), index.indexOf('function applyTheme('));
+    assert.ok(wipeBlock.includes('ui.renamingFolderId = null;'));
+    assert.ok(wipeBlock.includes("ui.renamingFolderName = '';"));
+    assert.ok(index.includes('if (ui.renamingFolderId && !ui.folders.some((f) => f.id === ui.renamingFolderId))'));
   });
 });

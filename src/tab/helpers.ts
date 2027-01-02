@@ -257,6 +257,16 @@ export function resolveDashboardSection(
   return folders.some((f) => f.id === id) ? section : 'all';
 }
 
+export function defaultFolderForSection(
+  section: DashboardSection,
+  folders: readonly { id: string }[],
+): string | null {
+  if (!section.startsWith('folder:')) return null;
+  const id = section.slice('folder:'.length);
+  if (!id) return null;
+  return folders.some((f) => f.id === id) ? id : null;
+}
+
 export interface DashboardOverview {
   total: number;
   logins: number;
@@ -352,6 +362,8 @@ export interface DashboardTransientSecrets {
   editIdentityPhone: string;
   editIdentityFirst: string;
   editIdentityLast: string;
+  editFolderId: string | null;
+  editFavorite: boolean;
   genValue: string;
   passkeyPrompt: BgPendingPasskeyPrompt | null;
   exportPassword: string;
@@ -392,6 +404,8 @@ export function createEmptyTransientSecrets(): DashboardTransientSecrets {
     editIdentityPhone: '',
     editIdentityFirst: '',
     editIdentityLast: '',
+    editFolderId: null,
+    editFavorite: false,
     genValue: '',
     passkeyPrompt: null,
     exportPassword: '',

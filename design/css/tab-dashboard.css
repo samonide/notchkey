@@ -184,6 +184,7 @@ h1,h2,h3,p{margin:0}
 .td-drawer-plate .td-ib:hover{background:color-mix(in oklch,var(--plate-ink) 14%,transparent);color:var(--plate-ink)}
 .td-drawer-plate .td-btn{background:color-mix(in oklch,var(--plate-ink) 14%,transparent);color:var(--plate-ink)}
 .td-drawer-plate .td-btn:hover{background:color-mix(in oklch,var(--plate-ink) 22%,transparent)}
+.td-fav-btn[aria-pressed="true"] .td-icon{fill:currentColor}
 .td-drawer-hd{display:flex;align-items:flex-start;gap:12px}
 .td-drawer-hd h2{font-size:20px;font-weight:700;letter-spacing:-.02em;line-height:1.18}
 .td-drawer-hd a{display:inline-flex;align-items:center;gap:5px;margin-top:4px;font-size:var(--t-sm);color:var(--plate-ink-2);text-decoration:none}

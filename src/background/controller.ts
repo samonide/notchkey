@@ -113,6 +113,7 @@ import {
   LOCAL_STORAGE_GEN,
   LOCAL_SYNC_CACHE,
   LOCAL_SYNC_STAMP,
+  SESSION_AUTOSAVE_HANDOFF,
   SESSION_PIN_WRAP,
 } from '../platform/storage-keys.js';
 import {
@@ -1087,6 +1088,7 @@ export function createBackgroundController(
     SESSION_UNSAVED,
     SAVE_SEEN_KEY,
     SESSION_AUTOSAVE_PENDING,
+    SESSION_AUTOSAVE_HANDOFF,
   ];
   const SESSION_KEYS = [
     ...NON_SAVE_SESSION_KEYS,

@@ -8,6 +8,7 @@ import {
   normalizeInlineOpenMode,
   normalizeInlineSiteMode,
   renderHomeInlineSiteBarHtml,
+  renderInlineCurrentSiteModeHtml,
   renderInlineOpenModeHtml,
   renderInlineSiteOverridesHtml,
   visibleSiteModeOverrides,
@@ -36,19 +37,21 @@ describe('v3.1 popup default & per-site inline mode helpers', () => {
     assert.equal(effectiveInlineSiteMode({ openMode: 'icon', paused: false }), 'icon');
   });
 
-  it('lists only active per-site overrides differing from default and skips paused duplicates', () => {
+  it('merges paused sites into per-site overrides as off and hides entries matching default', () => {
     const overrides = visibleSiteModeOverrides(
       {
         'zeta.test': 'off',
         'alpha.test': 'icon',
         'same-default.test': 'auto',
-        'paused-dup.test': 'off',
+        'paused-dup.test': 'icon',
       },
       'auto',
-      ['paused-dup.test'],
+      ['paused-dup.test', 'legacy-paused.test'],
     );
     assert.deepEqual(overrides, [
       { site: 'alpha.test', mode: 'icon' },
+      { site: 'legacy-paused.test', mode: 'off' },
+      { site: 'paused-dup.test', mode: 'off' },
       { site: 'zeta.test', mode: 'off' },
     ]);
 
@@ -59,6 +62,20 @@ describe('v3.1 popup default & per-site inline mode helpers', () => {
       [],
     );
     assert.deepEqual(flipped, [{ site: 'beta.test', mode: 'auto' }]);
+  });
+
+  it('renders current-site [Auto | Icon | Off] control for Settings with aria-pressed and XSS escaping', () => {
+    assert.equal(renderInlineCurrentSiteModeHtml(null, 'auto', false), '');
+    const html = renderInlineCurrentSiteModeHtml('<img src=x>', 'off', false);
+    assert.match(html, /data-act="setCurrentInlineSiteMode" data-x="auto" aria-pressed="false"/);
+    assert.match(html, /data-act="setCurrentInlineSiteMode" data-x="icon" aria-pressed="false"/);
+    assert.match(html, /data-act="setCurrentInlineSiteMode" data-x="off" aria-pressed="true"/);
+    assert.equal(html.includes('<img'), false);
+    assert.ok(html.includes('&lt;img src=x&gt;'));
+    assert.equal(html.includes('style='), false);
+
+    const busyHtml = renderInlineCurrentSiteModeHtml('app.example.test', 'icon', true);
+    assert.match(busyHtml, /data-act="setCurrentInlineSiteMode" data-x="icon" aria-pressed="true" disabled/);
   });
 
   it('renders default openMode segmented control with aria-pressed and zero inline styles', () => {
@@ -90,13 +107,14 @@ describe('v3.1 popup default & per-site inline mode helpers', () => {
     assert.equal(html.includes('style='), false);
   });
 
-  it('renders compact Home site mode switch only when enabled on http(s) sites and escapes XSS', () => {
+  it('hides Home inline bar on default mode and renders compact override pill only on override', () => {
     assert.equal(
       renderHomeInlineSiteBarHtml({
         enabled: false,
         pageUrl: 'https://app.example.test',
         siteKey: 'example.test',
-        siteMode: 'auto',
+        siteMode: 'off',
+        openMode: 'auto',
         busy: false,
       }),
       '',
@@ -106,25 +124,61 @@ describe('v3.1 popup default & per-site inline mode helpers', () => {
         enabled: true,
         pageUrl: 'chrome://settings',
         siteKey: 'settings',
+        siteMode: 'off',
+        openMode: 'auto',
+        busy: false,
+      }),
+      '',
+    );
+    assert.equal(
+      renderHomeInlineSiteBarHtml({
+        enabled: true,
+        pageUrl: 'https://app.example.test/login',
+        siteKey: 'example.test',
         siteMode: 'auto',
+        openMode: 'auto',
+        busy: false,
+      }),
+      '',
+    );
+    assert.equal(
+      renderHomeInlineSiteBarHtml({
+        enabled: true,
+        pageUrl: 'https://app.example.test/login',
+        siteKey: 'example.test',
+        siteMode: 'icon',
+        openMode: 'icon',
         busy: false,
       }),
       '',
     );
 
-    const html = renderHomeInlineSiteBarHtml({
+    const iconPill = renderHomeInlineSiteBarHtml({
       enabled: true,
       pageUrl: 'https://app.example.test/login',
       siteKey: '<img src=x onerror=alert(1)>',
       siteMode: 'icon',
+      openMode: 'auto',
       busy: false,
     });
-    assert.match(html, /data-act="setHomeInlineMode" data-x="icon" aria-pressed="true"/);
-    assert.match(html, /data-act="setHomeInlineMode" data-x="auto" aria-pressed="false"/);
-    assert.match(html, /data-act="setHomeInlineMode" data-x="off" aria-pressed="false"/);
-    assert.equal(html.includes('<img'), false);
-    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
-    assert.equal(html.includes('style='), false);
+    assert.ok(iconPill.includes('Inline: Icon only'));
+    assert.match(iconPill, /data-act="openInlineSettings"/);
+    assert.match(iconPill, /data-act="setHomeInlineMode" data-x="auto"/);
+    assert.equal(iconPill.includes('<img'), false);
+    assert.ok(iconPill.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    assert.equal(iconPill.includes('style='), false);
+
+    const offPill = renderHomeInlineSiteBarHtml({
+      enabled: true,
+      pageUrl: 'https://app.example.test/login',
+      siteKey: 'example.test',
+      siteMode: 'off',
+      openMode: 'icon',
+      busy: false,
+    });
+    assert.ok(offPill.includes('Inline: Off'));
+    assert.match(offPill, /data-act="setHomeInlineMode" data-x="icon"/);
+    assert.equal(offPill.includes('style='), false);
   });
 
   it('preserves URLSearchParams=1, wires setInlineSiteMode, and uses token-only CSS', () => {
@@ -139,6 +193,8 @@ describe('v3.1 popup default & per-site inline mode helpers', () => {
     assert.ok(indexSrc.includes("type: 'setInlineSettings', openMode: nextMode"));
     assert.ok(indexSrc.includes("type: 'setInlineSiteMode'"));
     assert.ok(indexSrc.includes('setInlineOpenMode'));
+    assert.ok(indexSrc.includes('setCurrentInlineSiteMode'));
+    assert.ok(indexSrc.includes('openInlineSettings'));
     assert.ok(indexSrc.includes('clearInlineSiteMode'));
     assert.ok(indexSrc.includes('setHomeInlineMode'));
     assert.ok(indexSrc.includes('data-inline-site-mode'));
@@ -164,6 +220,6 @@ describe('v3.1 popup default & per-site inline mode helpers', () => {
     assert.match(componentsCss, /:where\(\.v button\)\{background:none;border:0;padding:0;cursor:pointer;text-align:left\}/);
     assert.match(homeCss, /\.inline-seg-btn\{[^}]*padding:0 10px[^}]*text-align:center/);
     assert.match(homeCss, /\.inline-plate-seg\{[^}]*gap:3px;padding:3px/);
-    assert.match(homeCss, /\.inline-plate-btn\{[^}]*padding:0 10px[^}]*text-align:center/);
+    assert.match(homeCss, /\.inline-plate-btn\{[^}]*padding:0 7px[^}]*text-align:center/);
   });
 });

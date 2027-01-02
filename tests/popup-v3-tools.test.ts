@@ -106,6 +106,7 @@ function noopActions(): ToolsActions & { called: string[] } {
     onChange: rec('change'),
     onRunHealthAudit: rec('healthAudit'),
     onSelectHealthFilter: (f) => called.push(`healthFilter:${f}`),
+    onOpenHealthItem: (id) => called.push(`openHealth:${id}`),
     onToggleHibpOptIn: (c) => called.push(`hibpOptIn:${c}`),
     onRunHibpCheck: rec('hibpRun'),
     onSelectAliasMode: (m) => called.push(`aliasMode:${m}`),
@@ -439,5 +440,74 @@ describe('v3 popup Tools UI (Health, Aliases, Import/Export, Hygiene, Icons)', (
     const providerBlock = indexSrc.match(/onSelectAliasProvider: \(provider\) => \{[\s\S]*?\n  \},/);
     assert.ok(providerBlock, 'expected onSelectAliasProvider in src/popup/index.ts');
     assert.ok(providerBlock[0].includes("rerenderToolsIfActive('#tools-alias-provider')"));
+  });
+
+  it('renders an Open button on every Health finding row and wires onOpenHealthItem', () => {
+    const doc = createFakeDoc();
+    const state = createToolsState();
+    state.tab = 'health';
+    state.healthAudit = {
+      summary: {
+        scannedCount: 2,
+        weakCount: 1,
+        reusedItemCount: 1,
+        reusedGroupCount: 1,
+        oldCount: 1,
+        noTotpCount: 1,
+      },
+      reusedGroups: [],
+      findings: [
+        {
+          id: 'item-1',
+          weakReasons: ['too_short'],
+          reused: true,
+          old: true,
+          noTotp: true,
+        },
+        {
+          id: 'missing-id',
+          weakReasons: ['common_pattern'],
+          reused: false,
+          old: false,
+          noTotp: false,
+        },
+      ],
+    };
+    const actions = noopActions();
+    for (const filter of ['weak', 'reused', 'old', 'noTotp'] as const) {
+      state.healthFilter = filter;
+      const root = buildToolsView({
+        doc,
+        state,
+        items: SAMPLE_ITEMS,
+        actions,
+      }) as unknown as FakeNode;
+      const openBtn = walk(root).find(
+        (el) => el.tagName === 'BUTTON' && el.getAttribute('data-health-open-id') === 'item-1',
+      );
+      assert.ok(openBtn, `expected Open button for item-1 on filter ${filter}`);
+      assert.equal(openBtn.textContent, 'Open');
+      assert.equal(openBtn.disabled, false);
+      openBtn.click();
+    }
+    assert.deepEqual(actions.called, [
+      'openHealth:item-1',
+      'openHealth:item-1',
+      'openHealth:item-1',
+      'openHealth:item-1',
+    ]);
+
+    state.healthFilter = 'weak';
+    const root = buildToolsView({
+      doc,
+      state,
+      items: SAMPLE_ITEMS,
+      actions,
+    }) as unknown as FakeNode;
+    const missingBtn = walk(root).find(
+      (el) => el.tagName === 'BUTTON' && el.getAttribute('data-health-open-id') === 'missing-id',
+    );
+    assert.ok(missingBtn);
+    assert.equal(missingBtn.disabled, true);
   });
 });

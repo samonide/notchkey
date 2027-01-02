@@ -213,22 +213,23 @@ function createMockChromeExt(initial: Record<string, unknown> = {}) {
 }
 
 describe('PIN validation helpers', () => {
-  it('rejects PINs shorter than 6, longer than 64, whitespace-only, or non-strings', () => {
+  it('rejects PINs shorter than 5, longer than 64, whitespace-only, or non-strings', () => {
     assert.deepEqual(validatePin(''), { ok: false, code: 'pin_too_short' });
-    assert.deepEqual(validatePin('12345'), { ok: false, code: 'pin_too_short' });
-    assert.equal(PIN_MIN_LENGTH, 6);
+    assert.deepEqual(validatePin('1234'), { ok: false, code: 'pin_too_short' });
+    assert.equal(PIN_MIN_LENGTH, 5);
     assert.equal(PIN_MAX_LENGTH, 64);
     assert.deepEqual(validatePin('a'.repeat(65)), { ok: false, code: 'pin_too_long' });
-    assert.deepEqual(validatePin('      '), { ok: false, code: 'pin_whitespace' });
+    assert.deepEqual(validatePin('     '), { ok: false, code: 'pin_whitespace' });
     assert.deepEqual(validatePin('\t\n  \r\n'), { ok: false, code: 'pin_whitespace' });
-    assert.deepEqual(validatePin(123456), { ok: false, code: 'pin_invalid' });
+    assert.deepEqual(validatePin(12345), { ok: false, code: 'pin_invalid' });
     assert.deepEqual(validatePin(null), { ok: false, code: 'pin_invalid' });
   });
 
-  it('accepts valid 6..64 char PINs of digits, letters, symbols, and spaced text', () => {
+  it('accepts valid 5..64 char PINs of digits, letters, symbols, and spaced text', () => {
+    assert.deepEqual(validatePin('48291'), { ok: true, pin: '48291' });
+    assert.deepEqual(validatePin('aB3$!'), { ok: true, pin: 'aB3$!' });
+    assert.deepEqual(validatePin(' pin '), { ok: true, pin: ' pin ' });
     assert.deepEqual(validatePin('482910'), { ok: true, pin: '482910' });
-    assert.deepEqual(validatePin('aB3$!x'), { ok: true, pin: 'aB3$!x' });
-    assert.deepEqual(validatePin(' pin1 '), { ok: true, pin: ' pin1 ' });
     const maxPin = 'P'.repeat(64);
     assert.deepEqual(validatePin(maxPin), { ok: true, pin: maxPin });
   });
@@ -312,6 +313,22 @@ describe('PIN account binding and wrap crypto', () => {
         assert.equal(unwrapped.version, version);
         assert.deepEqual(unwrapped.rawKey, userKey.rawKey);
       }
+    }
+  });
+
+  it('round-trips 5-character PINs (digits, letters, symbols)', async () => {
+    const userKey = makeUserKey(2);
+    for (const pin of ['48291', 'aBcDe', 'x!9@Z']) {
+      const record = await wrapUserKeyWithPin({
+        pin,
+        userKey,
+        binding: BINDING,
+        lockMode: 'session',
+      });
+      assert.equal(isValidPinWrapRecord(record), true);
+      const unwrapped = await unwrapUserKeyWithPin({ pin, record, binding: BINDING });
+      assert.equal(unwrapped.version, 2);
+      assert.deepEqual(unwrapped.rawKey, userKey.rawKey);
     }
   });
 

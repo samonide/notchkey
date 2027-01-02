@@ -40,6 +40,7 @@ import {
   isValidPinWrapRecord,
   PIN_MAX_FAILS,
   PIN_MAX_LENGTH,
+  PIN_MIN_LENGTH,
   PinWrapError,
   unwrapUserKeyWithPin,
   validatePin,
@@ -3001,7 +3002,7 @@ export function createBackgroundController(
     if (!checkedPin.ok) {
       const msg =
         checkedPin.code === 'pin_too_short'
-          ? 'Use a PIN with at least 6 characters.'
+          ? `Use a PIN with at least ${PIN_MIN_LENGTH} characters.`
           : checkedPin.code === 'pin_too_long'
             ? 'Use a PIN with 64 characters or fewer.'
             : checkedPin.code === 'pin_whitespace'

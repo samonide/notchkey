@@ -747,13 +747,7 @@ async function popup({ b, ask, inPage, closePopup, closed, send, press, start, o
   await test('popup: page reloads while it is open', async () => {
     const tabId = await start(LOGIN);
     await openAndLook();
-    await inPage(tabId, 'window.__nkBeforeReload = true');
-    await b.call('tabs.reload', tabId);
-    await until(async () => {
-      const tab = await b.call('tabs.get', tabId);
-      if (tab.status !== 'complete') return false;
-      return inPage(tabId, 'document.readyState === "complete" && !window.__nkBeforeReload').catch(() => false);
-    }, 'reload');
+    await b.ask('tab', 'reload', { tabId });
     if (!b.isUp('popup')) return { note: 'the browser closed the popup' };
     same(brief(await press()), 'stop:changed', 'press');
   });

@@ -10,6 +10,9 @@ import {
   unwrapBiDiValue,
 } from '../test-browsers.mjs';
 
+export const CHROME_READY_RE = /DevTools listening on (ws:\/\/[^\s]+)(?=\s)/;
+export const FIREFOX_READY_RE = /WebDriver BiDi listening on (ws:\/\/[^\s]+)(?=\s)/;
+
 const LAUNCH_TIMEOUT_MS = 30000;
 const LAUNCH_MAX_ATTEMPTS = 2;
 const STDERR_BUF_MAX = 4096;
@@ -135,6 +138,7 @@ export async function launchWithReadyUrl({
     });
 
     if (outcome.kind === 'ready') {
+      proc.stderr?.resume?.();
       return { proc, wsUrl: outcome.wsUrl };
     }
 
@@ -223,7 +227,7 @@ class ChromeSession {
         '--window-size=400,600',
         'about:blank',
       ],
-      readyRe: /DevTools listening on (ws:\/\/[^\s]+)/,
+      readyRe: CHROME_READY_RE,
     });
     this.proc = proc;
     const cdp = new CDP(wsUrl);
@@ -378,7 +382,7 @@ class FirefoxSession {
       command: FIREFOX_BIN,
       args: ['--headless', '--no-remote', '--profile', this.profileDir, '--remote-debugging-port=0', 'about:blank'],
       env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' },
-      readyRe: /WebDriver BiDi listening on (ws:\/\/[^\s]+)/,
+      readyRe: FIREFOX_READY_RE,
     });
     this.proc = proc;
     const bidi = new BiDi(wsUrl + '/session');

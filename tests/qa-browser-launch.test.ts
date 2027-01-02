@@ -7,12 +7,9 @@ import { pathToFileURL } from 'node:url';
 import type { ChildProcess } from 'node:child_process';
 import type * as BrowserModule from '../scripts/qa/browser.mjs';
 
-const { launchWithReadyUrl, sanitizeStderrTail } = (await import(
+const { CHROME_READY_RE, FIREFOX_READY_RE, launchWithReadyUrl, sanitizeStderrTail } = (await import(
   pathToFileURL(path.resolve(process.cwd(), 'scripts/qa/browser.mjs')).href
 )) as typeof BrowserModule;
-
-const CHROME_RE = /DevTools listening on (ws:\/\/[^\s]+)/;
-const FIREFOX_RE = /WebDriver BiDi listening on (ws:\/\/[^\s]+)/;
 
 interface FakeProc extends EventEmitter {
   stdout: PassThrough;
@@ -55,7 +52,7 @@ describe('qa browser launcher hardening', () => {
         label: 'Chromium',
         command: 'fake-chrome',
         args: ['--user-data-dir=/tmp/profile'],
-        readyRe: CHROME_RE,
+        readyRe: CHROME_READY_RE,
         timeoutMs: 20_000,
         maxAttempts: 1,
         spawnFn: () => {
@@ -87,7 +84,7 @@ describe('qa browser launcher hardening', () => {
         label: 'Chromium',
         command: 'fake-chrome',
         args: [],
-        readyRe: CHROME_RE,
+        readyRe: CHROME_READY_RE,
         timeoutMs: 5_000,
         maxAttempts: 1,
         spawnFn: () => {
@@ -115,7 +112,7 @@ describe('qa browser launcher hardening', () => {
         label: 'Chromium',
         command: 'missing-chrome',
         args: [],
-        readyRe: CHROME_RE,
+        readyRe: CHROME_READY_RE,
         timeoutMs: 5_000,
         maxAttempts: 2,
         spawnFn: () => {
@@ -146,7 +143,7 @@ describe('qa browser launcher hardening', () => {
       label: 'Chromium',
       command: 'fake-chrome',
       args: ['--user-data-dir=/tmp/shared-profile'],
-      readyRe: CHROME_RE,
+      readyRe: CHROME_READY_RE,
       timeoutMs: 80,
       maxAttempts: 2,
       retryDelayMs: 0,
@@ -190,7 +187,7 @@ describe('qa browser launcher hardening', () => {
         label: 'Firefox BiDi',
         command: 'fake-firefox',
         args: [],
-        readyRe: FIREFOX_RE,
+        readyRe: FIREFOX_READY_RE,
         timeoutMs: 50,
         maxAttempts: 2,
         retryDelayMs: 0,
@@ -223,7 +220,7 @@ describe('qa browser launcher hardening', () => {
       label: 'Firefox BiDi',
       command: 'fake-firefox',
       args: [],
-      readyRe: FIREFOX_RE,
+      readyRe: FIREFOX_READY_RE,
       timeoutMs: 500,
       maxAttempts: 1,
       spawnFn: () => {
@@ -235,6 +232,67 @@ describe('qa browser launcher hardening', () => {
       },
     });
     assert.equal(ff.wsUrl, 'ws://127.0.0.1:9333');
+  });
+
+  it('keeps stdout and stderr flowing after readiness and waits for whitespace on chunk-split URLs', async () => {
+    let created: FakeProc | null = null;
+    let stderrResumedAfterDetach = 0;
+    let detached = false;
+    const { proc, wsUrl } = await launchWithReadyUrl({
+      label: 'Chromium',
+      command: 'fake-chrome',
+      args: [],
+      readyRe: CHROME_READY_RE,
+      timeoutMs: 2_000,
+      maxAttempts: 1,
+      spawnFn: () => {
+        const fake = makeFakeProc();
+        const origRemoveListener = fake.stderr.removeListener.bind(fake.stderr);
+        fake.stderr.removeListener = (event: string | symbol, listener: (...args: any[]) => void) => {
+          if (event === 'data') detached = true;
+          return origRemoveListener(event, listener);
+        };
+        const origResume = fake.stderr.resume.bind(fake.stderr);
+        fake.stderr.resume = () => {
+          if (detached) stderrResumedAfterDetach++;
+          return origResume();
+        };
+        created = fake;
+        queueMicrotask(() => {
+          fake.stderr.write('DevTools listening on ws://127.0.0.1:9222');
+          setTimeout(() => {
+            fake.stderr.write('/devtools/browser/split\n');
+          }, 15);
+        });
+        return fake as unknown as ChildProcess;
+      },
+    });
+
+    assert.equal(wsUrl, 'ws://127.0.0.1:9222/devtools/browser/split');
+    assert.equal(proc, created);
+    assert.equal(stderrResumedAfterDetach, 1, 'must resume stderr after detaching startup listener');
+    assert.equal(created!.stdout.readableFlowing, true);
+    assert.equal(created!.stderr.readableFlowing, true);
+
+    const ffSplit = await launchWithReadyUrl({
+      label: 'Firefox BiDi',
+      command: 'fake-firefox',
+      args: [],
+      readyRe: FIREFOX_READY_RE,
+      timeoutMs: 2_000,
+      maxAttempts: 1,
+      spawnFn: () => {
+        const fake = makeFakeProc();
+        queueMicrotask(() => {
+          fake.stderr.write('WebDriver BiDi listening on ws://127.0.0.1:9333');
+          setTimeout(() => {
+            fake.stderr.write('/session\n');
+          }, 15);
+        });
+        return fake as unknown as ChildProcess;
+      },
+    });
+    assert.equal(ffSplit.wsUrl, 'ws://127.0.0.1:9333/session');
   });
 
   it('sanitizes secrets, strips control characters, and bounds stderr tail length', () => {

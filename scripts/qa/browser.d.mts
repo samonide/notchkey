@@ -13,6 +13,9 @@ export interface LaunchWithReadyUrlOptions {
   spawnFn?: (command: string, args: string[], options: object) => ChildProcess;
 }
 
+export const CHROME_READY_RE: RegExp;
+export const FIREFOX_READY_RE: RegExp;
+
 export function sanitizeStderrTail(raw: string, maxLen?: number): string;
 
 export function launchWithReadyUrl(

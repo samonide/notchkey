@@ -18,6 +18,7 @@ import {
   computeTotpRemaining,
   formatRevisionDate,
   formatTotpCode,
+  passkeyDetailText,
   renderPasswordHtml,
 } from '../src/popup/detail-helpers.js';
 import type {
@@ -904,5 +905,13 @@ describe('Popup detail formatting helpers', () => {
     const r = computeTotpRemaining(60_000, 30, 45_000);
     assert.equal(r.secondsLeft, 15);
     assert.equal(r.ratio, 0.5);
+  });
+
+  it('gates passkey detail copy on whether opt-in passkeys are enabled', () => {
+    assert.equal(passkeyDetailText(true), 'Saved in vault. Passkey sign-in is on.');
+    assert.equal(
+      passkeyDetailText(false),
+      'Saved in vault. Turn on Passkeys in Settings to use it.',
+    );
   });
 });

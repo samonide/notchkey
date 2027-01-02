@@ -9,6 +9,10 @@ import { buildWordlistBinary, DEFAULT_WORDLIST_BIN } from './build-wordlist.mjs'
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DIST = path.join(ROOT, 'dist');
 const DESIGN = path.join(ROOT, 'design');
+const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+if (typeof PKG_VERSION !== 'string' || !PKG_VERSION) {
+  throw new Error('Missing version in package.json');
+}
 
 // Minimal deterministic PNG generator for the Ink key mark (#1E1D19)
 function crc32(buf) {
@@ -108,7 +112,7 @@ function buildManifest(target) {
   const base = {
     manifest_version: 3,
     name: 'notchkey',
-    version: '0.5.0',
+    version: PKG_VERSION,
     description: 'Fast, calm password manager for self-hosted Vaultwarden.',
     icons: {
       '16': 'icons/icon-16.png',

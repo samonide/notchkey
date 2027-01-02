@@ -401,6 +401,7 @@ export interface DashboardTransientSecrets {
   health: LocalHealthAuditResult | null;
   repromptOpen: boolean;
   repromptGranted: boolean;
+  repromptError: string;
   confirmDeleteId: string | null;
 }
 
@@ -445,6 +446,7 @@ export function createEmptyTransientSecrets(): DashboardTransientSecrets {
     health: null,
     repromptOpen: false,
     repromptGranted: false,
+    repromptError: '',
     confirmDeleteId: null,
   };
 }

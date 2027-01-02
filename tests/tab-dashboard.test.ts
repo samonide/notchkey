@@ -615,4 +615,22 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     );
     assert.equal(wrong.error, 'That master password didn’t match.');
   });
+
+  it('gates reprompt items in dashboard drawer and wipes repromptError on lock/reset', () => {
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    assert.ok(index.includes('const gated = Boolean(d && d.reprompt && !secrets.repromptGranted);'));
+    assert.ok(index.includes('Master password required to view or copy this item.'));
+    assert.ok(index.includes("if (form.id === 'td-rep-form')"));
+    assert.ok(index.includes("rpc<BgItemDetailResponse>({ type: 'getItemDetail', itemId })"));
+    assert.ok(index.includes("if (res.reason === 'reprompt_required')"));
+
+    const secrets = createEmptyTransientSecrets();
+    secrets.repromptOpen = true;
+    secrets.repromptGranted = true;
+    secrets.repromptError = 'Wrong password';
+    wipeDashboardState(secrets);
+    assert.equal(secrets.repromptOpen, false);
+    assert.equal(secrets.repromptGranted, false);
+    assert.equal(secrets.repromptError, '');
+  });
 });

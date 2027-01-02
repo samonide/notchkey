@@ -3377,8 +3377,11 @@ function updateHomeView(opts?: { resetScroll?: boolean; restoreScroll?: number }
   updateActiveDescendant();
 }
 
-function renderRepromptForm(): string {
+function renderRepromptForm(opts?: { gate?: boolean }): string {
   const bad = Boolean(detailState.repromptError);
+  const hintText = opts?.gate
+    ? 'Master password required to view or copy this item.'
+    : 'This login asks for it before showing anything secret.';
   return `<form class="detail-reprompt" id="rf">
         <div>
           <label class="lab" for="rmp">Master password</label>
@@ -3386,7 +3389,7 @@ function renderRepromptForm(): string {
             <input id="rmp" type="${detailState.repromptReveal ? 'text' : 'password'}" autocomplete="off" ${bad ? 'aria-invalid="true" aria-describedby="rmpe"' : ''} ${detailState.repromptBusy ? 'disabled' : ''}>
             <button type="button" class="ib" data-act="toggleRepromptReveal" aria-label="${detailState.repromptReveal ? 'Hide' : 'Show'}" title="${detailState.repromptReveal ? 'Hide' : 'Show'}">${icon(detailState.repromptReveal ? 'eye-off' : 'eye')}</button>
           </div>
-          ${bad ? `<p class="hint bad" id="rmpe" role="alert">${icon('alert-triangle', 15)}${esc(detailState.repromptError)}</p>` : '<p class="hint">This login asks for it before showing anything secret.</p>'}
+          ${bad ? `<p class="hint bad" id="rmpe" role="alert">${icon('alert-triangle', 15)}${esc(detailState.repromptError)}</p>` : `<p class="hint">${hintText}</p>`}
         </div>
         <div class="btns">
           <button type="submit" class="btn solid" ${detailState.repromptBusy ? 'disabled' : ''}>${detailState.repromptBusy ? 'Checking…' : 'Continue'}</button>
@@ -3419,6 +3422,9 @@ function copyDetailBtn(
 }
 
 function renderLoginDetailBody(detail: LoginItemDetail): string {
+  if (detail.reprompt && !detailState.repromptGranted) {
+    return renderRepromptForm({ gate: true });
+  }
   const parts: string[] = [];
 
   if (detail.username) {
@@ -3653,7 +3659,11 @@ function renderItemPage(): string {
     : '';
   // Reprompt-protected edit/return: reveal zero values before master password verification.
   const shownBodyHtml =
-    er && (er.mode === 'back' || detailState.status === 'loading' || detailState.status === 'idle')
+    er &&
+    (er.mode === 'back' ||
+      detailState.status === 'loading' ||
+      detailState.status === 'idle' ||
+      Boolean(detail?.reprompt && !detailState.repromptGranted))
       ? ''
       : bodyHtml;
 
@@ -6653,15 +6663,19 @@ async function loadLoginDetail(
     detailState.shownFields.size > 0;
   const unchanged =
     prevDetail !== null && JSON.stringify(prevDetail) === JSON.stringify(res.detail);
+  const shouldFocusGate = !isSilent && !res.repromptGranted && !detailState.repromptOpen;
   detailState.status = 'ready';
   detailState.detail = res.detail;
   detailState.domain = res.domain;
   detailState.repromptGranted = res.repromptGranted;
   if (!unchanged) {
-    detailState.repromptOpen = false;
+    detailState.repromptOpen = !res.repromptGranted;
     detailState.repromptBusy = false;
     detailState.repromptPending = null;
     detailState.repromptError = '';
+  } else if (!res.repromptGranted && !detailState.repromptOpen) {
+    detailState.repromptOpen = true;
+    detailState.repromptPending = null;
   }
   if (!res.repromptGranted) {
     hideRevealedSecretsOnly();
@@ -6683,7 +6697,8 @@ async function loadLoginDetail(
     hideRevealedSecretsOnly();
     endPointer(false);
   }
-  renderItemPreservingScroll(null);
+  const hasEditReprompt = Boolean(saveUi.editReprompt && saveUi.editReprompt.itemId === itemId);
+  renderItemPreservingScroll(shouldFocusGate && !hasEditReprompt ? '#rmp' : null);
   if (res.detail.hasTotp && (!res.detail.reprompt || res.repromptGranted)) {
     // Always refresh TOTP after reload (quietly on silent sync) so timers stay live and a changed 2FA key updates immediately.
     void loadTotp(itemId, visitSeq, Boolean(isSilent && detailState.totpCode !== null));
@@ -6714,11 +6729,18 @@ function closeRepromptPrompt(): void {
   const focusBack = detailState.repromptReturnFocus || '[data-act=back]';
   const input = document.getElementById('rmp') as HTMLInputElement | null;
   if (input) input.value = '';
+  const gateOnly = Boolean(
+    detailState.detail?.reprompt && !detailState.repromptGranted && !detailState.repromptPending,
+  );
   detailState.repromptOpen = false;
   detailState.repromptReveal = false;
   detailState.repromptBusy = false;
   detailState.repromptError = '';
   detailState.repromptPending = null;
+  if (gateOnly) {
+    returnToHome();
+    return;
+  }
   renderItemPreservingScroll(focusBack);
 }
 
@@ -6932,6 +6954,44 @@ async function handleRepromptSubmit(): Promise<void> {
   detailState.repromptReveal = false;
   detailState.repromptError = '';
   detailState.repromptPending = null;
+
+  const reloadSeq = ++detailState.detailReloadSeq;
+  const detRes = await sendItemRequest<BgItemDetailResponse>({ type: 'getItemDetail', itemId });
+  if (
+    visitSeq !== detailState.visitSeq ||
+    ui.view !== 'item' ||
+    detailState.itemId !== itemId
+  ) {
+    return;
+  }
+  if (!detRes) {
+    renderItemPreservingScroll('[data-act=back]');
+    return;
+  }
+  if (!detRes.ok) {
+    if (detRes.reason === 'locked') {
+      void handleLockedFromItem();
+      return;
+    }
+    renderItemPreservingScroll('[data-act=back]');
+    return;
+  }
+  if (reloadSeq === detailState.detailReloadSeq) {
+    detailState.status = 'ready';
+    detailState.detail = detRes.detail;
+    detailState.domain = detRes.domain;
+    detailState.repromptGranted = detRes.repromptGranted;
+  }
+  if (!detRes.repromptGranted) {
+    detailState.repromptOpen = true;
+    detailState.totpCode = null;
+    detailState.totpStatus = detRes.detail.hasTotp ? 'locked_reprompt' : 'idle';
+    renderItemPreservingScroll('#rmp');
+    return;
+  }
+  if (detRes.detail.hasTotp) {
+    detailState.totpStatus = 'loading';
+  }
   if (pending?.kind === 'password') {
     void togglePasswordReveal();
     if (detailState.detail?.hasTotp) void loadTotp(itemId, visitSeq, false);
@@ -6956,7 +7016,10 @@ async function handleRepromptSubmit(): Promise<void> {
       void loadTotp(itemId, visitSeq, false);
     }
   } else {
-    renderItemPreservingScroll(detailState.repromptReturnFocus);
+    renderItemPreservingScroll('[data-act=back]');
+    if (detailState.detail?.hasTotp) {
+      void loadTotp(itemId, visitSeq, false);
+    }
   }
 }
 

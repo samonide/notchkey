@@ -351,10 +351,15 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
       assert.equal(totpNext.validUntil, 90_000);
     }
 
-    // Reprompt enforced on password, totp, hidden field; username allowed
-    const repUser = (await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'login-reprompt', target: { kind: 'username' } })) as BgCopyValueResponse;
-    assert.equal(repUser.ok, true);
-    for (const target of [{ kind: 'password' as const }, { kind: 'totp' as const }, { kind: 'field' as const, index: 0 }]) {
+    // Reprompt enforced on ALL copy targets before master-password verification
+    for (const target of [
+      { kind: 'username' as const },
+      { kind: 'password' as const },
+      { kind: 'totp' as const },
+      { kind: 'field' as const, index: 0 },
+      { kind: 'uri' as const, index: 0 },
+      { kind: 'notes' as const },
+    ]) {
       const blocked = (await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'login-reprompt', target })) as BgCopyValueResponse;
       assert.equal(blocked.ok, false);
       if (!blocked.ok) assert.equal(blocked.reason, 'reprompt_required');
@@ -362,6 +367,9 @@ describe('Step 2d2 copyItemValue, Recent tab persistence, shared org items, and 
 
     const ver = await ctrl.handleItemMessage({ type: 'verifyReprompt', itemId: 'login-reprompt', masterPassword: TEST_PW });
     assert.equal(ver.ok, true);
+    const repUser = (await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'login-reprompt', target: { kind: 'username' } })) as BgCopyValueResponse;
+    assert.equal(repUser.ok, true);
+    if (repUser.ok) assert.equal(repUser.value, 'banker@bank.example');
     const repPw = (await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'login-reprompt', target: { kind: 'password' } })) as BgCopyValueResponse;
     assert.equal(repPw.ok, true);
     if (repPw.ok) assert.equal(repPw.value, 'Bank-Secret-99!');

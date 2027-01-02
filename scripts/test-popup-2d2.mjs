@@ -1199,9 +1199,13 @@ async function runBrowserSuite(bname, server) {
     );
     await popup.evalJs('(() => { const api = globalThis.browser || globalThis.chrome; api.runtime.sendMessage = window.__origSendChoiceTest; })()');
 
-    // Opening reprompt clears old footer status banner, and typed text & focus survive a sync redraw
+    // Reprompt gates username copy on atlas-2 as well; opening reprompt clears old footer status banner
     await popup.realClick('[data-act="copyHome"][data-kind="username"]');
-    await waitFor(() => popup.evalJs('document.body.textContent.includes("Username copied")'), `${bname}: atlas-2 username copied before reprompt`);
+    await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmp"))'), `${bname}: home reprompt opened for atlas-2 username copy`);
+    assert(
+      !(await popup.evalJs('document.body.textContent.includes("Username copied")')),
+      `${bname}: atlas-2 username must not copy before reprompt`,
+    );
     await popup.realClick('[data-act="copyHome"][data-kind="password"]');
     await waitFor(() => popup.evalJs('Boolean(document.getElementById("hrmp"))'), `${bname}: home reprompt opened for atlas-2 (did not copy atlas-1)`);
     assert(

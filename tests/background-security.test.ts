@@ -2770,4 +2770,184 @@ describe('Full-disk unlock and 3s silent-server check (2a3)', () => {
     }
     assert.equal(downgradeTargets.length, 1);
   });
+
+  it('gates reprompt getItemDetail and all copyItemValue targets until verified, and fails closed after expiry or lock', async () => {
+    let clock = Date.now();
+    const fx = await makeFixture('Master-Pass-123!', 'reprompt@example.test');
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), fx.userKey);
+    const repromptCipher = {
+      id: 'rep-gate-1',
+      type: 1,
+      reprompt: 1,
+      favorite: true,
+      name: await enc('Protected Vault'),
+      notes: await enc('Sensitive recovery instructions'),
+      fields: [
+        { type: 0, name: await enc('Account Note'), value: await enc('visible-custom-val') },
+        { type: 1, name: await enc('PIN'), value: await enc('hidden-pin-42') },
+      ],
+      login: {
+        username: await enc('admin@secret.example'),
+        password: await enc('Super-Secret-Pw!'),
+        totp: await enc('JBSWY3DPEHPK3PXP'),
+        uris: [{ uri: await enc('https://secret.example/admin') }],
+      },
+      deletedDate: null,
+    };
+    const mock = createMockExt();
+    const ctrl = createBackgroundController(
+      mock.api,
+      makeServerFetch(fx, {
+        onSync: () =>
+          new Response(
+            JSON.stringify({
+              profile: { key: fx.wrappedUserKey, privateKey: null, organizations: [] },
+              ciphers: [repromptCipher],
+            }),
+            { headers: { 'Content-Type': 'application/json' } },
+          ),
+      }),
+      {
+        now: () => clock,
+        repromptTtlMs: 60_000,
+        repromptBackoffMs: [500, 1000],
+      },
+    );
+
+    const conn = await ctrl.handleMessage({
+      type: 'connect',
+      serverUrl: 'https://vault.example.test',
+      email: fx.email,
+      masterPassword: fx.pw,
+      stayDuration: '4h',
+    });
+    assert.equal(conn.ok, true);
+    const synced = await ctrl.handleMessage({ type: 'sync' });
+    assert.equal(synced.ok, true);
+
+    const allTargets = [
+      { kind: 'username' as const },
+      { kind: 'notes' as const },
+      { kind: 'uri' as const, index: 0 },
+      { kind: 'password' as const },
+      { kind: 'totp' as const },
+      { kind: 'field' as const, index: 0 },
+      { kind: 'field' as const, index: 1 },
+    ];
+
+    // 1. Before verification: getItemDetail omits username, notes, URIs, and custom field values
+    const lockedDet = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 'rep-gate-1' });
+    assert.equal(lockedDet.ok, true);
+    if (!lockedDet.ok || !('detail' in lockedDet)) throw new Error('expected detail');
+    assert.equal(lockedDet.repromptGranted, false);
+    assert.equal(lockedDet.detail.id, 'rep-gate-1');
+    assert.equal(lockedDet.detail.name, 'Protected Vault');
+    assert.equal(lockedDet.detail.host, 'secret.example');
+    assert.equal(lockedDet.detail.reprompt, true);
+    assert.equal(lockedDet.detail.favorite, true);
+    assert.equal(lockedDet.detail.hasPassword, true);
+    assert.equal(lockedDet.detail.hasTotp, true);
+    assert.equal(lockedDet.detail.username, '');
+    assert.equal(lockedDet.detail.notes, '');
+    assert.deepEqual(lockedDet.detail.uris, []);
+    assert.equal(lockedDet.detail.omittedUriCount, 0);
+    assert.deepEqual(lockedDet.detail.fields, []);
+    assert.equal(lockedDet.detail.passwordRevisionDate, null);
+
+    // Raw response must not leak any secret/metadata value
+    const rawLocked = JSON.stringify(lockedDet);
+    for (const secret of [
+      'admin@secret.example',
+      'Sensitive recovery instructions',
+      'https://secret.example/admin',
+      'visible-custom-val',
+      'hidden-pin-42',
+      'Super-Secret-Pw!',
+      'JBSWY3DPEHPK3PXP',
+    ]) {
+      assert.equal(rawLocked.includes(secret), false, `locked detail leaked ${secret}`);
+    }
+
+    // 2. Before verification: copyItemValue fails closed with reprompt_required for ALL targets
+    for (const target of allTargets) {
+      const res = await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'rep-gate-1', target });
+      assert.equal(res.ok, false, `expected ${target.kind} copy to fail closed`);
+      if (!res.ok) assert.equal(res.reason, 'reprompt_required');
+    }
+
+    // 3. After verifyReprompt: getItemDetail returns full fields and copyItemValue succeeds for all targets
+    const verified = await ctrl.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'rep-gate-1',
+      masterPassword: fx.pw,
+    });
+    assert.equal(verified.ok, true);
+
+    const openDet = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 'rep-gate-1' });
+    assert.equal(openDet.ok, true);
+    if (!openDet.ok || !('detail' in openDet)) throw new Error('expected open detail');
+    assert.equal(openDet.repromptGranted, true);
+    assert.equal(openDet.detail.username, 'admin@secret.example');
+    assert.equal(openDet.detail.notes, 'Sensitive recovery instructions');
+    assert.equal(openDet.detail.uris.length, 1);
+    assert.equal(openDet.detail.uris[0]?.uri, 'https://secret.example/admin');
+    assert.equal(openDet.detail.fields.length, 2);
+    assert.equal(
+      openDet.detail.fields[0]?.type === 'text' ? openDet.detail.fields[0].value : null,
+      'visible-custom-val',
+    );
+    assert.equal(openDet.detail.fields[1]?.type, 'hidden');
+    assert.equal('value' in openDet.detail.fields[1]!, false);
+
+    const expectedByKind = new Map<string, string | RegExp>([
+      ['username', 'admin@secret.example'],
+      ['notes', 'Sensitive recovery instructions'],
+      ['uri', 'https://secret.example/admin'],
+      ['password', 'Super-Secret-Pw!'],
+      ['totp', /^\d{6}$/],
+      ['field:1', 'hidden-pin-42'],
+    ]);
+    for (const target of allTargets.filter((t) => !(t.kind === 'field' && t.index === 0))) {
+      const res = await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'rep-gate-1', target });
+      assert.equal(res.ok, true, `expected ${target.kind} copy to succeed after verify`);
+      if (!res.ok || !('value' in res)) throw new Error('expected value');
+      const key = target.kind === 'field' ? `field:${target.index}` : target.kind;
+      const expected = expectedByKind.get(key)!;
+      if (expected instanceof RegExp) assert.match(res.value, expected);
+      else assert.equal(res.value, expected);
+    }
+
+    // 4. After allowance expiry: fails closed again
+    clock += 60_000;
+    const expiredDet = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 'rep-gate-1' });
+    assert.equal(expiredDet.ok, true);
+    if (!expiredDet.ok || !('detail' in expiredDet)) throw new Error('expected expired detail');
+    assert.equal(expiredDet.repromptGranted, false);
+    assert.equal(expiredDet.detail.username, '');
+    assert.equal(expiredDet.detail.notes, '');
+    assert.deepEqual(expiredDet.detail.uris, []);
+    assert.deepEqual(expiredDet.detail.fields, []);
+    for (const target of allTargets) {
+      const res = await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'rep-gate-1', target });
+      assert.equal(res.ok, false, `expected ${target.kind} copy to fail closed after expiry`);
+      if (!res.ok) assert.equal(res.reason, 'reprompt_required');
+    }
+
+    // 5. Re-verify then lock: fails closed with locked
+    const reVerified = await ctrl.handleItemMessage({
+      type: 'verifyReprompt',
+      itemId: 'rep-gate-1',
+      masterPassword: fx.pw,
+    });
+    assert.equal(reVerified.ok, true);
+    await ctrl.handleMessage({ type: 'lock' });
+    const lockedAfterLock = await ctrl.handleItemMessage({ type: 'getItemDetail', itemId: 'rep-gate-1' });
+    assert.equal(lockedAfterLock.ok, false);
+    if (!lockedAfterLock.ok) assert.equal(lockedAfterLock.reason, 'locked');
+    for (const target of allTargets) {
+      const res = await ctrl.handleItemMessage({ type: 'copyItemValue', itemId: 'rep-gate-1', target });
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.reason, 'locked');
+    }
+  });
 });

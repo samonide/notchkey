@@ -54,22 +54,30 @@ export interface SiteModeOverrideEntry {
 
 /**
  * Lists active per-site mode overrides that differ from the current global default.
- * Sites already shown in pausedList are skipped so they aren't rendered twice.
+ * Merges legacy pausedList entries as 'off' so every override appears in one list.
  */
 export function visibleSiteModeOverrides(
   siteModes: Record<string, InlineSiteMode> | undefined,
   defaultOpenMode: InlineOpenMode,
   pausedList: readonly string[] = [],
 ): SiteModeOverrideEntry[] {
-  if (!siteModes) return [];
-  const pausedSet = new Set(pausedList.map((s) => s.toLowerCase()));
+  const bySite = new Map<string, InlineSiteMode>();
+  if (siteModes) {
+    for (const [site, rawMode] of Object.entries(siteModes)) {
+      const clean = site.trim().toLowerCase();
+      if (!clean) continue;
+      bySite.set(clean, normalizeInlineSiteMode(rawMode));
+    }
+  }
+  for (const rawSite of pausedList) {
+    const clean = rawSite.trim().toLowerCase();
+    if (!clean) continue;
+    bySite.set(clean, 'off');
+  }
   const out: SiteModeOverrideEntry[] = [];
-  for (const [site, rawMode] of Object.entries(siteModes)) {
-    const clean = site.trim().toLowerCase();
-    if (!clean || pausedSet.has(clean)) continue;
-    const mode = normalizeInlineSiteMode(rawMode);
+  for (const [site, mode] of bySite.entries()) {
     if (mode === defaultOpenMode) continue;
-    out.push({ site: clean, mode });
+    out.push({ site, mode });
   }
   out.sort((a, b) => a.site.localeCompare(b.site));
   return out;
@@ -84,6 +92,26 @@ export function renderInlineOpenModeHtml(openMode: InlineOpenMode, busy: boolean
     <div class="inline-seg" role="group" aria-label="Default inline menu trigger">
       <button type="button" class="inline-seg-btn${autoOn ? ' on' : ''}" data-act="setInlineOpenMode" data-x="auto" aria-pressed="${autoOn ? 'true' : 'false'}"${disabledAttr}>Open on click/Tab</button>
       <button type="button" class="inline-seg-btn${iconOn ? ' on' : ''}" data-act="setInlineOpenMode" data-x="icon" aria-pressed="${iconOn ? 'true' : 'false'}"${disabledAttr}>Icon click only</button>
+    </div>
+  </div>`;
+}
+
+export function renderInlineCurrentSiteModeHtml(
+  siteKey: string | null | undefined,
+  siteMode: InlineSiteMode,
+  busy: boolean,
+): string {
+  if (!siteKey) return '';
+  const disabledAttr = busy ? ' disabled' : '';
+  const safeSite = escapeInlineText(siteKey);
+  const btn = (mode: InlineSiteMode, label: string) => {
+    const active = siteMode === mode;
+    return `<button type="button" class="inline-seg-btn${active ? ' on' : ''}" data-act="setCurrentInlineSiteMode" data-x="${mode}" aria-pressed="${active ? 'true' : 'false'}"${disabledAttr}>${label}</button>`;
+  };
+  return `<div class="opt inline-mode-opt" id="inline-site-mode-row">
+    <span class="g trunc">This site<small>${safeSite}</small></span>
+    <div class="inline-seg inline-seg-3" role="group" aria-label="Inline autofill mode for ${safeSite}">
+      ${btn('auto', 'Auto')}${btn('icon', 'Icon')}${btn('off', 'Off')}
     </div>
   </div>`;
 }
@@ -118,17 +146,18 @@ export function renderHomeInlineSiteBarHtml(opts: {
   pageUrl: string | null | undefined;
   siteKey: string | null | undefined;
   siteMode: InlineSiteMode;
+  openMode?: InlineOpenMode;
   busy: boolean;
 }): string {
+  const defaultMode = normalizeInlineOpenMode(opts.openMode);
   if (!opts.enabled || !isHttpPageUrl(opts.pageUrl) || !opts.siteKey) return '';
+  if (opts.siteMode === defaultMode) return '';
   const disabledAttr = opts.busy ? ' disabled' : '';
   const safeSite = escapeInlineText(opts.siteKey);
-  const btn = (mode: InlineSiteMode, label: string) => {
-    const active = opts.siteMode === mode;
-    return `<button type="button" class="inline-plate-btn${active ? ' on' : ''}" data-act="setHomeInlineMode" data-x="${mode}" aria-pressed="${active ? 'true' : 'false'}"${disabledAttr}>${label}</button>`;
-  };
-  return `<div class="inline-site-bar" role="group" aria-label="Inline autofill mode for ${safeSite}">
-    <span class="inline-site-lbl trunc">Inline: ${safeSite}</span>
-    <div class="inline-plate-seg">${btn('auto', 'Auto')}${btn('icon', 'Icon')}${btn('off', 'Off')}</div>
+  const modeLabel =
+    opts.siteMode === 'off' ? 'Off' : opts.siteMode === 'icon' ? 'Icon only' : 'Auto';
+  return `<div class="inline-site-bar" role="group" aria-label="Inline autofill override for ${safeSite}">
+    <button type="button" class="inline-site-pill trunc" data-act="openInlineSettings" aria-label="Inline: ${modeLabel} on ${safeSite}. Open inline settings."${disabledAttr}>Inline: ${modeLabel}</button>
+    <button type="button" class="inline-plate-btn" data-act="setHomeInlineMode" data-x="${defaultMode}" aria-label="Reset inline autofill on ${safeSite} to default"${disabledAttr}>Reset</button>
   </div>`;
 }

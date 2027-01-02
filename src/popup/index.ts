@@ -43,6 +43,7 @@ import {
   normalizeInlineOpenMode,
   normalizeInlineSiteMode,
   renderHomeInlineSiteBarHtml,
+  renderInlineCurrentSiteModeHtml,
   renderInlineOpenModeHtml,
   renderInlineSiteOverridesHtml,
   visibleSiteModeOverrides,
@@ -94,6 +95,7 @@ import {
   formatTotpCode,
   passkeyDetailText,
   renderPasswordHtml,
+  safeLaunchUrl,
 } from './detail-helpers.js';
 import { EarlyTyping } from './early-typing.js';
 import { FillSession } from './fill-session.js';
@@ -538,9 +540,14 @@ const detailState = {
     | { kind: 'password' }
     | { kind: 'field'; index: number }
     | { kind: 'totp' }
+    | { kind: 'fav'; nextFav: boolean; fromHome: boolean; focusSelector: string }
+    | { kind: 'trash' }
     | { kind: 'copy'; target: CopyTarget; copyKey: string; label: string; focusSelector: string },
   repromptReturnFocus: '[data-act=back]',
   focusTotpCopyAfterLoad: false,
+  trashConfirm: false,
+  trashBusy: false,
+  trashError: '',
 };
 
 let passwordHideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -618,6 +625,9 @@ function clearDetailMemory(opts?: { notifyBackground?: boolean }): void {
   detailState.repromptPending = null;
   detailState.repromptReturnFocus = '[data-act=back]';
   detailState.focusTotpCopyAfterLoad = false;
+  detailState.trashConfirm = false;
+  detailState.trashBusy = false;
+  detailState.trashError = '';
   if (opts?.notifyBackground && prevItemId) {
     void ext.runtime.sendMessage({ type: 'clearReprompt', itemId: prevItemId }).catch(() => {});
   }
@@ -2571,6 +2581,7 @@ function updateHomePlate(): void {
       pageUrl: ui.currentPageUrl,
       siteKey: s?.siteKey ?? null,
       siteMode: effectiveInlineSiteMode(s),
+      openMode: normalizeInlineOpenMode(s?.openMode),
       busy: inlineUi.busy,
     });
   };
@@ -3075,9 +3086,22 @@ function renderListRow(item: VaultItemSummary, navIndex: number, query: string):
   const ariaLabel = item.organisation
     ? ` aria-label="${esc(`${item.name}${item.username ? `, ${item.username}` : ''}, shared from ${item.organisation}`)}"`
     : '';
+  const canFav = !item.error && !item.shared && !item.organisation;
+  const favInd =
+    item.favorite && ui.tab !== 'fav'
+      ? `<span class="fav-ind" aria-hidden="true">${icon('star', 12)}</span>`
+      : '';
   let acts = '';
+  const btns: string[] = [];
+  if (canFav) {
+    const favLabel = item.favorite
+      ? `Remove ${item.name} from favourites`
+      : `Add ${item.name} to favourites`;
+    btns.push(
+      `<button type="button" class="ib fav-btn" data-act="rowToggleFav" data-x="${esc(item.id)}" aria-pressed="${item.favorite ? 'true' : 'false'}" aria-label="${esc(favLabel)}" title="${esc(favLabel)}">${icon('star', 15)}</button>`,
+    );
+  }
   if (item.type === 1 && !item.error && !isClosedSharedItem(item)) {
-    const btns: string[] = [];
     const nameSuffix = item.name.trim() ? ` for ${item.name.trim()}` : '';
     if (item.username) {
       btns.push(
@@ -3094,9 +3118,9 @@ function renderListRow(item: VaultItemSummary, navIndex: number, query: string):
         `<button type="button" class="ib" data-act="rowCopyTotp" data-x="${esc(item.id)}" aria-label="${esc(`Copy 2FA code${nameSuffix}`)}" title="Copy 2FA code">${icon('clock', 15)}</button>`,
       );
     }
-    if (btns.length > 0) acts = `<div class="acts">${btns.join('')}</div>`;
   }
-  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}${ariaLabel}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}</span><span class="us trunc" style="display:block">${subHtml}</span></span>${orgTag(item)}</button>${acts}</div>`;
+  if (btns.length > 0) acts = `<div class="acts">${btns.join('')}</div>`;
+  return `<div class="row${isCur ? ' cur' : ''}" id="list-opt-${navIndex}" data-item-id="${esc(item.id)}" data-nav-i="${navIndex}"><button type="button" class="open" data-act="open" data-x="${esc(item.id)}" tabindex="${isCur ? 0 : -1}"${isCur ? ' aria-current="true"' : ''}${ariaLabel}>${renderItemTile(item)}<span class="tx"><span class="nm trunc" style="display:block">${nameHtml}${favInd}</span><span class="us trunc" style="display:block">${subHtml}</span></span>${orgTag(item)}</button>${acts}</div>`;
 }
 
 function renderVirtualSlice(force: boolean): void {
@@ -3274,7 +3298,7 @@ function updateHomeList(opts?: { resetScroll?: boolean; restoreScroll?: number }
     } else if (ui.tab === 'fav') {
       listEl.innerHTML = `<div class="empty">
         <h2>No favourites yet</h2>
-        <p>Mark items as favourites in your server’s web vault and they will wait for you here.</p>
+        <p>Star any item in your list to pin it here.</p>
       </div>`;
     } else if (ui.tab === 'cards') {
       listEl.innerHTML = `<div class="empty"><h2>No cards yet</h2><p>Saved cards from your vault appear here.</p></div>`;
@@ -3490,10 +3514,13 @@ function renderLoginDetailBody(detail: LoginItemDetail): string {
 
   if (detail.uris.length > 0 || detail.omittedUriCount > 0) {
     const rows = detail.uris
-      .map(
-        (u, idx) =>
-          `<div class="detail-uri-row"><span class="detail-uri-main"><span class="detail-uri-text" dir="auto">${esc(u.uri)}</span>${u.missingHttps ? '<span class="detail-http-tag">Not secure</span>' : ''}</span>${copyDetailBtn(`detail:uri:${idx}`, 'Copy address', 'uri', String(idx))}</div>`,
-      )
+      .map((u, idx) => {
+        const launchHref = safeLaunchUrl(u.uri);
+        const launchHtml = launchHref
+          ? `<a class="ib detail-launch-link" href="${esc(launchHref)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(`Open ${u.uri} in a new tab`)}" title="Open in new tab">${icon('external-link', 16)}</a>`
+          : '';
+        return `<div class="detail-uri-row"><span class="detail-uri-main"><span class="detail-uri-text" dir="auto">${esc(u.uri)}</span>${u.missingHttps ? '<span class="detail-http-tag">Not secure</span>' : ''}</span><span class="detail-uri-acts">${launchHtml}${copyDetailBtn(`detail:uri:${idx}`, 'Copy address', 'uri', String(idx))}</span></div>`;
+      })
       .join('');
     const omittedNote =
       detail.omittedUriCount > 0
@@ -3636,9 +3663,9 @@ function renderItemPage(): string {
 
   const editBtnHtml =
     item.type === 1 && !item.error && !isClosed
-      ? `<span class="sp"></span>${ib('editItem', 'pencil', SAVE_TXT.pencil.t)}`
+      ? ib('editItem', 'pencil', SAVE_TXT.pencil.t)
       : (item.type === 2 || item.type === 3 || item.type === 4) && !item.error && !isClosed && !item.shared
-        ? `<span class="sp"></span>${ib('editSaveItem', 'pencil', 'Edit item')}`
+        ? ib('editSaveItem', 'pencil', 'Edit item')
         : '';
   const staleHtml =
     saveUi.staleSavedItemId === item.id
@@ -3657,23 +3684,58 @@ function renderItemPage(): string {
   const erHtml = er
     ? `<form class="detail-reprompt" id="erf"><div><label class="lab" for="rmp">Master password</label><div class="box ${er.error ? 'bad' : ''}"><input id="rmp" type="${er.reveal ? 'text' : 'password'}" autocomplete="off" ${er.error ? 'aria-invalid="true" aria-describedby="rmpe"' : ''} ${er.busy ? 'disabled' : ''}><button type="button" class="ib" data-act="editRepromptPeek" aria-label="${er.reveal ? 'Hide' : 'Show'}" title="${er.reveal ? 'Hide' : 'Show'}">${icon(er.reveal ? 'eye-off' : 'eye')}</button></div><p class="hint ${er.error ? 'bad' : ''}" id="rmpe" ${er.error ? 'role="alert"' : ''}>${er.error ? `${icon('alert-triangle', 15)}${esc(er.error)}` : er.mode === 'back' ? SAVE_TXT.dAskBack.t : SAVE_TXT.dAsk.t}</p></div><div class="btns"><button type="submit" class="btn solid" ${er.busy ? 'disabled' : ''}>${er.busy ? 'Checking…' : SAVE_TXT.dAsk.a[0]}</button><button type="button" class="btn bare" data-act="editRepromptCancel" ${er.busy ? 'disabled' : ''}>${SAVE_TXT.dAsk.a[1]}</button></div></form>`
     : '';
+  const itemRepromptOpen =
+    detailState.repromptOpen && detailState.itemId === item.id && !detailState.repromptGranted;
+  const isRepromptLocked = Boolean(
+    (er &&
+      (er.mode === 'back' ||
+        detailState.status === 'loading' ||
+        detailState.status === 'idle' ||
+        (detail?.reprompt && !detailState.repromptGranted))) ||
+      (detail?.reprompt && !detailState.repromptGranted) ||
+      (item.type !== 1 && itemRepromptOpen),
+  );
   // Reprompt-protected edit/return: reveal zero values before master password verification.
   const shownBodyHtml =
-    er &&
-    (er.mode === 'back' ||
-      detailState.status === 'loading' ||
-      detailState.status === 'idle' ||
-      Boolean(detail?.reprompt && !detailState.repromptGranted))
-      ? ''
-      : bodyHtml;
+    item.type !== 1 && itemRepromptOpen
+      ? renderRepromptForm({ gate: true })
+      : er &&
+          (er.mode === 'back' ||
+            detailState.status === 'loading' ||
+            detailState.status === 'idle' ||
+            Boolean(detail?.reprompt && !detailState.repromptGranted))
+        ? ''
+        : bodyHtml;
+  const canPersonalAction =
+    !item.error &&
+    !isClosed &&
+    !item.shared &&
+    !item.organisation &&
+    !isRepromptLocked &&
+    (item.type !== 1 || detailState.status === 'ready');
+  const favBtnLabel = item.favorite
+    ? `Remove ${item.name} from favourites`
+    : `Add ${item.name} to favourites`;
+  const favBtnHtml = canPersonalAction
+    ? `<button type="button" class="ib fav-btn" data-act="detailToggleFav" aria-pressed="${item.favorite ? 'true' : 'false'}" aria-label="${esc(favBtnLabel)}" title="${esc(favBtnLabel)}">${icon('star')}</button>`
+    : '';
+  const rightDhHtml = favBtnHtml || editBtnHtml ? `<span class="sp"></span>${favBtnHtml}${editBtnHtml}` : '';
+  const trashErrHtml = detailState.trashError
+    ? `<p class="hint bad detail-trash-err" role="alert">${icon('alert-triangle', 15)}${esc(detailState.trashError)}</p>`
+    : '';
+  const trashHtml = canPersonalAction
+    ? detailState.trashConfirm
+      ? `<div class="detail-trash-confirm" role="group" aria-label="Confirm move to Trash"><p class="detail-trash-msg">Move this item to Trash?</p><div class="detail-trash-acts"><button type="button" class="btn danger solid" data-act="detailTrashConfirm"${detailState.trashBusy ? ' disabled' : ''}>${detailState.trashBusy ? 'Moving…' : 'Move to Trash'}</button><button type="button" class="btn quiet" data-act="detailTrashCancel"${detailState.trashBusy ? ' disabled' : ''}>Cancel</button></div></div>${trashErrHtml}`
+      : `<div class="detail-trash-row"><button type="button" class="btn bare danger" data-act="detailTrashAsk">${icon('trash', 16)}Move to Trash</button></div>${trashErrHtml}`
+    : '';
 
   return `<section class="${plateClass}" ${styleAttr}>
-    <div class="dh">${ib('back', 'arrow-left', BACK_LABEL)}${editBtnHtml}</div>
+    <div class="dh">${ib('back', 'arrow-left', BACK_LABEL)}${rightDhHtml}</div>
     <div class="ttl"><div style="min-width:0"><h1 dir="auto">${esc(displayName)}</h1>${subHost}${sharedFromHtml}</div></div>
     ${renderItemFill(item)}
     ${plateEdge(hueKey, 400, { blank: Boolean(item.error || isClosed) })}
   </section>
-  <div class="scroll under" id="detail-scroll">${staleHtml}${doorHtml}${erHtml}${shownBodyHtml}</div>
+  <div class="scroll under" id="detail-scroll">${staleHtml}${doorHtml}${erHtml}${shownBodyHtml}${trashHtml}</div>
   ${renderFooter(st)}`;
 }
 
@@ -3763,6 +3825,7 @@ function refreshHomeInlineSiteSlot(): void {
     pageUrl: ui.currentPageUrl,
     siteKey: s?.siteKey ?? null,
     siteMode: effectiveInlineSiteMode(s),
+    openMode: normalizeInlineOpenMode(s?.openMode),
     busy: inlineUi.busy,
   });
 }
@@ -3861,38 +3924,6 @@ async function toggleInlineBwIgnore(nextHonor: boolean): Promise<void> {
   }
   if (ui.view === 'settings') {
     if (!whenPointerUp('settings-render', () => render('#inline-bwignore'))) render('#inline-bwignore');
-  }
-}
-
-async function setInlineSitePausedState(
-  target: { pageUrl: string } | { siteKey: string },
-  paused: boolean,
-  focus: string,
-): Promise<void> {
-  if (inlineUi.busy) return;
-  inlineUi.busy = true;
-  inlineUi.error = '';
-  const started = visit;
-  const res = await sendInlineRequest({
-    type: 'setInlineSitePaused',
-    ...target,
-    paused,
-  });
-  inlineUi.busy = false;
-  if (started !== visit) return;
-  if (!res) {
-    inlineUi.error = 'Couldn’t update paused sites right now.';
-  } else if (!res.ok) {
-    inlineUi.error = inlineErrorText(res.error);
-  } else {
-    inlineUi.state = {
-      ...res,
-      siteKey: res.siteKey ?? inlineUi.state?.siteKey ?? null,
-      paused: 'pageUrl' in target ? res.paused : (inlineUi.state?.siteKey === target.siteKey ? paused : (inlineUi.state?.paused ?? false)),
-    };
-  }
-  if (ui.view === 'settings') {
-    if (!whenPointerUp('settings-render', () => render(focus))) render(focus);
   }
 }
 
@@ -4135,7 +4166,7 @@ function renderInlineSettings(): string {
   const honorBwIgnore = Boolean(s?.honorBwIgnore);
   const openMode = normalizeInlineOpenMode(s?.openMode);
   const siteKey = s?.siteKey ?? null;
-  const paused = Boolean(s?.paused);
+  const siteMode = effectiveInlineSiteMode(s);
   const pausedList = s?.pausedList ?? [];
   const disabledAttr = inlineUi.busy ? ' disabled' : '';
 
@@ -4143,26 +4174,16 @@ function renderInlineSettings(): string {
     ? `<p class="tools-msg bad settings-msg" role="alert">${esc(inlineUi.error)}</p>`
     : '';
   const openModeHtml = enabled ? renderInlineOpenModeHtml(openMode, inlineUi.busy) : '';
+  const siteHtml = enabled && siteKey
+    ? renderInlineCurrentSiteModeHtml(siteKey, siteMode, inlineUi.busy)
+    : '';
   const bwHtml = enabled
     ? `<label class="opt tall"><span class="g">Honor Bitwarden ignore attributes<small>Respect data-bwignore on pages</small></span><input type="checkbox" class="sw" id="inline-bwignore" ${honorBwIgnore ? 'checked' : ''}${disabledAttr}></label>`
-    : '';
-  const siteHtml = siteKey
-    ? `<label class="opt tall"><span class="g trunc">Pause inline icon on this site<small>${esc(siteKey)}</small></span><input type="checkbox" class="sw" id="inline-pause-site" ${paused ? 'checked' : ''}${disabledAttr}></label>`
     : '';
   const overridesHtml = renderInlineSiteOverridesHtml(
     visibleSiteModeOverrides(s?.siteModes, openMode, pausedList),
     inlineUi.busy,
   );
-  const listHtml =
-    pausedList.length > 0
-      ? `<p class="fine inline-ov-label">Paused inline sites</p>` +
-        pausedList
-          .map(
-            (site) =>
-              `<div class="opt compact"><span class="g trunc">${esc(site)}</span><button type="button" class="btn bare" data-act="unpauseInlineSite" data-x="${esc(site)}"${disabledAttr}>Remove</button></div>`,
-          )
-          .join('')
-      : '';
   const neverListHtml =
     inlineUi.neverList.length > 0
       ? `<p class="fine inline-ov-label">Never offer to save on</p>` +
@@ -4177,7 +4198,7 @@ function renderInlineSettings(): string {
   return `<label class="opt tall">
         <span class="g">Show inline autofill icon (beta)<small>Off by default</small></span>
         <input type="checkbox" class="sw" id="inline-enabled" ${enabled ? 'checked' : ''}${disabledAttr}>
-      </label>${errHtml}${openModeHtml}${bwHtml}${siteHtml}${overridesHtml}${listHtml}${neverListHtml}`;
+      </label>${errHtml}${openModeHtml}${siteHtml}${bwHtml}${overridesHtml}${neverListHtml}`;
 }
 
 const pinUi = {
@@ -4516,6 +4537,11 @@ const toolsActions: ToolsActions = {
   onSelectHealthFilter: (filter) => {
     toolsState.healthFilter = filter;
     rerenderToolsIfActive(null);
+  },
+  onOpenHealthItem: (itemId) => {
+    if (!itemId || !ui.itemsById.has(itemId)) return;
+    clearToolsTransientSecrets();
+    openItem(itemId, 'row');
   },
   onToggleHibpOptIn: (checked) => {
     toolsState.hibpOptIn = checked;
@@ -5259,7 +5285,10 @@ const vaultOpsActions: VaultOpsActions = {
       });
       if (started !== visit) return;
       if (!res.ok) handleVaultOpsFailure(res);
-      else setVaultOpsNotice('Item folder and favourite saved.');
+      else {
+        applyLocalItemFavorite(itemId, favorite);
+        setVaultOpsNotice('Item folder and favourite saved.');
+      }
     });
   },
 
@@ -6955,6 +6984,23 @@ async function handleRepromptSubmit(): Promise<void> {
   detailState.repromptError = '';
   detailState.repromptPending = null;
 
+  const item = ui.itemsById.get(itemId);
+  if (item && item.type !== 1) {
+    if (pending?.kind === 'fav') {
+      void toggleItemFavorite(itemId, pending.nextFav, {
+        fromHome: pending.fromHome,
+        focusSelector: pending.focusSelector,
+      });
+      return;
+    }
+    if (pending?.kind === 'trash') {
+      void confirmDetailTrash(itemId);
+      return;
+    }
+    renderItemPreservingScroll('[data-act=back]');
+    return;
+  }
+
   const reloadSeq = ++detailState.detailReloadSeq;
   const detRes = await sendItemRequest<BgItemDetailResponse>({ type: 'getItemDetail', itemId });
   if (
@@ -6987,6 +7033,21 @@ async function handleRepromptSubmit(): Promise<void> {
     detailState.totpCode = null;
     detailState.totpStatus = detRes.detail.hasTotp ? 'locked_reprompt' : 'idle';
     renderItemPreservingScroll('#rmp');
+    return;
+  }
+  if (pending?.kind === 'fav') {
+    if (item?.type === 1) {
+      renderItemPreservingScroll('[data-act=detailToggleFav]');
+      if (detRes?.ok && detRes.detail.hasTotp) void loadTotp(itemId, visitSeq, false);
+    }
+    void toggleItemFavorite(itemId, pending.nextFav, {
+      fromHome: pending.fromHome,
+      focusSelector: pending.focusSelector,
+    });
+    return;
+  }
+  if (pending?.kind === 'trash') {
+    void confirmDetailTrash(itemId);
     return;
   }
   if (detRes.detail.hasTotp) {
@@ -7857,6 +7918,152 @@ app.addEventListener('submit', (e) => {
   else if (form.id === 'hrf') void (fill.asking ? handleFillSubmit() : handleHomeRepromptSubmit());
 });
 
+const favBusyIds = new Set<string>();
+
+function applyLocalItemFavorite(itemId: string, favorite: boolean): void {
+  const existing = ui.itemsById.get(itemId);
+  if (existing) existing.favorite = favorite;
+  if (ui.state) {
+    const listItem = ui.state.items.find((it) => it.id === itemId);
+    if (listItem) listItem.favorite = favorite;
+  }
+}
+
+function removeLocalItem(itemId: string): void {
+  ui.itemsById.delete(itemId);
+  if (ui.state) {
+    ui.state.items = ui.state.items.filter((it) => it.id !== itemId);
+  }
+}
+
+function openItemForRepromptAction(
+  itemId: string,
+  pending:
+    | { kind: 'fav'; nextFav: boolean; fromHome: boolean; focusSelector: string }
+    | { kind: 'trash' },
+): void {
+  const item = ui.itemsById.get(itemId);
+  if (!item) return;
+  if (ui.view !== 'item' || detailState.itemId !== itemId) {
+    openItem(itemId, 'row');
+  }
+  detailState.repromptGranted = false;
+  detailState.repromptOpen = true;
+  detailState.repromptReveal = false;
+  detailState.repromptBusy = false;
+  detailState.repromptError = '';
+  detailState.repromptPending = pending;
+  detailState.repromptReturnFocus =
+    pending.kind === 'fav' ? pending.focusSelector : '[data-act=detailTrashAsk]';
+  renderItemPreservingScroll('#rmp');
+}
+
+async function toggleItemFavorite(
+  itemId: string,
+  nextFav: boolean,
+  opts: { fromHome: boolean; focusSelector: string },
+): Promise<void> {
+  const item = ui.itemsById.get(itemId);
+  if (!item || item.error || item.shared || item.organisation) return;
+  if (favBusyIds.has(itemId)) return;
+  favBusyIds.add(itemId);
+  const started = visit;
+  const res = await sendVaultOps({
+    type: 'vaultSetCipherMeta',
+    itemId,
+    patch: { favorite: nextFav },
+  });
+  favBusyIds.delete(itemId);
+  if (started !== visit) return;
+
+  if (!res.ok) {
+    if (res.code === 'locked') {
+      if (ui.view === 'item') void handleLockedFromItem();
+      else void handleStateChanged();
+      return;
+    }
+    if (res.code === 'reprompt_required') {
+      openItemForRepromptAction(itemId, {
+        kind: 'fav',
+        nextFav,
+        fromHome: opts.fromHome,
+        focusSelector: opts.focusSelector,
+      });
+      return;
+    }
+    flashStatus(res.error || 'Could not update favourite.', opts.focusSelector, null);
+    return;
+  }
+
+  applyLocalItemFavorite(itemId, nextFav);
+  const msg = nextFav ? 'Added to favourites' : 'Removed from favourites';
+  if (ui.view === 'item' && detailState.itemId === itemId) {
+    renderItemPreservingScroll('[data-act=detailToggleFav]');
+    updateSrStatus(msg);
+    return;
+  }
+  if (ui.view === 'unlocked' && ui.homeMounted) {
+    updateHomeTabs();
+    const removingFromFavTab = !nextFav && ui.tab === 'fav' && !isSearching();
+    if (removingFromFavTab) {
+      const prevItems = getVisibleListItems();
+      const idx = prevItems.findIndex((it) => it.id === itemId);
+      const nextItem = prevItems[idx + 1] ?? prevItems[idx - 1] ?? null;
+      updateHomeList();
+      if (nextItem) {
+        const nextBtn = document.querySelector<HTMLElement>(
+          `[data-act="rowToggleFav"][data-x="${CSS.escape(nextItem.id)}"]`,
+        );
+        if (nextBtn) nextBtn.focus({ preventScroll: true });
+        else document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(nextItem.id)}"] .open`)?.focus({ preventScroll: true });
+      } else {
+        document.getElementById('tab-fav')?.focus({ preventScroll: true });
+      }
+    } else {
+      ui.renderedSliceKey = '';
+      renderVirtualSlice(true);
+      document
+        .querySelector<HTMLElement>(`[data-act="rowToggleFav"][data-x="${CSS.escape(itemId)}"]`)
+        ?.focus({ preventScroll: true });
+    }
+    updateSrStatus(msg);
+  }
+}
+
+async function confirmDetailTrash(itemId: string): Promise<void> {
+  if (detailState.trashBusy || detailState.itemId !== itemId) return;
+  const item = ui.itemsById.get(itemId);
+  if (!item || item.error || item.shared || item.organisation) return;
+  const started = visit;
+  const visitSeq = detailState.visitSeq;
+  detailState.trashBusy = true;
+  detailState.trashError = '';
+  renderItemPreservingScroll(null);
+  const res = await sendVaultOps({ type: 'vaultTrashCipher', itemId });
+  if (started !== visit || visitSeq !== detailState.visitSeq || ui.view !== 'item' || detailState.itemId !== itemId) {
+    detailState.trashBusy = false;
+    return;
+  }
+  detailState.trashBusy = false;
+  if (!res.ok) {
+    if (res.code === 'locked') {
+      void handleLockedFromItem();
+      return;
+    }
+    if (res.code === 'reprompt_required') {
+      detailState.trashConfirm = false;
+      openItemForRepromptAction(itemId, { kind: 'trash' });
+      return;
+    }
+    detailState.trashError = res.error || 'Could not move item to Trash.';
+    renderItemPreservingScroll('[data-act=detailTrashCancel]');
+    return;
+  }
+  removeLocalItem(itemId);
+  returnToHome();
+  flashStatus('Moved to Trash.', undefined, null);
+}
+
 app.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
   if (!btn) return;
@@ -7870,6 +8077,53 @@ app.addEventListener('click', (e) => {
   }
   if (act === 'fillAnyway') {
     if (e.detail < 2 && btn.dataset.x) void pressFill(btn.dataset.x, undefined, true, true);
+    return;
+  }
+  if (act === 'rowToggleFav') {
+    const itemId = btn.dataset.x;
+    if (!itemId) return;
+    const item = ui.itemsById.get(itemId);
+    if (!item || item.error || item.shared || item.organisation) return;
+    void toggleItemFavorite(itemId, !item.favorite, {
+      fromHome: true,
+      focusSelector: `[data-act="rowToggleFav"][data-x="${CSS.escape(itemId)}"]`,
+    });
+    return;
+  }
+  if (act === 'detailToggleFav') {
+    const itemId = detailState.itemId;
+    if (!itemId) return;
+    const item = ui.itemsById.get(itemId);
+    if (!item || item.error || item.shared || item.organisation) return;
+    if (detailState.detail?.reprompt && !detailState.repromptGranted) return;
+    void toggleItemFavorite(itemId, !item.favorite, {
+      fromHome: false,
+      focusSelector: '[data-act=detailToggleFav]',
+    });
+    return;
+  }
+  if (act === 'detailTrashAsk') {
+    const itemId = detailState.itemId;
+    if (!itemId) return;
+    const item = ui.itemsById.get(itemId);
+    if (!item || item.error || item.shared || item.organisation) return;
+    if (detailState.detail?.reprompt && !detailState.repromptGranted) return;
+    detailState.trashConfirm = true;
+    detailState.trashError = '';
+    renderItemPreservingScroll('[data-act=detailTrashCancel]');
+    return;
+  }
+  if (act === 'detailTrashCancel') {
+    detailState.trashConfirm = false;
+    detailState.trashError = '';
+    renderItemPreservingScroll('[data-act=detailTrashAsk]');
+    return;
+  }
+  if (act === 'detailTrashConfirm') {
+    const itemId = detailState.itemId;
+    if (!itemId) return;
+    if (detailState.detail?.reprompt && !detailState.repromptGranted) return;
+    void confirmDetailTrash(itemId);
     return;
   }
   if (act === 'rowCopyUser' || act === 'rowCopyPass' || act === 'rowCopyTotp') {
@@ -8571,10 +8825,34 @@ app.addEventListener('click', (e) => {
     return;
   }
 
-  if (act === 'unpauseInlineSite') {
-    const siteKey = btn.dataset.x;
-    if (siteKey) {
-      void setInlineSitePausedState({ siteKey }, false, '#inline-enabled');
+  if (act === 'openInlineSettings') {
+    genSession.close();
+    pendingSearchEnter.clear();
+    clearDetailMemory({ notifyBackground: true });
+    clearStatusBanner();
+    ui.saveError = '';
+    if (ui.view === 'unlocked' && !isSearching()) {
+      const listEl = document.getElementById('list');
+      if (listEl) ui.homeScrollTop = listEl.scrollTop;
+    }
+    ui.view = 'settings';
+    inlineUi.error = '';
+    passkeyUi.error = '';
+    void loadInlineState();
+    void loadPasskeyState();
+    const curMode = effectiveInlineSiteMode(inlineUi.state);
+    render(`[data-act=setCurrentInlineSiteMode][data-x="${curMode}"]`);
+    return;
+  }
+
+  if (act === 'setCurrentInlineSiteMode') {
+    const mode = normalizeInlineSiteMode(btn.dataset.x);
+    if (ui.currentPageUrl) {
+      void setInlineSiteModeChoice(
+        { pageUrl: ui.currentPageUrl },
+        mode,
+        `[data-act=setCurrentInlineSiteMode][data-x="${mode}"]`,
+      );
     }
     return;
   }
@@ -9078,14 +9356,6 @@ app.addEventListener('change', (e) => {
     if (pinEl) pinEl.value = savedPin;
   } else if (el.id === 'inline-bwignore') {
     void toggleInlineBwIgnore((el as unknown as HTMLInputElement).checked);
-  } else if (el.id === 'inline-pause-site') {
-    if (ui.currentPageUrl) {
-      void setInlineSitePausedState(
-        { pageUrl: ui.currentPageUrl },
-        (el as unknown as HTMLInputElement).checked,
-        '#inline-pause-site',
-      );
-    }
   } else if (el.dataset.inlineSiteMode) {
     const siteKey = el.dataset.inlineSiteMode;
     const mode = normalizeInlineSiteMode(el.value);

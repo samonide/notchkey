@@ -81,3 +81,17 @@ export function passkeyDetailText(enabled: boolean): string {
     ? 'Saved in vault. Passkey sign-in is on.'
     : 'Saved in vault. Turn on Passkeys in Settings to use it.';
 }
+
+/** Validates a URI strictly for safe http/https tab launch; returns null otherwise. */
+export function safeLaunchUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.href;
+  } catch {
+    return null;
+  }
+}

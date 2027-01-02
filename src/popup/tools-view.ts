@@ -232,6 +232,7 @@ export interface ToolsActions {
   // Health
   onRunHealthAudit(): void;
   onSelectHealthFilter(filter: HealthFilter): void;
+  onOpenHealthItem(itemId: string): void;
   onToggleHibpOptIn(checked: boolean): void;
   onRunHibpCheck(): void;
 
@@ -456,6 +457,16 @@ function renderHealthPanel(ctx: ToolsRenderContext): HTMLElement {
                 ? 'Old'
                 : 'No 2FA';
         row.appendChild(el(doc, 'span', badgeCls, badgeLabel));
+        const openBtn = btn(
+          doc,
+          'Open',
+          'btn quiet tools-item-open',
+          () => actions.onOpenHealthItem(f.id),
+          !it,
+        );
+        openBtn.setAttribute('aria-label', `Open ${it?.name || f.id}`);
+        openBtn.setAttribute('data-health-open-id', f.id);
+        row.appendChild(openBtn);
         list.appendChild(row);
       }
     }

@@ -50,10 +50,16 @@ describe('popup Settings UX polish', () => {
     assert.ok(idxNew > idxTools && idxNew < idxVaultTools && idxVaultTools < idxVaultOps);
   });
 
-  it('labels paused inline sites and aligns action button heights with the mode select', () => {
+  it('unifies current-site mode below Inline menu trigger and aligns action button heights', () => {
     const inlineFn = extractFn('renderInlineSettings');
 
-    assert.ok(inlineFn.includes('<p class="fine inline-ov-label">Paused inline sites</p>'));
+    assert.ok(inlineFn.includes('renderInlineCurrentSiteModeHtml('));
+    assert.ok(
+      inlineFn.indexOf('renderInlineOpenModeHtml(') <
+        inlineFn.indexOf('renderInlineCurrentSiteModeHtml('),
+    );
+    assert.equal(inlineFn.includes('inline-pause-site'), false);
+    assert.equal(inlineFn.includes('Paused inline sites'), false);
     assert.ok(
       homeCss.includes(
         '.inline-ov-acts .btn.bare,.pk-row .btn.bare{height:30px;padding:0 8px!important;font-size:var(--t-xs)}',

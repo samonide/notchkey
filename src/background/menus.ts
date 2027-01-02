@@ -17,6 +17,7 @@ export interface MenusManagerDeps {
   fillActiveTab(tab?: TabInfo): Promise<unknown>;
   copyFromActiveTab(tab: TabInfo | undefined, kind: MenuCopyKind): Promise<unknown>;
   generateAndCopy(): Promise<unknown>;
+  onLocked?(): void;
 }
 
 export interface MenusManager {
@@ -85,6 +86,7 @@ export function createMenusManager(ext: WebExtApi, deps: MenusManagerDeps): Menu
     }
     if (!(await deps.isUnlocked())) {
       await removeAll();
+      deps.onLocked?.();
       return false;
     }
     switch (info.menuItemId) {

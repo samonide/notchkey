@@ -336,6 +336,37 @@ describe('T1 #4 keyboard commands', () => {
     assert.equal(list.length, 4);
     assert.equal(list.some((s) => s.name === 'unrelated-cmd'), false);
   });
+
+  it('notifies on locked/thrown command failures and propagates structured action outcomes', async () => {
+    const mock = createMockExt({ withCommands: true });
+    const failures: string[] = [];
+    let unlocked = false;
+    let mode: 'ambiguous' | 'throw' | 'ok' = 'ambiguous';
+    const commands = createCommandsManager(mock.ext, {
+      isUnlocked: () => unlocked,
+      onFailure: (reason) => failures.push(reason),
+      lockVault: async () => {},
+      autofillActiveTab: async () => {
+        if (mode === 'throw') throw new Error('boom');
+        return mode;
+      },
+      copyActiveTabTotp: async () => 'reprompt_required',
+      generateAndCopy: async () => 'ok',
+    });
+
+    assert.deepEqual(await commands.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'locked' });
+    assert.deepEqual(failures, ['locked']);
+
+    unlocked = true;
+    assert.deepEqual(await commands.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'ambiguous' });
+    assert.deepEqual(await commands.handleCommand(COMMAND_IDS.copyTotp), { ok: false, reason: 'reprompt_required' });
+    assert.deepEqual(await commands.handleCommand(COMMAND_IDS.generatePassword), { ok: true, command: 'generate-password' });
+    assert.deepEqual(failures, ['locked'], 'action outcomes already handle their own feedback');
+
+    mode = 'throw';
+    assert.deepEqual(await commands.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'failed' });
+    assert.deepEqual(failures, ['locked', 'failed']);
+  });
 });
 
 describe('T1 #5 clipboard helper and opt-in auto-clear', () => {
@@ -811,5 +842,258 @@ describe('manifest & Settings accessibility checks', () => {
     const bgIndexSrc = fs.readFileSync(path.join(ROOT, 'src', 'background', 'index.ts'), 'utf8');
     assert.match(bgIndexSrc, /controller\.attachMenus\(\);/);
     assert.match(bgIndexSrc, /controller\.attachCommands\(\);/);
+  });
+});
+
+describe('toolbar action feedback badge', () => {
+  it('shows non-secret badge and tooltip feedback for shortcut/menu stops and clears deterministically', async () => {
+    const now = Date.now();
+    const coreAssets = {
+      wasmBytes: fs.readFileSync(path.join(ROOT, 'out/core/notchkey_core.wasm')),
+      pslBytes: new Uint8Array(fs.readFileSync(path.join(ROOT, 'out/core/psl.bin'))),
+    };
+    let activeTab: TabInfo = { id: 7, url: 'https://login-demo.test/signin', active: true };
+    const mock = createMockExt({
+      contextMenusPerm: true,
+      clipboardPerm: true,
+      withOffscreen: true,
+      activeTab,
+    });
+    const badgeState = { text: '', color: '', title: 'notchkey' };
+    const badgeHistory: Array<{ kind: 'text' | 'color' | 'title'; value: string }> = [];
+    mock.ext.action = {
+      async setBadgeText(details) {
+        badgeState.text = details.text;
+        badgeHistory.push({ kind: 'text', value: details.text });
+      },
+      async setBadgeBackgroundColor(details) {
+        badgeState.color = details.color;
+        badgeHistory.push({ kind: 'color', value: details.color });
+      },
+      async setTitle(details) {
+        badgeState.title = details.title;
+        badgeHistory.push({ kind: 'title', value: details.title });
+      },
+    };
+    mock.ext.tabs = {
+      async query() {
+        return [activeTab];
+      },
+      async get() {
+        return activeTab;
+      },
+    };
+    mock.ext.scripting = {
+      async executeScript(injection) {
+        const arg = (injection.args as Array<{ mode?: string }>)[0];
+        if (arg?.mode === 'open') return [{ result: { ok: true } }];
+        if (arg?.mode === 'look') {
+          return [{
+            result: {
+              url: activeTab.url,
+              destinations: [],
+              hasUser: true,
+              hasPassword: true,
+            },
+          }];
+        }
+        return [{ result: { ok: true } }];
+      },
+    };
+
+    const userKey = crypto.getRandomValues(new Uint8Array(64));
+    const makeLogin = async (id: string, name: string, uri: string, reprompt = 0) => ({
+      id,
+      type: 1,
+      reprompt,
+      name: await encryptV1(utf8ToBytes(name), userKey),
+      login: {
+        username: await encryptV1(utf8ToBytes('user@example.test'), userKey),
+        password: await encryptV1(utf8ToBytes('demo-secret-not-real-123!'), userKey),
+        totp: await encryptV1(utf8ToBytes('JBSWY3DPEHPK3PXP'), userKey),
+        uris: [{ uri: await encryptV1(utf8ToBytes(uri), userKey), match: 0 }],
+      },
+    });
+    const account: StoredAccount = {
+      serverUrl: 'https://vault.example.test',
+      email: 'owner@example.test',
+      kdf: { kdf: 0, iterations: 600000 },
+      wrappedUserKey: 'mock-wrapped',
+      deviceId: 'dev-1',
+      encryptedRefreshToken: null,
+    };
+    await mock.ext.storage.local.set({
+      [LOCAL_ACCOUNT]: account,
+      [LOCAL_SYNC_CACHE]: {
+        syncedAt: now,
+        ciphers: [
+          await makeLogin('item-1', 'Demo Site', 'https://login-demo.test/signin'),
+          await makeLogin('item-2', 'Ambig One', 'https://ambig-demo.test/signin'),
+          await makeLogin('item-3', 'Ambig Two', 'https://ambig-demo.test/signin'),
+          await makeLogin('item-4', 'Reprompt Site', 'https://reprompt-demo.test/signin', 1),
+          await makeLogin('item-5', 'Plain Site', 'http://plain-demo.test/signin'),
+        ],
+      },
+    });
+    // Start locked first.
+    let nextTimerId = 1;
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+    const cancelledTimers: number[] = [];
+    const ctrl = createBackgroundController(mock.ext, undefined, {
+      now: () => now,
+      coreAssetLoader: async () => coreAssets,
+      generate: async () => ({ ok: true, value: 'GenPass-Example-99!' }),
+      setActionFeedbackTimer: (fn, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, {
+          fn: () => {
+            timers.delete(id);
+            fn();
+          },
+          ms,
+        });
+        return id;
+      },
+      clearActionFeedbackTimer: (handle) => {
+        const id = handle as number;
+        cancelledTimers.push(id);
+        timers.delete(id);
+      },
+    });
+
+    // Locked shortcut -> LOCK badge + tooltip, auto-clears when timer fires.
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'locked' });
+    assert.equal(badgeState.text, 'LOCK');
+    assert.equal(badgeState.title, 'notchkey: Unlock vault first');
+    assert.equal(timers.size, 1);
+    const [firstTimer] = timers.values();
+    assert.equal(firstTimer!.ms, 3000);
+    firstTimer!.fn();
+    assert.equal(badgeState.text, '');
+    assert.equal(badgeState.title, 'notchkey');
+
+    // Locked context-menu click -> LOCK badge + tooltip, cleared by next action after unlock.
+    assert.equal(await ctrl.handleMenuClick({ menuItemId: MENU_IDS.fillLogin }, activeTab), false);
+    assert.equal(badgeState.text, 'LOCK');
+    assert.equal(timers.size, 1);
+
+    // Unlock session.
+    await mock.ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey),
+      userKeyVersion: 1,
+      accessToken: null,
+      lockAt: now + 60_000,
+      stayDuration: '12h',
+    });
+
+    // Subsequent action clears prior badge and cancels old timer immediately.
+    const priorTimerCount = cancelledTimers.length;
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.generatePassword), {
+      ok: true,
+      command: 'generate-password',
+    });
+    assert.equal(cancelledTimers.length, priorTimerCount + 1);
+    assert.equal(badgeState.text, '');
+    assert.equal(badgeState.title, 'notchkey');
+
+    // No match.
+    activeTab = { id: 7, url: 'https://nomatch-demo.test/login', active: true };
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'no_match' });
+    assert.equal(badgeState.text, '?');
+    assert.equal(badgeState.title, 'notchkey: No login matches this page');
+
+    // Ambiguous match cancels previous timer and updates badge.
+    activeTab = { id: 7, url: 'https://ambig-demo.test/signin', active: true };
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'ambiguous' });
+    assert.equal(badgeState.text, '?');
+    assert.equal(badgeState.title, 'notchkey: Multiple logins match — open popup');
+
+    // Reprompt required on copy and fill.
+    activeTab = { id: 7, url: 'https://reprompt-demo.test/signin', active: true };
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.copyTotp), { ok: false, reason: 'reprompt_required' });
+    assert.equal(badgeState.text, 'LOCK');
+    assert.equal(badgeState.title, 'notchkey: Master password required');
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'reprompt_required' });
+    assert.equal(badgeState.text, 'LOCK');
+    assert.equal(badgeState.title, 'notchkey: Master password required');
+
+    // Unsafe HTTP page.
+    activeTab = { id: 7, url: 'http://plain-demo.test/signin', active: true };
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'unsafe_page' });
+    assert.equal(badgeState.text, '!');
+    assert.equal(badgeState.title, 'notchkey: Unsafe HTTP page — open popup');
+
+    // Non-web / failed tab.
+    activeTab = { id: 7, url: 'about:blank', active: true };
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'failed' });
+    assert.equal(badgeState.text, '!');
+    assert.equal(badgeState.title, 'notchkey: Action failed — open popup');
+
+    // Lock clears active badge immediately.
+    await ctrl.handleMessage({ type: 'lock' });
+    assert.equal(badgeState.text, '');
+    assert.equal(badgeState.title, 'notchkey');
+    assert.equal(timers.size, 0);
+
+    // Re-unlock, flash badge, then sign out clears immediately.
+    await mock.ext.storage.session.set({
+      userKeyB64: bytesToBase64(userKey),
+      userKeyVersion: 1,
+      accessToken: null,
+      lockAt: now + 60_000,
+      stayDuration: '12h',
+    });
+    activeTab = { id: 7, url: 'https://nomatch-demo.test/login', active: true };
+    assert.deepEqual(await ctrl.handleCommand(COMMAND_IDS.autofillLogin), { ok: false, reason: 'no_match' });
+    assert.equal(badgeState.text, '?');
+    await ctrl.handleMessage({ type: 'signOut' });
+    assert.equal(badgeState.text, '');
+    assert.equal(badgeState.title, 'notchkey');
+    assert.equal(timers.size, 0);
+
+    // Privacy check: zero secrets, hostnames, usernames, or item names in badge text/title.
+    for (const entry of badgeHistory) {
+      assert.doesNotMatch(
+        entry.value,
+        /demo-secret|JBSWY|GenPass|example\.test|demo\.test|user@|owner@|Demo Site|Ambig One|Ambig Two|Reprompt Site|Plain Site|http:\/\//i,
+      );
+    }
+  });
+
+  it('tolerates missing, throwing, and rejecting action badge APIs cleanly', async () => {
+    const now = Date.now();
+    const mockNoAction = createMockExt({ withOffscreen: true });
+    delete mockNoAction.ext.action;
+    const ctrlNoAction = createBackgroundController(mockNoAction.ext, undefined, {
+      now: () => now,
+      setActionFeedbackTimer: () => 1,
+      clearActionFeedbackTimer: () => {},
+    });
+    assert.deepEqual(await ctrlNoAction.handleCommand(COMMAND_IDS.autofillLogin), {
+      ok: false,
+      reason: 'locked',
+    });
+
+    const mockBrokenAction = createMockExt({ withOffscreen: true });
+    mockBrokenAction.ext.action = {
+      setBadgeText() {
+        throw new Error('sync badge error');
+      },
+      async setBadgeBackgroundColor() {
+        throw new Error('async color error');
+      },
+      async setTitle() {
+        throw new Error('async title error');
+      },
+    };
+    const ctrlBroken = createBackgroundController(mockBrokenAction.ext, undefined, {
+      now: () => now,
+      setActionFeedbackTimer: () => 1,
+      clearActionFeedbackTimer: () => {},
+    });
+    assert.deepEqual(await ctrlBroken.handleCommand(COMMAND_IDS.autofillLogin), {
+      ok: false,
+      reason: 'locked',
+    });
   });
 });

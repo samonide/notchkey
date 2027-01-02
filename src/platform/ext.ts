@@ -191,6 +191,9 @@ export interface WebExtApi {
   offscreen?: OffscreenApi;
   action?: {
     openPopup?(): Promise<void>;
+    setBadgeText?(details: { text: string; tabId?: number }): Promise<void> | void;
+    setBadgeBackgroundColor?(details: { color: string; tabId?: number }): Promise<void> | void;
+    setTitle?(details: { title: string; tabId?: number }): Promise<void> | void;
   };
   tabs?: TabsApi;
   scripting?: ScriptingApi;

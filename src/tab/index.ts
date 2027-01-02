@@ -33,6 +33,7 @@ import type { StayDuration, ThemeMode, VaultItemSummary } from '../types/vault.j
 import {
   colorPw,
   computeDashboardOverview,
+  computeFolderCounts,
   createEmptyTransientSecrets,
   cutEdge,
   esc,
@@ -43,6 +44,7 @@ import {
   ic,
   keyTile,
   labelForItemType,
+  resolveDashboardSection,
   safeLaunchUrl,
   sortModeFromDashboard,
   wipeDashboardState,
@@ -133,6 +135,7 @@ function wipeAllSecrets(): void {
   ui.authTotp = '';
   ui.authNeeds2fa = false;
   ui.folders = [];
+  if (ui.section.startsWith('folder:')) ui.section = 'start';
   ui.authKinds = {};
   ui.hibpResult = null;
   ui.importPreview = null;
@@ -216,6 +219,7 @@ async function loadAuxiliaryData(): Promise<void> {
   if (seq !== ui.loadSeq) return;
   if (foldersRes?.ok && 'folders' in foldersRes) {
     ui.folders = foldersRes.folders;
+    ui.section = resolveDashboardSection(ui.section, ui.folders);
   }
   if (healthRes?.ok && 'audit' in healthRes) {
     secrets.health = healthRes.audit;
@@ -557,6 +561,7 @@ async function generateValue(): Promise<void> {
 
 function renderSidebar(st: PopupStateSnapshot): string {
   const ov = computeDashboardOverview(st.items, secrets.health, ui.authKinds);
+  const folderCounts = computeFolderCounts(st.items);
   const navBtn = (id: DashboardSection, iconName: string, label: string, count?: number) =>
     `<button type="button" class="td-nav-btn" data-nav="${esc(id)}"${ui.section === id ? ' aria-current="page"' : ''}>
       ${ic(iconName, 16)}<span class="td-trunc">${esc(label)}</span>${count !== undefined ? `<span class="td-nav-cnt">${count}</span>` : ''}
@@ -564,7 +569,16 @@ function renderSidebar(st: PopupStateSnapshot): string {
 
   const folderHtml =
     ui.folders.length > 0
-      ? ui.folders.map((f) => navBtn(`folder:${f.id}`, 'folder', f.name)).join('')
+      ? ui.folders
+          .map((f) =>
+            navBtn(
+              `folder:${f.id}`,
+              'folder',
+              f.name,
+              Object.prototype.hasOwnProperty.call(folderCounts, f.id) ? folderCounts[f.id]! : 0,
+            ),
+          )
+          .join('')
       : '<p class="td-nav-label">No folders yet</p>';
 
   return `${ui.mobileNavOpen ? '<div class="td-nav-scrim" data-act="closeNav" aria-hidden="true"></div>' : ''}<aside class="td-sidebar${ui.mobileNavOpen ? ' open' : ''}" aria-label="Vault navigation">
@@ -1479,7 +1493,7 @@ rootEl.addEventListener('click', (ev) => {
     void rpc<BgVaultOpsResponse>({ type: 'vaultCreateFolder', name }).then((res) => {
       if (res?.ok) {
         ui.newFolderName = '';
-        void loadAuxiliaryData();
+        void refreshState(true);
         showToast('Folder created');
       }
     });
@@ -1487,7 +1501,7 @@ rootEl.addEventListener('click', (ev) => {
     void rpc<BgVaultOpsResponse>({ type: 'vaultDeleteFolder', folderId: x, confirmed: true }).then((res) => {
       if (res?.ok) {
         if (ui.section === `folder:${x}`) ui.section = 'all';
-        void loadAuxiliaryData();
+        void refreshState(true);
         showToast('Folder deleted');
       }
     });

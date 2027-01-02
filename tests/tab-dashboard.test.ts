@@ -3,15 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { isAllowedSender } from '../src/background/security.js';
+import { utf8ToBytes } from '../src/crypto/bytes.js';
+import { encryptV1 } from '../src/crypto/enc-v1.js';
+import { decryptVaultItems, type RawCipher, type UnwrappedUserKey } from '../src/crypto/vault.js';
 import {
   colorPw,
   computeDashboardOverview,
+  computeFolderCounts,
   createEmptyTransientSecrets,
   cutEdge,
   esc,
   filterDashboardItems,
   hueClass,
   keyTile,
+  resolveDashboardSection,
   safeLaunchUrl,
   wipeDashboardState,
 } from '../src/tab/helpers.js';
@@ -162,5 +167,103 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.equal(s.unlockPassword, '');
     assert.equal(s.pinValue, '');
     assert.equal(s.confirmDeleteId, null);
+  });
+
+  it('propagates non-secret folderId from decryptVaultItems and omits unassigned values', async () => {
+    const rawKey = new Uint8Array(64).fill(0x44);
+    const userKey: UnwrappedUserKey = { version: 1, rawKey };
+    const enc = (s: string) => encryptV1(utf8ToBytes(s), rawKey);
+    const ciphers: RawCipher[] = [
+      {
+        id: 'in-f1',
+        type: 1,
+        folderId: 'fld-1',
+        name: await enc('Work GitHub'),
+        login: { username: await enc('ada'), password: await enc('top-secret'), uris: [] },
+      },
+      {
+        id: 'null-f',
+        type: 1,
+        folderId: null,
+        name: await enc('Personal'),
+        login: { username: await enc('ada'), uris: [] },
+      },
+      {
+        id: 'blank-f',
+        type: 1,
+        folderId: '   ',
+        name: await enc('Blank'),
+        login: { username: await enc('ada'), uris: [] },
+      },
+      {
+        id: 'bad-f',
+        type: 1,
+        folderId: 'fld-1',
+        name: '2.not-valid|cipher',
+      },
+      {
+        id: 'shared-f',
+        type: 1,
+        organizationId: 'org-1',
+        folderId: 'fld-2',
+        name: await enc('Shared'),
+      },
+    ];
+
+    const summaries = await decryptVaultItems(ciphers, userKey, userKey.version);
+    const byId = new Map(summaries.map((s) => [s.id, s]));
+    assert.equal(byId.get('in-f1')?.folderId, 'fld-1');
+    assert.equal('folderId' in byId.get('null-f')!, false);
+    assert.equal('folderId' in byId.get('blank-f')!, false);
+    assert.equal(byId.get('bad-f')?.folderId, 'fld-1');
+    assert.equal(byId.get('shared-f')?.folderId, 'fld-2');
+    assert.equal(JSON.stringify(summaries).includes('top-secret'), false);
+  });
+
+  it('filters folder sections strictly, computes folder counts, and falls back when a folder disappears', () => {
+    const items: VaultItemSummary[] = [
+      { id: '1', type: 1, name: 'Zeta Work', username: 'u', host: 'zeta.test', folderId: 'fld-work' },
+      { id: '2', type: 1, name: 'Alpha Work', username: 'u', host: 'alpha.test', folderId: 'fld-work' },
+      { id: '3', type: 2, name: 'Finance Note', username: '', host: '', folderId: 'fld-fin' },
+      { id: '4', type: 1, name: 'Null Folder', username: 'u', host: 'null.test', folderId: null },
+      { id: '5', type: 1, name: 'No Folder', username: 'u', host: 'none.test' },
+      { id: '6', type: 1, name: 'Proto Item', username: 'u', host: 'p.test', folderId: '__proto__' },
+    ];
+
+    assert.deepEqual(
+      filterDashboardItems(items, { section: 'folder:fld-work', query: '', sort: 'name' }).map((x) => x.id),
+      ['2', '1'],
+    );
+    assert.deepEqual(
+      filterDashboardItems(items, { section: 'folder:fld-work', query: 'zeta', sort: 'name' }).map((x) => x.id),
+      ['1'],
+    );
+    assert.deepEqual(
+      filterDashboardItems(items, { section: 'folder:fld-empty', query: '', sort: 'name' }),
+      [],
+    );
+    assert.deepEqual(
+      filterDashboardItems(items, { section: 'folder:', query: '', sort: 'name' }),
+      [],
+    );
+
+    const counts = computeFolderCounts(items);
+    assert.deepEqual(counts, { 'fld-work': 2, 'fld-fin': 1 });
+
+    assert.equal(resolveDashboardSection('folder:fld-work', [{ id: 'fld-work' }]), 'folder:fld-work');
+    assert.equal(resolveDashboardSection('folder:fld-work', [{ id: 'fld-fin' }]), 'all');
+    assert.equal(resolveDashboardSection('folder:fld-work', []), 'all');
+    assert.equal(resolveDashboardSection('login', []), 'login');
+
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    assert.ok(index.includes('const folderCounts = computeFolderCounts(st.items);'));
+    assert.ok(index.includes('ui.section = resolveDashboardSection(ui.section, ui.folders);'));
+    assert.ok(index.includes("if (ui.section.startsWith('folder:')) ui.section = 'start';"));
+    assert.ok(index.includes("act === 'createFolder'"));
+    assert.ok(index.includes("act === 'deleteFolder'"));
+    assert.equal(
+      index.match(/void refreshState\(true\);/g)?.length && index.match(/void refreshState\(true\);/g)!.length >= 4,
+      true,
+    );
   });
 });

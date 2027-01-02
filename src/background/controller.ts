@@ -7581,6 +7581,8 @@ export function createBackgroundController(
       }
     },
     async updateCredentialCounter(input) {
+      if (!/^\d+$/.test(input.nextCounter)) return;
+      const targetCounter = BigInt(input.nextCounter);
       const startSessionGen = sessionGen;
       const startLockWipeGen = coreIndex.getLockWipeGen();
       const stillOpen = () =>
@@ -7588,43 +7590,190 @@ export function createBackgroundController(
         sessionGen === startSessionGen &&
         coreIndex.getLockWipeGen() === startLockWipeGen;
       const live = await openVaultOpsSession();
-      if (!live || !stillOpen()) return;
+      const saveSession = live && stillOpen() ? await openSaveSession() : null;
+      if (!live || !saveSession || !saveSession.accessToken || !stillOpen()) return;
+
+      const isFullCipherForId = (obj: unknown): obj is RawCipher => {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+        const rec = obj as Record<string, unknown>;
+        return (
+          rec.id === input.cipherId &&
+          rec.type === 1 &&
+          typeof rec.revisionDate === 'string' &&
+          Number.isFinite(Date.parse(rec.revisionDate)) &&
+          Boolean(rec.login) &&
+          typeof rec.login === 'object' &&
+          !Array.isArray(rec.login) &&
+          Array.isArray((rec.login as Record<string, unknown>).fido2Credentials)
+        );
+      };
+
+      const unwrapItemKey = async (
+        cipher: Record<string, unknown>,
+      ): Promise<{ itemKey: Uint8Array; owns: boolean } | null> => {
+        if (typeof cipher.key === 'string' && cipher.key.length > 0) {
+          return { itemKey: await unwrapCipherKey(cipher.key, live.userKey), owns: true };
+        }
+        return live.userKey.version === 1 ? { itemKey: live.userKey.rawKey, owns: false } : null;
+      };
+
+      const readEntryCounter = async (
+        cipher: Record<string, unknown>,
+        itemKey: Uint8Array,
+      ): Promise<{ index: number; counter: bigint | null } | null> => {
+        const login =
+          cipher.login && typeof cipher.login === 'object' && !Array.isArray(cipher.login)
+            ? (cipher.login as Record<string, unknown>)
+            : null;
+        if (!login || !Array.isArray(login.fido2Credentials)) return null;
+        for (let i = 0; i < login.fido2Credentials.length; i++) {
+          const entry = login.fido2Credentials[i];
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+          const parsed = await decryptFido2Entry(entry as Record<string, unknown>, itemKey);
+          if (!parsed || parsed.credentialId !== input.credentialId) continue;
+          return {
+            index: i,
+            counter: /^\d+$/.test(parsed.counter) ? BigInt(parsed.counter) : null,
+          };
+        }
+        return null;
+      };
+
+      const writeCounterToCache = async (opts: {
+        fullCipher: RawCipher | null;
+        rawKey: unknown;
+        itemKey: Uint8Array | null;
+        encryptedCounter: string | null;
+        startedAt: number;
+      }) => {
+        await inSaveSession(saveSession, async () => {
+          const { syncCache, account } = await readLocalAndRecoverRaw(saveSession.userKey, {
+            skipAhead: true,
+          });
+          if (account?.deviceId !== saveSession.account.deviceId || !syncCache) return;
+          if (!Array.isArray(syncCache.ciphers) || syncCache.syncedAt > opts.startedAt) return;
+          const ciphers = syncCache.ciphers as RawCipher[];
+          let next: RawCipher[] | null = null;
+          let stampRev = '';
+          let fullApplied = false;
+
+          if (opts.fullCipher) {
+            next = withItem(ciphers, opts.fullCipher);
+            if (next) {
+              stampRev = String(
+                (opts.fullCipher as { revisionDate?: string }).revisionDate ?? '',
+              );
+              fullApplied = true;
+            }
+          }
+
+          if (!next && opts.encryptedCounter !== null && opts.itemKey) {
+            const idx = ciphers.findIndex((c) => c?.id === input.cipherId);
+            if (idx >= 0) {
+              const existing = ciphers[idx] as unknown as Record<string, unknown>;
+              if ((existing.key ?? null) === (opts.rawKey ?? null) && existing.type === 1) {
+                const cloned = structuredClone(existing);
+                const matchInCache = await readEntryCounter(cloned, opts.itemKey);
+                if (
+                  matchInCache &&
+                  (matchInCache.counter === null || matchInCache.counter < targetCounter)
+                ) {
+                  const creds = (cloned.login as Record<string, unknown>).fido2Credentials as Array<
+                    Record<string, unknown>
+                  >;
+                  creds[matchInCache.index]!.counter = opts.encryptedCounter;
+                  next = ciphers.map((c, i) => (i === idx ? (cloned as unknown as RawCipher) : c));
+                  stampRev = typeof cloned.revisionDate === 'string' ? cloned.revisionDate : '';
+                }
+              }
+            }
+          }
+
+          if (!next) return;
+          const nextSeq = syncStampSeq + 1;
+          await saveLocal({
+            [LOCAL_SYNC_CACHE]: { ...syncCache, ciphers: next },
+            [LOCAL_SYNC_STAMP]: `${syncCache.syncedAt}:${nextSeq}:${stampRev}`,
+          });
+          if (fullApplied && opts.fullCipher) {
+            recentSaves.set(input.cipherId, {
+              deviceId: saveSession.account.deviceId,
+              seq: ++saveSeq,
+              savedAt: opts.startedAt,
+              item: opts.fullCipher,
+            });
+          }
+          syncStampSeq = nextSeq;
+          closeShared();
+          coreIndex.invalidateIndex();
+          notifyStateChanged('sync');
+        });
+      };
+
       try {
+        // Skip GET/PUT completely when the cached credential counter is already >= targetCounter.
+        const cachedCipher = await inSaveSession(saveSession, async () => {
+          const { syncCache } = await readLocalAndRecoverRaw(saveSession.userKey, {
+            skipAhead: true,
+          });
+          const list = Array.isArray(syncCache?.ciphers) ? (syncCache.ciphers as RawCipher[]) : [];
+          const found = list.find((c) => c?.id === input.cipherId);
+          return found ? (structuredClone(found) as unknown as Record<string, unknown>) : null;
+        });
+        if (!stillOpen()) return;
+        if (cachedCipher && cachedCipher.type === 1 && !isSharedCipher(cachedCipher as unknown as RawCipher)) {
+          const cachedKey = await unwrapItemKey(cachedCipher);
+          if (cachedKey) {
+            try {
+              const cachedMatch = await readEntryCounter(cachedCipher, cachedKey.itemKey);
+              if (cachedMatch && cachedMatch.counter !== null && cachedMatch.counter >= targetCounter) {
+                return;
+              }
+            } finally {
+              if (cachedKey.owns) cachedKey.itemKey.fill(0);
+            }
+          }
+        }
+        if (!stillOpen()) return;
+
+        const fetchStartedAt = nowFn();
         const raw = await apiFetchCipher(
           live.serverUrl,
           live.accessToken,
           input.cipherId,
           vaultOpsFetch,
         );
-        if (!raw || !stillOpen() || raw.type !== 1) return;
-        let itemKey: Uint8Array;
-        let ownsItemKey = false;
-        if (typeof raw.key === 'string' && raw.key.length > 0) {
-          itemKey = await unwrapCipherKey(raw.key, live.userKey);
-          ownsItemKey = true;
-        } else if (live.userKey.version === 1) {
-          itemKey = live.userKey.rawKey;
-        } else {
+        if (!raw || !stillOpen() || raw.type !== 1 || isSharedCipher(raw as unknown as RawCipher)) {
           return;
         }
+        const keyInfo = await unwrapItemKey(raw);
+        if (!keyInfo) return;
+        const { itemKey, owns: ownsItemKey } = keyInfo;
         try {
-          const patched = structuredClone(raw) as Record<string, unknown>;
-          const rawLogin =
-            patched.login && typeof patched.login === 'object' && !Array.isArray(patched.login)
-              ? (patched.login as Record<string, unknown>)
-              : null;
-          if (!rawLogin || !Array.isArray(rawLogin.fido2Credentials)) return;
-          let updated = false;
-          for (const entry of rawLogin.fido2Credentials) {
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-            const rec = entry as Record<string, unknown>;
-            const parsed = await decryptFido2Entry(rec, itemKey);
-            if (!parsed || parsed.credentialId !== input.credentialId) continue;
-            rec.counter = await encryptV1(utf8ToBytes(input.nextCounter), itemKey);
-            updated = true;
-            break;
+          const match = await readEntryCounter(raw, itemKey);
+          if (!match) return;
+          if (match.counter !== null && match.counter >= targetCounter) {
+            // Another device already advanced the counter on the server; refresh local cache without PUT.
+            await writeCounterToCache({
+              fullCipher: isFullCipherForId(raw) ? (raw as unknown as RawCipher) : null,
+              rawKey: raw.key,
+              itemKey: null,
+              encryptedCounter: null,
+              startedAt: fetchStartedAt,
+            });
+            return;
           }
-          if (!updated || !stillOpen()) return;
+
+          const patched = structuredClone(raw) as Record<string, unknown>;
+          const rawLogin = patched.login as Record<string, unknown>;
+          const creds = rawLogin.fido2Credentials as Array<Record<string, unknown>>;
+          const encryptedCounter = await encryptV1(utf8ToBytes(input.nextCounter), itemKey);
+          creds[match.index]!.counter = encryptedCounter;
+
+          // Serialize pre-PUT lock/epoch check through the write queue so a lock never races PUT.
+          const canPut = await inSaveSession(saveSession, async () => true);
+          if (!canPut || !stillOpen()) return;
+          const putStartedAt = nowFn();
           const res = await apiSendCipher(
             live.serverUrl,
             live.accessToken,
@@ -7632,11 +7781,15 @@ export function createBackgroundController(
             JSON.stringify(patched),
             vaultOpsFetch,
           );
-          if (stillOpen() && res.status >= 200 && res.status < 300 && res.refusal === null) {
-            if (await openToolSession()) {
-              await handleSync().catch(() => {});
-            }
-          }
+          if (!stillOpen() || res.status < 200 || res.status >= 300 || res.refusal !== null) return;
+
+          await writeCounterToCache({
+            fullCipher: isFullCipherForId(res.cipher) ? (res.cipher as unknown as RawCipher) : null,
+            rawKey: raw.key,
+            itemKey,
+            encryptedCounter,
+            startedAt: putStartedAt,
+          });
         } finally {
           if (ownsItemKey) itemKey.fill(0);
         }

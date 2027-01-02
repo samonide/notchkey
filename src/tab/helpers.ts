@@ -1,7 +1,7 @@
 // Pure helpers for the full-tab desktop vault dashboard (tab.html).
 // Zero DOM access, zero inline styles, zero hardcoded colors, strict HTML escaping.
 
-import type { LocalHealthAuditResult } from '../background/health-controller.js';
+import type { HealthItemFinding, LocalHealthAuditResult } from '../background/health-controller.js';
 import type { LoginAuthKind } from '../core/hygiene.js';
 import type { LoginItemDetail } from '../crypto/vault.js';
 import type { BgPendingPasskeyPrompt, PopupStateSnapshot, SaveResult } from '../types/messages.js';
@@ -359,6 +359,154 @@ export function sortModeFromDashboard(sort: DashboardSort): VaultSortMode {
   if (sort === 'site') return 'site';
   if (sort === 'recent') return 'recent';
   return 'used';
+}
+
+export function isEditableElement(
+  el: { tagName?: string | null; isContentEditable?: boolean } | null | undefined,
+): boolean {
+  if (!el) return false;
+  const tag = (el.tagName ?? '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+}
+
+export interface RefreshGuardPrev {
+  screen: string | null;
+  email: string | null;
+  serverUrl: string | null;
+  selectedId: string | null;
+  detailReprompt: boolean;
+}
+
+export interface RefreshGuardDecision {
+  force: boolean;
+  wipe: boolean;
+  accountChanged: boolean;
+  itemRemoved: boolean;
+  itemGainedReprompt: boolean;
+}
+
+export function evaluateRefreshGuard(
+  prev: RefreshGuardPrev,
+  next: PopupStateSnapshot,
+  nextDetailReprompt?: boolean,
+): RefreshGuardDecision {
+  const becameLocked = next.screen !== 'unlocked';
+  const accountChanged =
+    prev.screen === 'unlocked' &&
+    next.screen === 'unlocked' &&
+    (prev.email !== next.email || prev.serverUrl !== next.serverUrl);
+  const itemSelected = Boolean(prev.selectedId && prev.selectedId !== '__new__');
+  const itemRemoved =
+    prev.screen === 'unlocked' &&
+    next.screen === 'unlocked' &&
+    itemSelected &&
+    !next.items.some((x) => x.id === prev.selectedId);
+  const itemGainedReprompt =
+    prev.screen === 'unlocked' &&
+    next.screen === 'unlocked' &&
+    itemSelected &&
+    !prev.detailReprompt &&
+    Boolean(nextDetailReprompt);
+  const wipe = (prev.screen === 'unlocked' && becameLocked) || accountChanged || itemRemoved || itemGainedReprompt;
+  const force = becameLocked || accountChanged || itemRemoved || itemGainedReprompt;
+  return { force, wipe, accountChanged, itemRemoved, itemGainedReprompt };
+}
+
+export function shouldSearchAutoSwitch(section: DashboardSection): boolean {
+  return (
+    section === 'settings' ||
+    section === 'security' ||
+    section === 'generator' ||
+    section === 'passkeys' ||
+    section === 'import'
+  );
+}
+
+export const VIRTUAL_THRESHOLD = 80;
+export const LIST_ROW_HEIGHT = 53;
+export const GRID_CARD_HEIGHT = 186;
+export const GRID_CARD_MIN_WIDTH = 244;
+export const GRID_GAP = 14;
+export const VIRTUAL_OVERSCAN_ROWS = 4;
+
+export interface WindowSlice {
+  windowed: boolean;
+  startIndex: number;
+  endIndex: number;
+  topHeight: number;
+  bottomHeight: number;
+  columns: number;
+}
+
+export function computeGridColumns(containerWidth: number): number {
+  const w = Math.max(0, containerWidth);
+  if (w <= 0) return 1;
+  return Math.max(1, Math.floor((w + GRID_GAP) / (GRID_CARD_MIN_WIDTH + GRID_GAP)));
+}
+
+export function computeWindowSlice(opts: {
+  total: number;
+  viewMode: 'grid' | 'list';
+  scrollTop: number;
+  viewportHeight: number;
+  containerWidth?: number;
+  threshold?: number;
+  overscanRows?: number;
+}): WindowSlice {
+  const threshold = opts.threshold ?? VIRTUAL_THRESHOLD;
+  const overscan = opts.overscanRows ?? VIRTUAL_OVERSCAN_ROWS;
+  const total = Math.max(0, opts.total);
+  const columns = opts.viewMode === 'grid' ? computeGridColumns(opts.containerWidth ?? 0) : 1;
+
+  if (total <= threshold) {
+    return { windowed: false, startIndex: 0, endIndex: total, topHeight: 0, bottomHeight: 0, columns };
+  }
+
+  const rowHeight = opts.viewMode === 'grid' ? GRID_CARD_HEIGHT : LIST_ROW_HEIGHT;
+  const totalRows = Math.ceil(total / columns);
+  const safeScrollTop = Math.max(0, opts.scrollTop);
+  const safeViewport = Math.max(rowHeight, opts.viewportHeight);
+  const visibleRows = Math.ceil(safeViewport / rowHeight);
+  const firstVisibleRow = Math.min(Math.max(0, totalRows - visibleRows), Math.floor(safeScrollTop / rowHeight));
+  const startRow = Math.max(0, firstVisibleRow - overscan);
+  const endRow = Math.min(totalRows, firstVisibleRow + visibleRows + overscan);
+  const startIndex = startRow * columns;
+  const endIndex = Math.min(total, endRow * columns);
+  const topHeight = startRow * rowHeight;
+  const bottomHeight = Math.max(0, (totalRows - endRow) * rowHeight);
+
+  return { windowed: true, startIndex, endIndex, topHeight, bottomHeight, columns };
+}
+
+export type SecurityFilter = 'all' | 'weak' | 'reused' | 'old' | 'noTotp';
+
+export function computeHealthFilterCounts(
+  findings: readonly HealthItemFinding[],
+): Record<SecurityFilter, number> {
+  let weak = 0;
+  let reused = 0;
+  let old = 0;
+  let noTotp = 0;
+  for (const f of findings) {
+    if (f.weakReasons.length > 0) weak++;
+    if (f.reused) reused++;
+    if (f.old) old++;
+    if (f.noTotp) noTotp++;
+  }
+  return { all: findings.length, weak, reused, old, noTotp };
+}
+
+export function filterHealthFindings(
+  findings: readonly HealthItemFinding[],
+  filter: SecurityFilter,
+): HealthItemFinding[] {
+  if (filter === 'all') return [...findings];
+  return findings.filter((f) => {
+    if (filter === 'weak') return f.weakReasons.length > 0;
+    if (filter === 'reused') return f.reused;
+    if (filter === 'old') return f.old;
+    return f.noTotp;
+  });
 }
 
 export interface DashboardTransientSecrets {

@@ -10,20 +10,31 @@ import {
   colorPw,
   computeDashboardOverview,
   computeFolderCounts,
+  computeGridColumns,
+  computeHealthFilterCounts,
+  computeWindowSlice,
   createEmptyTransientSecrets,
   cutEdge,
   defaultFolderForSection,
   esc,
+  evaluateRefreshGuard,
   filterDashboardItems,
+  filterHealthFindings,
   filterTrashedItems,
   finalizeLoginSaveMeta,
   formatDeletedDate,
+  GRID_CARD_HEIGHT,
   hueClass,
+  isEditableElement,
   keyTile,
+  LIST_ROW_HEIGHT,
   resolveDashboardSection,
   safeLaunchUrl,
+  shouldSearchAutoSwitch,
+  VIRTUAL_THRESHOLD,
   wipeDashboardState,
 } from '../src/tab/helpers.js';
+import type { PopupStateSnapshot } from '../src/types/messages.js';
 import type { VaultItemSummary } from '../src/types/vault.js';
 
 const SAMPLE_ITEMS: VaultItemSummary[] = [
@@ -268,7 +279,9 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.ok(index.includes('ui.section = resolveDashboardSection(ui.section, ui.folders);'));
     assert.ok(index.includes("if (ui.section.startsWith('folder:')) ui.section = 'start';"));
     assert.ok(index.includes("act === 'createFolder'"));
-    assert.ok(index.includes("act === 'deleteFolder'"));
+    assert.ok(index.includes("act === 'askDeleteFolder'"));
+    assert.ok(index.includes("act === 'confirmDeleteFolder'"));
+    assert.ok(index.includes("act === 'cancelDeleteFolder'"));
     assert.equal(
       index.match(/void refreshState\(true\);/g)?.length && index.match(/void refreshState\(true\);/g)!.length >= 4,
       true,
@@ -632,12 +645,18 @@ describe('full-tab dashboard helpers and secret wipe', () => {
     assert.ok(routeIdx !== -1, 'copyItemTarget must route reprompt_required to loadDetail(itemId) when ui.selectedId !== itemId');
     assert.ok(mutateIdx !== -1 && routeIdx < mutateIdx, 'copyItemTarget must route before mutating reprompt state');
 
-    const closeMatch = index.match(/else if \(act === 'closeDrawer'\) \{[\s\S]*?\n  \}/);
-    assert.ok(closeMatch, 'closeDrawer handler not found');
-    const closeBlock = closeMatch[0];
+    const closeFnMatch = index.match(/function closeDrawer\(\): void \{[\s\S]*?\n\}/);
+    assert.ok(closeFnMatch, 'closeDrawer helper not found');
+    const closeBlock = closeFnMatch[0];
     assert.ok(closeBlock.includes('secrets.repromptOpen = false;'), 'closeDrawer must reset repromptOpen');
     assert.ok(closeBlock.includes('secrets.repromptGranted = false;'), 'closeDrawer must reset repromptGranted');
     assert.ok(closeBlock.includes("secrets.repromptError = '';"), 'closeDrawer must reset repromptError');
+    assert.ok(closeBlock.includes("secrets.editPassword = '';"), 'closeDrawer must wipe editPassword');
+    assert.ok(closeBlock.includes("secrets.editTotp = '';"), 'closeDrawer must wipe editTotp');
+    assert.ok(closeBlock.includes("secrets.editCardNumber = '';"), 'closeDrawer must wipe editCardNumber');
+    assert.ok(closeBlock.includes("secrets.editCardCode = '';"), 'closeDrawer must wipe editCardCode');
+    assert.ok(index.includes("else if (act === 'closeDrawer') {\n    closeDrawer();"), 'click closeDrawer must use shared helper');
+    assert.ok(index.includes("else if (ev.key === 'Escape' && ui.selectedId) {\n    closeDrawer();"), 'Escape closeDrawer must use shared helper');
 
     const secrets = createEmptyTransientSecrets();
     secrets.repromptOpen = true;
@@ -659,5 +678,285 @@ describe('full-tab dashboard helpers and secret wipe', () => {
 
     const tabSrc = fs.readFileSync('src/tab/index.ts', 'utf8');
     assert.ok(tabSrc.includes('class="td-container td-pk-banner-wrap"'));
+  });
+});
+
+describe('full-tab dashboard focus preservation, windowing, and UX polish', () => {
+  const baseState = (overrides: Partial<PopupStateSnapshot> = {}): PopupStateSnapshot => ({
+    screen: 'unlocked',
+    serverUrl: 'https://vault.example.test',
+    serverHost: 'vault.example.test',
+    email: 'ada@example.test',
+    stayDuration: '1h',
+    lockAt: null,
+    lockReason: null,
+    syncedAt: 1000,
+    offline: false,
+    syncing: false,
+    theme: 'light',
+    items: SAMPLE_ITEMS,
+    ...overrides,
+  });
+
+  it('defers non-security refreshes during editing and forces immediate wipe on lock, account change, delete, or reprompt escalation', () => {
+    assert.equal(isEditableElement({ tagName: 'INPUT' }), true);
+    assert.equal(isEditableElement({ tagName: 'textarea' }), true);
+    assert.equal(isEditableElement({ tagName: 'SELECT' }), true);
+    assert.equal(isEditableElement({ tagName: 'DIV', isContentEditable: true }), true);
+    assert.equal(isEditableElement({ tagName: 'BUTTON' }), false);
+    assert.equal(isEditableElement(null), false);
+
+    // Benign unlocked update while editing -> do not force or wipe
+    const benign = evaluateRefreshGuard(
+      { screen: 'unlocked', email: 'ada@example.test', serverUrl: 'https://vault.example.test', selectedId: '1', detailReprompt: false },
+      baseState(),
+      false,
+    );
+    assert.deepEqual(benign, {
+      force: false,
+      wipe: false,
+      accountChanged: false,
+      itemRemoved: false,
+      itemGainedReprompt: false,
+    });
+
+    // Lock / sign-out / setup -> immediate wipe + force
+    for (const screen of ['locked', 'setup', 'syncing'] as const) {
+      const d = evaluateRefreshGuard(
+        { screen: 'unlocked', email: 'ada@example.test', serverUrl: 'https://vault.example.test', selectedId: '1', detailReprompt: false },
+        baseState({ screen, items: [] }),
+        false,
+      );
+      assert.equal(d.force, true, `must force on ${screen}`);
+      assert.equal(d.wipe, true, `must wipe on ${screen}`);
+    }
+
+    // Account or server switch while unlocked -> immediate wipe + force
+    const acct = evaluateRefreshGuard(
+      { screen: 'unlocked', email: 'ada@example.test', serverUrl: 'https://vault.example.test', selectedId: '1', detailReprompt: false },
+      baseState({ email: 'other@example.test' }),
+      false,
+    );
+    assert.equal(acct.accountChanged, true);
+    assert.equal(acct.force, true);
+    assert.equal(acct.wipe, true);
+
+    const srv = evaluateRefreshGuard(
+      { screen: 'unlocked', email: 'ada@example.test', serverUrl: 'https://vault.example.test', selectedId: '1', detailReprompt: false },
+      baseState({ serverUrl: 'https://other.example.test' }),
+      false,
+    );
+    assert.equal(srv.accountChanged, true);
+    assert.equal(srv.wipe, true);
+
+    // Currently open item deleted -> immediate wipe + force
+    const removed = evaluateRefreshGuard(
+      { screen: 'unlocked', email: 'ada@example.test', serverUrl: 'https://vault.example.test', selectedId: '1', detailReprompt: false },
+      baseState({ items: SAMPLE_ITEMS.filter((x) => x.id !== '1') }),
+      false,
+    );
+    assert.equal(removed.itemRemoved, true);
+    assert.equal(removed.force, true);
+    assert.equal(removed.wipe, true);
+
+    // New item draft (__new__) is NOT treated as a deleted item when unlocked
+    const draft = evaluateRefreshGuard(
+      { screen: 'unlocked', email: 'ada@example.test', serverUrl: 'https://vault.example.test', selectedId: '__new__', detailReprompt: false },
+      baseState({ items: [] }),
+      false,
+    );
+    assert.equal(draft.itemRemoved, false);
+    assert.equal(draft.force, false);
+
+    // Currently open item gains reprompt === 1 -> immediate wipe + force
+    const escalated = evaluateRefreshGuard(
+      { screen: 'unlocked', email: 'ada@example.test', serverUrl: 'https://vault.example.test', selectedId: '1', detailReprompt: false },
+      baseState(),
+      true,
+    );
+    assert.equal(escalated.itemGainedReprompt, true);
+    assert.equal(escalated.force, true);
+    assert.equal(escalated.wipe, true);
+
+    // Wiring in src/tab/index.ts
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    assert.ok(index.includes('fromStateChanged: true'));
+    assert.ok(index.includes("rootEl.addEventListener('focusout'"));
+    assert.ok(index.includes('if (ui.pendingRefresh) flushPendingRefresh();'));
+    assert.ok(index.includes('evaluateRefreshGuard('));
+    assert.ok(index.includes('ui.pendingRefresh = true;'));
+  });
+
+  it('windows large list and grid vaults above threshold with accurate spacers and overscan', () => {
+    const small = computeWindowSlice({ total: VIRTUAL_THRESHOLD, viewMode: 'list', scrollTop: 0, viewportHeight: 600 });
+    assert.equal(small.windowed, false);
+    assert.equal(small.startIndex, 0);
+    assert.equal(small.endIndex, VIRTUAL_THRESHOLD);
+    assert.equal(small.topHeight, 0);
+    assert.equal(small.bottomHeight, 0);
+
+    const assertSliceInvariants = (
+      slice: ReturnType<typeof computeWindowSlice>,
+      total: number,
+      rowHeight: number,
+      label: string,
+    ) => {
+      assert.ok(slice.startIndex >= 0, `${label}: startIndex >= 0`);
+      assert.ok(slice.startIndex < slice.endIndex, `${label}: startIndex < endIndex`);
+      assert.ok(slice.endIndex <= total, `${label}: endIndex <= total`);
+      assert.ok(slice.topHeight >= 0, `${label}: topHeight >= 0`);
+      assert.ok(slice.bottomHeight >= 0, `${label}: bottomHeight >= 0`);
+      assert.ok(
+        slice.topHeight + slice.bottomHeight <= Math.ceil(total / slice.columns) * rowHeight,
+        `${label}: topHeight + bottomHeight <= total vault height`,
+      );
+    };
+
+    const listTop = computeWindowSlice({ total: 1200, viewMode: 'list', scrollTop: 0, viewportHeight: 600 });
+    assert.equal(listTop.windowed, true);
+    assert.equal(listTop.startIndex, 0);
+    assert.ok(listTop.endIndex < 40, 'renders only visible slice + overscan');
+    assert.equal(listTop.topHeight, 0);
+    assert.ok(listTop.bottomHeight > 0);
+    assertSliceInvariants(listTop, 1200, LIST_ROW_HEIGHT, 'listTop');
+
+    const listMid = computeWindowSlice({ total: 1200, viewMode: 'list', scrollTop: 26500, viewportHeight: 600 });
+    assert.equal(listMid.windowed, true);
+    assert.ok(listMid.startIndex > 400);
+    assert.ok(listMid.endIndex < 550);
+    assert.ok(listMid.topHeight > 0);
+    assert.ok(listMid.bottomHeight > 0);
+    assertSliceInvariants(listMid, 1200, LIST_ROW_HEIGHT, 'listMid');
+
+    const listEnd = computeWindowSlice({ total: 1200, viewMode: 'list', scrollTop: 999999, viewportHeight: 600 });
+    assert.equal(listEnd.windowed, true);
+    assert.equal(listEnd.endIndex, 1200);
+    assert.equal(listEnd.bottomHeight, 0);
+    assertSliceInvariants(listEnd, 1200, LIST_ROW_HEIGHT, 'listEnd');
+
+    const cols = computeGridColumns(1050);
+    assert.ok(cols >= 3);
+    const gridTop = computeWindowSlice({
+      total: 1000,
+      viewMode: 'grid',
+      scrollTop: 0,
+      viewportHeight: 800,
+      containerWidth: 1050,
+    });
+    assertSliceInvariants(gridTop, 1000, GRID_CARD_HEIGHT, 'gridTop');
+
+    const grid = computeWindowSlice({
+      total: 1000,
+      viewMode: 'grid',
+      scrollTop: 3720,
+      viewportHeight: 800,
+      containerWidth: 1050,
+    });
+    assert.equal(grid.windowed, true);
+    assert.equal(grid.columns, cols);
+    assert.equal(grid.startIndex % cols, 0);
+    assert.ok(grid.endIndex - grid.startIndex < 80);
+    assert.ok(grid.topHeight > 0);
+    assert.ok(grid.bottomHeight > 0);
+    assertSliceInvariants(grid, 1000, GRID_CARD_HEIGHT, 'gridMid');
+
+    const gridEnd = computeWindowSlice({
+      total: 1000,
+      viewMode: 'grid',
+      scrollTop: 999999,
+      viewportHeight: 800,
+      containerWidth: 1050,
+    });
+    assert.equal(gridEnd.endIndex, 1000);
+    assert.equal(gridEnd.bottomHeight, 0);
+    assertSliceInvariants(gridEnd, 1000, GRID_CARD_HEIGHT, 'gridEnd');
+
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    assert.ok(index.includes('data-virtual="list"'));
+    assert.ok(index.includes('data-virtual="grid"'));
+    assert.ok(index.includes('data-spacer="top"'));
+    assert.ok(index.includes('data-spacer="bottom"'));
+    assert.ok(index.includes("bodyEl.addEventListener(\n    'scroll'"));
+  });
+
+  it('auto-switches global search from non-item views while keeping trash search and clear button', () => {
+    for (const s of ['settings', 'security', 'generator', 'passkeys', 'import'] as const) {
+      assert.equal(shouldSearchAutoSwitch(s), true, `search should switch from ${s}`);
+    }
+    for (const s of ['start', 'all', 'login', 'card', 'identity', 'note', 'fav', 'trash', 'folder:abc'] as const) {
+      assert.equal(shouldSearchAutoSwitch(s), false, `search should stay in ${s}`);
+    }
+
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    assert.ok(index.includes('id="td-q-clear" data-act="clearSearch"'));
+    assert.ok(index.includes('shouldSearchAutoSwitch(ui.section)'));
+    assert.ok(index.includes("nextQ.setSelectionRange(selStart, selEnd)"));
+    assert.ok(index.includes("ev.key === 'Escape' && (ev.target as HTMLElement | null)?.id === 'td-q' && ui.query"));
+  });
+
+  it('wires 2-step folder delete confirm, drawer password reveal/generate, card favorite & 2FA with reprompt routing', () => {
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+
+    // 2-step folder delete confirm
+    assert.ok(index.includes('<span class="td-gen-acts" role="alert">'));
+    assert.ok(index.includes('data-act="confirmDeleteFolder"'));
+    assert.ok(index.includes('data-act="cancelDeleteFolder"'));
+    assert.ok(index.includes("rootEl.querySelector<HTMLButtonElement>('[data-act=\"cancelDeleteFolder\"]')?.focus();"));
+    assert.ok(index.includes('focusFolderDeleteTrigger(restoreId)'));
+    const wipeBlock = index.slice(index.indexOf('function wipeAllSecrets()'), index.indexOf('function isDashboardEditingFocused('));
+    assert.ok(wipeBlock.includes('ui.confirmDeleteFolderId = null;'));
+    assert.ok(wipeBlock.includes('ui.sidebarFolderOpen = false;'));
+    assert.ok(wipeBlock.includes('ui.securityFilter = \'all\';'));
+
+    // Drawer password reveal + inline generate
+    assert.ok(index.includes('data-act="toggleEditPw"'));
+    assert.ok(index.includes('aria-pressed="${ui.editPwVisible}"'));
+    assert.ok(index.includes('data-act="genEditPw"'));
+    assert.ok(index.includes('options: buildGeneratorOptions()'));
+
+    // Card & list favorite star + Copy 2FA + reprompt routing
+    assert.ok(index.includes('data-act="cardToggleFav"'));
+    assert.ok(index.includes('data-act="copyTotp"'));
+    const metaMatch = index.match(/async function updateItemMeta[\s\S]*?\n\}/);
+    assert.ok(metaMatch, 'updateItemMeta function not found');
+    assert.ok(metaMatch[0].includes("if (res?.code === 'reprompt_required')"));
+    assert.ok(metaMatch[0].includes('void loadDetail(itemId);'));
+  });
+
+  it('auto-generates passwords, filters security findings, and adds sidebar quick folder creation', () => {
+    const findings = [
+      { id: '1', weakReasons: ['too_short' as const], reused: false, old: false, noTotp: true },
+      { id: '2', weakReasons: [], reused: true, old: true, noTotp: false },
+      { id: '3', weakReasons: ['too_short' as const], reused: true, old: false, noTotp: true },
+    ];
+    assert.deepEqual(computeHealthFilterCounts(findings), {
+      all: 3,
+      weak: 2,
+      reused: 2,
+      old: 1,
+      noTotp: 2,
+    });
+    assert.deepEqual(filterHealthFindings(findings, 'all').map((f) => f.id), ['1', '2', '3']);
+    assert.deepEqual(filterHealthFindings(findings, 'weak').map((f) => f.id), ['1', '3']);
+    assert.deepEqual(filterHealthFindings(findings, 'reused').map((f) => f.id), ['2', '3']);
+    assert.deepEqual(filterHealthFindings(findings, 'old').map((f) => f.id), ['2']);
+    assert.deepEqual(filterHealthFindings(findings, 'noTotp').map((f) => f.id), ['1', '3']);
+
+    const index = fs.readFileSync(path.join(process.cwd(), 'src/tab/index.ts'), 'utf8');
+    // Generator auto-generate on enter, mode switch, slider, and toggles
+    assert.ok(index.includes("if (nextSection === 'generator' && !secrets.genValue) {\n      void generateValue();\n    }"));
+    assert.ok(index.includes("el.id === 'td-gen-caps'"));
+    assert.ok(index.includes('ui.genSeq'));
+
+    // Security filter tabs + Start Page links
+    assert.ok(index.includes('data-act="secFilter"'));
+    assert.ok(index.includes('data-sec-filter="weak"'));
+    assert.ok(index.includes('data-sec-filter="reused"'));
+
+    // Sidebar + folder creation
+    assert.ok(index.includes('data-act="sidebarFolderOpen"'));
+    assert.ok(index.includes('id="td-sidebar-folder-inp"'));
+    assert.ok(index.includes('data-act="sidebarFolderSave"'));
+    assert.ok(index.includes('data-act="sidebarFolderCancel"'));
   });
 });

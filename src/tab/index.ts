@@ -203,6 +203,10 @@ async function copyItemTarget(itemId: string, target: CopyTarget, label: string)
   }
   if (!res.ok) {
     if (res.reason === 'reprompt_required') {
+      if (ui.selectedId !== itemId) {
+        void loadDetail(itemId);
+        return;
+      }
       secrets.repromptGranted = false;
       secrets.repromptOpen = true;
       secrets.repromptError = '';
@@ -1779,6 +1783,9 @@ rootEl.addEventListener('click', (ev) => {
     secrets.editFolderId = null;
     secrets.editFavorite = false;
     secrets.confirmDeleteId = null;
+    secrets.repromptOpen = false;
+    secrets.repromptGranted = false;
+    secrets.repromptError = '';
     ui.error = '';
     if (ui.totpTimer) clearInterval(ui.totpTimer);
     if (ui.revealPwTimer) clearTimeout(ui.revealPwTimer);

@@ -42,9 +42,9 @@ const OUT = path.resolve(opt('out', 'out/fill'));
 fs.mkdirSync(OUT, { recursive: true });
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'nk-fill-'));
 
-function rmTemp(target) {
+async function rmTemp(target) {
   try {
-    fs.rmSync(target, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+    await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
   } catch (e) {
     // Chrome helpers can outlive SIGKILL briefly and leave profile files behind; never fail a passing run on teardown.
     if (e?.code !== 'ENOTEMPTY' && e?.code !== 'EBUSY') throw e;
@@ -344,7 +344,7 @@ async function launch({ headed = false, mutant = null, name = 'run' } = {}) {
       proc.kill('SIGKILL');
       orders.close();
       await exited;
-      rmTemp(dir);
+      await rmTemp(dir);
     },
   };
 }
@@ -628,7 +628,8 @@ async function headed(run) {
       const tabId = await b.goto(targetUrl);
       await until(async () => {
         const tab = await b.call('tabs.get', tabId);
-        return Boolean(tab.active && tab.status === 'complete' && tab.url && new URL(tab.url).href === wantUrl);
+        // Headed runs omit host permissions and "tabs", so tab.url is undefined until activeTab is granted on click.
+        return Boolean(tab.active && tab.status === 'complete' && (!tab.url || new URL(tab.url).href === wantUrl));
       }, `headed tab active and loaded: ${wantUrl}`);
       return tabId;
     };
@@ -773,7 +774,7 @@ async function popup({ b, ask, inPage, closePopup, closed, send, press, start, o
     const pdfTabId = await b.goto(pdfUrl);
     await until(async () => {
       const tab = await b.call('tabs.get', pdfTabId);
-      return Boolean(tab.active && tab.status === 'complete' && tab.url && new URL(tab.url).href === wantUrl);
+      return Boolean(tab.active && tab.status === 'complete' && (!tab.url || new URL(tab.url).href === wantUrl));
     }, 'PDF tab active and loaded');
     same(brief(await openAndLook()), 'stop:blocked', 'open');
     same(brief(await press()), 'stop:blocked', 'press');
@@ -799,6 +800,6 @@ for (const s of [secure, plain]) {
   s.close();
 }
 await vault.close();
-rmTemp(TMP);
+await rmTemp(TMP);
 console.log(failures.length ? `\n${failures.length} FAILED:\n${failures.join('\n')}` : `\nFILL TESTS PASSED (${BROWSER}, ${GROUP}, ${report.length})`);
 process.exit(failures.length || crashed || report.length === 0 ? 1 : 0);

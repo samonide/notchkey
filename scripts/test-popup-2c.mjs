@@ -1018,7 +1018,7 @@ async function launchChrome(extDir, userDataDir) {
     cdp.close();
     proc.kill('SIGTERM');
     await waitForExit(proc, 300);
-    if (proc.exitCode === null) proc.kill('SIGKILL');
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
   }
 
   return {
@@ -1204,7 +1204,7 @@ async function launchFirefox(extDir, profileDir, { idleMs = 30000 } = {}) {
     bidi.close();
     proc.kill('SIGTERM');
     await waitForExit(proc, 400);
-    if (proc.exitCode === null) proc.kill('SIGKILL');
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
   }
 
   return {
